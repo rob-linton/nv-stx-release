@@ -13,11 +13,18 @@ use crate::json::{jcs, parse_strict};
 use crate::manifest::{ArtifactKind, ArtifactManifest, Entrypoint, FileEntry};
 use crate::verify::MAX_MANIFEST_BYTES;
 
+/// The file an installed release tree carries its pinned manifest bytes in (`releases/<hex>/manifest.json`, root
+/// 0444; nv-stx3's SEAM-19 ruling B2 of 15 November 2026): the exact bytes [`PinnedManifest::open`] bound to `<hex>`,
+/// so a reader without access to the agent's staged store re-hashes them against the digest the tree is named by.
+pub const RELEASE_MANIFEST: &str = "manifest.json";
+
 /// A manifest whose bytes hash to the pinned artifact digest and parse under the manifest's own step-3 rules.
 #[derive(Debug)]
 pub struct PinnedManifest {
     manifest: ArtifactManifest,
     digest: ArtifactDigest,
+    /// The bytes that hash to `digest` (the installed tree's [`RELEASE_MANIFEST`]).
+    bytes: Vec<u8>,
 }
 
 impl PinnedManifest {
@@ -53,7 +60,14 @@ impl PinnedManifest {
         Ok(Self {
             manifest: m,
             digest: *pinned,
+            bytes: manifest.to_vec(),
         })
+    }
+
+    /// The manifest bytes, exactly those that hash to [`Self::digest`].
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The artifact kind.

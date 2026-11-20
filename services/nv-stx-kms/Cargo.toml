@@ -50,6 +50,10 @@ serde_json = { workspace = true }
 # check_hello}`, `Hello`/`HelloAck`/`KmsAdmin`/`KmsAdminResult`, SEAM-17 §3.21.1); an L7 -> L1 edge in layers.toml
 # `[artifacts]` (SEAM-01 §3.6)
 nv-stx-mgmt-api = { workspace = true }
+# S5.7 slice 4b: the `kms.peer` (SEAM-12 0x0031) socket, the interim of nv-stx-lb's `lb.s3` (a tokio `TcpSocket` with
+# SO_REUSEADDR and the class backlog, registered in the service runtime, then handed to a blocking accept thread) until
+# the P4b Binder; tokio is the one async runtime (SEAM-01 OD-WS-11), already built by nv-stx-runtime
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 # tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
@@ -79,6 +83,12 @@ required-features = ["dev-admission-signers"]
 
 [[test]]
 name = "kms_admin_scc"
+required-features = ["dev-admission-signers"]
+
+# S5.7 slice 4b: U1 peer unseal between real `serve` processes over `kms.peer` (CT-KMS-10 dev-peer smoke, CT-NET-28
+# loopback); the members file and the signers file need the development loader. Engine-harness evidence, never HA.
+[[test]]
+name = "peer_unseal_e2e"
 required-features = ["dev-admission-signers"]
 
 # WP-M0-20 task 4c slice 2b: test tooling, a running development serve with pool DEKs for nv-stx-storage's

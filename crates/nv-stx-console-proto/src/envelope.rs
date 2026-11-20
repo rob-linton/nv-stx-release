@@ -84,6 +84,18 @@ const DEV_DUMP_CAPTURE_LAST: u64 = 1;
 const DEV_DUMP_CAPTURED_LAST: u64 = 4;
 /// The `dev.dumps.list` answer's highest key.
 const DEV_DUMPS_LAST: u64 = 2;
+/// The `dev.dumps.fetch` request body's highest key.
+const DEV_DUMP_FETCH_LAST: u64 = 3;
+/// The `dev.dumps.fetch` answer's highest key.
+const DEV_DUMP_CHUNK_LAST: u64 = 4;
+/// The `dev.profiles.start` request body's highest key.
+const DEV_PROFILE_START_LAST: u64 = 3;
+/// The `dev.profiles.start` answer's highest key.
+const DEV_PROFILE_STARTED_LAST: u64 = 5;
+/// The `dev.bundles.capture` answer's highest key.
+const DEV_BUNDLE_CONTRIBUTION_LAST: u64 = 6;
+/// The `dev.test_clock.set` request body's and the `dev.test_clock.set|get` answers' highest key.
+const DEV_TEST_CLOCK_LAST: u64 = 3;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -153,6 +165,26 @@ pub const DEV_DUMPS_CAPTURE_OP: &str = "dev.dumps.capture";
 /// SEAM-17 §3.18.4 (S2.11 slice 2, WP-D1-11): the card's controlled dumps, from their capture labels. A read; its 200
 /// body is [`DevDumps`].
 pub const DEV_DUMPS_LIST_OP: &str = "dev.dumps.list";
+/// SEAM-17 §3.18.4 (S2.11 slice 2b, WP-D1-11): one chunk of a controlled dump's core file, for the binding that
+/// SEAM-17 §3.18.4 (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): a bounded CPU profile (`perf record`, at most
+/// [`MAX_DEV_PROFILE_SECONDS`]) of one hosted provider process of an installation the binding created, written on the
+/// card by the helper's profile writer; synchronous (`dev.profiles.stop` is not built). A mutation; its body is
+/// [`DevProfileStart`], its 200 body [`DevProfileStarted`]. The profile is listed and fetched as a dump is.
+pub const DEV_PROFILES_START_OP: &str = "dev.profiles.start";
+/// created the dumped installation. A read; its body is [`DevDumpFetch`], its 200 body [`DevDumpChunk`].
+pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
+/// SEAM-17 §3.18.4 (S2.13 PR-4, WP-D1-13): this card's typed contribution to a development session's repro bundle
+/// (loaded core, platform facts, installed set, the session's armed faults). A read (XO ruling OQ2: no
+/// `operation_key`, no card audit); no body; its 200 body is [`DevBundleContribution`].
+pub const DEV_BUNDLES_CAPTURE_OP: &str = "dev.bundles.capture";
+/// Test-clock slice (c) of SEAM-06: set the development test clock's script (offset, uncertainty, steps) on this card,
+/// held by its storage for the current development epoch only. A mutation; its body and its 200 body are
+/// [`DevTestClock`]. The card checks the script's bounds (`nv_stx_locks::time::test_clock::Script`) before storage is
+/// asked; this codec checks only the shape.
+pub const DEV_TEST_CLOCK_SET_OP: &str = "dev.test_clock.set";
+/// Test-clock slice (c) of SEAM-06: the development test clock's script the card holds now. A read; no body; its 200
+/// body is [`DevTestClock`]. No script is the card's `ERR_CONCEALED_NOT_FOUND`.
+pub const DEV_TEST_CLOCK_GET_OP: &str = "dev.test_clock.get";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -168,7 +200,12 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_WORKSPACE_RESET_OP
         | DEV_WORKSPACE_RESEED_OP
         | DEV_DUMPS_CAPTURE_OP
-        | DEV_DUMPS_LIST_OP => Some(ActionGroup::Dev),
+        | DEV_DUMPS_LIST_OP
+        | DEV_BUNDLES_CAPTURE_OP
+        | DEV_DUMPS_FETCH_OP
+        | DEV_PROFILES_START_OP
+        | DEV_TEST_CLOCK_SET_OP
+        | DEV_TEST_CLOCK_GET_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -3024,6 +3061,29 @@ pub struct DevDump {
     pub unreadable_segments: u64,
     /// Key 7: the development epoch the capture was taken in.
     pub development_epoch: NonZeroU64,
+    /// Key 8 (S2.11 slice 3): what the capture holds; absent reads as [`CaptureKind::Core`].
+    pub kind: CaptureKind,
+}
+
+/// What a listed capture holds (key 8 of a dump entry): `"core"` or `"profile"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// A controlled core dump (`dev.dumps.capture`).
+    #[default]
+    Core,
+    /// A CPU profile (`dev.profiles.start`).
+    Profile,
+}
+
+impl CaptureKind {
+    /// The wire text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Profile => "profile",
+        }
+    }
 }
 
 /// The `dev.dumps.list` 200 body.
@@ -3074,6 +3134,7 @@ impl DevDumps {
                 (u(5), u(d.truncated_bytes)),
                 (u(6), u(d.unreadable_segments)),
                 (u(7), u(d.development_epoch.get())),
+                (u(8), DValue::Text(d.kind.as_str().to_owned())),
             ])
         };
         encode_body(
@@ -3135,6 +3196,14 @@ impl DevDumps {
                     need(e, 7, "a dump has no development_epoch")?,
                     "a dump development_epoch is not a uint >= 1",
                 )?,
+                kind: match crate::cbor::field(e, 8) {
+                    None => CaptureKind::Core,
+                    Some(k) => match text(k, "a dump kind is not text")? {
+                        "core" => CaptureKind::Core,
+                        "profile" => CaptureKind::Profile,
+                        _ => return Err(BodyError::Rule("a dump kind is not core or profile")),
+                    },
+                },
             })
         })
         .collect::<Res<Vec<_>>>()?;
@@ -3147,6 +3216,750 @@ impl DevDumps {
             critical_keys: b.critical.clone(),
         };
         r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.dumps.fetch (S2.11 slice 2b, WP-D1-11)
+//
+// The request: `{1: capture_id bstr(16), 2: offset uint, 3: length uint}`, `length` 1..=[`MAX_DEV_DUMP_CHUNK`]. Its
+// 200 body: `{1: offset uint, 2: data bstr, 3: total uint, ?4: sha256 bstr(32)}`: `data` the core file's bytes from
+// `offset` (at most `length`, fewer only at the end, none at or past it), `total` the file's size when read, and
+// `sha256` only in the answer at offset 0: the core's SHA-256 as the card's `tel.capture.created` record holds it, which
+// the client checks the whole file against.
+
+/// The most bytes one `dev.dumps.fetch` answer carries: inside [`MAX_INLINE_BODY`] with its keys.
+pub const MAX_DEV_DUMP_CHUNK: u64 = 60 * 1024;
+
+/// The `dev.dumps.fetch` request body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpFetch {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the first byte.
+    pub offset: u64,
+    /// Key 3: 1..=[`MAX_DEV_DUMP_CHUNK`].
+    pub length: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpFetch {
+    fn check(&self) -> Res<()> {
+        if self.length == 0 || self.length > MAX_DEV_DUMP_CHUNK {
+            return Err(BodyError::Rule("key 3 length is not 1..=61440"));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a length outside 1..=[`MAX_DEV_DUMP_CHUNK`]; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.capture_id.as_bytes())),
+                (u(2), u(self.offset)),
+                (u(3), u(self.length)),
+            ],
+            &self.critical_keys,
+            DEV_DUMP_FETCH_LAST,
+        )
+    }
+
+    /// Decode a `dev.dumps.fetch` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, a capture ID of the wrong size, a length
+    /// outside 1..=[`MAX_DEV_DUMP_CHUNK`]).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpFetch, BodyError> {
+        const CP: &str = "key 1 capture_id is not a 16-byte capture ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_DUMP_FETCH_LAST, "the dump fetch body is not a map")?;
+        let r = DevDumpFetch {
+            capture_id: CaptureId::from_bytes(id16(b.need(1, "key 1 capture_id is missing")?, CP)?)
+                .map_err(|_| BodyError::Rule(CP))?,
+            offset: uint(
+                b.need(2, "key 2 offset is missing")?,
+                "key 2 offset is not a uint",
+            )?,
+            length: uint(
+                b.need(3, "key 3 length is missing")?,
+                "key 3 length is not a uint",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+/// The `dev.dumps.fetch` 200 body: one chunk of the core file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpChunk {
+    /// Key 1: the request's offset.
+    pub offset: u64,
+    /// Key 2: at most [`MAX_DEV_DUMP_CHUNK`] bytes.
+    pub data: Vec<u8>,
+    /// Key 3: the core file's size when read.
+    pub total: u64,
+    /// Key 4: at offset 0 only, the core's SHA-256 the card's `tel.capture.created` record holds.
+    pub sha256: Option<[u8; 32]>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpChunk {
+    fn check(&self) -> Res<()> {
+        if u64::try_from(self.data.len()).map_or(true, |n| n > MAX_DEV_DUMP_CHUNK) {
+            return Err(BodyError::Rule("key 2 data is longer than 61440 bytes"));
+        }
+        if self.sha256.is_some() != (self.offset == 0) {
+            return Err(BodyError::Rule(
+                "key 4 sha256 is present exactly at offset 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for too much data or a `sha256` present other than at offset 0; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let mut m = vec![
+            (u(1), u(self.offset)),
+            (u(2), bytes(&self.data)),
+            (u(3), u(self.total)),
+        ];
+        if let Some(h) = &self.sha256 {
+            m.push((u(4), bytes(h)));
+        }
+        encode_body(m, &self.critical_keys, DEV_DUMP_CHUNK_LAST)
+    }
+
+    /// Decode a `dev.dumps.fetch` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, too much data, a digest of the wrong
+    /// size, or a `sha256` present other than at offset 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpChunk, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_DUMP_CHUNK_LAST,
+            "the dump chunk answer is not a map",
+        )?;
+        let data = match b.need(2, "key 2 data is missing")? {
+            DValue::Bytes(d) => d.clone(),
+            _ => return Err(BodyError::Rule("key 2 data is not a byte string")),
+        };
+        let r = DevDumpChunk {
+            offset: uint(
+                b.need(1, "key 1 offset is missing")?,
+                "key 1 offset is not a uint",
+            )?,
+            data,
+            total: uint(
+                b.need(3, "key 3 total is missing")?,
+                "key 3 total is not a uint",
+            )?,
+            sha256: b
+                .get(4)
+                .map(|h| fixed::<32>(h, "key 4 sha256 is not 32 bytes"))
+                .transpose()?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.bundles.capture (S2.13 PR-4, WP-D1-13)
+//
+// The request carries no body (the empty inline body). The 200 body: `{1: development_epoch uint >= 1, ? 2:
+// loaded_core bstr(32), 3: core_generation uint, 4: platform, 5: installed [* installed], 6: faults [* fault]}`, with
+// `platform = {? 1: card_slug, ? 2: part_number, ? 3: psid, ? 4: firmware, ? 5: bsp, ? 6: doca, 7: kernel,
+// ? 8: execution_mode, 9: bom_digest bstr(32)}`, `installed = {1: instance, 2: artifact bstr(32), 3: generation uint,
+// 4: state}` (at most [`MAX_DEV_BUNDLE_INSTALLED`], strictly ascending by instance) and `fault = {1: seq uint
+// 1..=u32::MAX, 2: failpoint, 3: hits uint}` (at most [`MAX_DEV_BUNDLE_FAULTS`], strictly ascending by seq). Every text
+// is [`valid_bundle_text`]. Key 2 is absent while the card does not know its loaded core. The card fields a generic host
+// lacks (slug, part number, PSID, firmware, BSP, execution mode) and DOCA where none is installed are absent, never
+// empty (XO ruling OQ4); an optional key is never `null`. The body is typed only: IDs, digests, counters, bounded ASCII
+// versions and state words, never free-form card text (SEAM-18 CT-TEL-04). Nested maps follow owner ruling R-C1: an
+// unsigned-integer key above the table is ignored, key 0 or a key that is not an unsigned integer is refused.
+
+/// The most `installed` entries of a `dev.bundles.capture` answer.
+pub const MAX_DEV_BUNDLE_INSTALLED: usize = 64;
+/// The most `faults` entries of a `dev.bundles.capture` answer.
+pub const MAX_DEV_BUNDLE_FAULTS: usize = 64;
+/// The longest text of a `dev.bundles.capture` answer, in bytes.
+pub const MAX_DEV_BUNDLE_TEXT: usize = 128;
+
+/// A text of a `dev.bundles.capture` answer: 1-[`MAX_DEV_BUNDLE_TEXT`] bytes of printable ASCII (0x20-0x7e).
+pub fn valid_bundle_text(s: &str) -> bool {
+    (1..=MAX_DEV_BUNDLE_TEXT).contains(&s.len()) && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Key 4 of a [`DevBundleContribution`]: the card's admitted platform facts and the BOM that admitted them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundlePlatform {
+    /// Key 1: the BOM's card slug; absent on a generic host.
+    pub card_slug: Option<String>,
+    /// Key 2: absent on a generic host.
+    pub part_number: Option<String>,
+    /// Key 3: absent on a generic host.
+    pub psid: Option<String>,
+    /// Key 4: absent on a generic host.
+    pub firmware: Option<String>,
+    /// Key 5: absent on a generic host.
+    pub bsp: Option<String>,
+    /// Key 6: absent where no DOCA is installed.
+    pub doca: Option<String>,
+    /// Key 7.
+    pub kernel: String,
+    /// Key 8: absent on a generic host.
+    pub execution_mode: Option<String>,
+    /// Key 9: the admitting BOM's `bom_digest`.
+    pub bom_digest: [u8; 32],
+}
+
+impl DevBundlePlatform {
+    fn optional(&self) -> [(u64, &Option<String>); 7] {
+        [
+            (1, &self.card_slug),
+            (2, &self.part_number),
+            (3, &self.psid),
+            (4, &self.firmware),
+            (5, &self.bsp),
+            (6, &self.doca),
+            (8, &self.execution_mode),
+        ]
+    }
+
+    fn texts_valid(&self) -> bool {
+        valid_bundle_text(&self.kernel)
+            && self
+                .optional()
+                .iter()
+                .all(|(_, v)| v.as_deref().is_none_or(valid_bundle_text))
+    }
+
+    fn value(&self) -> DValue {
+        let mut m: Vec<(DValue, DValue)> = self
+            .optional()
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|s| (u(*k), DValue::Text(s.clone()))))
+            .collect();
+        m.push((u(7), DValue::Text(self.kernel.clone())));
+        m.push((u(9), bytes(&self.bom_digest)));
+        DValue::Map(m)
+    }
+
+    fn of(v: &DValue) -> Res<DevBundlePlatform> {
+        let e = nested_map(v, "key 4 platform is not a map")?;
+        let opt = |k: u64, what: &'static str| -> Res<Option<String>> {
+            field(e, k)
+                .map(|t| text(t, what).map(str::to_owned))
+                .transpose()
+        };
+        Ok(DevBundlePlatform {
+            card_slug: opt(1, "platform card_slug is not text")?,
+            part_number: opt(2, "platform part_number is not text")?,
+            psid: opt(3, "platform psid is not text")?,
+            firmware: opt(4, "platform firmware is not text")?,
+            bsp: opt(5, "platform bsp is not text")?,
+            doca: opt(6, "platform doca is not text")?,
+            kernel: text(
+                need(e, 7, "platform has no kernel")?,
+                "platform kernel is not text",
+            )?
+            .to_owned(),
+            execution_mode: opt(8, "platform execution_mode is not text")?,
+            bom_digest: fixed::<32>(
+                need(e, 9, "platform has no bom_digest")?,
+                "platform bom_digest is not 32 bytes",
+            )?,
+        })
+    }
+}
+
+/// One hosted instance of a [`DevBundleContribution`]'s installed set: its deciding installation record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleInstalled {
+    /// Key 1: the hosted provider instance.
+    pub instance: String,
+    /// Key 2: the release's digest.
+    pub artifact: ArtifactDigest,
+    /// Key 3: the installation generation.
+    pub generation: u64,
+    /// Key 4: the record's state word (`active`, `failed`, ...).
+    pub state: String,
+}
+
+/// One armed fault of the requesting development session in a [`DevBundleContribution`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleFault {
+    /// Key 1: the console's `D/faults` `seq`.
+    pub seq: std::num::NonZeroU32,
+    /// Key 2: the failpoint's name.
+    pub failpoint: String,
+    /// Key 3: hits so far.
+    pub hits: u64,
+}
+
+/// The `dev.bundles.capture` 200 body: this card's typed contribution to a repro bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleContribution {
+    /// Key 1: the node's development epoch, the request's.
+    pub development_epoch: NonZeroU64,
+    /// Key 2: the loaded core's measured digest; `None` while it is unknown.
+    pub loaded_core: Option<ArtifactDigest>,
+    /// Key 3: the journal's `core_generation`.
+    pub core_generation: u64,
+    /// Key 4.
+    pub platform: DevBundlePlatform,
+    /// Key 5, strictly ascending by instance.
+    pub installed: Vec<DevBundleInstalled>,
+    /// Key 6, strictly ascending by seq.
+    pub faults: Vec<DevBundleFault>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevBundleContribution {
+    fn check(&self) -> Res<()> {
+        if self.installed.len() > MAX_DEV_BUNDLE_INSTALLED {
+            return Err(BodyError::Rule("key 5 installed has too many entries"));
+        }
+        if self.faults.len() > MAX_DEV_BUNDLE_FAULTS {
+            return Err(BodyError::Rule("key 6 faults has too many entries"));
+        }
+        if !self
+            .installed
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.instance < b.instance))
+        {
+            return Err(BodyError::Rule(
+                "key 5 installed is not strictly ascending by instance",
+            ));
+        }
+        if !self
+            .faults
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.seq < b.seq))
+        {
+            return Err(BodyError::Rule(
+                "key 6 faults is not strictly ascending by seq",
+            ));
+        }
+        let texts_valid = self.platform.texts_valid()
+            && self
+                .installed
+                .iter()
+                .all(|i| valid_bundle_text(&i.instance) && valid_bundle_text(&i.state))
+            && self.faults.iter().all(|f| valid_bundle_text(&f.failpoint));
+        if !texts_valid {
+            return Err(BodyError::Rule(
+                "a text is not 1-128 bytes of printable ASCII",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a list over its bound, out of order or repeated, or a text breaking [`valid_bundle_text`];
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let installed = |i: &DevBundleInstalled| {
+            DValue::Map(vec![
+                (u(1), DValue::Text(i.instance.clone())),
+                (u(2), bytes(i.artifact.as_bytes())),
+                (u(3), u(i.generation)),
+                (u(4), DValue::Text(i.state.clone())),
+            ])
+        };
+        let fault = |f: &DevBundleFault| {
+            DValue::Map(vec![
+                (u(1), u(u64::from(f.seq.get()))),
+                (u(2), DValue::Text(f.failpoint.clone())),
+                (u(3), u(f.hits)),
+            ])
+        };
+        let mut m = vec![(u(1), u(self.development_epoch.get()))];
+        if let Some(d) = &self.loaded_core {
+            m.push((u(2), bytes(d.as_bytes())));
+        }
+        m.extend([
+            (u(3), u(self.core_generation)),
+            (u(4), self.platform.value()),
+            (
+                u(5),
+                DValue::Array(self.installed.iter().map(installed).collect()),
+            ),
+            (u(6), DValue::Array(self.faults.iter().map(fault).collect())),
+        ]);
+        encode_body(m, &self.critical_keys, DEV_BUNDLE_CONTRIBUTION_LAST)
+    }
+
+    /// Decode a `dev.bundles.capture` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in a nested
+    /// map), `Rule` (a missing key, a wrong type, an epoch or seq of 0, a seq above `u32::MAX`, a digest that is not 32
+    /// bytes, a list or text breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevBundleContribution, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_BUNDLE_CONTRIBUTION_LAST,
+            "the bundle contribution is not a map",
+        )?;
+        let installed = array(
+            b.need(5, "key 5 installed is missing")?,
+            "key 5 installed is not an array",
+        )?
+        .iter()
+        .map(|x| {
+            let e = nested_map(x, "an installed entry is not a map")?;
+            Ok(DevBundleInstalled {
+                instance: text(
+                    need(e, 1, "an installed entry has no instance")?,
+                    "an installed instance is not text",
+                )?
+                .to_owned(),
+                artifact: ArtifactDigest(fixed::<32>(
+                    need(e, 2, "an installed entry has no artifact")?,
+                    "an installed artifact is not 32 bytes",
+                )?),
+                generation: uint(
+                    need(e, 3, "an installed entry has no generation")?,
+                    "an installed generation is not a uint",
+                )?,
+                state: text(
+                    need(e, 4, "an installed entry has no state")?,
+                    "an installed state is not text",
+                )?
+                .to_owned(),
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let faults = array(
+            b.need(6, "key 6 faults is missing")?,
+            "key 6 faults is not an array",
+        )?
+        .iter()
+        .map(|x| {
+            const SEQ: &str = "a fault seq is not a uint in 1..=u32::MAX";
+            let e = nested_map(x, "a fault is not a map")?;
+            Ok(DevBundleFault {
+                seq: std::num::NonZeroU32::new(u32_of(need(e, 1, "a fault has no seq")?, SEQ)?)
+                    .ok_or(BodyError::Rule(SEQ))?,
+                failpoint: text(
+                    need(e, 2, "a fault has no failpoint")?,
+                    "a fault failpoint is not text",
+                )?
+                .to_owned(),
+                hits: uint(
+                    need(e, 3, "a fault has no hits")?,
+                    "a fault hits is not a uint",
+                )?,
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let r = DevBundleContribution {
+            development_epoch: nonzero(
+                b.need(1, "key 1 development_epoch is missing")?,
+                "key 1 development_epoch is not a uint >= 1",
+            )?,
+            loaded_core: b
+                .get(2)
+                .map(|d| {
+                    fixed::<32>(d, "key 2 loaded_core is not a 32-byte digest").map(ArtifactDigest)
+                })
+                .transpose()?,
+            core_generation: uint(
+                b.need(3, "key 3 core_generation is missing")?,
+                "key 3 core_generation is not a uint",
+            )?,
+            platform: DevBundlePlatform::of(b.need(4, "key 4 platform is missing")?)?,
+            installed,
+            faults,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.test_clock.set and dev.test_clock.get (SEAM-06 test-clock slice (c))
+//
+// The body (the set request, and both 200 answers): `{1: offset_ms int, 2: uncertainty_ms uint (u32), 3: steps [* {1:
+// at_ms uint, 2: jump_ms int}]}`, an `int` being a CBOR major type 0 or 1 within i64. `at_ms` is milliseconds after
+// the card's storage installs the script; `jump_ms` moves the reading from then on. The codec checks the shape only:
+// the bounds (step count, order, zero jumps, uncertainty, range) are the card's, through the one script constructor.
+
+/// A signed integer (major type 0 or 1).
+fn int(n: i64) -> DValue {
+    match u64::try_from(n) {
+        Ok(p) => DValue::Uint(p),
+        // -1 - m == n, so m == !n, which is >= 0 for a negative n
+        Err(_) => DValue::Nint(u64::try_from(!n).unwrap_or(0)),
+    }
+}
+
+/// A signed integer within i64.
+fn sint(v: &DValue, what: &'static str) -> Res<i64> {
+    match v {
+        DValue::Uint(n) => i64::try_from(*n).map_err(|_| BodyError::Rule(what)),
+        DValue::Nint(m) => i64::try_from(*m)
+            .map(|m| !m)
+            .map_err(|_| BodyError::Rule(what)),
+        _ => Err(BodyError::Rule(what)),
+    }
+}
+
+/// One step of a [`DevTestClock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevTestClockStep {
+    /// Key 1: when the step takes effect, milliseconds after the script is installed.
+    pub at_ms: u64,
+    /// Key 2: the move, milliseconds (forward when positive, a rollback when negative).
+    pub jump_ms: i64,
+}
+
+/// The `dev.test_clock.set` body and the `dev.test_clock.set|get` 200 body (see the section comment above).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevTestClock {
+    /// Key 1: the reading's offset from the card's boottime before any step, milliseconds.
+    pub offset_ms: i64,
+    /// Key 2: the half-width of every reading, milliseconds.
+    pub uncertainty_ms: u32,
+    /// Key 3: the steps, as sent.
+    pub steps: Vec<DevTestClockStep>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+// ---- dev.profiles.start (S2.11 slice 3, WP-D1-11)
+//
+// The request: `{1: installation_id bstr(16), 2: seconds uint, 3: hz uint}`, seconds 1..=[`MAX_DEV_PROFILE_SECONDS`],
+// hz 1..=[`MAX_DEV_PROFILE_HZ`]. Its 200 body: `{1: capture_id bstr(16), 2: size uint, 3: sha256 bstr(32), 4: seconds
+// uint, 5: hz uint}`, the profile file's size and SHA-256 and the spec the card ran.
+
+/// The most seconds of one `dev.profiles.start`.
+pub const MAX_DEV_PROFILE_SECONDS: u64 = 5;
+/// The highest `hz` of one `dev.profiles.start`.
+pub const MAX_DEV_PROFILE_HZ: u64 = 999;
+
+fn profile_spec_ok(seconds: u64, hz: u64) -> Res<()> {
+    if !(1..=MAX_DEV_PROFILE_SECONDS).contains(&seconds) {
+        return Err(BodyError::Rule("seconds is not 1..=5"));
+    }
+    if !(1..=MAX_DEV_PROFILE_HZ).contains(&hz) {
+        return Err(BodyError::Rule("hz is not 1..=999"));
+    }
+    Ok(())
+}
+
+/// The `dev.profiles.start` request body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevProfileStart {
+    /// Key 1: the installation whose provider process is profiled.
+    pub installation_id: InstallationId,
+    /// Key 2: 1..=[`MAX_DEV_PROFILE_SECONDS`].
+    pub seconds: u64,
+    /// Key 3: 1..=[`MAX_DEV_PROFILE_HZ`].
+    pub hz: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevTestClock {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`; `Malformed` for a body above the CBOR cap.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        let step =
+            |s: &DevTestClockStep| DValue::Map(vec![(u(1), u(s.at_ms)), (u(2), int(s.jump_ms))]);
+        encode_body(
+            vec![
+                (u(1), int(self.offset_ms)),
+                (u(2), u(u64::from(self.uncertainty_ms))),
+                (u(3), DValue::Array(self.steps.iter().map(step).collect())),
+            ],
+            &self.critical_keys,
+            DEV_TEST_CLOCK_LAST,
+        )
+    }
+
+    /// Decode a `dev.test_clock.set` body or a `dev.test_clock.set|get` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in a step),
+    /// `Rule` (a missing key, a wrong type, an integer outside its range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevTestClock, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_TEST_CLOCK_LAST, "the test clock body is not a map")?;
+        let steps = array(
+            b.need(3, "key 3 steps is missing")?,
+            "key 3 steps is not an array",
+        )?
+        .iter()
+        .map(|s| {
+            let e = nested_map(s, "a step is not a map")?;
+            Ok(DevTestClockStep {
+                at_ms: uint(
+                    need(e, 1, "a step has no at_ms")?,
+                    "a step at_ms is not a uint",
+                )?,
+                jump_ms: sint(
+                    need(e, 2, "a step has no jump_ms")?,
+                    "a step jump_ms is not an i64",
+                )?,
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        Ok(DevTestClock {
+            offset_ms: sint(
+                b.need(1, "key 1 offset_ms is missing")?,
+                "key 1 offset_ms is not an i64",
+            )?,
+            uncertainty_ms: u32_of(
+                b.need(2, "key 2 uncertainty_ms is missing")?,
+                "key 2 uncertainty_ms is not a u32",
+            )?,
+            steps,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+impl DevProfileStart {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for seconds or hz out of range; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        profile_spec_ok(self.seconds, self.hz)?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.installation_id.as_bytes())),
+                (u(2), u(self.seconds)),
+                (u(3), u(self.hz)),
+            ],
+            &self.critical_keys,
+            DEV_PROFILE_START_LAST,
+        )
+    }
+
+    /// Decode a `dev.profiles.start` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, an ID of the wrong size, seconds or hz
+    /// out of range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevProfileStart, BodyError> {
+        const IN: &str = "key 1 installation_id is not a 16-byte installation ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_PROFILE_START_LAST,
+            "the profile start body is not a map",
+        )?;
+        let r = DevProfileStart {
+            installation_id: InstallationId::from_bytes(id16(
+                b.need(1, "key 1 installation_id is missing")?,
+                IN,
+            )?)
+            .map_err(|_| BodyError::Rule(IN))?,
+            seconds: uint(
+                b.need(2, "key 2 seconds is missing")?,
+                "key 2 seconds is not a uint",
+            )?,
+            hz: uint(b.need(3, "key 3 hz is missing")?, "key 3 hz is not a uint")?,
+            critical_keys: b.critical.clone(),
+        };
+        profile_spec_ok(r.seconds, r.hz)?;
+        Ok(r)
+    }
+}
+
+/// The `dev.profiles.start` 200 body: the profile the card wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevProfileStarted {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the profile file's size in bytes.
+    pub size: u64,
+    /// Key 3: the profile file's SHA-256.
+    pub sha256: [u8; 32],
+    /// Key 4: the seconds the card sampled.
+    pub seconds: u64,
+    /// Key 5: the samples per second the card used.
+    pub hz: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevProfileStarted {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for seconds or hz out of range; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        profile_spec_ok(self.seconds, self.hz)?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.capture_id.as_bytes())),
+                (u(2), u(self.size)),
+                (u(3), bytes(&self.sha256)),
+                (u(4), u(self.seconds)),
+                (u(5), u(self.hz)),
+            ],
+            &self.critical_keys,
+            DEV_PROFILE_STARTED_LAST,
+        )
+    }
+
+    /// Decode a `dev.profiles.start` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, an ID or digest of the wrong size,
+    /// seconds or hz out of range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevProfileStarted, BodyError> {
+        const CP: &str = "key 1 capture_id is not a 16-byte capture ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_PROFILE_STARTED_LAST,
+            "the profile answer is not a map",
+        )?;
+        let r = DevProfileStarted {
+            capture_id: CaptureId::from_bytes(id16(b.need(1, "key 1 capture_id is missing")?, CP)?)
+                .map_err(|_| BodyError::Rule(CP))?,
+            size: uint(
+                b.need(2, "key 2 size is missing")?,
+                "key 2 size is not a uint",
+            )?,
+            sha256: fixed::<32>(
+                b.need(3, "key 3 sha256 is missing")?,
+                "key 3 sha256 is not 32 bytes",
+            )?,
+            seconds: uint(
+                b.need(4, "key 4 seconds is missing")?,
+                "key 4 seconds is not a uint",
+            )?,
+            hz: uint(b.need(5, "key 5 hz is missing")?, "key 5 hz is not a uint")?,
+            critical_keys: b.critical.clone(),
+        };
+        profile_spec_ok(r.seconds, r.hz)?;
         Ok(r)
     }
 }

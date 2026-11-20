@@ -46,10 +46,16 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 
 /// The capabilities a unit worker's session implements and so can be granted (S4.23 piece B): `log.emit` (0x000B),
-/// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up)
-/// and `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`).
-pub const UNIT_PLATFORM_CAPABILITIES: [&str; 3] =
-    ["log.emit", "metric.emit", "egress:https-webhook-v1"];
+/// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up),
+/// `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`) and `state.private`
+/// (0x0006/0x0007, S3.8: the request context of a gated request, its correlation key only; a binding-private key is
+/// `EXT_UNSUPPORTED` until the binding store, MD family 0x85, reaches the host).
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 4] = [
+    "log.emit",
+    "metric.emit",
+    "egress:https-webhook-v1",
+    "state.private",
+];
 
 /// What a unit worker's session serves beyond its settings (S4.23 piece B): the binding's granted capabilities (each
 /// invocation's allowlist is computed from them for its own hook) and its broker egress. Without a grant every host
@@ -271,7 +277,7 @@ pub enum PeerRefusal {
 pub enum UnitStartError {
     /// The executable could not be read.
     Executable(io::ErrorKind),
-    /// The executable's bytes are not the pinned release: nothing was started.
+    /// The executable's bytes are not the pinned release's entry: nothing was started.
     DigestMismatch,
     /// The broker socket could not be made.
     Socket(io::ErrorKind),
@@ -323,6 +329,8 @@ pub struct UnitWorker {
     next_invocation: u64,
     ended: bool,
     refused_peers: u32,
+    /// (S3.8) The correlation of the request the next gates are for, set with its context by [`Self::set_request`].
+    request: Option<[u8; crate::broker::state::CORRELATION_LEN]>,
 }
 
 impl UnitWorker {
@@ -331,14 +339,34 @@ impl UnitWorker {
         self.refused_peers
     }
 
-    /// The SHA-256 of the executed bytes.
+    /// The release the executed bytes were matched to ([`PinnedExecutable::release`]; for a bare executable, the
+    /// SHA-256 of its bytes).
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation (`BrokerSession::last_usage`).
+    pub fn last_usage(&self) -> crate::broker::meters::InvocationUsage {
+        self.session.last_usage()
     }
 
     /// The worker's pid in storage's pid namespace (diagnostics only).
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates are for: they send its
+    /// correlation, and their state calls on that key reach its context (SEAM-16 §3.11).
+    pub fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        self.request = request
+            .as_ref()
+            .map(crate::broker::state::RequestState::correlation);
+        self.session.set_request_state(request);
+    }
+
+    /// The correlation a gate sends: the request's, or empty when it is handed none (never a made-up one).
+    fn correlation(&self) -> Vec<u8> {
+        self.request.map(|c| c.to_vec()).unwrap_or_default()
     }
 
     /// Runs one gate hook within `deadline`.
@@ -356,8 +384,8 @@ impl UnitWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            // WP-D2-02 slice 5: empty, since this call is handed no ReconcileRef (never a made-up one)
-            correlation: Vec::new(),
+            // WP-D2-02 slice 5, S3.8: the request's correlation, or empty when the call is handed none
+            correlation: self.correlation(),
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -384,10 +412,64 @@ impl UnitWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            // as `invoke`: empty, since this call is handed no ReconcileRef (never a made-up one)
-            correlation: Vec::new(),
+            // as `invoke`
+            correlation: self.correlation(),
         };
         self.session.pre_publish(hook, context, input, deadline)
+    }
+
+    /// Runs one `put.inspect` gate on one window within `deadline` (S3.8 slice 8): the window goes to the worker as
+    /// `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12), as the local worker's does. The answer maps as a metadata
+    /// gate's.
+    ///
+    /// # Errors
+    /// The session's own: a typed author error, a timeout, a crash or a broken session.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            // as `invoke`
+            correlation: self.correlation(),
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (S2.8; cut to the 2 s callback wall time
+    /// by the session), bound to the release this unit was started from. `Ok` is the verdict the worker stated
+    /// explicitly; every `Err` is an unavailable validator, never valid. A callback acts for no operation, so it names
+    /// no `ReconcileRef`.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a missing or contradictory verdict, a timeout, a crash or a broken session.
+    pub fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_validate(context, query, digest, deadline)
     }
 
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
@@ -458,10 +540,67 @@ impl Drop for StartGuard<'_> {
     }
 }
 
-/// Starts the worker unit of `target` and serves it the executable `exe`, whose bytes must be `pinned`:
+/// The executable a worker unit runs, bound to the release it belongs to (S2.7 3e; the R-21 launch-digest ruling the XO
+/// accepted, 15 November 2026). A release's digest is its manifest's (SEAM-19 `artifact_digest`, the SHA-256 of the
+/// canonical `manifest.json`), never its executable's, so the two are pinned apart: the bytes sent must hash to
+/// `file_digest`, the manifest's `files[]` entry for the entrypoint, and `LAUNCH` then carries `release`, the digest
+/// the binding pins, as the supervisor's measurement (the executable matched that release's own entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedExecutable {
+    /// Where the executable is read from.
+    pub path: PathBuf,
+    /// The SHA-256 the executable's bytes must have: the release manifest's `files[]` entry for it.
+    pub file_digest: [u8; 32],
+    /// The release the executable belongs to: the digest `LAUNCH` carries, the worker echoes and the binding pins.
+    pub release: [u8; 32],
+}
+
+impl PinnedExecutable {
+    /// The executable `path` of the release `release`, whose manifest lists it with `file_digest`.
+    #[must_use]
+    pub fn of_release(path: PathBuf, file_digest: [u8; 32], release: [u8; 32]) -> Self {
+        PinnedExecutable {
+            path,
+            file_digest,
+            release,
+        }
+    }
+
+    /// A bare executable with no manifest (the development worker's `[dev_worker] release_digest`): its own SHA-256 is
+    /// its pin.
+    #[must_use]
+    pub fn bare(path: PathBuf, digest: [u8; 32]) -> Self {
+        PinnedExecutable {
+            path,
+            file_digest: digest,
+            release: digest,
+        }
+    }
+
+    /// Opens the executable and checks its bytes against [`Self::file_digest`]; the returned descriptor is the one to
+    /// send (the bytes hashed are the bytes executed, SEAM-16 INV-EXT-59).
+    ///
+    /// # Errors
+    /// [`UnitStartError::Executable`] when it cannot be read; [`UnitStartError::DigestMismatch`] when its bytes are not
+    /// the release's entry.
+    pub fn open(&self) -> Result<File, UnitStartError> {
+        let mut file = File::open(&self.path).map_err(|e| UnitStartError::Executable(e.kind()))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| UnitStartError::Executable(e.kind()))?;
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        drop(bytes);
+        if d.as_ref() != self.file_digest.as_slice() {
+            return Err(UnitStartError::DigestMismatch);
+        }
+        Ok(file)
+    }
+}
+
+/// Starts the worker unit of `target` and serves it the executable `exe`, whose bytes must be its pinned file digest:
 ///
 /// 1. the digest is taken from the descriptor that will be sent, and checked before anything starts
-///    (SEAM-16 INV-EXT-29);
+///    (SEAM-16 INV-EXT-29); `LAUNCH` then names `exe.release` ([`PinnedExecutable`]);
 /// 2. the broker socket is bound at `target.socket`, mode 0666 (storage has no `CAP_CHOWN`; the boundary is the
 ///    peer check, R-21), and the unit is started;
 /// 3. connections are accepted until one comes from `target.uid` in `target.unit`'s cgroup (R-23) or
@@ -476,8 +615,7 @@ impl Drop for StartGuard<'_> {
 pub fn start_in_unit(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
-    exe: &Path,
-    pinned: [u8; 32],
+    exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
     grant: Option<HostGrant>,
@@ -486,7 +624,6 @@ pub fn start_in_unit(
         control,
         target,
         exe,
-        pinned,
         accept_deadline,
         config,
         grant,
@@ -501,8 +638,7 @@ pub fn start_in_unit(
 pub(crate) fn start_checked(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
-    exe: &Path,
-    pinned: [u8; 32],
+    exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
     grant: Option<HostGrant>,
@@ -512,17 +648,9 @@ pub(crate) fn start_checked(
     config
         .check()
         .map_err(|r| UnitStartError::Hello(StartFailure::Config(r)))?;
-    let mut file = File::open(exe).map_err(|e| UnitStartError::Executable(e.kind()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| UnitStartError::Executable(e.kind()))?;
-    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
-    drop(bytes);
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(d.as_ref());
-    if digest != pinned {
-        return Err(UnitStartError::DigestMismatch);
-    }
+    // SEAM-16 INV-EXT-59: the bytes sent are the bytes hashed, and they must be the release's own entry
+    let file = exe.open()?;
+    let digest = exe.release;
     let mut guard = StartGuard {
         control: &control,
         target,
@@ -613,7 +741,8 @@ pub(crate) fn start_checked(
         rpc_max: RPC_VERSION,
         known_features: 0,
         required_features: 0,
-        pinned_digest: pinned,
+        // the measured release: the executable's bytes matched that release's entry (PinnedExecutable)
+        pinned_digest: digest,
         launched_digest: digest,
         spawn_nonce: nonce,
         // S4.23 slice 1b: the binding's settings, as the caller read them from its PluginBinding record
@@ -642,6 +771,7 @@ pub(crate) fn start_checked(
         pid,
         digest,
         next_invocation: 1,
+        request: None,
         ended: false,
         refused_peers,
     })

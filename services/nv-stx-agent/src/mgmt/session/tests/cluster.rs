@@ -249,6 +249,7 @@ fn cp023() -> HostSession {
         let cfg = nv_stx_cp_023_admin::provider::ProviderConfig {
             release_digest: CP023_DIGEST,
             host_uid: uid,
+            frontend: None,
         };
         nv_stx_cp_023_admin::provider::serve_one(&mut prov, &cfg);
     });
@@ -604,6 +605,92 @@ fn a_node_token_or_another_clusters_session_is_refused() {
     assert_eq!(seen.dispatches.lock().unwrap().len(), 2);
     let (status, _, body) = patch_as(&h, Some(&format!("Bearer {}", tok.text())));
     assert_reached_route(status, &body);
+}
+
+/// The binding read route's path (S2.7 binding read; ADMIN §5 L167).
+fn binding_get_path() -> String {
+    let bd = nv_stx_types::id::BindingId::from_bytes([0xBD; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings/{bd}"
+    )
+}
+
+/// S2.7 binding read. DENY (unauthenticated): on `agent.mgmt.cluster` no token, a malformed bearer, a refresh token
+/// and a node session's token are each the 401 `AUZ_TOKEN_INVALID`, the first three before any SCC session is opened;
+/// on `agent.mgmt` (node authority) the row is misdirected, 421 `MGT_AUTHORITY_MISMATCH`, before any lookup. ALLOW: the
+/// cluster session's token passes the check and reaches the route after one resolve (with no CP-023 session attached,
+/// 503 `EXT_PROVIDER_UNAVAILABLE`).
+#[test]
+fn s27g_the_binding_read_needs_a_cluster_token_and_is_cluster_only() {
+    let d = tmp("cluster-bget");
+    let tok = access();
+    let (h, seen) = cluster_host(&d.0, 48, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
+    let path = binding_get_path();
+    let refresh = token::issue(TokenKind::Refresh).unwrap();
+    for auth in [
+        None,
+        Some("Bearer".to_owned()),
+        Some(format!("Bearer {}", refresh.text())),
+    ] {
+        let (status, head, body) = ask_on(
+            &h,
+            Authority::Cluster,
+            &with_auth("GET", &path, auth.as_deref()),
+        );
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (401, "AUZ_TOKEN_INVALID"),
+            "{auth:?}: {body}"
+        );
+        assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    }
+    assert_eq!(
+        (seen.dials(), seen.packets()),
+        (0, 0),
+        "no SCC session for a token that does not parse"
+    );
+    claim(&h, "admin");
+    let node_token = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Node,
+        &with_auth("GET", &path, Some(&node_token)),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (421, "MGT_AUTHORITY_MISMATCH"),
+        "{body}"
+    );
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        0,
+        "421 before any lookup"
+    );
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &with_auth("GET", &path, Some(&node_token)),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (401, "AUZ_TOKEN_INVALID"),
+        "{body}"
+    );
+    // ALLOW: the cluster session's token
+    let before = seen.dispatches.lock().unwrap().len();
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &with_auth("GET", &path, Some(&format!("Bearer {}", tok.text()))),
+    );
+    assert_reached_route(status, &body);
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        before + 1,
+        "one resolve"
+    );
 }
 
 /// The interim verify route's `POST` (S4.18 B3a) with `authorization`, no Idempotency-Key and no If-Match.

@@ -39,9 +39,37 @@ use nv_stx_metadata::records::plugin_binding::{
 use nv_stx_types::id::BucketId;
 
 /// The `put.admit` hook code (SEAM-16 hook catalogue).
-const PUT_ADMIT: u32 = 1;
+pub(crate) const PUT_ADMIT: u32 = 1;
+/// The `put.inspect` hook code (SEAM-16 hook catalogue; S3.8 on the product route).
+pub(crate) const PUT_INSPECT: u32 = 2;
+/// The `multipart.part-ready` hook code (SEAM-16 hook catalogue).
+pub(crate) const PART_READY: u32 = 4;
+/// The `object.pre-publish` hook code (SEAM-16 hook catalogue).
+pub(crate) const PRE_PUBLISH: u32 = 6;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
-const OBJECT_COMMITTED: u32 = 8;
+pub(crate) const OBJECT_COMMITTED: u32 = 8;
+/// The `get.admit` hook code (SEAM-16 hook catalogue).
+pub(crate) const GET_ADMIT: u32 = 9;
+
+/// Which releases this process serves a binding's hooks from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Serves {
+    /// One release: the bed's development gate or worker (`None` in an `Option<[u8; 32]>` caller: no provider).
+    One(Option<[u8; 32]>),
+    /// (S2.7 3e) Every release, each resolved per binding from the node's release store when it runs
+    /// ([`super::resolver`]); a release that is not on this node then refuses `EXT_PROVIDER_MISSING`.
+    Resolved,
+}
+
+impl Serves {
+    /// Whether a binding pinned to `release` runs here.
+    fn serves(self, release: [u8; 32]) -> bool {
+        match self {
+            Serves::One(p) => p == Some(release),
+            Serves::Resolved => true,
+        }
+    }
+}
 
 /// What a bucket's records say about one PUT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,19 +99,80 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let read = plan_in(&mut t, bucket, package, PUT_ADMIT).await;
+    let read = plan_in(&mut t, bucket, Serves::One(package), PUT_ADMIT).await;
     let _ = t.rollback().await;
     read
 }
 
+/// (S2.7 3e) The plans of `hooks` for one request into `bucket` on a resolving host ([`Serves::Resolved`]), from one
+/// read of its records in one transaction, in `hooks`' order.
+///
+/// # Errors
+/// The read's own failure; the caller refuses the request with its code.
+pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    hooks: [u32; N],
+) -> super::put_admit::Plans<N> {
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let read = read_bindings(&mut t, bucket).await;
+    let _ = t.rollback().await;
+    let read = read?;
+    // SEAM-16 INV-EXT-15: the worker's egress namespace is the verified scope's, the one the bindings were read under
+    let namespace = scope.namespace_id().map(|n| *n.as_bytes());
+    Ok(hooks.map(|hook| {
+        let (plan, b) = plans_of(&read, Serves::Resolved, hook);
+        (plan, b.map(|b| Bound { namespace, ..b }))
+    }))
+}
+
 /// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
-/// validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the settings' length
-/// only (tenant data).
+/// validated settings (canonical JSON, field 32; `None` for a configless binding). (S3.5 part (c)) With the
+/// DestinationGrant its field 17 `output` names, the pointer its derived outputs publish under (`None`: the binding
+/// publishes no derived output). `Debug` shows the settings' length only (tenant data).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) binding: [u8; 16],
     pub(crate) generation: u64,
+    /// (S2.7 3e) The release the binding pins: the worker key's digest.
+    pub(crate) release: [u8; 32],
     pub(crate) settings: Option<Vec<u8>>,
+    pub(crate) output: Option<nv_stx_types::id::DestinationGrantId>,
+    /// (S3.3, WP-D2-03 tasks 1-2) The bucket's binding-set generation, from the head row of the read that named this
+    /// binding (SEAM-03 INV-MD-38): the generation its gate receipts and its version release row record. 0 only for a
+    /// binding not named by a stored read ([`bound_from`] alone, tests).
+    pub(crate) set_generation: u64,
+    /// (S2.7 3e, S4.23 piece B) The namespace of the verified request scope the bindings were read under
+    /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
+    /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
+    pub(crate) namespace: Option<[u8; 16]>,
+}
+
+impl Bound {
+    /// The binding `b` as a hook runs under it; `None` when a field fails its check. Every stored binding passed R22
+    /// on read, so this never fails; a failure is no binding, never a guess (an output grant that fails its check is
+    /// never read as "no output").
+    pub(crate) fn of(b: &PluginBinding) -> Option<Self> {
+        let release = b.release().ok()?;
+        let binding = <[u8; 16]>::try_from(b.binding_id.as_slice()).ok()?;
+        let output = match &b.output {
+            None => None,
+            Some(o) => Some(o.grant().ok()?),
+        };
+        Some(Self {
+            binding,
+            generation: b.generation,
+            release,
+            settings: b.settings.clone(),
+            output,
+            set_generation: 0,
+            // the read's scope names it (`resolved_plans`); a binding row never does
+            namespace: None,
+        })
+    }
 }
 
 impl core::fmt::Debug for Bound {
@@ -91,7 +180,11 @@ impl core::fmt::Debug for Bound {
         f.debug_struct("Bound")
             .field("binding", &self.binding)
             .field("generation", &self.generation)
+            .field("set_generation", &self.set_generation)
+            .field("release", &self.release)
+            .field("namespace", &self.namespace)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .field("output", &self.output)
             .finish()
     }
 }
@@ -107,7 +200,35 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     bucket: BucketId,
     package: Option<[u8; 32]>,
 ) -> Result<(Plan, Option<Bound>), MdError> {
-    plan_in(t, bucket, package, OBJECT_COMMITTED).await
+    plan_in(t, bucket, Serves::One(package), OBJECT_COMMITTED).await
+}
+
+/// (S4.23 task 5) Part 2 on a resolving host (a product start): the `object.committed` plan of `bucket` over every
+/// release, each resolved per binding from the node's release store ([`Serves::Resolved`]), with the binding it runs
+/// under keyed to `namespace`, the namespace whose outbox the event was read from (the worker key's namespace, which
+/// scopes its egress, SEAM-16 INV-EXT-15). A bucket with no records takes the empty plan: a product host has no
+/// `[dev_gate]` list, so nothing is looked up, launched or delivered for it (INV-EXT-38).
+///
+/// # Errors
+/// The read's own failure; the caller holds the event.
+pub(crate) async fn committed_plan_resolved_in<T: GuardedTxn>(
+    t: &mut T,
+    bucket: BucketId,
+    namespace: [u8; 16],
+) -> Result<(Plan, Option<Bound>), MdError> {
+    let (plan, b) = plan_in(t, bucket, Serves::Resolved, OBJECT_COMMITTED).await?;
+    let plan = if plan == Plan::NoRecords {
+        Plan::Empty
+    } else {
+        plan
+    };
+    Ok((
+        plan,
+        b.map(|b| Bound {
+            namespace: Some(namespace),
+            ..b
+        }),
+    ))
 }
 
 /// The `hook` plan of one page of a bucket's bindings, with the binding it runs under.
@@ -118,25 +239,12 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
 ///   a recorded `object.committed` job of a binding disabled with drain still runs under its own settings (SEAM-16:
 ///   only drain runs recorded work). A binding disabled with cancel, suspended or revoked is never named, so its jobs
 ///   never run: `None` (the feed then cancels or holds such a job).
-fn bound_from(
-    hook: u32,
-    bindings: &[PluginBinding],
-    package: Option<[u8; 32]>,
-) -> (Plan, Option<Bound>) {
-    let plan = fold(hook, bindings, package);
+fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, Option<Bound>) {
+    let plan = fold(hook, bindings, serves);
     let of_release = |b: &&PluginBinding| {
-        b.subscription(hook).is_some() && package.is_some() && b.release().ok() == package
+        b.subscription(hook).is_some() && b.release().is_ok_and(|r| serves.serves(r))
     };
-    let bound_of = |b: &PluginBinding| {
-        // every stored binding passed R22 on read, so this never fails; a failure is no binding, never a guess
-        <[u8; 16]>::try_from(b.binding_id.as_slice())
-            .ok()
-            .map(|binding| Bound {
-                binding,
-                generation: b.generation,
-                settings: b.settings.clone(),
-            })
-    };
+    let bound_of = Bound::of;
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
         match (it.next(), it.next()) {
             (Some(b), None) => Some(b),
@@ -170,24 +278,42 @@ fn bound_from(
 async fn plan_in<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
-    package: Option<[u8; 32]>,
+    serves: Serves,
     hook: u32,
 ) -> Result<(Plan, Option<Bound>), MdError> {
-    Ok(match read_bindings(t, bucket).await? {
-        None => (Plan::NoRecords, None),
-        // more bindings than one page: the plan is never guessed from part of them
-        Some((_, true)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
-        Some((bindings, false)) => bound_from(hook, &bindings, package),
-    })
+    Ok(plans_of(&read_bindings(t, bucket).await?, serves, hook))
 }
 
-/// The bucket's bindings, and whether the page was full; `None` when it has no head row.
+/// The `hook` plan of one read of a bucket's bindings ([`read_bindings`]).
+fn plans_of(
+    read: &Option<(Vec<PluginBinding>, bool, u64)>,
+    serves: Serves,
+    hook: u32,
+) -> (Plan, Option<Bound>) {
+    match read {
+        None => (Plan::NoRecords, None),
+        // more bindings than one page: the plan is never guessed from part of them
+        Some((_, true, _)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        Some((bindings, false, set_generation)) => {
+            let (plan, bound) = bound_from(hook, bindings, serves);
+            // S3.3: the binding carries the generation of the head row read with it, never a constant
+            let bound = bound.map(|b| Bound {
+                set_generation: *set_generation,
+                ..b
+            });
+            (plan, bound)
+        }
+    }
+}
+
+/// The bucket's bindings, whether the page was full, and the binding-set generation of its head row (read in the same
+/// transaction); `None` when it has no head row.
 async fn read_bindings<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
-) -> Result<Option<(Vec<PluginBinding>, bool)>, MdError> {
+) -> Result<Option<(Vec<PluginBinding>, bool, u64)>, MdError> {
     let head = PluginBindingKey::head(bucket);
-    if t.get::<BindingSetHead>(&head).await?.is_none() {
+    let Some(set) = t.get::<BindingSetHead>(&head).await? else {
         // SEAM-03 INV-MD-38: R23, a missing head row is generation 0, and a binding found without one is malformed,
         // never read as unbound (SEAM-16 INV-EXT-18)
         let stray = t
@@ -197,7 +323,7 @@ async fn read_bindings<T: GuardedTxn>(
             return Err(NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build());
         }
         return Ok(None);
-    }
+    };
     let rows = t
         .scan(
             &ScopedRange::<PluginBinding>::lead(&bucket).after(head),
@@ -206,16 +332,16 @@ async fn read_bindings<T: GuardedTxn>(
         .await?;
     let full = rows.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
     let bindings = rows.into_iter().map(|(_, v)| v.record).collect();
-    Ok(Some((bindings, full)))
+    Ok(Some((bindings, full, set.record.binding_set_generation)))
 }
 
 /// The plan of one page of a bucket's bindings (module doc).
 pub(crate) fn plan_from(bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Plan {
-    fold(PUT_ADMIT, bindings, package)
+    fold(PUT_ADMIT, bindings, Serves::One(package))
 }
 
 /// The plan of one page of a bucket's bindings for `hook` (module doc).
-fn fold(hook: u32, bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Plan {
+fn fold(hook: u32, bindings: &[PluginBinding], serves: Serves) -> Plan {
     let mut plan = Plan::Empty;
     for b in bindings {
         let Some(sub) = b.subscription(hook) else {
@@ -228,9 +354,7 @@ fn fold(hook: u32, bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Pla
         };
         let this = match (desired, effective) {
             // SEAM-16 INV-EXT-39: the binding pins a release this process does not serve: never a pass
-            (DesiredState::Enabled, EffectiveState::Active) if package == Some(release) => {
-                Plan::Run
-            }
+            (DesiredState::Enabled, EffectiveState::Active) if serves.serves(release) => Plan::Run,
             (DesiredState::Enabled, EffectiveState::Active) => {
                 Plan::Refuse(ext::EXT_PROVIDER_MISSING)
             }
@@ -289,6 +413,8 @@ mod tests {
                 deadline_ms: 2_000,
             }],
             order: 1,
+            output: None,
+            created_by: None,
             settings: None,
         }
     }
@@ -446,7 +572,7 @@ mod tests {
         let (plan, b) = bound_from(
             OBJECT_COMMITTED,
             &[bound(1, Some(br#"{"key_prefix":"in/"}"#))],
-            Some(DEV),
+            Serves::One(Some(DEV)),
         );
         assert_eq!(plan, Plan::Run);
         assert_eq!(
@@ -454,24 +580,32 @@ mod tests {
             Some(Bound {
                 binding: [1; 16],
                 generation: 3,
+                release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+                output: None,
+                set_generation: 0,
+                namespace: None,
             })
         );
         // a configless binding: no settings (the worker gets `{}`)
-        let (_, b) = bound_from(OBJECT_COMMITTED, &[bound(1, None)], Some(DEV));
+        let (_, b) = bound_from(OBJECT_COMMITTED, &[bound(1, None)], Serves::One(Some(DEV)));
         assert_eq!(b.map(|b| b.settings), Some(None));
         // two bindings of this release: held
         assert_eq!(
             bound_from(
                 OBJECT_COMMITTED,
                 &[bound(1, None), bound(2, Some(b"{}"))],
-                Some(DEV)
+                Serves::One(Some(DEV))
             ),
             (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None)
         );
         // nothing observes: no binding
         assert_eq!(
-            bound_from(OBJECT_COMMITTED, &[gate(1, DEV, false)], Some(DEV)),
+            bound_from(
+                OBJECT_COMMITTED,
+                &[gate(1, DEV, false)],
+                Serves::One(Some(DEV))
+            ),
             (Plan::Empty, None)
         );
     }
@@ -488,7 +622,7 @@ mod tests {
         let (plan, b) = bound_from(
             PUT_ADMIT,
             &[g(1, Some(br#"{"mode":"enforce"}"#))],
-            Some(DEV),
+            Serves::One(Some(DEV)),
         );
         assert_eq!(plan, Plan::Run);
         assert_eq!(
@@ -496,7 +630,7 @@ mod tests {
             Some(([1; 16], Some(br#"{"mode":"enforce"}"#.to_vec())))
         );
         assert_eq!(
-            bound_from(PUT_ADMIT, &[g(1, None), g(2, None)], Some(DEV)),
+            bound_from(PUT_ADMIT, &[g(1, None), g(2, None)], Serves::One(Some(DEV))),
             (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None)
         );
         let draining = PluginBinding {
@@ -507,7 +641,11 @@ mod tests {
             settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
             ..observer(1)
         };
-        let (plan, b) = bound_from(OBJECT_COMMITTED, std::slice::from_ref(&draining), Some(DEV));
+        let (plan, b) = bound_from(
+            OBJECT_COMMITTED,
+            std::slice::from_ref(&draining),
+            Serves::One(Some(DEV)),
+        );
         assert_eq!(plan, Plan::Empty);
         assert_eq!(
             b.and_then(|b| b.settings),
@@ -517,7 +655,7 @@ mod tests {
             bound_from(
                 OBJECT_COMMITTED,
                 std::slice::from_ref(&draining),
-                Some(OTHER)
+                Serves::One(Some(OTHER))
             )
             .1,
             None
@@ -548,7 +686,7 @@ mod tests {
                 ..draining.clone()
             };
             assert_eq!(
-                bound_from(OBJECT_COMMITTED, &[b], Some(DEV)).1,
+                bound_from(OBJECT_COMMITTED, &[b], Serves::One(Some(DEV))).1,
                 None,
                 "{e:?}"
             );

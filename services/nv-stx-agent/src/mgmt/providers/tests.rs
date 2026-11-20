@@ -195,6 +195,7 @@ impl Provider {
         let cfg = ProviderConfig {
             release_digest: digest,
             host_uid,
+            frontend: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -358,6 +359,7 @@ fn hosted_and_up_is_running_lost_is_unavailable_and_it_comes_back() {
             &ProviderConfig {
                 release_digest: exe_digest(),
                 host_uid: uid,
+                frontend: None,
             },
         );
         // the listener goes with the thread: the provider is down
@@ -540,6 +542,7 @@ fn cp023_killable(b: &Bed, digest: [u8; 32], host_uid: u32) -> Killable {
     let cfg = ProviderConfig {
         release_digest: digest,
         host_uid,
+        frontend: None,
     };
     Killable::start(b.0.join("run").join(SOCKET), move |c| {
         cp023::serve_one(c, &cfg);
@@ -977,7 +980,7 @@ fn both_hosted_are_independent_both_ways() {
     let p20 = Cp020::start(&b, exe020_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1016,7 +1019,7 @@ fn both_hosted_are_independent_both_ways() {
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06, _, _] = set.statuses();
+    let [s23, s20, s06, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1079,10 +1082,121 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
     // S4.28 slice 1: the DTS adapter, CP-006's shape but exclusive to its descriptor's family
     assert_eq!(HOSTED[4], &NVI06DTS);
     assert_eq!(NVI06DTS, NVI06DTS_SHAPE);
+    // S4.28 R2: the BMC adapter, the DTS adapter's shape on its own socket and account
+    assert_eq!(HOSTED[5], &NVI11BMC);
+    assert_eq!(NVI11BMC, NVI11BMC_SHAPE);
     assert_eq!(
         HOSTED.map(|s| s.instance),
-        ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts"],
+        [
+            "cp-023",
+            "cp-020",
+            "cp-006",
+            "cp-005",
+            "nvi-06-dts",
+            "nvi-11-bmc"
+        ],
         "an independent spelling of the closed list"
+    );
+    assert_eq!(
+        INTEGRATION_ADAPTERS.map(|s| s.instance),
+        ["nvi-06-dts", "nvi-11-bmc"]
+    );
+}
+
+/// S4.28 R2: the BMC adapter's entry, spelled out independently of the table (the account by SEAM-19 §3.2's rule:
+/// `nvstx-` and the instance without its dashes).
+const NVI11BMC_SHAPE: ProviderSpec = ProviderSpec {
+    instance: "nvi-11-bmc",
+    account: "nvstx-nvi11bmc",
+    family: ("nv-stx.telemetry.v1", 1),
+    release: ("nvi-11-bmc", "nv-stx-nvi-11-bmc"),
+    socket: "providers/nvi-11-bmc/nvpv.sock",
+    unit_socket: "providers/nvi-11-bmc/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-nvi11-supervisor",
+    dump: nv_stx_config::dev_dump::DumpPolicy::Refused,
+};
+
+/// S4.28 R2, DENY: `integration_status` is refused to every provider but the two hosted adapters (CP-023, CP-020,
+/// CP-006, CP-005 and the login broker's provider get `ERR_UNSUPPORTED`); each adapter reports only its own entry (the
+/// DTS adapter's session sending the BMC report, or the BMC adapter's sending the DTS one, is refused), only
+/// the BMC adapter may send an inventory, and an identifier-shaped inventory text refuses the report; nothing is
+/// kept. ALLOW: the BMC adapter's own report with its inventory summary is kept in its own context, and its
+/// configuration carries the context.
+#[test]
+fn the_integration_status_handler_keeps_each_adapters_own_report_only() {
+    use nv_stx_platform::status::{
+        FirmwareVersion, InventorySummary, Observation, ObservationReport,
+    };
+    let mk = |integration: &str, inventory: Option<InventorySummary>| ObservationReport {
+        integration: integration.to_owned(),
+        declared_cadence_ms: 60_000,
+        measured_cadence_ms: None,
+        last_success_age_ms: Some(5),
+        reads_ok: 1,
+        reads_failed: 0,
+        counter_resets: 0,
+        latest: Observation::Observed {
+            families: Vec::new(),
+            missing: Vec::new(),
+        },
+        inventory,
+    };
+    let summary = InventorySummary {
+        system_model: Some("BlueField-3 DPU".to_owned()),
+        power_state: Some("On".to_owned()),
+        firmware: vec![FirmwareVersion {
+            name: "BMC_Firmware".to_owned(),
+            version: Some("BF-24.04-5".to_owned()),
+        }],
+        manager_firmware: Vec::new(),
+        truncated: false,
+        firmware_total: 1,
+    };
+    let bmc = mk("nvi-11-bmc", Some(summary.clone()));
+    let body = bmc.encode().unwrap();
+    let ctx = IntegrationContext::default();
+    for other in [&CP023, &CP020, &CP006, &CP005, &AUTHN_REF] {
+        assert_eq!(
+            integration_answer(other, &ctx, &body),
+            Err("ERR_UNSUPPORTED"),
+            "{}",
+            other.instance
+        );
+    }
+    // the DTS adapter's session cannot feed the BMC entry, nor send an inventory for its own
+    assert_eq!(
+        integration_answer(&NVI06DTS, &ctx, &body),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    let dts_with_inventory = mk("nvi-06-dts", Some(summary.clone())).encode().unwrap();
+    assert_eq!(
+        integration_answer(&NVI06DTS, &ctx, &dts_with_inventory),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    // the BMC adapter's session cannot feed the DTS entry
+    let dts = mk("nvi-06-dts", None).encode().unwrap();
+    assert_eq!(
+        integration_answer(&NVI11BMC, &ctx, &dts),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    // a MAC-shaped text in the inventory (built past the encoder) refuses the whole report
+    let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["inventory"]["system_model"] = serde_json::json!("a0:88:c2:01:02:03");
+    assert_eq!(
+        integration_answer(&NVI11BMC, &ctx, &serde_json::to_vec(&v).unwrap()),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    assert!(ctx.last().is_none());
+    // ALLOW
+    assert_eq!(integration_answer(&NVI11BMC, &ctx, &body), Ok(Vec::new()));
+    assert_eq!(ctx.last().map(|r| r.report), Some(bmc));
+    let cfg = SupervisorConfig::production(Path::new("/run/nv-stx"), &NVI11BMC)
+        .with_integration(Some(Arc::new(IntegrationContext::default())));
+    assert!(cfg.integration.is_some());
+    assert_eq!(
+        cfg.socket,
+        Path::new("/run/nv-stx/providers/nvi-11-bmc/nvpv.sock")
     );
 }
 
@@ -1118,6 +1232,7 @@ fn the_integration_status_handler_serves_only_the_hosted_dts_adapter() {
             families: Vec::new(),
             missing: Vec::new(),
         },
+        inventory: None,
     };
     let body = report.encode().unwrap();
     let ctx = IntegrationContext::default();
@@ -1170,9 +1285,9 @@ const CP005_SHAPE: ProviderSpec = ProviderSpec {
 };
 
 /// S2.11 slice 2 (the XO's ruling of 18 November 2026): the dump marker is positive and closed. Exactly CP-023 and the
-/// DTS adapter are `NoKeyMaterial`, spelled out here independently of the specs; CP-020, CP-006, CP-005 and the
-/// login broker's provider are `Refused`; and the helper's own list (`NO_KEY_MATERIAL_PROVIDERS`, which it checks
-/// without these specs) names the same instances.
+/// DTS adapter are `NoKeyMaterial`, spelled out here independently of the specs; CP-020, CP-006, CP-005, the BMC
+/// adapter and the login broker's provider are `Refused`; and the helper's own list (`NO_KEY_MATERIAL_PROVIDERS`,
+/// which it checks without these specs) names the same instances.
 #[test]
 fn s211_only_cp023_and_the_dts_adapter_may_be_dumped() {
     let marked = |p: DumpPolicy| -> Vec<&str> {
@@ -1189,7 +1304,13 @@ fn s211_only_cp023_and_the_dts_adapter_may_be_dumped() {
     assert_eq!(marked(DumpPolicy::NoKeyMaterial), ["cp-023", "nvi-06-dts"]);
     assert_eq!(
         marked(DumpPolicy::Refused),
-        ["authn-reference", "cp-005", "cp-006", "cp-020"]
+        [
+            "authn-reference",
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "nvi-11-bmc"
+        ]
     );
     let mut helper = nv_stx_config::dev_dump::NO_KEY_MATERIAL_PROVIDERS.to_vec();
     helper.sort_unstable();
@@ -1210,7 +1331,7 @@ fn cp006_not_hosted_is_not_installed_and_its_socket_is_never_touched() {
     assert!(sup.is_none());
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [_, _, s06, _, _] = set.statuses();
+    let [_, _, s06, _, _, _] = set.statuses();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(status.get().as_str(), "not_installed");
     assert_eq!(s06.get().as_str(), "not_installed");
@@ -1234,7 +1355,7 @@ fn cp006_hosted_with_a_provider_on_its_socket_is_running() {
     let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
     let set = provider_set(&b, uid, &["cp-006"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06, _, _] = set.statuses();
+    let [s23, s20, s06, _, _, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "ALLOW: hosted and up is running"
@@ -1514,7 +1635,7 @@ fn s22_5db1_the_provider_set_follows_the_run_set() {
     let uid = own_uid(&b);
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &[]);
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
     set.apply(&Ok(RunSet::from([(
         "cp-023",
@@ -1560,7 +1681,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     bad.payload = vec![0xff];
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(vec![bad.clone()], false));
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert!(never_running(&s23, Duration::from_millis(600)));
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     assert_eq!(s20.get(), ProviderState::NotInstalled);
@@ -1674,7 +1795,7 @@ fn s22_5db1_a_refused_start_is_reissued_by_reconcile_and_the_second_starts_it() 
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1827,7 +1948,7 @@ fn s22_5db_a_revoked_or_failed_record_with_a_live_socket_is_stopped_and_unsuperv
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2030,7 +2151,7 @@ fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2218,7 +2339,7 @@ fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2293,7 +2414,7 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
         }),
     );
     set.reconcile(&journal);
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2726,7 +2847,7 @@ fn running_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert!(
         wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's hand-encoded HELLO is admitted"
@@ -2839,6 +2960,134 @@ fn a_cancel_revoke_stops_at_once_without_shutdown() {
     stub.finish();
 }
 
+/// The 43r5 EX17-CANCEL sequence, at the production Stop interval (60 s; no ticker): CP-023 runs from installation A
+/// (seq 4); A's removal at seq 9 is drained (the stub closes at `SHUTDOWN`) and its Stop bound to seq 9 executes; then
+/// installation B (generation 2, seq 10) is installed and CP-023 runs again from it. The set, the journal's frames, the
+/// journal and CP-023's status.
+#[allow(clippy::type_complexity)] // the test's four handles
+fn drained_then_reinstalled(
+    b: &Bed,
+    log: &SeenLog,
+) -> (
+    ProviderSet,
+    Arc<Mutex<Frames>>,
+    Arc<Mutex<dyn Journal>>,
+    ProviderStatus,
+) {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let set = provider_set(b, own_uid(b), &[]).with_drain_grace(Duration::from_secs(4));
+    assert_eq!(
+        set.stop_interval, STOP_INTERVAL,
+        "harness: production timing"
+    );
+    set.set_stopper(seen_stopper(log));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    let [s23, _, _, _, _, _] = set.statuses();
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: A runs"
+    );
+    frames.lock().unwrap().0.push(record_frame(
+        9,
+        &removal_of(&install_record(0x17, 1, "cp-023", Active)),
+    ));
+    set.note_removal("cp-023", 9, Teardown::Drain, None);
+    set.reconcile(&journal);
+    seen_at(log, Seen::Stop(9), Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("harness: A's drain Stop: {:?}", log.lock().unwrap()));
+    // the drain thread clears its in-flight flag just after the Stop returns
+    std::thread::sleep(Duration::from_millis(100));
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(10, &install_record(0x18, 2, "cp-023", Active)));
+    set.reconcile(&journal);
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: B runs: {:?}",
+        log.lock().unwrap()
+    );
+    (set, frames, journal, s23)
+}
+
+/// SEAM-16 INV-EXT-13, the 43r5 EX17-CANCEL defect. DENY: after [`drained_then_reinstalled`] (a Stop of A's removal
+/// queued seconds ago), B's removal at seq 11 with teardown `cancel` and its session up stops the provider at once:
+/// the Stop bound to seq 11 is queued by the reconcile that follows, well inside a second and without `SHUTDOWN` (on
+/// main it waited out the 60 s Stop interval of the earlier record's Stop, so the next install reused the process).
+/// PRESERVE: one Stop per record, never asked again for seq 11 by later reconciles.
+#[test]
+fn s16_cancel_removal_stops_the_provider_unit_at_once() {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let b = bed("cancel-rm");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, true, &log);
+    let (set, frames, journal, s23) = drained_then_reinstalled(&b, &log);
+    let shutdowns = |log: &SeenLog| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| *s == Seen::Frame(FrameType::Shutdown as u8))
+            .count()
+    };
+    let shutdowns_before = shutdowns(&log);
+    frames.lock().unwrap().0.push(record_frame(
+        11,
+        &removal_of(&install_record(0x18, 2, "cp-023", Active)),
+    ));
+    set.note_removal("cp-023", 11, Teardown::Cancel, None);
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(11), Duration::from_secs(3)).unwrap_or_else(|| {
+        panic!(
+            "DENY: the cancel removal queued no Stop: {:?}",
+            log.lock().unwrap()
+        )
+    });
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(1),
+        "the cancel waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(200));
+    set.reconcile(&journal);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        shutdowns(&log),
+        shutdowns_before,
+        "a cancel sends no SHUTDOWN"
+    );
+    assert_eq!(stops_in(&log), [9, 11], "PRESERVE: one Stop per record");
+    assert_eq!(set.pending_removal("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+/// ALLOW, the same sequence: B's install (seq 10), right after A's drained removal, keeps its provider running; no
+/// reconcile queues a Stop for it (only A's seq 9 was ever stopped).
+#[test]
+fn s16_a_reinstall_after_a_drained_removal_keeps_its_provider_running() {
+    let b = bed("reinst-run");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, true, &log);
+    let (set, _frames, journal, s23) = drained_then_reinstalled(&b, &log);
+    for _ in 0..5 {
+        set.reconcile(&journal);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(s23.get(), ProviderState::Running);
+    assert_eq!(stops_in(&log), [9], "no Stop for the running installation");
+    set.stop_all();
+    stub.finish();
+}
+
 // S2b-2 merge review HIGH-1: the export loop holds the session, so a revoke's or removal's quiesce could lose it to the
 // supervisor thread's own stopped branch. [`QuiesceRace`] forces that losing order: quiesce sets its flags and waits,
 // the supervisor runs its branch first, and only then does quiesce take the session.
@@ -2893,7 +3142,7 @@ fn cp006_exporting_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [_, _, s06, _, _] = set.statuses();
+    let [_, _, s06, _, _, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's CP-006 HELLO is admitted"
@@ -3037,7 +3286,7 @@ fn a_revoke_without_an_in_process_mode_is_cancelled() {
     set.reconcile(&journal);
     let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
     assert!(stop.duration_since(t0) < Duration::from_secs(1));
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
@@ -3194,7 +3443,7 @@ fn s22_5db1_a_stale_socket_file_is_missing_and_its_start_is_reissued() {
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -3326,7 +3575,7 @@ fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
             true
         }),
     );
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
         assert!(!set.any_missing(), "a HELLO failure was flagged missing");
@@ -3502,7 +3751,7 @@ fn the_supervisor_keeps_the_dts_adapters_reports() {
         )
     };
     set.reconcile(&journal_of(Vec::new(), false));
-    let [_, _, _, _, snv] = set.statuses();
+    let [_, _, _, _, snv, _] = set.statuses();
     assert!(
         wait_for(&snv, ProviderState::Running, Duration::from_secs(5)),
         "harness: the adapter's HELLO is admitted"
@@ -3518,6 +3767,7 @@ fn the_supervisor_keeps_the_dts_adapters_reports() {
         latest: Observation::Unavailable {
             reason: "connect: connection refused".to_owned(),
         },
+        inventory: None,
     };
     // the provider's link is set once its serve loop runs: retry while it says no session
     let until = Instant::now() + Duration::from_secs(5);

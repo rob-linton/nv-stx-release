@@ -1314,8 +1314,8 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     let before = a.ports().store.snapshots();
     // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
     // ResolveRead, is served; resolve_read_* tests cover its dispatch; SEAM-21 slice 1: method 6, LookupLimits, is
-    // served below)
-    for m in [2, 3, 7, 9] {
+    // served below; S4.21 5b-2: method 15, OwnMeterProducer, on an adapter without meter ports like method 7)
+    for m in [2, 3, 7, 9, 15] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1340,8 +1340,10 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
-    for m in [0, 5, 14, u16::MAX] {
+    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code (14
+    // is S6.23 M5a's bed-only ReadClusterMembership, which this adapter does not serve; 16 is the next free ID since
+    // S4.21 5b-2 took 15)
+    for m in [0, 5, 14, 16, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),
@@ -1383,7 +1385,9 @@ fn s623_m9_scoped_dispatch_reaches_no_member_family() {
     // - 4 LookupCredential, 6 LookupLimits, 8 ReadPolicyState and 11 ListBuckets read the credential, limit, policy
     //   and bucket families.
     // - 2, 3, 7 and 9 are refused before any read.
-    let known: [u16; 12] = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13];
+    // - 15 OwnMeterProducer (S4.21 5b-2) reads ServiceAssignment 0x0E and reads and writes TelemetryAssignment 0x11
+    //   only; on this adapter (no meter ports) it is refused before any read.
+    let known: [u16; 13] = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 15];
     let req = request(0x45, 7, AKID);
     let before = a.ports().store.snapshots();
     let mut answered = Vec::new();
@@ -2432,6 +2436,47 @@ mod policy_state {
             1,
             "one snapshot for the whole answer"
         );
+    }
+
+    /// S3.3 task 6 (answer field 16): the answered bucket's binding-set head row, read in the answer's snapshot and still
+    /// in its two batch round trips (the head key rides round 2 with the bucket record); a bucket with no head row, and
+    /// a request naming no bucket, answer 0.
+    #[test]
+    fn s33_policy_state_answers_the_buckets_binding_set_generation() {
+        use nv_stx_metadata::authority::PluginBindingKey;
+        use nv_stx_metadata::records::plugin_binding::BindingSetHead;
+        let mut m = seeded();
+        let r = req(0x45, 7, all_kinds(), Some(b"photos"));
+        let none = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(none.binding_set_generation, 0, "no head row");
+        let s = ns(NS_A);
+        m.put(
+            s,
+            PluginBindingKey::head(bucket(PHOTOS))
+                .encode_in(&s)
+                .unwrap(),
+            &BindingSetHead {
+                binding_set_generation: 5,
+            },
+        );
+        m.trips.store(0, Ordering::SeqCst);
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(a.binding_set_generation, 5, "the stored head row");
+        assert_eq!(
+            m.trips.load(Ordering::SeqCst),
+            2,
+            "no extra round trip for field 16"
+        );
+        let no_bucket = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+        let a = call(
+            &adapter_both(),
+            &m,
+            &Stand { tenant: true },
+            &lb(),
+            &no_bucket,
+        )
+        .unwrap();
+        assert_eq!(a.binding_set_generation, 0, "no answered bucket");
     }
 
     /// D37: every guard kind and the owned bucket are answered in 2 store round trips (round 1 the keys known up

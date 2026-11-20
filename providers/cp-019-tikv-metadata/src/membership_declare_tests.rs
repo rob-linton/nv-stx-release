@@ -210,7 +210,8 @@ fn s623_m9_2_a_system_admin_declares_a_node_into_no_record_with_r0() {
         rec,
         ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: 1,
+            // SKEW-STALE-READ: a declare creates at floor 2 (`WINDOWLESS_PROTOCOL`)
+            protocol_floor: 2,
             created_on_empty: false,
             members: vec![Member::declared_api(N)],
         }
@@ -546,6 +547,9 @@ fn running(node: [u8; 16], state: MemberState, generation: u64) -> Member {
         instance_generation: generation,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -862,5 +866,105 @@ fn s623_m9_2b_tombstones_count_toward_the_member_bound() {
             .with_record(&room, 3)
             .apply(&declare(3, &ids))
             .is_ok()
+    );
+}
+
+/// SKEW-STALE-READ (nv-stx3's R38), the product node's own seed and self-add through
+/// `authority::product_membership_apply`. ALLOW: a seed over no record writes the record and exactly one SEEDED row
+/// (action 133, a system actor, the member is the writer, the record's epoch); a self-add over a record not naming the
+/// writer writes it and exactly one SELF_ADDED row (action 134); a join of an entry the record already names writes the
+/// record and no row. DENY: at the reserve's mutation floor (lag 922) a seed or a self-add is `TEL_AUDIT_RESERVE_FULL`
+/// with nothing written; a lost seed race (the record now present) is `MD_CONFLICT`, nothing written.
+#[test]
+fn skew_a_product_seed_or_self_add_writes_exactly_one_audit_row_in_its_transaction() {
+    use crate::authority::{HeadRead, product_membership_apply};
+    use crate::membership_audit::{ReleaseAuditIds, SelfChange};
+    let ids = ReleaseAuditIds {
+        event_id: AuditEventId::from_bytes([0xAB; 16]).unwrap(),
+        occurred_ns: 1_793_000_000_000_000_000,
+    };
+    let joining = |n: [u8; 16]| Member {
+        protocol: 2,
+        ..running(n, MemberState::Joining, 1)
+    };
+    let w = World::new();
+    let apply =
+        |stored: Option<&[u8]>, expected: Option<u64>, new: &ClusterMembership, next_seq: u64| {
+            let head = head_at(&w.hkey, next_seq);
+            product_membership_apply(
+                &w.rkey,
+                stored,
+                &X,
+                expected,
+                new,
+                HeadRead {
+                    key: &w.hkey,
+                    value: Some(&head),
+                    row_at_next: false,
+                },
+                &ids,
+            )
+        };
+    // ALLOW: the seed
+    let seeded = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 2,
+        created_on_empty: false,
+        members: vec![joining(X), Member::seeded(N)],
+    };
+    let (rev, change, writes) = apply(None, None, &seeded, 5).unwrap();
+    assert_eq!((rev, change), (1, Some(SelfChange::Seeded)));
+    assert_eq!(writes.len(), 3, "0x22, 0x12, 0x13");
+    assert_eq!(
+        event_of(&writes),
+        (133, TopMembershipStatus::Seeded as i32, 1, X.to_vec())
+    );
+    let events = of_family(&writes, INFRA, 0x12);
+    let (body, _) = decode_infra_audit_event(&events[0].0, &events[0].1).unwrap();
+    let decoded = nv_stx_telemetry::audit::decode(body.as_bytes()).unwrap();
+    assert!(matches!(
+        decoded.event().actor.as_ref().and_then(|a| a.actor.as_ref()),
+        Some(actor::Actor::System(s)) if s.service == "nv-stx-storage"
+    ));
+    // ALLOW: the self-add (the record names N only)
+    let other = ClusterMembership {
+        cluster_epoch: 3,
+        members: vec![Member::declared_api(N)],
+        ..seeded.clone()
+    };
+    let stored = encode_cluster_membership(&w.rkey, &other, 4).unwrap();
+    let mut added = other.clone();
+    added.members.push(joining(X));
+    let (rev, change, writes) = apply(Some(&stored), Some(4), &added, 5).unwrap();
+    assert_eq!((rev, change), (5, Some(SelfChange::SelfAdded)));
+    assert_eq!(
+        event_of(&writes),
+        (134, TopMembershipStatus::SelfAdded as i32, 3, X.to_vec())
+    );
+    // ALLOW: a join of a named entry writes no row
+    let named = encode_cluster_membership(&w.rkey, &added, 5).unwrap();
+    let mut active = added.clone();
+    active.members[1].state = MemberState::Active as i32;
+    let (_, change, writes) = apply(Some(&named), Some(5), &active, 5).unwrap();
+    assert_eq!(change, None);
+    assert_eq!(writes.len(), 1, "the record only");
+    // DENY: the reserve at its floor: nothing written, for the seed and the self-add
+    for (stored, expected, new) in [
+        (None, None, &seeded),
+        (Some(stored.as_slice()), Some(4), &added),
+    ] {
+        assert_eq!(
+            apply(stored, expected, new, 923)
+                .map_err(|e| e.code())
+                .map(drop),
+            Err(tel::TEL_AUDIT_RESERVE_FULL)
+        );
+    }
+    // DENY: a lost seed race
+    assert_eq!(
+        apply(Some(&stored), None, &seeded, 5)
+            .map_err(|e| e.code())
+            .map(drop),
+        Err(md::MD_CONFLICT)
     );
 }

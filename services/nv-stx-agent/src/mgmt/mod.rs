@@ -50,6 +50,8 @@ pub(crate) mod racks_stream;
 pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
+// S2.13 PR-4: dev.bundles.capture, the card's typed repro-bundle contribution (a read)
+pub(crate) mod dev_bundles;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod dev_dumps;
 pub(crate) mod installations;
@@ -65,6 +67,8 @@ pub(crate) mod kms_unseal;
 pub(crate) mod launch_copy;
 // XO MAJOR 18 Nov 2026: the agent.mgmt leaf re-minted in-process when it no longer fits the clock
 pub(crate) mod leaf_renew;
+// R40 (SEAM-17, 18 Nov 2026): readiness `management.clock`, the agent's own observations of its wall clock
+pub(crate) mod clock_watch;
 pub(crate) mod listener;
 pub(crate) mod local;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records

@@ -11,6 +11,9 @@
 // writer changes only its own entry (adds itself; its state among JOINING, ACTIVE, DRAINING, DRAINED; its generation,
 // never lowered; its protocol), never from FENCED or REMOVED, never removing it; it creates the row only with every
 // other member DECLARED_SEEDED; cluster_epoch, protocol_floor and created_on_empty never change through it.
+// q162 C (C1): a member's pending bucket list (fields 7 and 8) needs protocol_floor >= 3 (PENDING_LIST_PROTOCOL): a
+// binary that does not know them refuses the record on decode (R4: an unknown field is refused, never stripped), so
+// it never re-encodes one without them.
 // Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED (more than 256 members:
 // MD_BOUND_EXCEEDED). The value header's owner is all-zero (infrastructure, INV-MD-05). Field numbers are never reused.
 syntax = "proto3";
@@ -31,6 +34,16 @@ message Member {
   uint64 instance_generation = 3;    // 0 while DECLARED_*; >= 1 for JOINING, ACTIVE, DRAINING, DRAINED
   uint32 protocol = 4;               // the member binary's membership protocol: 0 while DECLARED_*; >= 1 once written
   uint64 fenced_at_generation = 5;   // FENCED only (<= instance_generation); 0 for every other state
+  bool windowless_acks = 6;          // SKEW-STALE-READ: may hold one-sync acks no NodeWindow row lists; set only by the
+                                     // member's own join as the sole ack-capable member, under protocol_floor >= 2;
+                                     // cleared only by the member itself; never on DECLARED_*. false is omitted (wire)
+  repeated bytes pending_buckets = 7; // q162 C: the 16-byte BucketIds in which the member may hold windowless acks no
+                                     // NodeWindow row lists; sorted ascending, unique, at most 256. Only with
+                                     // windowless_acks (not on REMOVED) or on a FENCED entry (a release keeps it);
+                                     // only under protocol_floor >= 3. Grown only by the member's own
+                                     // add_pending_bucket (CP-019, insert only); cleared with the flag. Empty: omitted
+  bool pending_all = 8;              // q162 C: the list overflowed (or is not kept): every bucket counts as listed.
+                                     // Never with a non-empty pending_buckets; the same entry and floor rules
 }
 
 enum MemberState {

@@ -35,7 +35,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-attest-tpm", "nv-stx-attest-bf3",   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
        "nv-stx-dev-gate",   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
        "nv-stx-version-lifecycle-reference",   # reference version-lifecycle provider (AWS versioning table), no CP number; storage's provider-version-lifecycle feature only (S4.6)
-       "nv-stx-nvi-06-dts"]   # NVI-06 DTS read-only adapter, no CP number (SEAM-26 §3.14, S4.28); a process provider no service links
+       "nv-stx-nvi-06-dts",   # NVI-06 DTS read-only adapter, no CP number (SEAM-26 §3.14, S4.28); a process provider no service links
+       "nv-stx-nvi-11-redfish"]   # NVI-11 BMC Redfish read-only inventory, no CP number (SEAM-26 §3.16, S4.28 R1); hosting-neutral, no service links it
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output",
@@ -143,8 +144,9 @@ allowed-literals = [
 # acceptor tests and nv-stx-lb's bed session and admission tests (#584, P5-3c-2: `admission/fixtures.rs` and
 # `session/tests.rs`, both #[cfg(test)]). Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way).
 # WP-M0-20 task 4c slice 2d: and nv-stx-agent's #[cfg(test)] KMS relay tests (`mgmt/kms_relay/tests.rs`: CP-023's and
-# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1)
-"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent"]
+# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1). S5.4 slice 3: and nv-stx-verifier's
+# integration test of the production serve (`tests/verifier_prod_serve_e2e.rs`: the operator-provisioned leaf files)
+"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent", "nv-stx-verifier"]
 # 0.58: PlatformProber::bed_probe_root, the agent's prober under an injected root plus the test-only card-facts file
 # (SEAM-19 §3.12, §3.27; WP-D0-04 tasks 1-2). No grantee: the agent is a binary, so the feature is enabled only from
 # the cargo command line for its own tests; `xtask dist` refuses it and the agent refuses it without debug_assertions
@@ -196,7 +198,8 @@ allowed-literals = [
                    "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
                    "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
                    "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-journal",                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-locks"]                      # SEAM-06 test-clock slice (c), code first: Script::new's bounds only
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
                    "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
@@ -221,6 +224,7 @@ allowed-literals = [
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cp-011-crypto-at-rest",   # feature provider-cp-011, in default and generic since S4.12b C3 (rlib until OD-EXT-03)
+                   "nv-stx-cp-010-compression",   # feature provider-cp-010, in default and generic since S4.8 task 3 (rlib until OD-EXT-03)
                    "nv-stx-dev-gate",           # only under the bed feature dev-gate, never a release graph (check-layers)
                    "nv-stx-journal",            # 0.77: linked through the kernel's audit-spool only, never a direct edge (INV-WS-61)
                    "nv-stx-version-lifecycle-reference"]   # under the feature provider-version-lifecycle, in default and generic since 15 Nov 2026 (XO)
@@ -238,7 +242,8 @@ allowed-literals = [
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
 "nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-telemetry",   # WP-D1-10 (S2.10 a1): `development explain`'s pure causal-explanation builder (L1, already linked through mgmt-api)
-                   "nv-stx-backup"]   # S4.18: `backup verify-object` decodes one NXBK object with the pure SEAM-24 codec (L2, no I/O)
+                   "nv-stx-backup",   # S4.18: `backup verify-object` decodes one NXBK object with the pure SEAM-24 codec (L2, no I/O)
+                   "nv-stx-package"]  # S5.3 T2: `package verify` runs the pure SEAM-19 verifier offline (L2, no features, no I/O)
 "nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
                    "nv-stx-build",   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
                    "nv-stx-extension"]   # `dev --invoke`: sandbox::local_dev only (SEAM-01 §3.6, 1.0)

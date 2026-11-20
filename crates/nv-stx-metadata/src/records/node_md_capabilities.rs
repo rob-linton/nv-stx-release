@@ -522,6 +522,9 @@ mod tests {
             } else {
                 0
             },
+            windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }
     }
 

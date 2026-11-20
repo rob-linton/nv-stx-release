@@ -4,7 +4,7 @@
   "x-nv-stx-seam": "SEAM-19",
   "x-nv-stx-seam-version": "1.0",
   "title": "nv-stx privileged helper request /run/nv-stx/helper/queue/<request_id>.json (SEAM-19 §3.6)",
-  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries unit_control (S1.18 slice 2a), install_release and activate_generation (S1.7, SEAM-19 owner rulings Q1-Q3 of 10 November 2026: no staged_dir, the target an installation of the closed hostable list, the role kind reserved and refused) and install_unit (S1.4 (a), the preset drop-in half of InstallUnit); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch; InstallRelease and ActivateGeneration: the epoch, the verified staged manifest and, for activation, the expected current generation).",
+  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries unit_control (S1.18 slice 2a), install_release and activate_generation (S1.7, SEAM-19 owner rulings Q1-Q3 of 10 November 2026: no staged_dir, the target an installation of the closed hostable list, the role kind reserved and refused) and install_unit (S1.4 (a), the preset drop-in half of InstallUnit); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch; S5.8 slice 9: unit nv-stx-frontend.service, op reload only, no instance_token, expected_release all zero, the persisted epoch; InstallRelease and ActivateGeneration: the epoch, the verified staged manifest and, for activation, the expected current generation).",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "request_id", "node_id", "journal_seq", "expected_development_epoch", "action"],
@@ -18,9 +18,11 @@
       "oneOf": [
         { "$ref": "#/$defs/unit_control" },
         { "$ref": "#/$defs/install_release" },
+        { "$ref": "#/$defs/withdraw_release" },
         { "$ref": "#/$defs/activate_generation" },
         { "$ref": "#/$defs/install_unit" },
-        { "$ref": "#/$defs/dev_dump" }
+        { "$ref": "#/$defs/dev_dump" },
+        { "$ref": "#/$defs/dev_profile" }
       ]
     }
   },
@@ -45,6 +47,16 @@
       "required": ["verb", "artifact"],
       "properties": {
         "verb": { "const": "install_release" },
+        "artifact": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "withdraw_release": {
+      "description": "SEAM-19 ruling of 20 November 2026 (nv-stx3, (i) and amendments A-C): withdraw the removed plugin release artifact node-wide. The request's journal_seq is the plugin installation's removed record of artifact. The helper writes the empty root 0444 marker releases-withdrawn/<hex> beside releases/ (never inside a release tree) and deletes no release byte; it writes nothing when a live plugin installation of artifact was journalled after that record. No path: the helper derives the marker from artifact.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "artifact"],
+      "properties": {
+        "verb": { "const": "withdraw_release" },
         "artifact": { "$ref": "#/$defs/digest" }
       }
     },
@@ -79,9 +91,24 @@
       "properties": {
         "verb": { "const": "dev_dump" },
         "installation_id": { "description": "SEAM-02 InstallationId text.", "type": "string", "pattern": "^in_[0-9a-z]{26}$" },
-        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] },
+        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] },
         "capture_id": { "description": "SEAM-02 CaptureId text (kind 0x00A8).", "type": "string", "pattern": "^cp_[0-9a-z]{26}$" },
         "session": { "description": "SEAM-02 DevSessionId text: the capture label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" }
+      }
+    },
+    "dev_profile": {
+      "description": "S2.11 slice 3 (WP-D1-11; XO, 18 November 2026): a development CPU profile (perf record, frame-pointer call chains) of the running provider process of instance for seconds at hz, bound as dev_dump is. Development mode only. The helper starts the writer unit nvstx-dev-profile@<capture_id>.service (the target's account, CAP_PERFMON only) and seals and labels the profile itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "installation_id", "instance", "capture_id", "session", "seconds", "hz"],
+      "properties": {
+        "verb": { "const": "dev_profile" },
+        "installation_id": { "description": "SEAM-02 InstallationId text.", "type": "string", "pattern": "^in_[0-9a-z]{26}$" },
+        "instance": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] },
+        "capture_id": { "description": "SEAM-02 CaptureId text (kind 0x00A8).", "type": "string", "pattern": "^cp_[0-9a-z]{26}$" },
+        "session": { "description": "SEAM-02 DevSessionId text: the profile label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" },
+        "seconds": { "description": "Seconds sampled.", "type": "integer", "minimum": 1, "maximum": 5 },
+        "hz": { "description": "Samples per second.", "type": "integer", "minimum": 1, "maximum": 999 }
       }
     },
     "preset_dropin": {
@@ -103,14 +130,14 @@
       }
     },
     "activation_target": {
-      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order, or a role from nv_stx_config::role_activation::ACTIVATED_ROLES in the same order: kms (the SEAM-19 co-owners' Q2 lift, 13 November 2026), storage (the XO's q134) and lb (S4.22); every other role is reserved and refused.",
+      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order, or a role from nv_stx_config::role_activation::ACTIVATED_ROLES in the same order: kms (the SEAM-19 co-owners' Q2 lift, 13 November 2026), storage (the XO's q134), lb (S4.22), and metadata-tikv and metadata-pd (OQ-D0-17 (B) slice 2: the third-party-runtime TiKV and PD members); every other role is reserved and refused.",
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
           "required": ["installation"],
           "properties": {
-            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "authn-reference"] }
+            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "nvi-06-dts", "nvi-11-bmc", "authn-reference"] }
           }
         },
         {
@@ -118,7 +145,7 @@
           "additionalProperties": false,
           "required": ["role"],
           "properties": {
-            "role": { "enum": ["kms", "storage", "lb"] }
+            "role": { "enum": ["kms", "storage", "lb", "metadata-tikv", "metadata-pd"] }
           }
         }
       ]

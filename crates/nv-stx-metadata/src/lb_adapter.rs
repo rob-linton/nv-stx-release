@@ -212,6 +212,19 @@ pub enum AppendMeterCheckpointResult {
     Duplicate { commit_order: u64 },
 }
 
+/// (S4.21 5b-2) The answer to `OwnMeterProducer` (C2): the calling lb's own SEAM-18 `LbRelay` producer, as the
+/// TelemetryAssignment `0x11` record holds it for the authenticated peer's node. The request names nothing (an empty
+/// message): the producer is always the peer's own node's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnMeterProducerAnswer {
+    /// SEAM-02 kind 0x00A0, the id the lb stamps on its checkpoints.
+    pub producer_id: ProducerId,
+    /// The producer's index on its node (0 today: one `LbRelay` producer per lb node).
+    pub producer_index: u16,
+    /// The `assignment_generation` of the record that holds the producer when it was answered (≥ 1).
+    pub assignment_generation: NonZeroU64,
+}
+
 /// A `LookupLimits` scope inside the request's namespace (SEAM-21 `QuotaScope` kinds with nv-stx-types IDs only).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotaScopeRef {
@@ -1910,6 +1923,11 @@ pub struct PolicyStateAnswer {
     /// it as a creation (`FILE_ADD_FILE` on the parent, no owner) while still pinning that generation. True only beside
     /// `Some(EvaluatedSelection::Version(_))`; false for an object version and from a broker before the field.
     pub evaluated_delete_marker: bool,
+    /// (S3.3 task 6, wire field 16; SEAM-16 INV-EXT-22) The answered bucket's `BindingSetHead` binding-set generation,
+    /// read in this snapshot: nv-stx-lb pins it as SEAM-08 `PinnedGenerations.binding`, and storage compares it with
+    /// its own read before any bound gate runs. 0: no head row (R23), no answered bucket, or a broker before the
+    /// field; nonzero only beside `bucket`.
+    pub binding_set_generation: u64,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -2018,6 +2036,14 @@ impl PolicyStateAnswer {
             return Err(ShapeReject::shape(
                 OP,
                 "evaluated_delete_marker without evaluated_generation",
+            ));
+        }
+        // SEAM-03 INV-MD-34: (S3.3 task 6) field 16 describes the answered bucket's head row, so it is nonzero only
+        // beside a bucket context
+        if self.binding_set_generation != 0 && self.bucket.is_none() {
+            return Err(ShapeReject::shape(
+                OP,
+                "binding_set_generation without a bucket context",
             ));
         }
         Ok(())

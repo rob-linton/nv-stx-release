@@ -8,10 +8,17 @@
 //!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
 //!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7), `native-dependency` (the SEAM-19 joint ruling
 //!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026), `kms-service` (the
-//!    co-owners' ruling 3, 13 November 2026) and `data-service` (storage admission, PR2; the XO's q134) are installed;
-//!    `core` stays with the updater. Installing a kms-service or data-service release is inert: it starts and enables
+//!    co-owners' ruling 3, 13 November 2026), `data-service` (storage admission, PR2; the XO's q134) and
+//!    `third-party-runtime` (the TiKV and PD members, OQ-D0-17 (B) slice 2) are installed; `core` stays with the
+//!    updater. Installing a kms-service, data-service or third-party-runtime release is inert: it starts and enables
 //!    no unit and writes nothing under `roles/` (only the role activation below does);
-//! 3. the destination: `releases/<hex>` for a provider, plugin, kms-service or data-service;
+//!
+//!    2a. a `third-party-runtime` release ([`third_party_rules`]) names exactly one of `nv-stx-tikv.service` and
+//!    `nv-stx-pd.service` in `units[]`, has that row's `bin/<entrypoint>` as its one entrypoint, and carries the
+//!    interim upstream build record (OD-DEP-30 open; `nv_stx_package::upstream_build`), read from the staged tree and
+//!    held to its listed SHA-256, whose `binary_sha256` must be the entrypoint's: a binary whose digest differs from
+//!    the record is `DEP_ARTIFACT_DIGEST_MISMATCH`. Each is checked before anything is written;
+//! 3. the destination: `releases/<hex>` for a provider, plugin, kms-service, data-service or third-party-runtime;
 //!    `releases/native-deps/<name>/<release_id>` for a
 //!    native-dependency, where `<name>` and `<release_id>` come only from the verified manifest and each must be one
 //!    plain path component (non-empty, at most 128 bytes, no `/` or NUL, no leading `.`, so never `.`, `..` or a
@@ -27,6 +34,13 @@
 //!    `nvstx-agent` file with one link and the manifest's size; one read pass that hashes while it copies into an
 //!    `O_CREAT|O_EXCL|O_NOFOLLOW` 0600 file; the SHA-256 compared, `fsync`, then `fchown` to root and `fchmod` to the
 //!    manifest's 0444 or 0555, or 0644 for a native-dependency (the staged mode, setuid included, is never copied);
+//!    Then, for every kind but native-dependency (nv-stx3's SEAM-19 ruling B2, 15 November 2026), the pinned manifest
+//!    bytes of step 2 are written as the tree's top-level `manifest.json` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, root
+//!    0444), inside the tmp tree, so the release never appears without them. A manifest whose `files[]` lists
+//!    `manifest.json` is refused `DEP_ARTIFACT_LAYOUT_INVALID` before anything is written (every kind). Step 3's check
+//!    of an existing tree accepts a top-level `manifest.json` only with exactly those bytes, root 0444, one link; a tree
+//!    installed before the rule, without one, still verifies and is kept as it is (it is never written after the
+//!    release is visible);
 //! 6. every directory `fsync`ed, the tmp root `fchmod`ed 0755, `renameat2(.tmp-<leaf>, <leaf>, RENAME_NOREPLACE)`,
 //!    then the parent `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree;
 //!    `native-deps` is not 64 hex digits either, so the reader never takes it for a release (it opens only the name
@@ -38,7 +52,13 @@
 //!    (or a verified existing tree) the installed fragment is read beneath the release, with no symlink, and held to
 //!    `parse_release_sysusers` for that account and ceiling. A fragment refused there leaves the inert tree in place
 //!    (a re-run refuses it the same way, and no account means no start). The caller (`unit_control.rs`) then runs
-//!    `systemd-sysusers` on the installed file.
+//!    `systemd-sysusers` on the installed file;
+//! 8. (S4.28 R2b, XO q134) then, for an instance whose compiled row has a `credential_dir`, the caller resolves the
+//!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
+//!    owned by that account. This is the first point where the account certainly exists (it comes only with the
+//!    release, §3.4), and a re-run of the same InstallRelease repairs the directory.
+//! 9. (SEAM-19 ruling of 20 November 2026, amendment C) for a `plugin` release, once step 3 or step 6 has the tree
+//!    verified, its withdrawal marker `releases-withdrawn/<hex>` is removed (`withdraw.rs`, `clear_marker`).
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -118,14 +138,18 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_PROVIDER_ENTRYPOINTS, INTERIM_PROVIDER_UNITS, interim_provider_account_groups,
-    interim_provider_entrypoint, interim_provider_service_account,
+    INTERIM_PROVIDER_ENTRYPOINTS, INTERIM_PROVIDER_UNITS, InterimProviderUnit,
+    PROVIDER_CREDENTIAL_PARENT, interim_provider_account_groups, interim_provider_entrypoint,
+    interim_provider_service_account,
 };
 use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
-use nv_stx_package::pinned::PinnedManifest;
+use nv_stx_package::pinned::{PinnedManifest, RELEASE_MANIFEST};
+use nv_stx_package::upstream_build::{
+    MAX_UPSTREAM_BUILD_BYTES, UPSTREAM_BUILD_PATH, UpstreamBuild,
+};
 use nv_stx_package::verify::MAX_MANIFEST_BYTES;
 use nv_stx_package::{ArtifactDigest, ArtifactManifest, DepCode};
 use rustix::fs::{
@@ -148,6 +172,10 @@ const MANIFEST_SUFFIX: &str = ".manifest.json";
 
 /// The code of a staged file or manifest that is not what the agent verified.
 pub(crate) const DIGEST_MISMATCH: &str = "DEP_ARTIFACT_DIGEST_MISMATCH";
+
+/// The code of a manifest whose `files[]` names the tree's own [`RELEASE_MANIFEST`] (nv-stx3's ruling B2: a typed
+/// refusal, never an overwrite of either).
+pub(crate) const LAYOUT_INVALID: &str = "DEP_ARTIFACT_LAYOUT_INVALID";
 
 /// The code of a stale expected generation (SEAM-19 §6; registered by S1.7, owner ruling Q5).
 pub(crate) const GENERATION_CONFLICT: &str = "DEP_GENERATION_CONFLICT";
@@ -195,6 +223,8 @@ pub(crate) struct Owners {
 pub(crate) enum Failpoint {
     /// InstallRelease: file `n` (manifest order, from 0) is complete in `.tmp-<hex>`.
     AfterFile(usize),
+    /// InstallRelease: the release's `manifest.json` is complete in `.tmp-<hex>` (ruling B2).
+    AfterManifest,
     /// InstallRelease: the tmp tree is complete and synced, before the rename.
     BeforeRename,
     /// ActivateGeneration: `active.tmp` names the new release.
@@ -395,10 +425,11 @@ pub(crate) fn pinned(
 }
 
 /// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7), native-dependency
-/// (joint ruling, 12 November 2026), kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026) or data-service
-/// (storage admission without an agent restart, PR2; the XO's q134). A kms-service or data-service release takes the
-/// same walk to `releases/<hex>` as a provider's and stays inert there: only [`activate_role`] writes `roles/kms/` or
-/// `roles/storage/`, and nothing here starts or enables a unit.
+/// (joint ruling, 12 November 2026), kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026), data-service
+/// (storage admission without an agent restart, PR2; the XO's q134) or third-party-runtime (the TiKV and PD members,
+/// OQ-D0-17 (B) slice 2). A kms-service, data-service or third-party-runtime release takes the same walk to
+/// `releases/<hex>` as a provider's and stays inert there: only [`activate_role`] writes `roles/<role>/`, and nothing
+/// here starts or enables a unit.
 fn installable(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
@@ -413,13 +444,116 @@ fn installable(
             | ArtifactKind::NativeDependency
             | ArtifactKind::KmsService
             | ArtifactKind::DataService
+            | ArtifactKind::ThirdPartyRuntime
     ) {
         return Err(Refusal::refused(format!(
-            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency, kms-service and data-service)",
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency, kms-service, data-service and third-party-runtime)",
             m.kind()
         )));
     }
     Ok(m)
+}
+
+/// The staged tree of `m`, `packages/staged/<artifact>/`, beneath `/` with no symlink: a directory of the agent's.
+fn staged_tree(root: &OwnedFd, m: &PinnedManifest, o: &Owners) -> Result<OwnedFd, Refusal> {
+    let staged = staged_dir(root)?;
+    let tree = m.digest().to_string();
+    let src_root =
+        fsview::open_dir(&staged, &tree).map_err(|e| staged_err("the staged tree", e))?;
+    let st = fstat(&src_root).map_err(|e| errno("the staged tree", e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != o.agent_uid {
+        return Err(Refusal::refused(
+            "the staged tree is not a directory of the agent's",
+        ));
+    }
+    Ok(src_root)
+}
+
+/// The `third-party-runtime` rules (module doc, step 2a; OQ-D0-17 (B) slice 2), checked from the verified manifest and
+/// the staged upstream build record before anything is written:
+/// - the class is `third-party-runtime`;
+/// - `units[]` names exactly one unit, and it is a [`ROLE_UNITS`](crate::unit_control::ROLE_UNITS) row of this kind
+///   (`nv-stx-tikv.service` or `nv-stx-pd.service`): none, both, or any other unit is refused;
+/// - the one entrypoint is that row's `bin/<entrypoint>`;
+/// - the interim upstream build record (OD-DEP-30, `nv_stx_package::upstream_build`) is listed `0444`, read once from
+///   the staged tree with no symlink followed, its size and SHA-256 the listed ones, and it parses; then it binds the
+///   entrypoint: its `binary_sha256` must be the entrypoint's `files[].sha256`, which step 5 holds the copied bytes to.
+///   A binary whose digest differs from the record is `DEP_ARTIFACT_DIGEST_MISMATCH`.
+fn third_party_rules(root: &OwnedFd, m: &PinnedManifest, o: &Owners) -> Result<(), Refusal> {
+    let mf = m.manifest();
+    if mf.execution_class != ExecutionClass::ThirdPartyRuntime {
+        return Err(Refusal::refused(format!(
+            "a third-party-runtime release has execution_class third-party-runtime, not {:?}",
+            mf.execution_class
+        )));
+    }
+    // SEAM-19 INV-DEP-20: the release names exactly one member unit, so one install never stands for two roles
+    let [u] = mf.units.as_slice() else {
+        return Err(Refusal::refused(format!(
+            "a third-party-runtime release lists exactly one of nv-stx-tikv.service and nv-stx-pd.service, not {} units",
+            mf.units.len()
+        )));
+    };
+    let Some(row) = crate::unit_control::role_unit(&u.unit)
+        .filter(|r| r.kind == ArtifactKind::ThirdPartyRuntime)
+    else {
+        return Err(Refusal::refused(format!(
+            "{} is not a third-party-runtime role unit (nv-stx-tikv.service or nv-stx-pd.service)",
+            u.unit
+        )));
+    };
+    let bin = format!("bin/{}", row.entrypoint);
+    if !matches!(m.entrypoints(), [e] if e.path == bin) {
+        return Err(Refusal::refused(format!(
+            "a {} release has exactly one entrypoint, {bin}",
+            row.unit
+        )));
+    }
+    let what = "the staged upstream build record";
+    let Some(f) = m
+        .files()
+        .iter()
+        .find(|f| f.path == UPSTREAM_BUILD_PATH && f.mode == FileMode::ReadOnly)
+    else {
+        return Err(Refusal::refused(format!(
+            "a third-party-runtime release lists its upstream build record {UPSTREAM_BUILD_PATH} 0444 (OD-DEP-30)"
+        )));
+    };
+    if f.size > MAX_UPSTREAM_BUILD_BYTES {
+        return Err(Refusal::refused(format!(
+            "{UPSTREAM_BUILD_PATH} is listed at {} bytes, above {MAX_UPSTREAM_BUILD_BYTES}",
+            f.size
+        )));
+    }
+    let tree = staged_tree(root, m, o)?;
+    // SEAM-19 INV-DEP-13: the record read is the verified record, or nothing is installed
+    let src = open_staged(&tree, UPSTREAM_BUILD_PATH, o, what)?;
+    let mut bytes = Vec::new();
+    src.take(f.size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| Refusal::transient(format!("{what}: {}", e.kind())))?;
+    let mut h = Hasher::new();
+    h.update(&bytes);
+    if u64::try_from(bytes.len()).ok() != Some(f.size) || hex(&h.finish()) != f.sha256 {
+        return Err(Refusal::coded(
+            DIGEST_MISMATCH,
+            format!("{what} does not match the verified manifest"),
+        ));
+    }
+    let rec = UpstreamBuild::parse(&bytes).map_err(|e| Refusal::refused(format!("{what}: {e}")))?;
+    // SEAM-19 OD-DEP-30: the interim binding, as INV-DEP-51's for a Rust record: the recorded binary is the entrypoint
+    rec.bind(mf)
+        .map_err(|e| Refusal::coded(DIGEST_MISMATCH, format!("{UPSTREAM_BUILD_PATH}: {e}")))?;
+    tracing::info!(
+        svc = "agent",
+        instance = "nv-stx-helper",
+        origin = "core",
+        f.unit = row.unit,
+        f.component = rec.component.as_str(),
+        f.version = rec.version.as_str(),
+        "drain-queue: third-party-runtime release bound to its upstream build record"
+    );
+    Ok(())
 }
 
 /// The tree a manifest describes: its files by path and every directory they imply, and the kind that sets the modes.
@@ -427,6 +561,10 @@ struct Expect<'a> {
     files: BTreeMap<&'a str, &'a FileEntry>,
     dirs: BTreeSet<&'a str>,
     kind: ArtifactKind,
+    /// The pinned manifest bytes a release tree carries as its top-level [`RELEASE_MANIFEST`] (ruling B2): written by
+    /// InstallRelease, and when present in an existing tree they must be exactly these bytes, root 0444. `None` for a
+    /// native-dependency tree, which is named by `<name>/<release_id>`, not by a digest, and carries none.
+    manifest: Option<&'a [u8]>,
 }
 
 impl Expect<'_> {
@@ -490,6 +628,16 @@ fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
                 f.path
             )));
         }
+        // ruling B2: the tree's top-level manifest.json is the pinned manifest itself, never a listed payload file (whose
+        // bytes could not be the bytes that hash to the digest), for every kind
+        if f.path == RELEASE_MANIFEST {
+            return Err(Refusal::coded(
+                LAYOUT_INVALID,
+                format!(
+                    "files[] lists {RELEASE_MANIFEST}, which the installed release reserves for its manifest"
+                ),
+            ));
+        }
         if files.insert(f.path.as_str(), f).is_some() {
             return Err(Refusal::refused(format!("{} is listed twice", f.path)));
         }
@@ -506,6 +654,7 @@ fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
         files,
         dirs,
         kind: m.kind(),
+        manifest: (m.kind() != ArtifactKind::NativeDependency).then(|| m.bytes()),
     })
 }
 
@@ -600,6 +749,28 @@ fn walk(
                 let d = openat(dir, name, dir_flags(), Mode::empty())
                     .map_err(|e| format!("{rel}: {e}"))?;
                 walk(&d, &rel, exp, o, depth.saturating_add(1), seen)?;
+            }
+            FileType::RegularFile if prefix.is_empty() && name == RELEASE_MANIFEST => {
+                // ruling B2: present, the tree's manifest is exactly the pinned bytes, root 0444, one link; absent is a
+                // tree installed before the rule (kept as it is: a reader that needs the file refuses such a tree)
+                let want = exp.manifest.ok_or_else(|| format!("{rel} is not listed"))?;
+                let len = u64::try_from(want.len()).unwrap_or(u64::MAX);
+                if perm != 0o444 || u64::try_from(st.st_size).ok() != Some(len) || st.st_nlink != 1
+                {
+                    return Err(format!("{rel} differs in mode, size or links"));
+                }
+                let fd = openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| format!("{rel}: {e}"))?;
+                let (n, d) = copy_hashed(&mut File::from(fd), None, len)
+                    .map_err(|e| format!("{rel}: {}", e.kind()))?;
+                if n != len || d != nv_stx_package::sha256(want) {
+                    return Err(format!("{rel} is not the pinned manifest"));
+                }
             }
             FileType::RegularFile => {
                 let f = exp
@@ -714,16 +885,7 @@ fn copy_tree(
     o: &Owners,
     ports: &mut dyn InstallPorts,
 ) -> Result<(), Refusal> {
-    let staged = staged_dir(root)?;
-    let tree = m.digest().to_string();
-    let src_root =
-        fsview::open_dir(&staged, &tree).map_err(|e| staged_err("the staged tree", e))?;
-    let st = fstat(&src_root).map_err(|e| errno("the staged tree", e))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != o.agent_uid {
-        return Err(Refusal::refused(
-            "the staged tree is not a directory of the agent's",
-        ));
-    }
+    let src_root = staged_tree(root, m, o)?;
     let mut dirs: BTreeMap<String, OwnedFd> = BTreeMap::new();
     for (i, f) in m.files().iter().enumerate() {
         let (parent_rel, name) = match f.path.rsplit_once('/') {
@@ -776,6 +938,24 @@ fn copy_tree(
         fchmod(&dst, Mode::from_raw_mode(exp.mode(f))).map_err(|e| errno(&f.path, e))?;
         ports.failpoint(Failpoint::AfterFile(i));
     }
+    // ruling B2: the pinned manifest bytes, inside the tmp tree, so the release appears with them or not at all (the
+    // caller fsyncs `top` and renames it after this returns)
+    if let Some(bytes) = exp.manifest {
+        let dfd = openat(
+            top,
+            RELEASE_MANIFEST,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| errno(RELEASE_MANIFEST, e))?;
+        let mut dst = File::from(dfd);
+        dst.write_all(bytes)
+            .and_then(|()| dst.sync_all())
+            .map_err(|e| Refusal::transient(format!("{RELEASE_MANIFEST}: {}", e.kind())))?;
+        chown_root(&dst, o, RELEASE_MANIFEST)?;
+        fchmod(&dst, Mode::from_raw_mode(0o444)).map_err(|e| errno(RELEASE_MANIFEST, e))?;
+        ports.failpoint(Failpoint::AfterManifest);
+    }
     for (rel, fd) in dirs.iter().rev() {
         fsync(fd).map_err(|e| errno(rel, e))?;
     }
@@ -790,12 +970,12 @@ struct Dest<'a> {
     shown: String,
 }
 
-/// What InstallRelease did: its detail, and whether the installed release carries a checked `sysusers.d` fragment
-/// that the caller applies next (module doc, step 7).
+/// What InstallRelease did: its detail, and the provider instance whose account the installed release's checked
+/// `sysusers.d` fragment declares, which the caller applies next (module doc, step 7); `None` when it carries none.
 #[derive(Debug)]
 pub(crate) struct Installed {
     pub(crate) detail: String,
-    pub(crate) sysusers: bool,
+    pub(crate) sysusers: Option<&'static str>,
 }
 
 /// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
@@ -880,6 +1060,9 @@ pub(crate) fn install_release(
     let m = installable(root, artifact, o)?;
     let exp = expect(&m)?;
     let account = fragment_account(&m)?;
+    if m.kind() == ArtifactKind::ThirdPartyRuntime {
+        third_party_rules(root, &m, o)?;
+    }
     let state = state_dir(root, o)?;
     let releases = dir_at(&state, "releases", o.root_uid)?;
     if m.kind() == ArtifactKind::NativeDependency {
@@ -896,7 +1079,7 @@ pub(crate) fn install_release(
         let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
         return Ok(Installed {
             detail,
-            sysusers: false,
+            sysusers: None,
         });
     }
     let name = hex(&artifact.0);
@@ -905,14 +1088,81 @@ pub(crate) fn install_release(
         leaf: &name,
         shown: format!("releases/{name}"),
     };
-    let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+    let mut detail = install_tree(root, &m, &exp, &dest, o, ports)?;
     if let Some(a) = &account {
         check_fragment(&releases, &name, a)?;
     }
+    // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
+    // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
+    if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {
+        detail.push_str("; its withdrawal marker removed");
+    }
     Ok(Installed {
         detail,
-        sysusers: account.is_some(),
+        sysusers: account.map(|a| a.instance),
     })
+}
+
+/// S4.28 R2b (XO q134: no operator step): `row`'s credential directory ([`InterimProviderUnit::credential_dir`],
+/// always `/etc/nv-stx/providers/<instance>`), made a directory 0700 owned by `uid`:`gid` (the instance's §3.2
+/// account, resolved by the caller after the account was applied). `/etc` must exist root-owned; `/etc/nv-stx` and
+/// `/etc/nv-stx/providers` are created root 0755 when absent. Every component is opened beneath its parent's
+/// descriptor with no symlink followed. An existing directory with that owner and mode is left alone; another owner or
+/// mode is corrected through its descriptor; a symlink, file or anything else at the path refuses, and is never
+/// followed or removed. Nothing inside the directory (the credential file) is opened. `Ok(None)` for a row with none.
+pub(crate) fn credential_dir(
+    root: &OwnedFd,
+    o: &Owners,
+    row: &InterimProviderUnit,
+    uid: u32,
+    gid: u32,
+) -> Result<Option<&'static str>, Refusal> {
+    let Some(path) = row.credential_dir else {
+        return Ok(None);
+    };
+    // the compiled path is exactly the parent and the row's own instance, one plain component
+    let leaf = path
+        .strip_prefix(PROVIDER_CREDENTIAL_PARENT)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|l| *l == row.instance && plain_component(l))
+        .ok_or_else(|| {
+            Refusal::refused(format!(
+                "{path} is not {PROVIDER_CREDENTIAL_PARENT}/{}",
+                row.instance
+            ))
+        })?;
+    trust(root, "the root directory", o.root_uid, FileType::Directory)?;
+    let etc = dir_at(root, "etc", o.root_uid)?;
+    let nvstx = ensure_dir(&etc, "nv-stx", o)?;
+    let providers = ensure_dir(&nvstx, "providers", o)?;
+    let created = match mkdirat(&providers, leaf, Mode::from_raw_mode(0o700)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(errno(path, e)),
+    };
+    // SEAM-19 INV-DEP-36: a planted symlink or file in place of the directory is refused, never followed or removed
+    let fd = openat(&providers, leaf, dir_flags(), Mode::empty()).map_err(|e| match e {
+        Errno::NOTDIR | Errno::LOOP => Refusal::refused(format!(
+            "{path} is not a directory reached without a symlink"
+        )),
+        e => errno(path, e),
+    })?;
+    let st = fstat(&fd).map_err(|e| errno(path, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(Refusal::refused(format!("{path} is not a directory")));
+    }
+    if st.st_uid != uid || st.st_gid != gid {
+        fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+            .map_err(|e| errno(path, e))?;
+    }
+    // after the chown, which may clear set-id bits: exactly rwx for the account, nothing for anyone else
+    if st.st_mode & 0o7777 != 0o700 || st.st_uid != uid || st.st_gid != gid {
+        fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| errno(path, e))?;
+    }
+    if created {
+        fsync(&providers).map_err(|e| errno("the parent of a new directory", e))?;
+    }
+    Ok(Some(path))
 }
 
 /// InstallRelease's steps 3 to 6 (module doc) into `dest`.
@@ -1022,7 +1272,7 @@ fn read_link(dir: &OwnedFd, o: &Owners) -> Result<Option<String>, Refusal> {
 }
 
 /// The directory `name` beneath `parent`, created root 0755 when absent, opened with no symlink.
-fn ensure_dir(parent: &OwnedFd, name: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
+pub(crate) fn ensure_dir(parent: &OwnedFd, name: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
     match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
         Ok(()) => {
             let fd =

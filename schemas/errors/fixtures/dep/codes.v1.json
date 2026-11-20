@@ -29,6 +29,7 @@
     "DEP_PLATFORM_UNSUPPORTED": "0x13000019 unsupported_feature no none",
     "DEP_HELPER_REFUSED": "0x1300001a permission_denied no none",
     "DEP_MODE_EPOCH_STALE": "0x1300001b fenced no none",
-    "DEP_GENERATION_CONFLICT": "0x1300001c stale_generation refresh none"
+    "DEP_GENERATION_CONFLICT": "0x1300001c stale_generation refresh none",
+    "DEP_ROLL_QUORUM_UNSAFE": "0x1300001d insufficient_capacity after_change none"
   }
 }

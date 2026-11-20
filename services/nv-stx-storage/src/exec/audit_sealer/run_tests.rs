@@ -104,6 +104,16 @@ pub(crate) fn ctx_for_format(
     encryption: BucketEncryptionSummary,
     storage_format: u16,
 ) -> Arc<RequestContext> {
+    ctx_for_transforms(scope, encryption, storage_format, Selection::None)
+}
+
+/// (S4.8 task 3) [`ctx_for_format`] for a bucket whose compression selection is `compression`.
+pub(crate) fn ctx_for_transforms(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -157,7 +167,7 @@ pub(crate) fn ctx_for_format(
                 bucket_generation: BucketGeneration::new(1).unwrap(),
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
-                compression: Selection::None,
+                compression,
                 encryption,
             },
         }),
@@ -296,10 +306,25 @@ pub(crate) struct Mem {
     /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
     /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
     pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
+    /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
+    pub(crate) membership:
+        Mutex<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>>,
+    /// S6.29-P4b: `cluster_membership_for_update` calls through a transaction.
+    pub(crate) membership_reads: AtomicUsize,
+    /// S6.29-P4b: point reads of a NodeWindow `0x1B` row through a transaction.
+    pub(crate) window_reads: AtomicUsize,
     /// S6.23 (XO design B): CP-019's membership fence of a released process, at commit as CP-019 checks it (after
     /// every read and guard of the transaction, so G3 is decided first): a commit whose write set is not withdraw-only
     /// (`fence_exemption::withdraw_only`) answers `MD_INSTANCE_FENCED` with nothing written. `false`: no fence.
     pub(crate) fenced: std::sync::atomic::AtomicBool,
+    /// S6.23 MAJOR-B: the process's verified `(node, instance)` as CP-019 knows them (its membership fence's node, the
+    /// instance `bind_member_instance` bound): a `HeldKeyMarker` scope's commit is checked by CP-019's own
+    /// `held_marker::marker_only` against them (refused `MD_SCOPE_VIOLATION` otherwise, fenced or not), and such a set
+    /// alone passes the fence. `None`: nothing bound, every marker write refused.
+    pub(crate) marker_holder: Mutex<Option<([u8; 16], [u8; 16])>>,
+    /// S6.23 MAJOR-B (pilot review HIGH-2): `true`: `begin` refuses a scope whose deadline has run out with
+    /// `MD_DEADLINE`, as CP-019's `begin` does. `false` (the default): deadlines are not checked.
+    pub(crate) refuse_expired: std::sync::atomic::AtomicBool,
     /// S6.23 (XO ruling on Q4): every transaction's start timestamp (a DELETE's order stamp); 0 answers 1, as before.
     pub(crate) start_ts: std::sync::atomic::AtomicU64,
     /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
@@ -500,8 +525,9 @@ pub(crate) struct MemTxn<'a> {
     typed: Vec<(Vec<u8>, &'static str)>,
     /// Events this transaction emitted, typed (the sealer's `outbox_after` reads this map), added to it at commit.
     emitted: Vec<(OutboxEventKey, OutboxEvent)>,
-    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
-    gate: ScopeGate,
+    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it. Boxed so the test
+    /// futures that hold a double's transaction do not grow with the gate (clippy large_futures in the drive tests).
+    gate: Box<ScopeGate>,
     id: u64,
     hold: Hold<'a>,
 }
@@ -528,14 +554,21 @@ impl MetadataAuthority for Mem {
     ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
         self.begins.fetch_add(1, Ordering::SeqCst);
         let id = self.next_txn.fetch_add(1, Ordering::SeqCst);
-        let t = ScopeGate::new(scope).map(|gate| MemTxn {
+        let expired = self.refuse_expired.load(Ordering::SeqCst)
+            && scope.deadline().expired(std::time::Instant::now());
+        let t = if expired {
+            Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE).build())
+        } else {
+            Ok(())
+        };
+        let t = t.and_then(|()| ScopeGate::new(scope)).map(|gate| MemTxn {
             mem: self,
             scope: scope.clone(),
             reads: vec![],
             writes: vec![],
             locked: false,
             typed: vec![],
-            gate,
+            gate: Box::new(gate),
             emitted: vec![],
             id,
             hold: Hold {
@@ -560,6 +593,9 @@ impl MemTxn<'_> {
         // S6.25 (F) D3: the purpose's family gate, before the rows are asked
         self.gate.get::<R>(&key)?;
         let found = self.mem.rows.lock().unwrap().get(&key).cloned();
+        if R::FAMILY == nv_stx_metadata::authority::FAMILY_NODE_WINDOW {
+            self.mem.window_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.reads
             .push((key.clone(), found.as_ref().map(|(r, _)| *r)));
         let got = found
@@ -676,6 +712,19 @@ impl GuardedTxn for MemTxn<'_> {
     }
     /// As CP-019 (S6.23 D2-1): another commit's `Abandoned` marker, through the purpose's gate, expected absent, in
     /// this transaction's write set (the blind DELETE's withdrawal, E3b-3 residual test).
+    // S6.29-P4b: as CP-019's locked point read of the 0x22 record (counted)
+    fn cluster_membership_for_update(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<
+            Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
+            MdError,
+        >,
+    > + Send {
+        self.mem.membership_reads.fetch_add(1, Ordering::SeqCst);
+        let got = self.mem.membership.lock().unwrap().clone();
+        async move { Ok(got) }
+    }
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         nv_stx_metadata::authority::check_withdrawal(&m)?;
         self.gate.marker(&m)?;
@@ -743,6 +792,22 @@ impl GuardedTxn for MemTxn<'_> {
                 partition: p,
                 commit_order: next,
             });
+        }
+        // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
+        // purpose's gate only: the double keeps no head row, but a gated scope judges the head write as it would there
+        if failed.is_none()
+            && let Some(p) = out.first().map(|o| o.partition)
+        {
+            use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+            use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+            let head = OutboxPartitionHeadKey { partition: p }
+                .encode(&self.scope)
+                .and_then(|k| {
+                    self.gate.get::<OutboxPartitionHead>(&k)?;
+                    self.gate
+                        .put(&k, &OutboxPartitionHead::default(), Some(None))
+                });
+            failed = head.err();
         }
         async move { failed.map_or(Ok(out), Err) }
     }
@@ -1030,8 +1095,45 @@ impl MemTxn<'_> {
                     m.body().encode_body(&mut body)?;
                     set.push((m.key().encode(&self.scope)?, Some(body), true));
                 }
-                // S6.23 (XO design B): the membership fence, as CP-019's commit checks it, with its one exemption
-                if self.mem.fenced.load(Ordering::SeqCst) {
+                // S6.23 MAJOR-B: a HeldKeyMarker scope commits only this process's markers, as CP-019 checks them
+                let markers_only = if self.scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::HeldKeyMarker
+                {
+                    use nv_stx_cp_019_tikv_metadata::held_marker::{MarkerWrite, marker_only};
+                    let holder = *self.mem.marker_holder.lock().unwrap();
+                    let ns = (
+                        self.scope
+                            .tenant_id()
+                            .map(|t| *t.as_bytes())
+                            .unwrap_or_default(),
+                        self.scope
+                            .namespace_id()
+                            .map(|n| *n.as_bytes())
+                            .unwrap_or_default(),
+                    );
+                    if marker_only(
+                        set.iter().map(|(k, v, _)| MarkerWrite {
+                            key: k,
+                            put: v.as_deref(),
+                        }),
+                        ns,
+                        holder.map(|h| h.0),
+                        holder.map(|h| h.1),
+                    )
+                    .is_err()
+                    {
+                        return Err(nv_stx_errors::NvStxError::builder(
+                            nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                        )
+                        .build());
+                    }
+                    true
+                } else {
+                    false
+                };
+                // S6.23 (XO design B): the membership fence, as CP-019's commit checks it, with its one exemption (and
+                // S6.23 MAJOR-B's: the process's own markers)
+                if self.mem.fenced.load(Ordering::SeqCst) && !markers_only {
                     use nv_stx_cp_019_tikv_metadata::fence_exemption::{
                         FencedWrite, withdraw_only,
                     };

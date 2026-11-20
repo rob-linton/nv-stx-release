@@ -826,7 +826,7 @@
         "type": "object",
         "additionalProperties": false,
         "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
-        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons", "inventory"],
         "properties": {
           "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
           "installation": { "type": ["string", "null"] },
@@ -842,13 +842,39 @@
           "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
           "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "supported_operations": { "type": "array", "items": { "type": "string" } },
-          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "inventory": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }] }
+        }
+      },
+      "IntegrationInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
+        "required": ["system_model", "power_state", "firmware", "manager_firmware", "truncated", "firmware_total", "age_ms"],
+        "properties": {
+          "system_model": { "type": ["string", "null"], "maxLength": 64 },
+          "power_state": { "type": ["string", "null"], "maxLength": 64 },
+          "firmware": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "manager_firmware": { "type": "array", "maxItems": 4, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "truncated": { "type": "boolean" },
+          "firmware_total": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationFirmware": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "required": ["name", "version"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "version": { "type": ["string", "null"], "maxLength": 64 }
         }
       },
       "NodeCapabilities": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the five requirements with met or pending once the node has entered development, [] for a node that never did",
         "required": ["node_id", "development", "production_reentry", "integrations"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -863,20 +889,20 @@
           },
           "production_reentry": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 5,
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": ["requirement", "state"],
               "properties": {
-                "requirement": { "type": "string", "enum": ["verified_core_restored", "unsigned_artifacts_removed", "credentials_rotated", "fresh_admission"] },
+                "requirement": { "type": "string", "enum": ["verified_core_restored", "unsigned_artifacts_removed", "credentials_rotated", "fresh_admission", "test_clock_frontiers_discarded"] },
                 "state": { "type": "string", "enum": ["met", "pending"] }
               }
             }
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-bmc, the read-only BMC inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
@@ -1283,7 +1309,7 @@
       "NodeInventory": {
         "type": "object",
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
-        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "content_digest"],
+        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "debug_qualification", "content_digest"],
         "properties": {
           "schema": { "type": "string", "enum": ["nv-stx.top.node-inventory-report/1"] },
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -1333,6 +1359,18 @@
                 "kind": { "type": "string", "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"] },
                 "claim": { "$ref": "#/components/schemas/InventoryClaim" }
               }
+            }
+          },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "type": ["object", "null"],
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "properties": {
+              "lockdown": { "type": ["string", "null"], "enum": ["none", "integrity", "confidentiality", null] },
+              "ptrace_scope": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "core_pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": "^[ -~]+$" },
+              "perf_event_paranoid": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "memlock": { "type": ["string", "null"], "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$" }
             }
           },
           "content_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
@@ -2394,7 +2432,7 @@
       "NamespaceSecurityProfileUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
         "required": ["encryption_default"],
         "properties": {
           "encryption_default": {
@@ -2403,6 +2441,26 @@
             "required": ["kind"],
             "properties": {
               "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          },
+          "compression_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] },
+              "provider": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["package", "release", "release_digest"],
+                "properties": {
+                  "package": { "type": "string", "enum": ["pk_0j2xefwjqg1604ns0nhnnwjtf8"], "description": "The built-in CP-010 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP010_PROVIDER)." },
+                  "release": { "type": "string", "enum": ["rl_1z6w4e62p0t19bxw23merrnk47"], "description": "The built-in CP-010 provider's release, the only value accepted until OD-EXT-03." },
+                  "release_digest": { "type": "string", "enum": ["sha256:7cd3a79e7da2adf14926672954b0ab3c2d859addd77540d991cae217d4538f64"], "description": "The built-in CP-010 provider's release digest, the only value accepted until OD-EXT-03." }
+                }
+              },
+              "codec": { "type": "string", "enum": ["lz4"] },
+              "codec_version": { "type": "integer", "enum": [3], "description": "3: the LZ4 frame with block and content checksums, the only form the built-in CP-010 writes." }
             }
           }
         }
@@ -2415,6 +2473,40 @@
         "properties": {
           "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
           "role": { "type": "string", "enum": ["namespace.admin", "namespace.key-admin"] }
+        }
+      },
+      "TenantUserCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
+        "required": ["namespace_id", "initial_s3_credential"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "initial_s3_credential": { "type": "boolean", "enum": [true] }
+        }
+      },
+      "TenantUserCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The created tenant user and its first S3 credential (S3.6 slice 2, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same IDs with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "required": ["user_id", "credential_id", "access_key_id", "secret"],
+        "properties": {
+          "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },
+          "secret_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
+      "SystemRoleBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin or system.infrastructure-admin (the system root's first grant is system.super-admin only); an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "required": ["principal_id", "role"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "role": { "type": "string", "enum": ["system.super-admin", "system.infrastructure-admin"] },
+          "not_after": { "type": "string", "format": "date-time" }
         }
       },
       "RoleBindingRevoke": {
@@ -2440,11 +2532,19 @@
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
         "required": ["namespace_id", "encryption_default", "revision"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
           "encryption_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          },
+          "compression_default": {
             "type": "object",
             "additionalProperties": false,
             "required": ["kind"],
@@ -2458,10 +2558,18 @@
       "PluginBindingCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "required": ["installation_id", "release_digest", "subscriptions"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "output": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["destination_grant"],
+            "properties": {
+              "destination_grant": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+            }
+          },
           "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
           "subscriptions": {
             "type": "array",
@@ -2485,11 +2593,94 @@
       "PluginBindingCreated": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string, and (S3.3) its SEAM-16 effective state: a create answers active when the pinned release is staged on the storage node and pending otherwise. A replay of the same request answers the same ID and generation with the stored binding's current effective state",
+        "required": ["binding_id", "generation", "effective_state"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "effective_state": { "type": "string", "enum": ["pending", "active", "draining", "cancelling", "suspended", "disabled"] }
+        }
+      },
+      "PluginBindingDisable": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable (S2.7 task 3 slice 3, API-B29; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50): the teardown the disable asks for. drain is served (no in-flight work exists yet, so the binding is Disabled at once); cancel is 501 ERR_FEATURE_PLANNED until the cancel of in-flight work exists. Another value or an unknown member is 422 MGT_FIELD_INVALID",
+        "required": ["teardown"],
+        "properties": {
+          "teardown": { "type": "string", "enum": ["drain", "cancel"] }
+        }
+      },
+      "PluginBindingChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding after an enable or disable (S2.7 task 3 slice 3, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the binding already was in the asked state. A replay of the same request answers the same body",
         "required": ["binding_id", "generation"],
         "properties": {
           "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "PluginBindingConfigPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["schema_digest", "changes"],
+        "properties": {
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "changes": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op", "path"],
+              "properties": {
+                "op": { "type": "string", "enum": ["set", "unset"] },
+                "path": { "type": "string", "pattern": "^(/[a-z][a-z0-9_]{0,63})+$" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              }
+            }
+          }
+        }
+      },
+      "PluginBindingConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "required": ["revision", "schema_digest"],
+        "properties": {
+          "values": { "type": "object" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "PluginBindingView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One plugin binding as its bucket owner reads it (GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}, API-B29; ADMIN §5 L167; SEAM-16 §3.7.3, §3.8): its ID; its generation, a JSON decimal string as in PluginBindingChanged (also the ETag); the desired state the owner set (enabled, disabled) and the effective state apart from it (SEAM-16 §3.7.3: pending until its release is staged on the node, active, draining, cancelling, suspended by the host, disabled); the release digest it pins; and its subscriptions as PluginBindingCreate names them, deadline_ms only for a timed mode (sync, streaming). Never its settings",
+        "required": ["binding_id", "generation", "desired_state", "effective_state", "release_digest", "subscriptions"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective_state": { "type": "string", "enum": ["pending", "active", "draining", "cancelling", "suspended", "disabled"] },
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "subscriptions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hook", "mode", "required"],
+              "properties": {
+                "hook": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" },
+                "mode": { "type": "string", "enum": ["sync", "streaming", "async", "job", "best-effort"] },
+                "required": { "type": "boolean" },
+                "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+              }
+            }
+          }
         }
       },
       "TenantInstallationCreate": {
@@ -2859,6 +3050,129 @@
           "drain_bound_s": { "type": "integer", "minimum": 0 },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "etag": { "type": "string" }
+        }
+      },
+      "TimePolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "required": ["generation", "sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
+        }
+      },
+      "TimePolicyPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "required": ["sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
+        }
+      },
+      "IngressGroupNet": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/ingress-groups/{ingress_group_id} (S5.8 slice 2): one ingress group's network desired state (SEAM-12 IngressGroupNet v1), the JSON GET emits without the server-owned revision and etag. Decoded strictly: an unknown or duplicate key, a missing required field, a wrong type or a value its type refuses is MGT_FIELD_INVALID naming the field's path. group_id may be absent, and is the path's group when present; weights (equal), slow_start_s (60), proxy_protocol (off) and drain_bound_s (120) default as SEAM-12 §3.9 says, and a member's s3_proxied may be absent or null. Every frontend must render (NET_FRONTEND_RENDER_INVALID otherwise)",
+        "required": ["schema_version", "endpoints", "members", "frontends"],
+        "properties": {
+          "schema_version": { "type": "integer", "minimum": 1, "maximum": 1 },
+          "group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["endpoint_id", "aliases"],
+              "properties": {
+                "endpoint_id": { "type": "string" },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "virtual_hosted"],
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } }
+                  }
+                }
+              }
+            }
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "node_id", "s3", "readiness_port", "weight", "desired"],
+              "properties": {
+                "name": { "type": "string" },
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "readiness_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "weight": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "desired": { "type": "string", "enum": ["serve", "drain", "remove"] }
+              }
+            }
+          },
+          "weights": { "type": "string", "enum": ["equal", "capacity"] },
+          "slow_start_s": { "type": "integer", "minimum": 0, "maximum": 65535 },
+          "proxy_protocol": { "type": "string", "enum": ["off", "v2"] },
+          "frontends": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["frontend_id", "mode", "vips"],
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["managed", "customer_managed"] },
+                "vips": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "drain_bound_s": { "type": "integer", "minimum": 0 }
         }
       },
       "FrontendConfigView": {

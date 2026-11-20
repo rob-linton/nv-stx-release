@@ -502,16 +502,19 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),
                 "PF_",
                 0x04,
-                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14)
-                14,
+                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14), then
+                // PF_BACKPRESSURE (15), arm main red code first and retired the same day (operator order: no
+                // client-visible throttle; the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR)
+                15,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
                 "DEP_",
                 0x13,
                 // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25, then DEP_MODE_EPOCH_STALE (27), code first,
-                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5)
-                28,
+                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5), then
+                // DEP_ROLL_QUORUM_UNSAFE (29), OQ-D0-17 (B) slice 1 code first (XO approval, 20 November 2026)
+                29,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),
@@ -523,8 +526,9 @@ mod tests {
                 // EXT_INSTALLATION_ACTIVE (13), S2.2 task 5d-a; EXT_HOOK_ERROR (14) and EXT_HOOK_INDETERMINATE (15),
                 // WP-D2-02 slice 2 (next free ordinals after main's 12-13); EXT_REVOKE_STOP_PENDING (16), S2.2 M3;
                 // EXT_PROVIDER_STOP_FORCED (17), S2.2 task 5d-b-3; EXT_LEASE_FENCED (18), S3.4 slice 1;
-                // EXT_LINEAGE_DENIED (19), S3.5 slice 2; EXT_FANOUT_EXCEEDED (20), S3.5 slice 4
-                20,
+                // EXT_LINEAGE_DENIED (19), S3.5 slice 2; EXT_FANOUT_EXCEEDED (20), S3.5 slice 4;
+                // EXT_UNSUPPORTED (21), S2.7 3e (its first raise; next free ordinal after main's 20)
+                21,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),

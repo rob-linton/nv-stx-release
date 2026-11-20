@@ -2297,7 +2297,8 @@ fn grant_script_with(
 /// ALLOW: the owner's create is 200 with exactly the `CreateDestinationGrantResult` document naming the minted grant's
 /// canonical text; its revoke is 204. Each reached storage as `ReserveCredits` then one `Dispatch` that passes the
 /// receiver's `validate_dispatch` as a `Bucket` target with op 56 / 57 big-endian, the bucket's ID, and the digest /
-/// grant the request named.
+/// grant the request named. (S3.3 task 6) Each `Dispatch` pins the bucket's binding-set generation the policy read
+/// answered (SEAM-03 field 16, 3 here) as `PinnedGenerations.binding`.
 /// DENY: both non-owners are 403 `AccessDenied` at `Stage::Authz` and none of their EXEC requests reached storage; the
 /// malformed digest is 400 `InvalidArgument` at `Stage::Parse`, before any lookup or EXEC request.
 #[test]
@@ -2330,7 +2331,9 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
             0,
         )
     };
-    let d = Arc::new(world());
+    let mut w = world();
+    w.binding_set_generation = 3;
+    let d = Arc::new(w);
     let seen: ExecSeen = Arc::default();
     let (c, storage) = case("p-dgrant-e2e");
     let sc = grant_script(&storage, &d, *minted.as_bytes(), Arc::clone(&seen));
@@ -2449,6 +2452,11 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
             "op {op}: the receiver's structural rules"
         );
         assert_eq!(x.op, op.to_be_bytes().to_vec(), "op {op}, big-endian");
+        assert_eq!(
+            x.pins.as_ref().map(|p| p.binding),
+            Some(3),
+            "op {op}: the head row's binding-set generation is pinned"
+        );
         let Some(px::target_identity::Kind::Bucket(b)) =
             x.target.as_ref().and_then(|t| t.kind.as_ref())
         else {
@@ -10918,6 +10926,61 @@ fn create_multipart_upload_on_an_encrypted_bucket_is_refused_and_a_raw_one_is_au
         vec![(NAME, cmu("/enc/k")), (NAME, cmu("/own/k"))],
     );
     assert_refused(&a[0], 501, "NotImplemented", "CMU on an encrypted bucket");
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED);
+    assert_eq!(a[0].op, Some(S3OperationId::CreateMultipartUpload));
+    assert_authorized(&a[1], "CMU on a raw bucket");
+}
+
+/// S4.8 task 3 (SEAM-05 INV-IO-09): a copy INTO a compressed bucket is refused `ERR_UNSUPPORTED` (501) after both
+/// decisions and before the source is resolved, so nothing is read or written. DENY: CopyObject and UploadPartCopy into
+/// a compressed destination. PRESERVE: a CopyObject out of a compressed bucket into a raw one is authorized and
+/// resolves its source (its GET decodes; its PUT is a raw bucket's).
+#[test]
+fn s48_a_copy_into_a_compressed_bucket_is_refused_before_any_storage_call() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"lzc".to_vec(), OWNER));
+    d.compressed = vec![b"lzc".to_vec()];
+    let reqs = vec![
+        (NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/lzc/dst")),
+        (
+            NAME,
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/lzc/dst", None),
+        ),
+        (NAME, copy_head(OWNER_KEY, SECRET, "/lzc/src", "/own/dst")),
+    ];
+    let (a, d) = answers("p-copy-lz", d, directory(NAME), true, reqs);
+    for (answer, what) in a.iter().zip([
+        "CopyObject into compressed",
+        "UploadPartCopy into compressed",
+    ]) {
+        assert_refused(answer, 501, "NotImplemented", what);
+        assert_eq!(answer.code, err::ERR_UNSUPPORTED, "{what}");
+    }
+    assert_authorized(&a[2], "a CopyObject out of a compressed bucket");
+    assert_eq!(
+        resolve_calls(&d),
+        1,
+        "only the copy out of the compressed bucket resolves its source"
+    );
+}
+
+/// S4.8 task 3 (SEAM-05 INV-IO-09): multipart into a compressed bucket is not served, so its CreateMultipartUpload is
+/// refused `ERR_UNSUPPORTED` (501) after its decision, before any storage call. PRESERVE: a raw bucket's is authorized.
+#[test]
+fn s48_create_multipart_upload_on_a_compressed_bucket_is_refused() {
+    let mut d = world();
+    d.buckets.push((A, b"lzc".to_vec(), OWNER));
+    d.compressed = vec![b"lzc".to_vec()];
+    let cmu =
+        |path: &str| signed_query_at("POST", NAME, path, "uploads", &[], OWNER_KEY, SECRET, 0);
+    let (a, _) = answers(
+        "p-cmu-lz",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, cmu("/lzc/k")), (NAME, cmu("/own/k"))],
+    );
+    assert_refused(&a[0], 501, "NotImplemented", "CMU on a compressed bucket");
     assert_eq!(a[0].code, err::ERR_UNSUPPORTED);
     assert_eq!(a[0].op, Some(S3OperationId::CreateMultipartUpload));
     assert_authorized(&a[1], "CMU on a raw bucket");

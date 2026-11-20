@@ -1473,6 +1473,35 @@ fn s44_scrub_is_off_by_default_and_refuses_a_bad_rate() {
     }
 }
 
+/// S3.8: `[plugins] capabilities`, the operator's grant to bound workers on the product binding route. Absent: none
+/// (every host call denied). ALLOW: `state.private`, `log.emit` and `metric.emit` load as given. DENY: the webhook
+/// egress (no destinations on this route), an unknown or misspelt name, a name twice, a non-list and an unknown key in
+/// the table refuse the start (exit 78), never dropped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s3_8_plugins_capabilities_are_the_operators_grant() {
+    let d = parse_t(&file(values("plugins-default"), ROLE)).expect("the default config starts");
+    assert!(d.plugin_capabilities.is_empty(), "no grant by default");
+    let mut v = values("plugins-set");
+    v["plugins"] = json!({ "capabilities": ["state.private", "log.emit", "metric.emit"] });
+    let c = parse_t(&file(v, ROLE)).expect("[plugins] loads");
+    assert_eq!(
+        c.plugin_capabilities,
+        ["state.private", "log.emit", "metric.emit"]
+    );
+    for bad in [
+        json!({ "capabilities": ["egress:https-webhook-v1"] }),
+        json!({ "capabilities": ["state.privat"] }),
+        json!({ "capabilities": ["state.private", "state.private"] }),
+        json!({ "capabilities": "state.private" }),
+        json!({ "grant": ["state.private"] }),
+    ] {
+        let mut v = values("plugins-bad");
+        v["plugins"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -1594,7 +1623,7 @@ fn s627c_data_write_direct_is_on_by_default() {
 }
 
 /// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
-/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// as the measured number (64 MiB on x86_64, off elsewhere; q121g). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
 /// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
 /// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
 #[cfg(feature = "data-path")]
@@ -1607,7 +1636,7 @@ fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
         EngineLimits::DEFAULT.direct_min_object_bytes
     );
     let measured: u64 = if cfg!(target_arch = "x86_64") {
-        134_217_728
+        67_108_864
     } else {
         0
     };
@@ -2126,6 +2155,41 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S4.19: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`. ALLOW:
+/// absent and an empty `[billing]` are OFF (the XO's ruling of 19 November 2026: off until CP-023's intake reads the
+/// evidence, or the held trim grows the outbox without bound); `false` is off; `true` is on. DENY: a value that is not
+/// a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s exit 78
+/// (`EXIT_CONFIG`), never read as on or off.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_takes_the_metering_switch_default_off() {
+    assert!(
+        !parse_t(&file(values("p-meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled,
+        "S4.19: absent is off in product until CP-023's intake lands"
+    );
+    for (tag, billing, on) in [
+        ("p-meter-empty", json!({}), false),
+        ("p-meter-off", json!({ "metering_enabled": false }), false),
+        ("p-meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p-meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("p-meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
@@ -2284,9 +2348,9 @@ fn s623_l1_a_product_build_takes_release_after_with_its_refusals_and_a_default()
     }
 }
 
-/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
-/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S6.25 item 1(b) (owner ruling STOP-4; S4.19 opened it to every `data-path` build): a build without the data path
+/// refuses `[billing]` as an unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "data-path"))]
 #[test]
 fn a_build_without_the_data_path_refuses_the_metering_switch() {
     for on in [true, false] {
@@ -2295,6 +2359,103 @@ fn a_build_without_the_data_path_refuses_the_metering_switch() {
         assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{on}");
     }
     assert!(parse_t(&file(values("meter-nobed-ok"), ROLE)).is_ok());
+}
+
+/// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn producer_text() -> String {
+    nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+        .expect("producer id")
+        .to_text()
+}
+
+/// S3.4 T7 follow-up M1 (SEAM-25 owner ruling B2, INV-BIL-30): the bed's `[metering]` table, as nv-stx-lb's.
+/// PRESERVE: absent, or an empty table, is no producer; a canonical `tp_` ID and an index 0-65535 are carried. DENY
+/// (exit 78, as the lb): another kind's ID, a non-canonical spelling, an empty ID, an index past u16, one field without
+/// the other, and an unknown key (the lb's `append` included: this producer has no append path).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s34t7_m1_the_bed_metering_table_is_a_canonical_producer_id_and_a_u16_index() {
+    let c = parse_t(&file(values("pmeter-absent"), ROLE)).expect("valid");
+    assert_eq!(c.metering, None, "absent: no producer");
+    let mut v = values("pmeter-empty");
+    v["metering"] = json!({});
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").metering,
+        None,
+        "empty: no producer"
+    );
+    for index in [0u32, 65_535] {
+        let mut v = values(&format!("pmeter-ok-{index}"));
+        v["metering"] = json!({ "producer_id": producer_text(), "producer_index": index });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering,
+            Some(MeteringConfig {
+                producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+                    .expect("producer id"),
+                producer_index: u16::try_from(index).expect("u16"),
+            })
+        );
+    }
+    let node_text = nv_stx_types::id::NodeId::from_bytes([0x3C; 16])
+        .expect("node id")
+        .to_text();
+    for (what, id) in [
+        ("another kind", node_text),
+        ("upper case", producer_text().to_uppercase()),
+        ("empty", String::new()),
+    ] {
+        let mut v = values(&format!("pmeter-{}", what.replace(' ', "-")));
+        v["metering"] = json!({ "producer_id": id, "producer_index": 0 });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: "metering.producer_id",
+                    ..
+                }
+            ),
+            "{what}"
+        );
+    }
+    let mut v = values("pmeter-index");
+    v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 65_536 });
+    assert!(matches!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "metering.producer_index",
+            ..
+        }
+    ));
+    let mut v = values("pmeter-no-index");
+    v["metering"] = json!({ "producer_id": producer_text() });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    let mut v = values("pmeter-no-id");
+    v["metering"] = json!({ "producer_index": 0 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    for unknown in ["append", "boot_seq"] {
+        let mut v = values(&format!("pmeter-unknown-{unknown}"));
+        v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 0 });
+        v["metering"][unknown] = json!(true);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{unknown}");
+    }
+}
+
+/// S3.4 T7 follow-up M1 (SEAM-25 owner ruling B2): a product build (`default`, `generic`) has no producer assignment
+/// input: `[metering]` is an unknown key (exit 78), so no producer is ever built there. PRESERVE: the same values
+/// without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s34t7_m1_a_product_build_refuses_the_metering_table() {
+    let mut v = values("pmeter-product");
+    v["metering"] = json!({
+        "producer_id": nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+            .expect("producer id")
+            .to_text(),
+        "producer_index": 0
+    });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("pmeter-product-ok"), ROLE)).is_ok());
 }
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
@@ -2362,7 +2523,7 @@ fn e3b3_the_audit_reserve_budget_defaults_and_is_bounded() {
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
 /// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
-/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
+/// keeps no window: its membership rule is `membership_product_tests`'.)
 #[cfg(feature = "data-path")]
 #[test]
 fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
@@ -2682,7 +2843,8 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
 
 /// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
 /// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
-/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
+/// destination; (S3.8) a grant without a slot. DENY (exit 78): a capability the unit does not implement, the webhook
+/// egress without a slot, a destination without
 /// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
 /// destination key.
 #[cfg(feature = "dev-worker")]
@@ -2736,7 +2898,7 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     assert!(c.capabilities.is_empty() && c.webhooks.is_none());
     let anchors = json!("/etc/nv-stx/anchors.pem");
     for bad in [
-        json!({"capabilities": ["state.private"]}),
+        json!({"capabilities": ["source.read"]}),
         json!({"capabilities": ["egress:s3-replica-v1"]}),
         json!({"webhook_destination": [dest("a", "/k", ns)]}),
         json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
@@ -2751,10 +2913,17 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
             "{bad} was accepted"
         );
     }
-    // a grant without a slot: only the worker unit route applies one
+    // S3.8: a grant without a slot applies on the local route (state.private for a request's correlated state), but
+    // the webhook egress is the worker unit route's only
     let mut v = values("dw-grant-noslot");
-    v["dev_worker"] =
-        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "state.private"]});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities, ["log.emit", "state.private"]);
+    let mut v = values("dw-grant-noslot-egress");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["egress:https-webhook-v1"]});
     assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
     // an unknown destination key refuses the file
     let mut v = values("dw-grant-unknown");
@@ -2762,6 +2931,65 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     extra["token"] = json!("x");
     v["dev_worker"] =
         worker(json!({"webhook_trust_anchors": anchors, "webhook_destination": [extra]}));
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`. ALLOW: destinations with absolute paths, an `ns_`
+/// namespace and trust anchors, read as `[dev_worker]`'s are; absent or empty, none. DENY (exit 78, keyed to the table):
+/// a destination without trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one
+/// name; an unknown key refuses the file.
+#[cfg(feature = "data-path")]
+#[test]
+fn s423_the_product_webhook_egress_table_is_checked() {
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    let mut v = values("we-ok");
+    v["webhook_egress"] = json!({
+        "webhook_trust_anchors": anchors,
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    });
+    let h = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .webhook_egress
+        .expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    for absent in [None, Some(json!({}))] {
+        let mut v = values("we-none");
+        if let Some(t) = absent {
+            v["webhook_egress"] = t;
+        }
+        assert!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .webhook_egress
+                .is_none()
+        );
+    }
+    for bad in [
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("we-bad");
+        v["webhook_egress"] = bad.clone();
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == WEBHOOK_EGRESS_KEY),
+            "{bad} was accepted"
+        );
+    }
+    let mut v = values("we-unknown");
+    v["webhook_egress"] = json!({"webhook_trust_anchors": anchors, "capabilities": ["log.emit"]});
     assert!(parse_t(&file(v, ROLE)).is_err());
 }
 

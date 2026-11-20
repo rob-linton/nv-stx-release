@@ -115,6 +115,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
+    (108, "namespaces.buckets.plugin_bindings.enable"),
+    (109, "namespaces.buckets.plugin_bindings.disable"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -135,6 +138,43 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S2.7 task 3 slice 4: the binding config PATCH (the SEAM-17/18 owner nv-stx3's ruling R27, 16 November 2026;
+    // 117 is the XO's allocation of 16 November 2026, as 110 is S2.12's and 111-116 are other lanes')
+    (117, "namespaces.buckets.plugin_bindings.config.update"),
+    // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
+    // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
+    // the XO's number register
+    (119, "system.role_bindings.create"),
+    // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
+    // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
+    (121, "dev.dumps.capture"),
+    // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
+    // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
+    (123, "dev.profiles.start"),
+    // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
+    // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
+    (131, "ext.job.finished"),
+    // S3.7 (WP-D2-07 task 4b; nv-stx3's SEAM-18 ruling, 18 November 2026): the action of the kernel S1 writer's
+    // ext.hook.denied record (crates/nv-stx-kernel/src/resources/audit/writer.rs `HOOK_DENIED_ACTION`); no route
+    (132, "ext.hook.denied"),
+    // S3.7 (nv-stx3's SEAM-18 ruling R45, 18 November 2026): the action of storage's ext.job.replayed record
+    // (services/nv-stx-storage/src/exec/jobs/audit.rs `REPLAYED_ACTION`); no route
+    (135, "ext.job.replayed"),
+    // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
+    // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
+    // open PR branches (lane nv-stx8's re-check, 18 November 2026)
+    (136, "system.ingress_groups.update"),
+    // Test-clock slice (c) (owner ruling "(C)" and the XO, 19 November 2026, ledger row 143): the console's PUT
+    // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
+    // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
+    (143, "dev.sessions.cards.test_clock.set"),
+    // (SEAM-06 §3.15.5; nv-stx3's SEAM-18 ruling of 20 November 2026, ledger row 144) PATCH /v1/system/time-policy, the
+    // action of CP-019's lk.time_policy.updated record
+    (144, "system.time_policy.update"),
+    (145, "dev.sessions.bundles.capture"),
+    // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
+    // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
+    (146, "tenants.users.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

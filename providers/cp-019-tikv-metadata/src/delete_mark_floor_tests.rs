@@ -76,6 +76,9 @@ fn member(node: [u8; 16], state: MemberState) -> Member {
         instance_generation: 1,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -320,4 +323,101 @@ fn s623_b2_added_nodes_are_the_new_entries_only() {
     assert_eq!(added_nodes(Some(&old), &new), vec![Z.to_vec()]);
     assert_eq!(added_nodes(Some(&new), &new), Vec::<Vec<u8>>::new());
     assert_eq!(added_nodes(None, &new), vec![Y.to_vec(), Z.to_vec()]);
+}
+
+/// SKEW-STALE-READ + S6.23 (b2) (XO, 18 Nov 2026): a product node's own self-add is an add under the S6.23 floor
+/// exactly as `put_cluster_membership`'s. `membership_added` names the joiner, and the product write's plan
+/// (`product_membership_floor_apply`, what `put_cluster_membership_product` writes) applies `join_floor_apply` to it.
+/// DENY: under the floor a joiner with no capabilities row, or one without md.delete-mark, refuses the whole product
+/// write `MD_UNKNOWN_REQUIRED_CAPABILITY` (no record, no audit row). ALLOW: an advertised (b2) joiner is admitted: the
+/// record, its SELF_ADDED audit rows and its capabilities row with `added_tso`, the same row `join_floor_apply` gives
+/// the declare path. No floor: the record and the audit rows only.
+#[test]
+fn skew_a_product_self_add_under_the_s623_floor_is_checked_as_put_cluster_membership() {
+    use crate::authority::{FloorRead, HeadRead, membership_added, product_membership_floor_apply};
+    use crate::membership_audit::ReleaseAuditIds;
+    use nv_stx_metadata::records::cluster_membership::{
+        cluster_membership_key, encode_cluster_membership,
+    };
+    use nv_stx_metadata::records::infra_audit::{INFRA_AUDIT_PARTITION, infra_audit_head_key};
+    let ids = ReleaseAuditIds {
+        event_id: nv_stx_types::id::AuditEventId::from_bytes([0xAC; 16]).unwrap(),
+        occurred_ns: 1_793_000_000_000_000_000,
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION).unwrap();
+    let base = ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![member(Y, MemberState::Active)],
+    };
+    let stored = encode_cluster_membership(&rkey, &base, 4).unwrap();
+    let mut new = base.clone();
+    new.members.push(member(Z, MemberState::Joining));
+    // the self-add adds exactly the writer, as put_cluster_membership computes it
+    assert_eq!(
+        membership_added(&rkey, Some(&stored), &new).unwrap(),
+        vec![Z.to_vec()]
+    );
+    let floor = floor_bytes(50 << 18);
+    let tso = 200 << 18;
+    let plan = |joiners: &[Joiner<'_>], floor: Option<&[u8]>| {
+        product_membership_floor_apply(
+            &rkey,
+            Some(&stored),
+            &Z,
+            Some(4),
+            &new,
+            (
+                HeadRead {
+                    key: &hkey,
+                    value: None,
+                    row_at_next: false,
+                },
+                &ids,
+            ),
+            FloorRead {
+                floor,
+                joiners,
+                tso,
+            },
+        )
+    };
+    // DENY: no capabilities row (a binary from before S6.23), nothing written
+    assert_eq!(
+        plan(&[(&Z, None, None)], Some(&floor))
+            .map(drop)
+            .map_err(|e| e.code()),
+        Err(md::MD_UNKNOWN_REQUIRED_CAPABILITY)
+    );
+    // DENY: md.cleared_at without md.delete-mark
+    let pre = caps_bytes(Z, 0, PRE_B2);
+    assert_eq!(
+        plan(&[(&Z, None, Some(&pre))], Some(&floor))
+            .map(drop)
+            .map_err(|e| e.code()),
+        Err(md::MD_UNKNOWN_REQUIRED_CAPABILITY)
+    );
+    // ALLOW: an advertised (b2) joiner: the record, the audit rows and the capabilities row with added_tso
+    let adv = caps_bytes(Z, 0, KNOWN_CAPS);
+    let (rev, writes) = plan(&[(&Z, None, Some(&adv))], Some(&floor)).unwrap();
+    assert_eq!(rev, 5);
+    assert!(writes.iter().any(|(k, _)| *k == rkey), "the record");
+    let ckey = node_md_capabilities_key(&Z).unwrap();
+    let (_, row) = writes
+        .iter()
+        .find(|(k, _)| *k == ckey)
+        .expect("the joiner's capabilities row");
+    assert_eq!(
+        decode_node_md_capabilities(&ckey, row).unwrap().0.added_tso,
+        tso
+    );
+    // the declare path's rule gives the same row
+    let direct = join_floor_apply(Some(&floor), &[(&Z, None, Some(&adv))], tso).unwrap();
+    assert!(direct.iter().all(|kv| writes.contains(kv)));
+    // no floor: no capabilities write
+    let (_, writes) = plan(&[], None).unwrap();
+    assert!(writes.iter().all(|(k, _)| *k != ckey));
+    assert!(writes.len() >= 2, "the record and its SELF_ADDED rows");
 }

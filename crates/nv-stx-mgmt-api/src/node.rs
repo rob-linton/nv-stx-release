@@ -173,7 +173,7 @@ pub struct NodeCapabilities {
     /// The development-mode projection (`production`/`1` without a development state machine).
     pub development: DevelopmentSummary,
     /// The production re-entry requirements with their states, exactly the local development view's
-    /// `reentry_requirements`: the four SEAM-17 §3.18.3 requirements once the node has entered development, empty
+    /// `reentry_requirements`: the five SEAM-17 §3.18.3 requirements once the node has entered development, empty
     /// for a node that never did.
     pub production_reentry: Vec<ReentryState>,
     /// SEAM-26 §3.12's `integrations[]`: one entry per installed NVIDIA integration (S4.28 slice 1: `nvi-06-dts`), in
@@ -241,6 +241,41 @@ pub struct IntegrationEntry {
     pub supported_operations: Vec<String>,
     /// Why it is not healthy or not effective, as reason codes.
     pub failure_reasons: Vec<String>,
+    /// The adapter's read-only inventory summary from its last report (S4.28 R2: `nvi-11-bmc`), or `null` for an
+    /// integration that reads none or has not reported one. Never a serial number, UUID or MAC address.
+    pub inventory: Option<IntegrationInventory>,
+}
+
+/// The bounded read-only inventory summary of an [`IntegrationEntry`] (S4.28 R2, SEAM-26 §3.16 `inventory.read`): as
+/// the adapter last reported it; reading it calls nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationInventory {
+    /// The system's model, or `null`.
+    pub system_model: Option<String>,
+    /// The system's power state, or `null`.
+    pub power_state: Option<String>,
+    /// The firmware inventory's first items in the source's order: names and versions, at most 32 (S4.28 R2b).
+    pub firmware: Vec<IntegrationFirmware>,
+    /// The managers' (a BMC's own) firmware: names and versions, at most 4 (S4.28 R2b).
+    pub manager_firmware: Vec<IntegrationFirmware>,
+    /// Whether a cap dropped firmware items from either list (S4.28 R2b).
+    pub truncated: bool,
+    /// How many firmware items the source reported before the cap (S4.28 R2b).
+    pub firmware_total: u32,
+    /// How old the summary is as of this read: milliseconds since the adapter's last complete read ended, as a
+    /// decimal string, or `null` when no complete read is known.
+    pub age_ms: Option<String>,
+}
+
+/// One firmware item of an [`IntegrationInventory`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationFirmware {
+    /// The item's name.
+    pub name: String,
+    /// Its version, or `null`.
+    pub version: Option<String>,
 }
 
 /// One facet of an [`IntegrationEntry`].
@@ -541,7 +576,8 @@ mod tests {
                         {"requirement": "verified_core_restored", "state": "pending"},
                         {"requirement": "unsigned_artifacts_removed", "state": "pending"},
                         {"requirement": "credentials_rotated", "state": "pending"},
-                        {"requirement": "fresh_admission", "state": "pending"}
+                        {"requirement": "fresh_admission", "state": "pending"},
+                        {"requirement": "test_clock_frontiers_discarded", "state": "pending"}
                     ],
                     "integrations": []
                 }),

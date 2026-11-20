@@ -20,7 +20,9 @@
 //!   removal the concealed 404; the key under another teardown or installation, or the create's key,
 //!   `ERR_IDEMPOTENCY_KEY_REUSED`; a failed `fdatasync` of the removal batch is never a 200. ALLOW: a settled
 //!   `installed` one and a `failed` one are removed in one batch (the version-3 record with key 24 6 or 3, and
-//!   `ext.installation.removed` with the same prior state; no operation, no drain, nothing queued); the view reads
+//!   `ext.installation.removed` with the same prior state; no drain; the failed one with no operation and nothing
+//!   queued, the last live `installed` one with its withdrawal's operation and the helper's `WithdrawRelease`, the
+//!   SEAM-19 ruling of 20 November 2026, plugin.rs `s16_withdraw_*`); the view reads
 //!   `removed` with `release_kept_reclaim_pending`, the installed count drops it, the same key replays, the same release
 //!   is created again, and a restart still reads `removed`.
 
@@ -44,13 +46,15 @@ const RM_KEY: &str = "ik_install_remove_0001";
 
 /// A provider set whose statuses are fixed, in `HOSTED` order (CP-023, CP-020), and that no supervisor writes while
 /// the run set does not name the instance: the removals' "mapped" checks read it through the packages store. CP-006
-/// (S4.22 S2a), CP-005 (S4.18 B4) and the DTS adapter (S4.28) are always `not_installed` here.
+/// (S4.22 S2a), CP-005 (S4.18 B4), the DTS adapter (S4.28) and the BMC adapter (S4.28 R2) are always
+/// `not_installed` here.
 fn fixed_providers(dir: &std::path::Path, statuses: [ProviderStatus; 2]) -> Arc<ProviderSet> {
     let dir = dir.to_path_buf();
     let [s23, s20] = statuses;
     let statuses = [
         s23,
         s20,
+        ProviderStatus::not_installed(),
         ProviderStatus::not_installed(),
         ProviderStatus::not_installed(),
         ProviderStatus::not_installed(),
@@ -928,7 +932,7 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
         Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
     );
     set.reconcile(&p.journal);
-    let [s23, s20, _, _, _] = set.statuses();
+    let [s23, s20, _, _, _, _] = set.statuses();
     assert_eq!(
         (s23.get(), s20.get()),
         (
@@ -1470,13 +1474,71 @@ fn one_removal_batch(rec: &nv_stx_journal::frame::Frame, audit: &nv_stx_journal:
     );
 }
 
+/// The SEAM-19 ruling of 20 November 2026: the four frames a withdrawing plugin removal journals, in order. One batch
+/// of the version-3 record (opening it), the removal's `plugin_installation` operation (`running`, rev 1) and the audit
+/// record (closing it), adjacent; then, alone in its own batch, that operation's `succeeded` rev 2.
+pub(super) fn one_withdrawing_removal_batch(f: &[nv_stx_journal::frame::Frame]) {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let [rec, op, audit, settled] = f else {
+        panic!("not four frames: {}", f.len());
+    };
+    assert_eq!(
+        (rec.record_type, rec.payload_version),
+        (irec::RECORD_TYPE, irec::PAYLOAD_VERSION_REMOVED)
+    );
+    assert_eq!(op.record_type, nv_stx_mgmt_api::operation::RECORD_TYPE);
+    assert_eq!(audit.record_type, crate::journal::store::AUDIT_RECORD);
+    assert_eq!((rec.seq + 1, op.seq + 1), (op.seq, audit.seq), "adjacent");
+    assert_ne!(
+        rec.flags & FLAG_BATCH_START,
+        0,
+        "the record opens the batch"
+    );
+    assert_eq!(rec.flags & FLAG_BATCH_END, 0);
+    assert_eq!(
+        op.flags & (FLAG_BATCH_START | FLAG_BATCH_END),
+        0,
+        "inside the batch"
+    );
+    assert_ne!(
+        audit.flags & FLAG_BATCH_END,
+        0,
+        "the audit record closes it"
+    );
+    let decode = |f: &nv_stx_journal::frame::Frame| {
+        nv_stx_mgmt_api::operation::decode_operation_record(&f.payload, f.payload_version).unwrap()
+    };
+    let (first, last) = (decode(op), decode(settled));
+    assert_eq!(
+        (
+            first.operation_id,
+            first.rev,
+            first.state,
+            first.idempotency_key
+        ),
+        (first.operation_id, 1, OperationState::Running, None)
+    );
+    assert_eq!(
+        (last.operation_id, last.rev, last.state),
+        (first.operation_id, 2, OperationState::Succeeded)
+    );
+    assert_eq!(
+        settled.flags & (FLAG_BATCH_START | FLAG_BATCH_END),
+        FLAG_BATCH_START | FLAG_BATCH_END,
+        "the settling rev is a batch of its own"
+    );
+}
+
 /// S2.7 3e removal (nv-stx6's SEAM-16 ruling, module doc). DENY: while the create's `InstallRelease` is unanswered
 /// (`install_pending`) the removal is 409 `EXT_INSTALLATION_ACTIVE`, journalling nothing. ALLOW once it settled: 200
-/// `InstallationRemoved` (prior `installed`, teardown `drain` by default, no operation), one batch of the version-3
-/// record (key 2 `"plugin"`, key 24 = 6, the principal and the key) and `ext.installation.removed` (action 76, prior
-/// state 6), no helper request, the view `removed` with `release_kept_reclaim_pending`, the installed count 0; the same
-/// key replays; DENY the key under another teardown or ID, and a second removal (the concealed 404); ALLOW the same
-/// release created again; after a restart the view still reads `removed` and the key still replays.
+/// `InstallationRemoved` (prior `installed`, teardown `drain` by default), one batch of the version-3 record (key 2
+/// `"plugin"`, key 24 = 6, the principal and the key), the removal's operation and `ext.installation.removed` (action
+/// 76, prior state 6); the SEAM-19 ruling of 20 November 2026: it was the last live installation of the release, so the
+/// answer carries that operation `running` and the helper is asked `WithdrawRelease` (and nothing else), whose answer
+/// settles it `succeeded` in a rev of its own; the view `removed` with `release_kept_reclaim_pending`, the installed
+/// count 0; the same key replays (the operation as it is now); DENY the key under another teardown or ID, and a second
+/// removal (the concealed 404); ALLOW the same release created again; after a restart the view still reads `removed`
+/// and the key still replays.
 #[test]
 fn a_settled_plugin_installation_is_removed_and_a_pending_one_is_not() {
     let d = tmp("plugin-remove");
@@ -1543,15 +1605,25 @@ fn a_settled_plugin_installation_is_removed_and_a_pending_one_is_not() {
             2
         )
     );
-    assert!(
-        answer.operation.is_none(),
-        "a plugin has no provider session to drain: {r}"
+    // the SEAM-19 ruling of 20 November 2026: the last live installation's removal carries its withdrawal's operation,
+    // running when the answer was built
+    let rm_op = answer
+        .operation
+        .as_ref()
+        .expect("the withdrawal's operation");
+    assert_eq!(
+        (rm_op.kind, rm_op.state),
+        (OperationKind::PluginInstallation, OperationState::Running),
+        "{r}"
     );
+    let rm_op = rm_op.id.to_text();
     assert_eq!(answer.warnings[0].code, PLUGIN_CHANGE_WARNING_CODE);
-    // one batch, in the journal when the answer came: the record, then its event, and nothing else
+    // WithdrawRelease answered: the operation settles in a rev of its own
+    assert_eq!(settled_op(&h, &rm_op).state, OperationState::Succeeded);
+    // one batch, in the journal when the answer came (the record, the operation, its event), then the operation's rev
     let frames = journal_frames(&h);
-    assert_eq!(frames.len(), before + 2);
-    one_removal_batch(&frames[before], &frames[before + 1]);
+    assert_eq!(frames.len(), before + 4);
+    one_withdrawing_removal_batch(&frames[before..before + 4]);
     let last = installs(&h).last().cloned().unwrap();
     let removal = last.removal.clone().unwrap();
     assert_eq!(
@@ -1598,9 +1670,17 @@ fn a_settled_plugin_installation_is_removed_and_a_pending_one_is_not() {
     assert_eq!(InstallStateCode::Installed as i32, 6);
     // the SEAM-19 owner's ruling: key 24 is the audit details' prior_state
     prior_state_is_audited(&h);
-    // nothing queued for it: no drain and no Stop (the create's InstallRelease stays the only request)
+    // no drain and no Stop: the withdrawal, bound to the removed record, is the one request after the create's
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(helper.verbs(), ["install_release"]);
+    assert_eq!(helper.verbs(), ["install_release", "withdraw_release"]);
+    let asked = helper.seen.lock().unwrap()[1].clone();
+    assert_eq!(
+        (asked.action, asked.journal_seq),
+        (
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            frames[before].seq
+        )
+    );
     // the view: removed, its release files kept; the count drops it
     let (s, _, v) = view(&h, &admin, &id);
     assert_eq!(s, 200, "{v}");
@@ -1622,10 +1702,28 @@ fn a_settled_plugin_installation_is_removed_and_a_pending_one_is_not() {
     assert!(v.get("target_instance").is_none(), "{v}");
     assert_eq!(installed_counts(&h, &admin), (0.into(), 0.into()));
 
-    // ALLOW: the replay answers the first removal, nothing journalled
+    // ALLOW: the replay answers the first removal, nothing journalled; its operation is read as it is now (settled),
+    // everything else is the first answer's
     let (s, head, again) = delete(&h, Some(&admin), Some(PLUGIN_RM_KEY), &id);
-    assert_eq!((s, again.as_str()), (200, r.as_str()));
+    assert_eq!(s, 200, "{again}");
     assert!(head.contains("idempotent-replayed: true"), "{head}");
+    let replayed: InstallationRemoved = serde_json::from_str(&again).unwrap();
+    let settled = replayed.operation.as_ref().unwrap();
+    assert_eq!(
+        (settled.id.to_text(), settled.state),
+        (rm_op.clone(), OperationState::Succeeded)
+    );
+    assert_eq!(
+        InstallationRemoved {
+            operation: None,
+            ..replayed
+        },
+        InstallationRemoved {
+            operation: None,
+            ..answer
+        }
+    );
+    let r = again;
     // DENY: the key under another teardown or installation
     let unknown = InstallationId::from_bytes([0x5e; 16]).unwrap().to_text();
     for t in [format!("{id}?teardown=cancel"), unknown] {
@@ -1640,7 +1738,7 @@ fn a_settled_plugin_installation_is_removed_and_a_pending_one_is_not() {
     let (s, _, x) = delete(&h, Some(&admin), Some("ik_plugin_remove_0002"), &id);
     assert_eq!((s, json(&x)["code"].as_str()), (404, Some("not_found")));
     assert!(json(&x).get("detail_code").is_none(), "concealed: {x}");
-    assert_eq!(journal_frames(&h).len(), before + 2);
+    assert_eq!(journal_frames(&h).len(), before + 4);
 
     // ALLOW: nothing is in flight and no duplicate rule holds the release: it is created again, a new installation
     let (id2, op2) = plugin_created(&h, &admin, "ik_plugin_create_0002");

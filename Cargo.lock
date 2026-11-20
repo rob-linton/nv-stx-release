@@ -2028,6 +2028,7 @@ dependencies = [
  "nv-stx-journal",
  "nv-stx-kernel",
  "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
@@ -2325,6 +2326,7 @@ dependencies = [
  "nv-stx-metadata",
  "nv-stx-net",
  "nv-stx-telemetry",
+ "nv-stx-topology",
  "nv-stx-types",
  "object",
  "rcgen",
@@ -2475,6 +2477,7 @@ dependencies = [
  "aws-lc-rs",
  "libc",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-net",
@@ -2637,6 +2640,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "zeroize",
 ]
@@ -2826,6 +2830,27 @@ dependencies = [
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-nvi-11-redfish"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-extension-api",
+ "nv-stx-net",
+ "nv-stx-platform",
+ "nv-stx-provider-sdk",
+ "nv-stx-runtime",
+ "nv-stx-types",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -3053,6 +3078,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",
@@ -3173,8 +3199,11 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "openraft",
  "prost 0.14.4",
+ "redb",
  "rustls",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tracing",

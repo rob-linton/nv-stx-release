@@ -469,6 +469,13 @@ impl Flat {
                         x.expected_fencing_counter,
                     );
                 }
+                Some(Details::LkTimePolicyUpdated(x)) => {
+                    let p = f.m("details.lk_time_policy_updated");
+                    f.u(&format!("{p}old_generation"), x.old_generation);
+                    f.u(&format!("{p}new_generation"), x.new_generation);
+                    f.u(&format!("{p}source_count"), u64::from(x.source_count));
+                    f.u(&format!("{p}operator_count"), u64::from(x.operator_count));
+                }
                 Some(Details::ConSourceChanged(x)) => {
                     let p = f.m("details.con_source_changed");
                     f.b(&format!("{p}source_id"), &x.source_id);
@@ -662,6 +669,47 @@ impl Flat {
                         u64::from(x.audit_sink_count),
                     );
                 }
+                Some(Details::TelCaptureCreated(x)) => {
+                    let p = f.m("details.tel_capture_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}capture_id"), &x.capture_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}dev_session_id"), &x.dev_session_id);
+                    f.u(&format!("{p}development_epoch"), x.development_epoch);
+                    f.u(&format!("{p}journal_seq"), x.journal_seq);
+                    f.s(&format!("{p}release_sha256"), &x.release_sha256);
+                    f.u(&format!("{p}core_size"), x.core_size);
+                    f.s(&format!("{p}core_sha256"), &x.core_sha256);
+                    f.u(&format!("{p}truncated_bytes"), x.truncated_bytes);
+                    f.u(&format!("{p}unreadable_segments"), x.unreadable_segments);
+                    f.t(&format!("{p}may_contain_secrets"), x.may_contain_secrets);
+                    f.s(&format!("{p}class"), &x.class);
+                }
+                Some(Details::TelProfileCreated(x)) => {
+                    let p = f.m("details.tel_profile_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}capture_id"), &x.capture_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}dev_session_id"), &x.dev_session_id);
+                    f.u(&format!("{p}development_epoch"), x.development_epoch);
+                    f.u(&format!("{p}journal_seq"), x.journal_seq);
+                    f.s(&format!("{p}release_sha256"), &x.release_sha256);
+                    f.u(&format!("{p}profile_size"), x.profile_size);
+                    f.s(&format!("{p}profile_sha256"), &x.profile_sha256);
+                    f.u(&format!("{p}seconds"), x.seconds);
+                    f.u(&format!("{p}frequency_hz"), x.frequency_hz);
+                    if let Some(s) = x.samples_lost {
+                        f.0.push(format!("{p}samples_lost={s}"));
+                    }
+                    f.t(&format!("{p}may_contain_secrets"), x.may_contain_secrets);
+                    f.s(&format!("{p}class"), &x.class);
+                }
                 Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
                     let name = if matches!(d.details, Some(Details::MgtAccountCreated(_))) {
                         "details.mgt_account_created"
@@ -749,6 +797,37 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::MgtDevmodeTestClockFrontierDiscarded(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_frontier_discarded");
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}node"), &x.node);
+                }
+                Some(Details::MgtDevmodeTestClockScriptSet(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_script_set");
+                    f.b(&format!("{p}node"), &x.node);
+                    f.u(&format!("{p}epoch"), x.epoch);
+                    f.u(&format!("{p}step_count"), u64::from(x.step_count));
+                    f.i(&format!("{p}offset_ms"), x.offset_ms);
+                }
+                Some(Details::AuzPrincipalCreated(x)) => {
+                    let p = f.m("details.auz_principal_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
+                Some(Details::MgtSystemRoleBindingCreated(x)) => {
+                    let p = f.m("details.mgt_system_role_binding_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}role_id"), &x.role_id);
+                    f.t(&format!("{p}first_grant"), x.first_grant);
+                    f.u(&format!("{p}not_after_ns"), x.not_after_ns);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {
@@ -765,6 +844,16 @@ impl Flat {
                     f.u(&format!("{p}max_hits"), x.max_hits);
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
+                }
+                Some(Details::MgtSystemIngressGroupUpdated(x)) => {
+                    let p = f.m("details.mgt_system_ingress_group_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}ingress_group_id"), &x.ingress_group_id);
+                    f.u(&format!("{p}prior_revision"), x.prior_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.t(&format!("{p}created"), x.created);
                 }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
@@ -888,6 +977,44 @@ impl Flat {
                     f.b(&format!("{p}release_digest"), &x.release_digest);
                     f.u(&format!("{p}effective_state"), u64::from(x.effective_state));
                 }
+                Some(Details::ExtBindingEnabled(x)) => {
+                    let p = f.m("details.ext_binding_enabled");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(&format!("{p}to_state"), u64::from(x.to_state));
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                }
+                Some(Details::ExtBindingDisabled(x)) => {
+                    let p = f.m("details.ext_binding_disabled");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(&format!("{p}to_state"), u64::from(x.to_state));
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                }
+                Some(Details::ExtBindingConfigUpdated(x)) => {
+                    let p = f.m("details.ext_binding_config_updated");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                    f.u(&format!("{p}changed_count"), u64::from(x.changed_count));
+                }
                 Some(Details::ExtTenantInstallationCreated(x)) => {
                     let p = f.m("details.ext_tenant_installation_created");
                     f.b(&format!("{p}installation_id"), &x.installation_id);
@@ -902,6 +1029,38 @@ impl Flat {
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtJobFinished(x)) => {
+                    let p = f.m("details.ext_job_finished");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.s(&format!("{p}outcome_code"), &x.outcome_code);
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.u(&format!("{p}attempts"), u64::from(x.attempts));
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.b(&format!("{p}input_commit_id"), &x.input_commit_id);
+                    f.b(&format!("{p}output_generation"), &x.output_generation);
+                }
+                Some(Details::ExtHookDenied(x)) => {
+                    let p = f.m("details.ext_hook_denied");
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                    f.t(&format!("{p}overflow"), x.overflow);
+                }
+                Some(Details::ExtJobReplayed(x)) => {
+                    let p = f.m("details.ext_job_replayed");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.s(&format!("{p}last_outcome_code"), &x.last_outcome_code);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

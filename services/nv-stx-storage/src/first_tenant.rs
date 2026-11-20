@@ -14,15 +14,25 @@
 //! host's store (`crate::product_meta`), as this admitted storage instance: its own admission, from the decision the
 //! start verified at the synchronised kernel clock ([`StartAdmission`]), is the only live answer the kernel's mint
 //! asks for.
+//!
+//! S4.2-D (the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026): after T1's tenant rows, a current statement's
+//! start runs the system-root step T1s ([`write_system_root_step`], CP-019 `first_tenant::write_system_root`) in its own
+//! transaction under the system-scope `ClusterBootstrap` scope with no tenant. The system root's login is derived from
+//! the statement ([`system_login`]: the root login with `.system` appended), checked before the latch with the rest of
+//! the statement, and its OWN LocalCredential `0x25` holds a copy of the statement's root verifier. A restart within the
+//! statement's window completes a T1s a crash left undone. [`read_system_root_now`] and [`SystemRootCache`] serve
+//! `SessionResolveDeps::system_root` (fail closed, positive answers cached).
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use nv_stx_auth::local::{LoginName, PhcString, canonical_login};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
-    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
-    read_latch,
+    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, SystemRootRecord, SystemRootRows,
+    SystemRootWrite, check_front, first_tenant_start, read_latch, read_system_root,
+    write_system_root,
 };
 use nv_stx_cp_019_tikv_metadata::tenant_create::{TenantInsert, TenantInsertError, insert_tenant};
 use nv_stx_errors::{Deadline, md};
@@ -354,9 +364,9 @@ pub(crate) async fn run<A: MetadataAuthority>(
         namespace = %namespace,
         "first-tenant latched"
     );
-    // P9 9b-3: T1's tenant rows, for a current statement (an expired one only re-reads its latch)
+    // P9 9b-3: T1's tenant rows, for a current statement (an expired one only re-reads its latch); (S4.2-D) then T1s
     if let Some((name, account)) = name {
-        let rows = write_tenant_rows(
+        after_latch(
             authority,
             live,
             local,
@@ -368,16 +378,176 @@ pub(crate) async fn run<A: MetadataAuthority>(
             deadline,
         )
         .await?;
-        tracing::info!(
-            outcome = match rows {
-                TenantInsert::Inserted => "inserted",
-                TenantInsert::AlreadyCreated => "already_created",
-            },
-            tenant = %tenant,
-            "first-tenant rows"
-        );
     }
     Ok(outcome)
+}
+
+/// A current statement's steps after the latch: T1's tenant rows ([`write_tenant_rows`]), then (S4.2-D) the
+/// system-root step T1s ([`write_system_root_step`]). Each is its own transaction and each resumes, so a restart after a
+/// crash between them completes T1s on the rows T1 left.
+///
+/// # Errors
+/// Either step's.
+#[allow(clippy::too_many_arguments)]
+async fn after_latch<A: MetadataAuthority>(
+    authority: &A,
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    digest: [u8; 32],
+    tenant: TenantId,
+    name: &TenantName,
+    account: &RootAccount,
+    entropy: &mut impl IdEntropy,
+    deadline: Deadline,
+) -> Result<SystemRootWrite, StartRefused> {
+    let rows = write_tenant_rows(
+        authority,
+        live,
+        local,
+        digest,
+        tenant,
+        name,
+        account,
+        &mut *entropy,
+        deadline,
+    )
+    .await?;
+    tracing::info!(
+        outcome = match rows {
+            TenantInsert::Inserted => "inserted",
+            TenantInsert::AlreadyCreated => "already_created",
+        },
+        tenant = %tenant,
+        "first-tenant rows"
+    );
+    let root =
+        write_system_root_step(authority, live, local, digest, account, entropy, deadline).await?;
+    // SEAM-14 INV-AUZ-41: the public principal ID only; never the login, the verifier or anything password-derived
+    tracing::info!(
+        outcome = match root {
+            SystemRootWrite::Written(_) => "written",
+            SystemRootWrite::Present(_) => "present",
+        },
+        principal = %root.record().principal,
+        "first-tenant system root"
+    );
+    Ok(root)
+}
+
+/// (S4.2-D) The system-root step T1s: one transaction (CP-019 `write_system_root`) under the system-scope
+/// `ClusterBootstrap` scope the kernel mints for this instance and the statement's `digest`, with no latched tenant (its
+/// owner stamp is all-zero), and a fresh CommitId as its self-mark. The principal and credential are fresh kernel draws,
+/// used only by a first write: a resume reuses the IDs the SystemRoot `0x2D` records. The realm is the cluster's one
+/// (`bootstrap_realm_id` of the digest, T1's). The verifier is the statement's root verifier, copied into the system
+/// root's OWN `0x25` (its own CredentialId and generation; the tenant root's `0x25` is never touched).
+///
+/// # Errors
+/// [`StartRefused::Config`]: the grant refused, or CP-019's `MD_CONFLICT` (the latch for another statement, a row with
+/// other content, a bed seed holding the derived login) or `MD_SCOPE_VIOLATION`: nothing written, no restart changes it.
+/// [`StartRefused::Internal`]: the draws, the realm derivation, any other store error.
+async fn write_system_root_step<A: MetadataAuthority>(
+    authority: &A,
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    digest: [u8; 32],
+    account: &RootAccount,
+    entropy: &mut impl IdEntropy,
+    deadline: Deadline,
+) -> Result<SystemRootWrite, StartRefused> {
+    let commit = fresh_commit().map_err(StartRefused::Internal)?;
+    let grant =
+        mint_cluster_bootstrap_grant(live, local, digest, commit, deadline).map_err(|e| {
+            StartRefused::Config(format!("first-tenant system root grant refused: {e:?}"))
+        })?;
+    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
+    let realm = nv_stx_identity::bootstrap::bootstrap_realm_id(&digest)
+        .map_err(|e| StartRefused::Internal(format!("first realm id not derived: {e:?}")))?;
+    // SEAM-02 INV-DM-32: kernel-issued, random, drawn per attempt; a resume answers the recorded pair instead
+    let principal = ids::mint::<Storage, PrincipalKind>(&mut *entropy)
+        .map_err(|e| StartRefused::Internal(format!("system root PrincipalId not drawn: {e:?}")))?;
+    let credential = ids::mint::<Storage, CredentialKind>(&mut *entropy).map_err(|e| {
+        StartRefused::Internal(format!("system root CredentialId not drawn: {e:?}"))
+    })?;
+    let rows = SystemRootRows {
+        statement_digest: digest,
+        realm,
+        principal,
+        credential,
+        login: &account.system_login,
+        verifier: &account.verifier,
+    };
+    write_system_root(authority, &scope, &rows)
+        .await
+        .map_err(|e| {
+            let why = format!("first-tenant system root refused: {}", e.code());
+            if e.code() == md::MD_CONFLICT || e.code() == md::MD_SCOPE_VIOLATION {
+                StartRefused::Config(why)
+            } else {
+                StartRefused::Internal(why)
+            }
+        })
+}
+
+/// The budget of one [`read_system_root_now`] on a request path.
+pub(crate) const SYSTEM_ROOT_READ_BUDGET: Duration = Duration::from_secs(2);
+
+/// (S4.2-D) The SystemRoot `0x2D` record as CP-019 `read_system_root` reads it now, under the system-scope
+/// `ClusterBootstrap` scope the kernel mints for this instance (`live`, `local`) and the verified statement's `digest`
+/// (the read writes nothing, so its CommitId is never recorded). `None`: no system root written.
+///
+/// # Errors
+/// The grant refused, the CommitId not drawn, or the read failed (named by code only).
+pub(crate) async fn read_system_root_now<A: MetadataAuthority>(
+    authority: &A,
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    digest: [u8; 32],
+    deadline: Deadline,
+) -> Result<Option<SystemRootRecord>, String> {
+    let grant = mint_cluster_bootstrap_grant(live, local, digest, fresh_commit()?, deadline)
+        .map_err(|e| format!("system root grant refused: {e:?}"))?;
+    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
+    read_system_root(authority, &scope)
+        .await
+        .map_err(|e| format!("system root not read: {}", e.code()))
+}
+
+/// (S4.2-D) `SessionResolveDeps::system_root`'s answer: the system root a SystemRoot `0x2D` record names for THIS
+/// statement, cached once found. The record is insert-only and never deleted (the gate has no delete for it), so a
+/// positive answer stays true; nothing else is cached.
+#[derive(Default)]
+pub(crate) struct SystemRootCache(OnceLock<PrincipalId>);
+
+impl SystemRootCache {
+    /// The cached root, else `read(digest)` now. Fails closed: no statement digest, a read error, no record, or a record
+    /// for another statement's digest is `None` and is never cached (the next call reads again).
+    pub(crate) fn get_or_read(
+        &self,
+        digest: Option<[u8; 32]>,
+        read: impl FnOnce([u8; 32]) -> Result<Option<SystemRootRecord>, String>,
+    ) -> Option<PrincipalId> {
+        if let Some(root) = self.0.get() {
+            return Some(*root);
+        }
+        // SEAM-14 INV-AUZ-17: no statement, no record, another statement's record or a failed read names no root
+        let digest = digest?;
+        match read(digest) {
+            Ok(Some(r)) if r.statement_digest == digest => {
+                Some(*self.0.get_or_init(|| r.principal))
+            }
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    "system root: the SystemRoot record names another statement; no root"
+                );
+                None
+            }
+            Ok(None) => None,
+            Err(why) => {
+                tracing::warn!(reason = %why, "system root: not read; no root (fail closed)");
+                None
+            }
+        }
+    }
 }
 
 /// (P9 9b-3) T1's tenant rows after the latch: the latched `tenant`'s TenantRecord `0x01` (with `name`), its
@@ -520,17 +690,20 @@ async fn first_realm<T: GuardedTxn>(
 }
 
 /// (P9 root login) The root's local account as the statement gives it: its login name through SEAM-14's one normaliser
-/// and its Argon2id verifier, checked against §3.4's floor and ceiling. Neither is ever printed.
+/// and its Argon2id verifier, checked against §3.4's floor and ceiling; (S4.2-D) the system root's
+/// login derived from it ([`system_login`]). None is ever printed.
 pub(crate) struct RootAccount {
     login: LoginName,
     verifier: PhcString,
+    system_login: LoginName,
 }
 
-/// Checks a current statement's root login and verifier before the latch.
+/// Checks a current statement's root login and verifier before the latch, and derives the system root's login.
 ///
 /// # Errors
-/// [`StartRefused::Config`] (no restart changes the statement): a login outside the §3.3 grammar, or a verifier that is
-/// not an Argon2id v1.3 PHC string within the floor and the ceiling. The error names no byte of either.
+/// [`StartRefused::Config`] (no restart changes the statement): a login outside the §3.3 grammar, a verifier that is
+/// not an Argon2id v1.3 PHC string within the floor and the ceiling, or (S4.2-D) a system root login [`system_login`]
+/// refuses. The error names no byte of any.
 pub(crate) fn root_account(login: &str, verifier: &str) -> Result<RootAccount, StartRefused> {
     let login = canonical_login(login).map_err(|_| {
         StartRefused::Config("first-tenant root login is outside the SEAM-14 rule".to_owned())
@@ -541,7 +714,45 @@ pub(crate) fn root_account(login: &str, verifier: &str) -> Result<RootAccount, S
             "first-tenant root verifier is not an Argon2id PHC within the policy bounds".to_owned(),
         ));
     }
-    Ok(RootAccount { login, verifier })
+    // a v1 statement names one login, the tenant root's
+    let system_login = system_login(&login, &[&login])?;
+    Ok(RootAccount {
+        login,
+        verifier,
+        system_login,
+    })
+}
+
+/// The suffix the system root's login takes (S4.2-D, the XO's login ruling (i) of 18 November 2026).
+pub(crate) const SYSTEM_LOGIN_SUFFIX: &str = ".system";
+
+/// (S4.2-D) The system root's login: the tenant root's canonical `root` login with [`SYSTEM_LOGIN_SUFFIX`] appended,
+/// through SEAM-14's one normaliser. `named` is every login the statement names. Checked before the latch, so a
+/// statement that would give the system root no usable or no distinct login latches nothing.
+///
+/// # Errors
+/// [`StartRefused::Config`]: the derived name is outside the §3.3 grammar (longer than 64 bytes: a root login above 57
+/// bytes), or it equals a login the statement names (one login name is one principal in the cluster's one realm). The
+/// error names no byte of either.
+pub(crate) fn system_login(
+    root: &LoginName,
+    named: &[&LoginName],
+) -> Result<LoginName, StartRefused> {
+    // SEAM-14 INV-AUZ-41: the derived name is never logged or put in an error, as the root's
+    let derived =
+        canonical_login(&format!("{}{SYSTEM_LOGIN_SUFFIX}", root.as_str())).map_err(|_| {
+            StartRefused::Config(
+                "first-tenant system root login (the root login with .system appended) is outside the SEAM-14 rule"
+                    .to_owned(),
+            )
+        })?;
+    // SEAM-14 INV-AUZ-06: one login name is one principal; the system root never shares a name the statement gives
+    if named.iter().any(|n| **n == derived) {
+        return Err(StartRefused::Config(
+            "first-tenant system root login collides with a login the statement names".to_owned(),
+        ));
+    }
+    Ok(derived)
 }
 
 /// (P9 root login; nv-stx5's SEAM-03 ruling and the XO's of 13 November 2026) The root's PrincipalByLoginName `0x05`
@@ -762,6 +973,10 @@ pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (St
 // P9 9b-3: T1's tenant rows over a writable gated in-memory store
 #[cfg(test)]
 mod tenant_rows_tests;
+
+// S4.2-D: the system-root step T1s, its login derivation and the system root read, over the same store
+#[cfg(test)]
+mod system_root_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

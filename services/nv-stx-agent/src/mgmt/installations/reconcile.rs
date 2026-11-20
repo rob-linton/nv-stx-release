@@ -27,6 +27,11 @@
 //! reported ([`super::finish`]). Either `failed` record ends the in-flight state, so later creates and the DELETE are
 //! served again.
 //!
+//! A plugin removal whose withdrawal never settled (SEAM-19 ruling of 20 November 2026: its operation, batched with
+//! the `removed` record, not terminal) is asked again the same way: queued requests bound to that record withdrawn,
+//! then one `WithdrawRelease` bound to it ([`reconcile_withdrawal`]); the helper's own check makes a withdrawal a
+//! later live installation superseded a no-op.
+//!
 //! **Fail-closed choices** (SEAM-19 §3.17 names the two states, not their codes): the link alone cannot tell `n` from
 //! `g` when `A == P` (a reinstall of the same release), so completion needs the generation file, which
 //! `ActivateGeneration` writes last; a link switched with the generation still at `n` is not completion. The codes are
@@ -45,8 +50,8 @@ use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::NodeId;
 
 use super::{
-    ACTION_PLUGIN_INSTALLATION, PackageHost, Started, Step, ask, batch_record, finish,
-    indexed_records, name, op_frames, origin_flags, start_unit,
+    ACTION_PLUGIN_INSTALLATION, Bound, PackageHost, Started, Step, Withdrawal, ask, batch_record,
+    finish, indexed_records, name, op_frames, origin_flags, start_unit,
 };
 use crate::release::{ActivationDisk, ReleaseRoot, activation_disk};
 
@@ -119,6 +124,37 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
         }
         let mut out = Vec::new();
         let mut plugins = Vec::new();
+        let mut withdrawals = Vec::new();
+        // the SEAM-19 ruling of 20 November 2026: a plugin removal whose withdrawal never settled (its operation,
+        // batched with the removed record, not terminal) is asked again, bound to the same removed record
+        for (at, rec) in latest
+            .iter()
+            .filter(|(_, r)| r.instance.is_plugin() && r.state == InstallationState::Removed)
+        {
+            let path = installation_path(&rec.installation_id);
+            let op = op_frames(frames)
+                .find(|(i, o)| {
+                    o.rev == 1
+                        && o.kind == OperationKind::PluginInstallation
+                        && o.target == path
+                        && batch_record(frames, *i).is_some_and(|b| b == **rec)
+                })
+                .and_then(|(_, o)| t.ops.get(&o.operation_id).cloned())
+                .filter(|o| !o.state.is_terminal());
+            let (Some(op), Some(seq)) = (op, frames.get(*at).map(|f| f.seq)) else {
+                continue;
+            };
+            withdrawals.push(Withdrawal {
+                bound: Bound {
+                    installation_id: rec.installation_id,
+                    node,
+                    epoch: t.mode.epoch,
+                    seq,
+                },
+                operation_id: op.operation_id,
+                artifact: ArtifactDigest(rec.artifact),
+            });
+        }
         // S2.7 3e B1: a plugin installation whose create operation never settled (the agent stopped before
         // InstallRelease answered) is asked again; its record is installed, never activating
         for (at, rec) in latest
@@ -210,7 +246,7 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
                 previous,
             });
         }
-        Ok((out, plugins))
+        Ok((out, plugins, withdrawals))
     }) {
         Ok(p) => p,
         Err(code) => {
@@ -221,10 +257,17 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
             return 0;
         }
     };
-    let (pending, plugins) = pending;
+    let (pending, plugins, withdrawals) = pending;
     let mut settled = 0;
     for job in pending {
         if reconcile_one(p, &job) {
+            settled += 1;
+        }
+    }
+    // before the plugin creates, in journal order: a create journalled after a removal is the later record, and the
+    // helper's amendment-B check makes a withdrawal it superseded a no-op whatever the order
+    for w in withdrawals {
+        if reconcile_withdrawal(p, &w) {
             settled += 1;
         }
     }
@@ -260,6 +303,33 @@ fn reconcile_plugin(p: &PackageHost, s: &Started) -> bool {
         return false;
     }
     super::finish_plugin(p, s, step)
+}
+
+/// A plugin removal whose `WithdrawRelease` never settled (SEAM-19 ruling of 20 November 2026): its queued requests
+/// withdrawn as for an activating installation, then the withdrawal asked again, bound to the same `removed` record
+/// (idempotent: an existing marker is success, and a later live installation of the release makes it a no-op), and its
+/// outcome journalled as the worker would ([`super::finish_withdrawal`]). No answer in time leaves it for the next
+/// start. True when the outcome was journalled.
+fn reconcile_withdrawal(p: &PackageHost, w: &Withdrawal) -> bool {
+    let id = w.bound.installation_id.to_text();
+    if let Err(e) = withdraw(p, w.bound.seq) {
+        tracing::error!(f.installation_id = %id, error = %e,
+            "installations: the helper queue could not be read; the withdrawal is not reconciled until the next start");
+        return false;
+    }
+    let step = ask(
+        p,
+        &w.bound,
+        HelperAction::WithdrawRelease {
+            artifact: w.artifact,
+        },
+    );
+    tracing::warn!(f.installation_id = %id, f.artifact = %w.artifact, f.journal_seq = w.bound.seq, outcome = ?step,
+        "installations: a plugin removal's unsettled withdrawal is asked again");
+    if step == Step::Unknown {
+        return false;
+    }
+    super::finish_withdrawal(p, w, step)
 }
 
 /// One installation (module doc, steps 1 and 2); true when its outcome was journalled.
