@@ -1324,6 +1324,10 @@ enum Saw {
 /// bundle's member bound to that leaf with role Storage; its proof with the acceptor's side over storage's
 /// `SO_PEERCRED`); HELLO_FINISH with the lb's proof; then a PING and each of `requests` on its own stream, one at a
 /// time, each answer awaited (P3b-2 S5: each within 5 s, a prompt answer, never a hang).
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "its callers are the product-identity tests")
+)]
 fn lb_handshake(
     w: &World,
     lb: &ProductLb,
