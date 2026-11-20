@@ -834,6 +834,7 @@ impl ClusterDispatch {
                 })
                 .unwrap_or_default(),
             query: Vec::new(),
+            kms_admin: None,
         };
         if dispatch::check_request(&outer).is_err() {
             tracing::error!(
