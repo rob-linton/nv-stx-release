@@ -36,6 +36,19 @@ impl crate::drives::PoolIdOf for TestPool {
     fn pool_id(&self) -> [u8; 16] {
         self.0
     }
+    // s627q C1: counters with a value in each field the drain line names, so the test reads each one back
+    #[cfg(feature = "provider-cp-014")]
+    fn data_io_stats(&self) -> Option<nv_stx_cp_014_xfs_store::data_io::DataIoStats> {
+        Some(nv_stx_cp_014_xfs_store::data_io::DataIoStats {
+            direct_write_opens: 2,
+            direct_writes: 7,
+            direct_write_unaligned: 3,
+            direct_write_refused: true,
+            direct_write_refusal_warns: 1,
+            write_dontneed_batches: 11,
+            ..Default::default()
+        })
+    }
 }
 
 impl EncodedStore for TestPool {
@@ -935,8 +948,8 @@ async fn an_opened_pool_with_the_get_engine_is_ready() {
     let keep = r.hosted.expect("hosted");
     // D9-4: the engine is shared with the exec server, so what is kept is its Arc
     assert!(
-        keep.is::<Arc<GetEngine<NoMeta>>>(),
-        "the engine is what is kept"
+        keep.is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
+        "the engine (and the s627q C1 drain log) is what is kept"
     );
 }
 
@@ -959,7 +972,7 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     );
     impl crate::exec::serve::DataSink for PutSide {
         fn hosted(
-            &self,
+            self: Arc<Self>,
             _: Arc<dyn std::any::Any + Send + Sync>,
             _: Arc<dyn std::any::Any + Send + Sync>,
         ) {
@@ -989,7 +1002,11 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
         r.statuses
     );
     let keep = r.hosted.expect("hosted");
-    assert!(keep.is::<(Arc<GetEngine<NoMeta>>, StageLineExporter)>());
+    assert!(keep.is::<(
+        Arc<GetEngine<NoMeta>>,
+        StageLineExporter,
+        super::DataIoDrainLog<TestPool>
+    )>());
     assert_eq!(spans_at.lock().unwrap().as_deref(), Some(mount.as_path()));
     let text = std::fs::read_to_string(spool_dir(&mount).join(STAGE_FILE)).unwrap();
     let stages: Vec<Stage> = text.lines().map(|l| parse_line(l).unwrap().stage).collect();
@@ -1031,8 +1048,8 @@ async fn two_open_pools_host_the_engine_over_both() {
     );
     let keep = r.hosted.expect("hosted");
     assert!(
-        keep.is::<Arc<GetEngine<NoMeta>>>(),
-        "the engine is what is kept"
+        keep.is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
+        "the engine (and the s627q C1 drain log) is what is kept"
     );
 }
 
@@ -1046,11 +1063,15 @@ async fn drive_writers_off_keeps_the_one_pool_rule() {
         r.sources.read.is_none(),
         "no engine health over two pools with drive_writers off"
     );
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
     let mut h = GetHost::new(NoMeta, Handle::current());
     let r = h.host(vec![TestPool([0x81; 16])]);
     assert!(
-        r.keep.is::<Arc<GetEngine<NoMeta>>>(),
+        r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
         "one pool is hosted with drive_writers off"
     );
 }
@@ -1062,11 +1083,17 @@ async fn two_pools_with_one_id_or_none_host_no_engine() {
     let mut h = GetHost::new(NoMeta, Handle::current()).with_drive_writers(true);
     let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x81; 16])]);
     assert!(r.sources.read.is_none(), "no engine health");
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
     let mut h = GetHost::new(NoMeta, Handle::current());
     let r = Host::<TestPool>::host(&mut h, Vec::new());
     assert!(r.sources.read.is_none());
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
 }
 
 /// DENY: an open role whose GET lease pool cannot be allocated hosts no engine and reads `engine_stage_no_worker`.
@@ -1398,7 +1425,9 @@ fn no_write_path_reaches_an_opened_pool() {
     // `tests/q5_product_sources.rs` (lane nv-stx's #715 round 3): this scan is the second line, for code a feature this
     // run did not build leaves out.
     // the opened store (D9-4 pilot, the slice that serves a PUT): wrapped once, then shared with exactly two holders,
-    // the GET engine and the exec server's data sink (whose PUT arm writes it), and never cloned otherwise
+    // the GET engine and the exec server's data sink (whose PUT arm writes it), and never cloned otherwise. The third
+    // share is s627q C1's drain log: read-only, its drop reads each pool's data-I/O counters and nothing else
+    // (`DataIoDrainLog`)
     let pools_rs = crate_dir.join("src/pools.rs");
     let pools = code_lines(&std::fs::read_to_string(&pools_rs).unwrap());
     let count = |needle: &str| pools.iter().filter(|(_, l)| l.contains(needle)).count();
@@ -1417,6 +1446,11 @@ fn no_write_path_reaches_an_opened_pool() {
         1,
         "harness: the store's hand-off to the exec server"
     );
+    assert_eq!(
+        count(concat!("DataIoDrainLog(Arc::clone(&", "store))")),
+        1,
+        "harness: the drain log's one read-only share"
+    );
     for (n, line) in &pools {
         for needle in [
             concat!("store", ".clone()"),
@@ -1427,7 +1461,8 @@ fn no_write_path_reaches_an_opened_pool() {
                 !line.contains(needle)
                     || line.contains(concat!("let store = Arc::new(", "store);"))
                     || line.contains(concat!("GetEngine::start(meta, Arc::clone(&", "store)"))
-                    || line.contains(concat!("Arc::clone(&", "store) as _")),
+                    || line.contains(concat!("Arc::clone(&", "store) as _"))
+                    || line.contains(concat!("DataIoDrainLog(Arc::clone(&", "store))")),
                 "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
             );
         }
@@ -1508,7 +1543,7 @@ struct CountingSink(Arc<AtomicUsize>);
 #[cfg(feature = "data-path")]
 impl crate::exec::serve::DataSink for CountingSink {
     fn hosted(
-        &self,
+        self: Arc<Self>,
         _: Arc<dyn std::any::Any + Send + Sync>,
         _: Arc<dyn std::any::Any + Send + Sync>,
     ) {
@@ -1716,6 +1751,64 @@ fn q121_the_data_io_info_line_names_the_read_advice() {
         "none"
     };
     assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
+}
+
+/// s627q C1 (XO ruling of 20 Nov 2026): when the hosting's keep drops (the drain), the drive set's pools each log one
+/// "storage data I/O counters at drain" line naming the pool and every direct-write counter it has. The oracle is the
+/// logged text, read back field by field, not the values passed in.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn s627q_c1_each_pool_logs_its_direct_write_counters_once_at_drain() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let set = crate::drives::DriveSet::new(
+        vec![TestPool([0xa1; 16]), TestPool([0xb2; 16])],
+        crate::drives::DriveConfig::GENERIC,
+    )
+    .expect("two pools, two IDs");
+    let guard = super::DataIoDrainLog(Arc::new(set));
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    tracing::subscriber::with_default(sub, || drop(guard));
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("storage data I/O counters at drain").count(),
+        2,
+        "{text}"
+    );
+    for pool in [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(pool))
+            .unwrap_or_else(|| panic!("no line for {pool}: {text}"));
+        for field in [
+            "direct_write_opens=2",
+            "direct_writes=7",
+            "direct_write_unaligned=3",
+            "direct_write_refused=true",
+            "direct_write_refusal_warns=1",
+            "write_dontneed_batches=11",
+        ] {
+            assert!(line.contains(field), "{field} missing: {line}");
+        }
+    }
 }
 
 /// q134 (S6.27 read depth): a pool drive whose `read_ahead_kb` is below the x86_64 product's 4096 is counted in the

@@ -561,6 +561,9 @@ pub mod audit_details {
     /// The `details` oneof.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Details {
+        /// 0x00010007 `auz.principal.created` (SEAM-14; S3.6 slice 2).
+        #[prost(message, tag = "65543")]
+        AuzPrincipalCreated(super::AuzPrincipalCreated),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -615,6 +618,9 @@ pub mod audit_details {
         /// 0x0008000F `ext.binding.disabled` (SEAM-16; S2.7 task 3 slice 3).
         #[prost(message, tag = "524303")]
         ExtBindingDisabled(super::ExtBindingDisabled),
+        /// 0x00080012 `ext.binding.config_updated` (SEAM-16; S2.7 task 3 slice 4).
+        #[prost(message, tag = "524306")]
+        ExtBindingConfigUpdated(super::ExtBindingConfigUpdated),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
@@ -1065,6 +1071,25 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `AuzPrincipalCreated` (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
+/// its first S3 credential, created by CP-019 in the create's own transaction (T1). The IDs and the access key ID only,
+/// never the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzPrincipalCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the new principal, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: its first credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
@@ -2337,6 +2362,31 @@ pub struct ExtBindingDisabled {
     /// The bucket's `BindingSetGeneration` after, at least 1.
     #[prost(uint64, tag = "7")]
     pub binding_set_generation: u64,
+}
+
+/// `ExtBindingConfigUpdated` (SEAM-16; S2.7 task 3 slice 4): the details of `ext.binding.config_updated`, a bucket's
+/// plugin binding's settings changed (or found unchanged: then the generations are unchanged and `changed_count` is 0).
+/// The bucket is the envelope's target, never a details field. Never a value or a path (SEAM-17 INV-MGT-13).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingConfigUpdated {
+    /// 16 bytes, the SEAM-02 `BindingId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// The binding's generation after, at least 1.
+    #[prost(uint64, tag = "4")]
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub binding_set_generation: u64,
+    /// How many of the request's changes changed a value, 0..=256 (0: nothing changed); a count only (ruling R27).
+    #[prost(uint32, tag = "6")]
+    pub changed_count: u32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).
