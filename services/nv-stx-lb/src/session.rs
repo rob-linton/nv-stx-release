@@ -155,8 +155,9 @@ pub(crate) struct Inputs {
     /// S5.6-3a: the svc-plane CA certificates, DER, the `storage.rpc` TLS check verifies storage's chain to (the same
     /// certificates as `anchors`).
     svc_anchors: Vec<CertificateDer<'static>>,
-    /// (S4.20) The HELLO offers bit 14 `meta.meter-checkpoint`: only when `metering.append` is on and this lb has a
-    /// producer that appends ([`Inputs::with_meter_checkpoint`]).
+    /// (S4.20) The HELLO offers bit 14 `meta.meter-checkpoint`: only when this lb has a producer that appends
+    /// ([`Inputs::with_meter_checkpoint`]): a bed's with `metering.append` on, or (S4.21 5b-2b) a product lb with the S3
+    /// front end, whose producer storage answers to `OwnMeterProducer`.
     meter: bool,
 }
 
@@ -447,10 +448,14 @@ impl Inputs {
         Ok(self)
     }
 
-    /// (S4.20) These inputs' sessions offer bit 14 `meta.meter-checkpoint` (`metering.append` with a producer).
+    /// (S4.20) These inputs' sessions offer bit 14 `meta.meter-checkpoint` (a producer that appends: the bed's
+    /// `metering.append`, or S4.21 5b-2b a product lb's `OwnMeterProducer` one).
     #[cfg_attr(
-        not(feature = "bed-file-identity"),
-        allow(dead_code, reason = "only a bed build has a producer that appends")
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "only a build with the S3 front end has a producer"
+        )
     )]
     pub(crate) fn with_meter_checkpoint(mut self) -> Inputs {
         self.meter = true;
@@ -1554,7 +1559,8 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
 /// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
 /// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`. Bit 19 is offered on an exec session only when
 /// `relay` (S5.6-3a: never on a `storage.rpc` TCP session). (S4.20) Bit 14 `meta.meter-checkpoint` is offered only when
-/// `meter` (`metering.append` with a producer), on every session kind, since any session may carry META.
+/// `meter` (a producer that appends: [`Inputs::with_meter_checkpoint`]), on every session kind, since any session may
+/// carry META.
 fn local_hello_for(kind: SessionKind, relay: bool, meter: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)

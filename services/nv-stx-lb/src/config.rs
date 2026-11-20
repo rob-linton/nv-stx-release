@@ -243,7 +243,9 @@ struct Metering {
     /// checkpoints through C2 `AppendMeterCheckpoint` (SEAM-03 §3.16, SEAM-25 §3.9) instead of discarding them (owner
     /// ruling B1). Default **true** since the S4.20 hot-path A/B (XO ruling of 17 November 2026: no confirmed
     /// regression and no metering cost on the request path); `append = false` turns it off. Without a producer
-    /// assignment it is inert, never a refusal (one warning at load when a `metering` table is given).
+    /// assignment it is inert, never a refusal (one warning at load when a bed `metering` table is given). S4.21 5b-2b
+    /// (XO ruling (d) and the S4.20 gate, 17 November 2026): a product build's producer, the one storage answers to
+    /// `OwnMeterProducer`, honours it exactly as the bed's does.
     #[serde(default = "append_default")]
     append: bool,
 }
@@ -984,7 +986,8 @@ pub(crate) struct LbConfig {
     #[cfg(feature = "bed-file-identity")]
     pub(crate) metering: Option<MeteringConfig>,
     /// S4.20: `metering.append` (every build, default false): sealed checkpoints are appended, not discarded. Inert
-    /// without a producer assignment.
+    /// without a producer assignment. S4.21 5b-2b (the S4.20 gate, XO, 17 November 2026): a product build's producer
+    /// (storage's `OwnMeterProducer` answer) appends only with it on, as the bed's does.
     pub(crate) metering_append: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
@@ -1426,6 +1429,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     #[cfg(feature = "dev-worker")]
     let dev_worker = dev_worker(v.dev_worker)?;
     // S4.20: on unless the table says `append = false`; `given`: a table is present, so the inert warning is for it
+    #[cfg(feature = "bed-file-identity")]
     let metering_given = v.metering.is_some();
     let metering_append = v.metering.as_ref().is_none_or(|m| m.append);
     #[cfg(feature = "bed-file-identity")]
@@ -1459,12 +1463,10 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             ));
         }
     };
+    // S4.21 5b-2b: a product build learns its producer at run time (OwnMeterProducer), so the load-time inert warning
+    // is the bed's only, and only for a given `metering` table (S4.20: append defaults on)
     #[cfg(feature = "bed-file-identity")]
-    let assigned = metering.is_some();
-    // a product build has no producer assignment input (SEAM-25 owner ruling B2)
-    #[cfg(not(feature = "bed-file-identity"))]
-    let assigned = false;
-    if metering_given && metering_append && !assigned {
+    if metering_given && metering_append && metering.is_none() {
         // SEAM-25 INV-BIL-30: no producer without an installed assignment, so nothing is counted or appended; a
         // warning, never a refusal (XO ruling, 16 November 2026)
         tracing::warn!(
