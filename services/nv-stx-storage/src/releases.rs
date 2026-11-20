@@ -23,21 +23,42 @@
 //! whose bytes or layout fail any rule is `EXT_PROVIDER_UNAVAILABLE`, with the reason in one `warn` line. Neither is
 //! ever a pass (SEAM-16 INV-EXT-18, INV-EXT-39).
 //!
+//! **Withdrawn releases** (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii) with amendment A; the SEAM-16 owner
+//! agrees): removing the last live plugin installation of a release makes the helper write the marker
+//! `releases-withdrawn/<hex>`, a sibling of `releases/` under the same state directory. An entry there of ANY type
+//! (file, directory, symlink, anything else), or any error other than `ENOENT` while looking for it, refuses the
+//! release `EXT_PROVIDER_UNAVAILABLE` with one `warn` line, fail closed ([`ReleaseStore::refuse_withdrawn`]). The
+//! state directory is walked from the anchor once, with the same rules as a release (no symlink, root-owned, not
+//! group- or other-writable), and `releases-withdrawn/` beneath it once it exists; both descriptors are held for the
+//! process's life ([`ReleaseTree::system`] opens them at storage start; a `releases-withdrawn/` created later is
+//! opened on the first check that finds it). Each check is then one `fstatat` of `<hex>` beneath the held directory
+//! with `AT_SYMLINK_NOFOLLOW` (a symlink marker is seen, never followed), the name formatted into a stack buffer: no
+//! path walk from `/`, no hashing, no allocation. [`ReleaseStore::plugin`] checks it first, so tenant-installation
+//! create and binding create (`scc_metadata::installed_release`) and a worker launch refuse a withdrawn release; the
+//! resolver checks it on every dispatch, before a warm worker is reused (`exec::resolver`).
+//!
 //! The manifest is read as JSON for the few fields used here; storage does not re-run SEAM-19 verification (the agent
 //! did, before the helper installed the bytes the digest binds).
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use nv_stx_errors::{ErrorCode, ext};
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde_json::Value;
 
-/// The installed release trees (SEAM-19 §3.9).
-pub(crate) const RELEASES_DIR: &str = "/var/lib/nv-stx/releases";
+/// The state directory that holds `releases/` and `releases-withdrawn/` (SEAM-19 §3.9).
+pub(crate) const STATE_DIR: &str = "/var/lib/nv-stx";
+/// The installed release trees beneath [`STATE_DIR`] (SEAM-19 §3.9).
+pub(crate) const RELEASES: &str = "releases";
+/// The withdrawal markers' directory beneath [`STATE_DIR`], beside [`RELEASES`] (SEAM-19 ruling of 20 November 2026,
+/// amendment A).
+pub(crate) const WITHDRAWN_DIR: &str = "releases-withdrawn";
 /// The pinned manifest inside a release tree (B2).
 pub(crate) const MANIFEST: &str = "manifest.json";
 /// The largest manifest read (`nv_stx_package::verify::MAX_MANIFEST_BYTES`).
@@ -68,42 +89,88 @@ pub(crate) trait ReleaseStore: Send + Sync {
     /// node, `EXT_PROVIDER_UNAVAILABLE` when its tree fails a rule (module doc).
     ///
     /// # Errors
-    /// As above; never a pass.
+    /// As above; never a pass. A withdrawn release is `EXT_PROVIDER_UNAVAILABLE` ([`Self::refuse_withdrawn`]).
     fn plugin(&self, release: &[u8; 32]) -> Result<PluginRelease, ErrorCode>;
+
+    /// `Ok(())` when the release `release` is not withdrawn on this node (module doc, "Withdrawn releases"): its
+    /// marker is absent. Cheap enough for every dispatch: one `fstatat` beneath a held descriptor, no allocation.
+    ///
+    /// # Errors
+    /// `EXT_PROVIDER_UNAVAILABLE`, with one `warn` line, when a marker of any type exists or the check fails other
+    /// than with `ENOENT` (fail closed).
+    fn refuse_withdrawn(&self, release: &[u8; 32]) -> Result<(), ErrorCode>;
 }
 
 /// The node's release trees (module doc).
 pub(crate) struct ReleaseTree {
     /// The trust anchor: the directory the walk starts at (`/` on a node).
     anchor: PathBuf,
-    /// The directories below the anchor down to the releases directory.
+    /// The directories below the anchor down to the state directory, which holds the release trees' directory and
+    /// [`WITHDRAWN_DIR`].
     below: Vec<String>,
+    /// The directories below the state directory down to the release trees (`releases` on a node).
+    releases: Vec<String>,
     /// The owner every directory and file must have: root on a node.
     owner: u32,
+    /// The state directory, walked from the anchor once and held (module doc, "Withdrawn releases").
+    state: OnceLock<OwnedFd>,
+    /// [`WITHDRAWN_DIR`] beneath the state directory, opened once it exists and held.
+    withdrawn: OnceLock<OwnedFd>,
 }
 
 impl ReleaseTree {
-    /// The node's trees: `/var/lib/nv-stx/releases`, root-owned from `/` down.
+    /// The node's trees: `/var/lib/nv-stx/releases`, root-owned from `/` down, and the withdrawal markers beside them
+    /// in `/var/lib/nv-stx/releases-withdrawn`. Called once, at storage start, which opens and holds the state
+    /// directory and `releases-withdrawn/` (when they exist), so a dispatch's check walks nothing.
     pub(crate) fn system() -> Self {
-        ReleaseTree {
+        let tree = ReleaseTree {
             anchor: PathBuf::from("/"),
-            below: RELEASES_DIR
+            below: STATE_DIR
                 .split('/')
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            releases: vec![RELEASES.to_owned()],
             owner: 0,
+            state: OnceLock::new(),
+            withdrawn: OnceLock::new(),
+        };
+        match tree.withdrawn_dir() {
+            Ok(held) => tracing::info!(
+                f.withdrawn_dir_held = held.is_some(),
+                "releases: the withdrawal markers' directory is checked on every dispatch"
+            ),
+            // not fatal here: every check finds it again, and refuses while it cannot be read (fail closed)
+            Err(why) => tracing::warn!(
+                reason = %why,
+                "releases: the withdrawal markers' directory cannot be opened at start; every release is refused until it can"
+            ),
         }
+        tree
     }
 
-    /// Trees under `dir` owned by `owner` (tests: a scratch directory, the test's own uid; nothing above `dir` is
-    /// checked).
+    /// Trees directly under `dir`, owned by `owner`, with the withdrawal markers in `dir/releases-withdrawn` (tests:
+    /// a scratch directory, the test's own uid; nothing above `dir` is checked). [`Self::at_state`] is the node's
+    /// layout.
     #[cfg(test)]
     pub(crate) fn at(dir: &std::path::Path, owner: u32) -> Self {
         ReleaseTree {
             anchor: dir.to_path_buf(),
             below: Vec::new(),
+            releases: Vec::new(),
             owner,
+            state: OnceLock::new(),
+            withdrawn: OnceLock::new(),
+        }
+    }
+
+    /// The node's layout under the scratch state directory `state`: trees in `state/releases`, markers in
+    /// `state/releases-withdrawn` (tests; owned by `owner`, nothing above `state` checked).
+    #[cfg(test)]
+    pub(crate) fn at_state(state: &std::path::Path, owner: u32) -> Self {
+        ReleaseTree {
+            releases: vec![RELEASES.to_owned()],
+            ..Self::at(state, owner)
         }
     }
 
@@ -111,12 +178,13 @@ impl ReleaseTree {
     fn root(&self) -> PathBuf {
         let mut p = self.anchor.clone();
         p.extend(&self.below);
+        p.extend(&self.releases);
         p
     }
 
-    /// The release's directory, walked from the anchor; `Ok(None)` when `<hex>` is absent.
-    fn release_dir(&self, hex: &str) -> Result<Option<OwnedFd>, String> {
-        let mut dir = rustix::fs::open(
+    /// The anchor, opened with no symlink and checked.
+    fn open_anchor(&self) -> Result<OwnedFd, String> {
+        let dir = rustix::fs::open(
             &self.anchor,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -127,12 +195,73 @@ impl ReleaseTree {
             &self.anchor.display().to_string(),
             FileType::Directory,
         )?;
-        for c in &self.below {
+        Ok(dir)
+    }
+
+    /// The release's directory, walked from the anchor; `Ok(None)` when `<hex>` is absent.
+    fn release_dir(&self, hex: &str) -> Result<Option<OwnedFd>, String> {
+        let mut dir = self.open_anchor()?;
+        for c in self.below.iter().chain(&self.releases) {
             dir = self
                 .open_dir(&dir, c)?
                 .ok_or_else(|| format!("{c}: absent"))?;
         }
         self.open_dir(&dir, hex)
+    }
+
+    /// The held state directory, walked from the anchor the first time (every component checked as a release's);
+    /// `Ok(None)` while a component is absent (then no marker can exist either).
+    fn state_dir(&self) -> Result<Option<&OwnedFd>, String> {
+        if let Some(d) = self.state.get() {
+            return Ok(Some(d));
+        }
+        let mut dir = self.open_anchor()?;
+        for c in &self.below {
+            match self.open_dir(&dir, c)? {
+                Some(d) => dir = d,
+                None => return Ok(None),
+            }
+        }
+        // a racing first check may have set it: either descriptor is the same checked directory
+        let _ = self.state.set(dir);
+        Ok(self.state.get())
+    }
+
+    /// The held [`WITHDRAWN_DIR`]; `Ok(None)` while it is absent. A present entry that is not a directory reached with
+    /// no symlink, owned by the owner and not group- or other-writable is an error: every release is then refused.
+    fn withdrawn_dir(&self) -> Result<Option<&OwnedFd>, String> {
+        if let Some(d) = self.withdrawn.get() {
+            return Ok(Some(d));
+        }
+        let Some(state) = self.state_dir()? else {
+            return Ok(None);
+        };
+        // absent until the first withdrawal: one fstatat beneath the held state directory, nothing opened
+        match rustix::fs::statat(state, WITHDRAWN_DIR, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(format!("{WITHDRAWN_DIR}: {e}")),
+        }
+        let Some(dir) = self.open_dir(state, WITHDRAWN_DIR)? else {
+            return Ok(None);
+        };
+        let _ = self.withdrawn.set(dir);
+        Ok(self.withdrawn.get())
+    }
+
+    /// The type of the marker of `release`, when one exists (module doc, "Withdrawn releases"): one `fstatat` beneath
+    /// the held directory, never following a symlink, the name in a stack buffer. Allocates only on an error.
+    fn marker(&self, release: &[u8; 32]) -> Result<Option<FileType>, String> {
+        let Some(dir) = self.withdrawn_dir()? else {
+            return Ok(None);
+        };
+        let buf = hex_name(release);
+        let name = CStr::from_bytes_with_nul(&buf).map_err(|e| format!("marker name: {e}"))?;
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(FileType::from_raw_mode(st.st_mode))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(format!("{WITHDRAWN_DIR}/<hex>: {e}")),
+        }
     }
 
     /// `name` beneath `parent`, a directory with no symlink and the owner's; `Ok(None)` when absent.
@@ -326,6 +455,9 @@ enum Refusal {
 
 impl ReleaseStore for ReleaseTree {
     fn plugin(&self, release: &[u8; 32]) -> Result<PluginRelease, ErrorCode> {
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): a withdrawn release is refused before its tree is read,
+        // so tenant-installation create, binding create and a worker launch all refuse it
+        self.refuse_withdrawn(release)?;
         let hex = hex(release);
         let read = match self.release_dir(&hex) {
             Ok(Some(dir)) => self.read_plugin(&dir, &hex, *release),
@@ -343,6 +475,42 @@ impl ReleaseStore for ReleaseTree {
             }
         })
     }
+
+    fn refuse_withdrawn(&self, release: &[u8; 32]) -> Result<(), ErrorCode> {
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): a marker of any type, or any error but ENOENT, refuses
+        match self.marker(release) {
+            Ok(None) => Ok(()),
+            Ok(Some(kind)) => {
+                tracing::warn!(
+                    f.release = %hex(release),
+                    f.marker = ?kind,
+                    f.code = "EXT_PROVIDER_UNAVAILABLE",
+                    "releases: the release is withdrawn on this node; refused"
+                );
+                Err(ext::EXT_PROVIDER_UNAVAILABLE)
+            }
+            Err(why) => {
+                tracing::warn!(
+                    f.release = %hex(release),
+                    f.code = "EXT_PROVIDER_UNAVAILABLE",
+                    reason = %why,
+                    "releases: whether the release is withdrawn cannot be read; refused"
+                );
+                Err(ext::EXT_PROVIDER_UNAVAILABLE)
+            }
+        }
+    }
+}
+
+/// `d` as 64 lower-case hex digits and a NUL, in a stack buffer (the marker's name, with no allocation).
+fn hex_name(d: &[u8; 32]) -> [u8; 65] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 65];
+    for ([hi, lo], b) in out.as_chunks_mut::<2>().0.iter_mut().zip(d) {
+        *hi = DIGITS[usize::from(b >> 4)];
+        *lo = DIGITS[usize::from(b & 0x0f)];
+    }
+    out
 }
 
 /// SHA-256 of `bytes`.

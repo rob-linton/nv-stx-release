@@ -1442,6 +1442,8 @@ fn member(
         protocol: u32::from(running),
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -2300,6 +2302,11 @@ fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_sti
 #[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
+
+// (S3.6 slice 2) The management tenant-user create, over the same authority with the real gate
+#[cfg(test)]
+#[path = "principal_admin_tenant_user_tests.rs"]
+mod principal_admin_tenant_user;
 
 // The first-tenant latch's unit half reuses it too (P9 9b-1)
 #[cfg(test)]

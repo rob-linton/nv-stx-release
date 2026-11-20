@@ -1020,6 +1020,56 @@
         "required": ["class", "source", "observed_at"],
         "type": "object"
       },
+      "KeyDetail": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys/{key_id} (S4.14; SEAM-22 §3.19 op 0x0228 GetKey, GetKeyAnswer): one key lineage with its Active version (\"0\" when it has none), the next version it will create, both u64 as decimal strings as KeyList renders them, and its versions in ascending order from the first, at most 128, each with its SEAM-22 §3.7 state; nothing of any key's material, wrap or provider. more is true when versions follow the last one listed",
+        "properties": {
+          "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "more": { "type": "boolean" },
+          "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "versions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": ["active", "decrypt_only", "retired", "revoked", "destroy_pending", "destroyed"],
+                  "type": "string"
+                },
+                "version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["version", "state"],
+              "type": "object"
+            },
+            "maxItems": 128,
+            "type": "array"
+          }
+        },
+        "required": ["key_id", "current_active", "next_version", "versions", "more"],
+        "type": "object"
+      },
+      "KeyList": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys, ListKeysAnswer): the namespace's key lineages in KeyId byte order, at most 256, with each lineage's Active version (\"0\" when it has none) and the next version it will create, both u64 as decimal strings; nothing of any key's material, wrap or provider. more is true when lineages follow the last one listed",
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["key_id", "current_active", "next_version"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "more": { "type": "boolean" }
+        },
+        "required": ["keys", "more"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -1364,7 +1414,7 @@
       },
       "NodeCapabilities": {
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the five requirements with met or pending once the node has entered development, [] for a node that never did",
         "properties": {
           "development": {
             "additionalProperties": false,
@@ -1399,7 +1449,8 @@
                     "verified_core_restored",
                     "unsigned_artifacts_removed",
                     "credentials_rotated",
-                    "fresh_admission"
+                    "fresh_admission",
+                    "test_clock_frontiers_discarded"
                   ],
                   "type": "string"
                 },
@@ -1408,7 +1459,7 @@
               "required": ["requirement", "state"],
               "type": "object"
             },
-            "maxItems": 4,
+            "maxItems": 5,
             "type": "array"
           }
         },
@@ -3782,6 +3833,133 @@
         "required": ["installation_id", "generation"],
         "type": "object"
       },
+      "TenantUserCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
+        "properties": {
+          "initial_s3_credential": { "enum": [true], "type": "boolean" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "initial_s3_credential"],
+        "type": "object"
+      },
+      "TenantUserCreated": {
+        "additionalProperties": false,
+        "description": "The created tenant user and its first S3 credential (S3.6 slice 2, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same IDs with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "properties": {
+          "access_key_id": { "pattern": "^NX[A-Z2-7]{18}$", "type": "string" },
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "secret": { "maxLength": 40, "minLength": 40, "type": ["string", "null"] },
+          "secret_status": { "enum": ["already_delivered"], "type": "string" },
+          "user_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["user_id", "credential_id", "access_key_id", "secret"],
+        "type": "object"
+      },
+      "TimePolicyPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
+        "type": "object"
+      },
+      "TimePolicyView": {
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
+        "type": "object"
+      },
       "TrustPolicyDocument": {
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
         "type": "object"
@@ -5086,6 +5264,89 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys": {
+      "get": {
+        "operationId": "namespaces.keys.list",
+        "responses": {
+          "200": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/KeyList" } } },
+            "description": "The namespace's KeyList"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's key lineages (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys; SEAM-17 §3.21.3 path 2). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.list on the path's namespace with the op and the SHA-256 of its body; on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a KMS refusal is its own code. No query parameters or body are read. 503 when storage cannot mint (no qualified time, no KMS authority learned, no signing leaf), when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}": {
+      "get": {
+        "operationId": "namespaces.keys.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyDetail" } }
+            },
+            "description": "The lineage's KeyDetail"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One key lineage of the namespace and its versions (S4.14; SEAM-22 §3.19 op 0x0228 GetKey; SEAM-17 §3.21.3 N/keys item GET). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.list: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.get on the path's namespace with the op and the SHA-256 of its body (GetKeyBody {key_id, sub_op GET, after_version 0}); on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a lineage the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; another KMS refusal is 503. No query parameters or body are read. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },
@@ -8241,6 +8502,104 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/time-policy": {
+      "get": {
+        "operationId": "system.time_policy.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The stored policy",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The cluster's trusted-time policy (SEAM-06 §3.15.2, §3.15.5 GET S/time-policy; the TimePolicy 0x0F record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.get). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.read on the system target first (built-in system.infrastructure-admin and system.super-admin, SEAM-14; the system-home root implicitly): a tenant principal and an unbound system principal are 403. No path or query parameter (any query is 422 MGT_FIELD_INVALID). No policy stored is the concealed 404. generation is the policy's TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "patch": {
+        "operationId": "system.time_policy.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The policy as stored",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's new generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Replace the cluster's trusted-time policy (SEAM-06 §3.15.5 PATCH S/time-policy; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.update on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.super-admin only, SEAM-14: the time policy is trust, not infrastructure): an infrastructure administrator, a read-only, unbound or tenant principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" (or \"r0\") expects no policy, \"r<n>\" (the ETag GET answered) the stored generation n; any other is 412 ERR_REVISION_CONFLICT naming the current generation, with nothing written. Idempotency-Key is required (400 without it). The body is the whole policy without generation, at most 16384 bytes; an unknown, missing or ill-typed field, or a record rule broken, is 422 MGT_FIELD_INVALID; a policy that is not NTS only, from at least two independent operators (no single operator able to reach min_agreeing_sources alone), is 422 MGT_FIELD_INVALID naming the rule. The change and its T2 audit event lk.time_policy.updated (action 144) commit in one CP-019 compare-and-swap transaction (INV-MGT-12); every node then re-qualifies its time (Qualifying) at its next sample. A body equal to the stored policy is answered unchanged, with no new generation and no audit event. The answer is the policy as stored, the ETag \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/system/trust": {
       "get": {
         "operationId": "system.trust.get",
@@ -8689,6 +9048,63 @@
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/users": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreated" } }
+            },
+            "description": "The user's and credential's IDs, the access key ID and, the first time only, the secret"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a tenant user and its first S3 credential in a namespace of the path's tenant (S3.6 slice 2, EN-D2-07; SEAM-14 owner ruling of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.create through an Active System system.super-admin binding; the tenant administrator's grant is deferred, SEAM-14 line 3043): any other caller, a tenant-home principal and the tenant's root included, is 403. initial_s3_credential must be true (400 otherwise). One CP-019 transaction reads the namespace's own record (another tenant's namespace, an absent one and one that is not active are the concealed 404, nothing written), writes the principal, the credential and its index, the namespace's T1 audit event (auz.principal.created) and the actor's idempotency record. The secret is returned once; a replay answers secret null with secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     }
   },
   "servers": [

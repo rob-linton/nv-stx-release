@@ -208,7 +208,7 @@ void test_error_completion_not_quiesced() {
   CHECK(cb::engine_open(b.e) == NVSTX_OK);
   Done out[16];
   // A remote-side error completion (a forged rkey reads as REM_ACCESS_ERR): REMOTE_ERROR, never QUIESCED while
-  // fence_proof is qualify-in-M0 (SEAM-10 INV-FFI-08), and the buffer stays registered.
+  // fence_proof is none (SEAM-10 INV-FFI-08), and the buffer stays registered.
   auto t = b.task(NVSTX_OP_CUOBJ_PUSH, {{0, 64}});
   CHECK(cb::submit(b.e, *t) == NVSTX_OK);
   fake_cuobj::complete(fake_cuobj::calls().back().handle, IBV_WC_REM_ACCESS_ERR);

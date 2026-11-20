@@ -496,6 +496,8 @@ pub(crate) type ProductMetaHost = MetaHost<
 /// beside it: one renewal every `GcConfig::broker_renew_every` for the life of the process. A renewal that fails leaves
 /// the lease to lapse at its own bound, after which the authority refuses new snapshots (fail closed, SEAM-03 INV-MD-21).
 /// P3b-2 S5: the process's only MVCC lease keeper; the product exec server shares the authority and starts none.
+/// S6.29-P2 (closes XO residual R-GC): the GC coordinator ([`crate::meta_serve::spawn_gc_coordinator`], the bed's own)
+/// starts beside the keeper, over the same lease, so product MVCC history is collected below the safe point.
 /// S1.17: the host admits the CP-018 release `cfg` names (`authz.cp018_provider`) exactly as the bed's host does
 /// (`MetaHost::with_configured_cp018`); none configured admits nothing.
 pub(crate) fn serve(
@@ -516,12 +518,12 @@ pub(crate) fn serve(
     host.set_membership(membership);
     let host = Arc::new(host);
     spawn_lease_keeper(Arc::clone(&host));
+    crate::meta_serve::spawn_gc_coordinator(host.adapter.ports().store.clone(), host.rt.clone());
     host
 }
 
 /// SEAM-03 §3.14: the broker lease keeper of the product host (the bed's is `exec::serve`'s `spawn_gc` keeper; the GC
-/// coordinator, which advances the safe point, does not run in a product build yet: XO residual R-GC, so product MVCC
-/// history grows without bound until it lands).
+/// coordinator that advances the safe point is started beside it by [`serve`], S6.29-P2).
 fn spawn_lease_keeper(host: Arc<ProductMetaHost>) {
     let every = GcConfig::default().broker_renew_every;
     if host.adapter.ports().store.authority().gc_lease().is_none() {

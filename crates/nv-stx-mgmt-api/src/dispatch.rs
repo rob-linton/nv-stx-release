@@ -66,8 +66,20 @@ pub const FAMILY_ID: &str = "nv-stx.mgmt-handler.v1";
 /// [`FAMILY_ID`]'s major version.
 pub const FAMILY_MAJOR: u32 = 1;
 /// (KMS 2e (ii-a2)) The `DISPATCH` method of one routed request on [`FAMILY_ID`]: the body is a [`DispatchRequest`],
-/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family.
+/// the result a [`DispatchResponse`]. The only method a routed request rides (S5.8 slice 9 adds the closed internal
+/// [`METHOD_FRONTEND_CONFIG_INTERNAL`]).
 pub const METHOD_ROUTE: u16 = 1;
+/// (S5.8 slice 9; SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)) The `DISPATCH` method of the
+/// one closed internal operation, [`OPERATION_FRONTEND_CONFIG_INTERNAL`], which only the agent's frontend reconciler
+/// sends on CP-023's `nvpv/1` session (authenticated by `SO_PEERCRED` as the agent's account). The body is a
+/// [`DispatchRequest`] with field 3 (the agent's own cluster) and no principal, chain, parameter, query, key or body;
+/// the result a [`DispatchResponse`]. It is in no route registry row and has no CLI verb; CP-023 refuses every other
+/// operation on it, and refuses this operation on [`METHOD_ROUTE`].
+/// Its number is `0x0010`, apart from the routed method and from the low numbers existing harnesses probe as unserved.
+pub const METHOD_FRONTEND_CONFIG_INTERNAL: u16 = 0x0010;
+/// (S5.8 slice 9) The one operation [`METHOD_FRONTEND_CONFIG_INTERNAL`] carries: the rendered HAProxy configuration of
+/// this node's own `[frontend]` binding, `{text, digest, revision}`, read-only.
+pub const OPERATION_FRONTEND_CONFIG_INTERNAL: &str = "ingress_group.frontend_config.internal";
 /// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
 /// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
 pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;
@@ -162,6 +174,57 @@ pub struct DispatchRequest {
     /// from a verified cluster session; an inner hop carries the open dispatch's value unchanged.
     #[prost(uint64, tag = "14")]
     pub principal_state_generation: u64,
+    /// (S4.14 keys-list e2e; nv-stx's SEAM-17 ruling R1 and nv-stx6's SEAM-16 ruling R1b, 16 November 2026) The KMS
+    /// hop of a cluster key route: the op, its exact body and the SEAM-14 `KmsAdminAssertion` storage minted for it on
+    /// the route's `internal.auz.evaluate` ALLOW. Set only by the agent, only from that ALLOW for the same request and
+    /// route, never from the HTTP body; a handler never sets it and an inner hop carries none. CP-023 refuses it on any
+    /// other route and refuses a key route without it. Opaque: its `Debug` shows lengths only, and it is never logged.
+    #[prost(message, optional, tag = "15")]
+    pub kms_admin: Option<KmsAdminHop>,
+}
+
+/// (S4.14) The largest [`KmsAdminHop::op_body`]: SEAM-22 `nv_stx_kms_proto::admin::MAX_OP_BODY` (CP-023's tests hold
+/// the two equal; this crate links no KMS crate).
+pub const MAX_KMS_OP_BODY: usize = 4_096;
+/// (S4.14) The largest [`KmsAdminHop::authorization_assertion`]: SEAM-22 `nv_stx_kms_proto::admin::MAX_ASSERTION`.
+pub const MAX_KMS_ASSERTION: usize = 8_192;
+
+/// (S4.14) `nvstx.mgmt.dispatch.v1.KmsAdminHop`: what CP-023 needs to build one `KmsAdminRequest` it cannot evaluate
+/// itself (providers never call `internal.auz.evaluate`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct KmsAdminHop {
+    /// The SEAM-22 §3.19 op code the assertion binds.
+    #[prost(uint32, tag = "1")]
+    pub kms_op: u32,
+    /// The op's body, exactly the bytes whose SHA-256 the assertion binds.
+    #[prost(bytes = "vec", tag = "2")]
+    pub op_body: Vec<u8>,
+    /// The `KmsAdminAssertion` (untagged COSE_Sign1), opaque.
+    #[prost(bytes = "vec", tag = "3")]
+    pub authorization_assertion: Vec<u8>,
+}
+
+impl fmt::Debug for KmsAdminHop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: lengths only, never the assertion's or the body's bytes
+        f.debug_struct("KmsAdminHop")
+            .field("kms_op", &format_args!("{:#06x}", self.kms_op))
+            .field("op_body_len", &self.op_body.len())
+            .field("assertion_len", &self.authorization_assertion.len())
+            .finish()
+    }
+}
+
+impl KmsAdminHop {
+    /// Whether the hop keeps its bounds: a non-zero op that fits a `u16`, a non-empty body of at most
+    /// [`MAX_KMS_OP_BODY`] bytes and a non-empty assertion of at most [`MAX_KMS_ASSERTION`] bytes.
+    #[must_use]
+    pub fn within_bounds(&self) -> bool {
+        (1..=0xFFFF).contains(&self.kms_op)
+            && (1..=MAX_KMS_OP_BODY).contains(&self.op_body.len())
+            && (1..=MAX_KMS_ASSERTION).contains(&self.authorization_assertion.len())
+    }
 }
 
 impl fmt::Debug for DispatchRequest {
@@ -182,6 +245,7 @@ impl fmt::Debug for DispatchRequest {
                 "principal_state_generation",
                 &self.principal_state_generation,
             )
+            .field("kms_admin", &self.kms_admin)
             .finish_non_exhaustive()
     }
 }
@@ -751,6 +815,9 @@ pub struct InnerHopFields<'a> {
     pub idempotency: &'a [u8],
     /// Field 14 `principal_state_generation`; 0 when absent.
     pub principal_state_generation: u64,
+    /// (S4.14) Field 15 `kms_admin`'s encoded contents when present (even empty): an inner hop carries none, and the
+    /// agent refuses any `Some`.
+    pub kms_admin: Option<&'a [u8]>,
 }
 
 /// One varint of `b` at `*at`, advancing it.
@@ -767,7 +834,7 @@ fn raw_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-/// Reads fields 1, 3, 4, 9 and 14 of an encoded `DispatchRequest` without decoding the rest ([`InnerHopFields`]). A
+/// Reads fields 1, 3, 4, 9, 14 and (S4.14) 15 of an encoded `DispatchRequest` without decoding the rest ([`InnerHopFields`]). A
 /// field the agent reads that occurs twice, a field 1, 3, 4 or 9 that is not length-delimited, a field 14 that is not a
 /// varint, a group, or any truncation is [`DispatchRefusal::Malformed`]: protobuf's "last one wins" would let the
 /// bytes the agent compared differ from the ones the handler decodes.
@@ -788,8 +855,9 @@ pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRe
         principal: &[],
         idempotency: &[],
         principal_state_generation: 0,
+        kms_admin: None,
     };
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     let mut at = 0usize;
     while at < encoded.len() {
         let key = raw_varint(encoded, &mut at).ok_or_else(bad)?;
@@ -800,6 +868,7 @@ pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRe
             4 => Some(2),
             9 => Some(3),
             14 => Some(4),
+            15 => Some(5),
             _ => None,
         };
         if let Some(i) = slot {
@@ -814,7 +883,7 @@ pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRe
                 let v = raw_varint(encoded, &mut at).ok_or_else(bad)?;
                 match field {
                     14 => out.principal_state_generation = v,
-                    1 | 3 | 4 | 9 => return Err(bad()),
+                    1 | 3 | 4 | 9 | 15 => return Err(bad()),
                     _ => {}
                 }
             }
@@ -829,6 +898,8 @@ pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRe
                     3 => out.authority = v,
                     4 => out.principal = v,
                     9 => out.idempotency = v,
+                    // S4.14: an empty field 15 still counts as present, so the agent sees it
+                    15 => out.kms_admin = Some(v),
                     14 => return Err(bad()),
                     _ => {}
                 }
