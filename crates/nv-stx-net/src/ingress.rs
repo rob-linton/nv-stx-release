@@ -321,6 +321,8 @@ pub fn frontend_model(
         listeners,
         backends,
         check: CheckModel {
+            // SEAM-12 INV-NET-10 OD-NET-02: the check presents this group's readiness client certificate
+            group: g.group_id,
             pool: check.pool.clone(),
             port: readiness_port,
             inter_s: check.inter_s,

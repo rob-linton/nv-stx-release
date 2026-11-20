@@ -141,9 +141,12 @@ fn a_group_renders_every_vip_routing_every_alias_to_every_listed_member() {
         "port 7444",
         "slowstart 60s",
         "10.20.1.12:8443",
+        // S5.8 slice 5: the check presents this group's readiness client certificate (sixteen 0x03 bytes)
+        "crt /var/lib/nv-stx/keys/frontend/ig_030c1g60r30c1g60r30c1g60r3/readiness-client.pem ",
     ] {
         assert!(r.text.contains(needle), "missing {needle}:\n{}", r.text);
     }
+    assert_eq!(m.check.group, group().group_id);
     assert!(
         !r.text.contains("10.20.2.11"),
         "a removed member never reaches the file"
