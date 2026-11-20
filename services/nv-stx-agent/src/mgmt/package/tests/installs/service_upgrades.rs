@@ -352,12 +352,7 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
             "artifact_kind",
         ));
     }
-    for k in [
-        "kms-service",
-        "management-service",
-        "third-party-runtime",
-        "profile",
-    ] {
+    for k in ["kms-service", "management-service", "profile"] {
         cases.push((
             k.to_owned(),
             digest.clone(),
@@ -389,6 +384,15 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
         "MGT_FIELD_INVALID",
         "staged_artifact_digest",
     ));
+    // OQ-D0-17 (B) slice 1: third-party-runtime passes the kind check to its gate, whose first step is the member read
+    // from the release's units[]; a native dependency's manifest names none, so the digest is refused
+    cases.push((
+        "third-party-runtime".to_owned(),
+        digest.clone(),
+        422,
+        "MGT_FIELD_INVALID",
+        "staged_artifact_digest",
+    ));
     for (n, (kind, digest, status, code, field)) in cases.iter().enumerate() {
         let (s, _, b) = plan(
             &h,
@@ -411,6 +415,153 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
         Some(&admin),
         SU_KEY,
         &plan_body("native-dependency", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+}
+
+/// Third-party-runtime releases of each member, and one naming both units (OQ-D0-17 (B) slice 1).
+const TIKV_RT: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"tikv","units":[{"unit":"nv-stx-tikv.service"}]}"#;
+const PD_RT: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"pd","units":[{"unit":"nv-stx-pd.service"}]}"#;
+const BOTH_RT: &[u8] = br#"{"artifact_kind":"third-party-runtime","name":"meta","units":[{"unit":"nv-stx-pd.service"},{"unit":"nv-stx-tikv.service"}]}"#;
+
+/// A CP-019 broker double for the roll gate: answers every call with the encoded answer set last.
+struct GateBroker(Mutex<Vec<u8>>);
+
+impl crate::mgmt::search::BrokerClient for GateBroker {
+    fn call(&self, _: &[u8]) -> Result<Vec<u8>, crate::mgmt::search::BrokerUnavailable> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// A meta-health view of `hosts.len()` PD members and TiKV stores, one of each per host, all healthy and Up.
+fn gate_view(hosts: &[&str], max_replicas: u64) -> Vec<u8> {
+    use nv_stx_metadata::broker::{BrokerAnswer, MetaHealth, PdMember, TikvStore, encode_answer};
+    encode_answer(&BrokerAnswer::Health(MetaHealth {
+        members: hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| PdMember {
+                name: format!("pd-{i}"),
+                client_urls: vec![format!("https://{h}:2379")],
+                healthy: true,
+            })
+            .collect(),
+        stores: hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| TikvStore {
+                id: i as u64 + 1,
+                address: format!("{h}:20160"),
+                up: true,
+            })
+            .collect(),
+        max_replicas,
+        down_peer_regions: 0,
+        miss_peer_regions: 0,
+    }))
+    .unwrap()
+}
+
+/// OQ-D0-17 (B) slice 1, SEAM-19 §3.19 step (2). DENY: with no CP-019 broker attached (the test host attaches none,
+/// as a node with no storage has no socket), planning a staged third-party-runtime TiKV or PD release is 409
+/// `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe); a release naming both member units is 422 on
+/// `staged_artifact_digest`; a TiKV release planned under another kind is 422 too. With the broker attached, the 1+1
+/// view (both members on this host's loopback) is 409 `DEP_ROLL_QUORUM_UNSAFE`, and a quorum-safe 3+3 view (one
+/// member on loopback, two on TEST-NET-1) is still refused, 501 `ERR_UNSUPPORTED`, since the roll itself is slice 3.
+/// The journal (every frame, so no `0x0040`, `0x0042` or audit record) and the helper queue are unchanged. PRESERVE:
+/// a native dependency on the same host still plans (201).
+#[test]
+fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_journalled() {
+    let d = tmp("su-tpr");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, PD_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, BOTH_RT, "8.5.8"),
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let dg = |m: &[u8]| ArtifactDigest(sha256(m)).to_string();
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_quorum_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(
+            (s, detail(&b)),
+            (409, "DEP_ROLL_QUORUM_UNSAFE".to_owned()),
+            "{n}: {b}"
+        );
+    }
+    for (n, (kind, m)) in [
+        ("third-party-runtime", BOTH_RT),
+        ("native-dependency", TIKV_RT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_refused_{n:09}"),
+            &plan_body(kind, &dg(m)),
+        );
+        let p = json(&b);
+        assert_eq!(
+            (s, p["detail_code"].as_str()),
+            (422, Some("MGT_FIELD_INVALID")),
+            "{kind}: {b}"
+        );
+        assert_eq!(
+            p["field_errors"][0]["field_id"], "staged_artifact_digest",
+            "{kind}: {b}"
+        );
+    }
+    let gate = Arc::new(GateBroker(Mutex::new(gate_view(&["127.0.0.1"], 1))));
+    h.packages.as_ref().unwrap().set_broker(gate.clone());
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_oneone_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(
+            (s, detail(&b)),
+            (409, "DEP_ROLL_QUORUM_UNSAFE".to_owned()),
+            "1+1 {n}: {b}"
+        );
+    }
+    *gate.0.lock().unwrap() = gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3);
+    for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_tpr_threes_{n:010}"),
+            &plan_body("third-party-runtime", &dg(m)),
+        );
+        assert_eq!(
+            (s, detail(&b)),
+            (501, "ERR_UNSUPPORTED".to_owned()),
+            "3+3 {n}: {b}"
+        );
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert!(su_ops(&h).is_empty(), "no service-upgrade operation");
+    assert_eq!(queued(&d.0), 0, "nothing queued for the helper");
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &native().to_string()),
     );
     assert_eq!(s, 201, "{b}");
 }

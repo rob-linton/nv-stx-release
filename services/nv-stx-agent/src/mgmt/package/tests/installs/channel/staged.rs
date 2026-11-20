@@ -492,6 +492,36 @@ fn a_failed_installation_pins_its_artifact_until_it_is_removed() {
     assert!(!tree(&d.0, &provider()).exists());
 }
 
+/// Field row 43r3 (SEAM-19 INV-DEP-62): an installation a newer core journalled for `nvi-99`, a provider this core does
+/// not host, still pins its release. DENY: while its latest record is not `removed` the DELETE is 409
+/// `EXT_PACKAGE_REFERENCED` naming it, never 204 (a newer core's installed release is never reclaimed) and never the
+/// 503 a whole unreadable store answered before. ALLOW: once its latest record is `removed`, the artifact is removable.
+#[test]
+fn s19_a_newer_cores_installation_pins_its_artifact_until_it_is_removed() {
+    let d = tmp("staged-remove-unknown-instance");
+    stage_as(&d.0, node_principal());
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    journal_unknown(&h, &provider(), &[(0x73, InstallationState::Active, 1)]);
+    let unknown = InstallationId::from_bytes([0x73; 16]).unwrap();
+    let (s, _, r) = remove(&h, Some(&admin), Some(DEL_KEY), &provider().to_string());
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "EXT_PACKAGE_REFERENCED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        json(&r)["params"]["installations"],
+        serde_json::json!([unknown.to_text()])
+    );
+    assert!(tree(&d.0, &provider()).is_dir());
+    assert!(removals(&h).is_empty());
+    journal_unknown(&h, &provider(), &[(0x73, InstallationState::Removed, 1)]);
+    let (s, _, r) = remove(&h, Some(&admin), Some(DEL_KEY), &provider().to_string());
+    assert_eq!(s, 204, "{r}");
+    assert!(!tree(&d.0, &provider()).exists());
+}
+
 /// The restart: a tree left behind after the removal's batch (a crash before it was removed) is reclaimed at start,
 /// and the digest is not served (an install naming it is the concealed 404). A re-stage of the same artifact (a fresh
 /// `staged` record and tree) is served again after the next start.
