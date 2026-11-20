@@ -1577,6 +1577,7 @@ every_purpose! {
     BackupRead,
     BindingAdmin,
     BucketAdmin,
+    BucketIntegrityAdmin,
     Catalog,
     ClusterAccountLookup,
     ClusterBootstrap,
@@ -2105,6 +2106,9 @@ mod role_binding;
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
 
+// (q143 PR 3) the BucketIntegrityAdmin scope (purpose 36)
+#[path = "tests_bucket_integrity.rs"]
+mod bucket_integrity;
 // (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
 #[path = "tests_s58_writes.rs"]
 pub(super) mod s58_writes;

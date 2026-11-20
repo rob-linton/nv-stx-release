@@ -304,6 +304,7 @@ message AuditDetails {
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
+    MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
@@ -492,6 +493,17 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.bucket.integrity_updated (q143 PR 3): a bucket's "requires whole SHA-256" setting was set or cleared, committed by
+// CP-019 in the write's own transaction (T1). The bucket is the event's target. The Idempotency-Key's fingerprint,
+// never the key.
+message MgtBucketIntegrityUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // >= 1: the bucket policy generation the write read
+  uint64 to_generation = 3;                     // from_generation + 1, or from_generation when nothing changed
+  bool require_whole_sha256 = 4;                // the asked setting
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint
 }
 
 // auz.principal.created (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and

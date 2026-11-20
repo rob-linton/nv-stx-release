@@ -612,8 +612,8 @@ where
             BucketSel::Name(name, name_key) => {
                 read_bucket(snap, scope, name.as_str().as_bytes(), name_key)
                     .await?
-                    .map(|(bucket, policy, _versioning, folders_ever)| {
-                        (bucket, policy, folders_ever)
+                    .map(|(bucket, policy, _versioning, flags)| {
+                        (bucket, policy, flags.folders_ever)
                     })
             }
             BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,
