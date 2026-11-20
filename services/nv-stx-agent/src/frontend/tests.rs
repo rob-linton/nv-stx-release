@@ -1,15 +1,20 @@
-//! S5.8 slice 9: the frontend reconciler over stdlib fakes (no HAProxy on the builder), the production applier's disk
-//! half with a fake `haproxy -c` script, and the production source's fetch over a fake CP-023 route and storage.
+//! S5.8 slice 9: the frontend reconciler over stdlib fakes (no HAProxy on the builder), the production applier on a
+//! real directory with a fake helper, the J1 change record against the SEAM-18 goldens and a real host journal, and the
+//! production source's fetch over a fake CP-023 route and storage.
 //!
 //! The rendering is SEAM-12's golden fixture `schemas/config/fixtures/haproxy/one-endpoint-three-members.cfg` (frontend
 //! `fe-01`, ingress revision 17, the readiness pem of its group), the independent oracle of a lint-clean text.
 //!
-//! - ALLOW: a new digest is checked, written, checked by the binary, installed, reloaded and recorded; the same digest
-//!   is a no-op; after a restart the persisted record with the same installed file gives no reload; a wiped install
-//!   re-applies; a reload failure leaves `applied` as it was and the next pass applies.
-//! - DENY (each: no write, no reload, the old file kept): a lint failure, a digest mismatch, a header for another
-//!   frontend or revision, a `crt` of another group, a missing pem, a missing CA, an unverifiable file, a failed check.
-//! - Every fetch is audited once (served or failed), naming no principal.
+//! - ALLOW: a new digest is checked, written as `haproxy.cfg.new`, reloaded and recorded; the same digest is a no-op;
+//!   after a restart the persisted record gives no reload. On disk: a pem of mode 0000 in a directory of mode 0100
+//!   (traverse only) passes the existence check, which proves no read and no list (XO ruling R1); a Reload success
+//!   marks applied.
+//! - DENY (each: nothing reloaded, the old configuration and record kept): a lint failure, a digest mismatch, a header
+//!   for another frontend or revision, a `crt` of another group, a missing pem or CA (in memory and on disk), an
+//!   unverifiable file; a Reload failure leaves `haproxy.cfg` byte-identical and `applied.json` unchanged.
+//! - Audit (XO ruling R2): a change emits one record; a repeated identical refusal emits none; unchanged polls emit
+//!   none and are counted; an unwritten record is retried; every refusal code is registered; the record's bytes are
+//!   the SEAM-18 reference's goldens; the record lands in the host journal as a J1 event.
 //! - The production fetch sends no principal or scope field; a nested request other than the one read is a violation,
 //!   nothing relayed; the one read is relayed under CP-023's origin; the answer is strictly `{text, digest, revision}`.
 #![allow(
@@ -21,6 +26,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nv_stx_mgmt_api::dispatch::{DispatchResponse, PathParam, ScopeKind, ScopeRef};
@@ -60,6 +66,13 @@ fn at_revision(revision: u64) -> String {
     )
 }
 
+fn applied_at(text: &str, revision: u64) -> Applied {
+    Applied {
+        revision: revision.to_string(),
+        digest: sha256_hex(text.as_bytes()),
+    }
+}
+
 struct Source(RefCell<Vec<Result<Fetched, FetchError>>>);
 
 impl Source {
@@ -74,18 +87,17 @@ impl FrontendSource for Source {
     }
 }
 
-/// The disk, check and helper, in memory.
+/// The disk and the helper, in memory. `live` is what HAProxy runs: a successful reload installs the candidate (the
+/// unit's ExecReload), a failed one leaves it.
 #[derive(Default)]
 struct Disk {
     present: RefCell<BTreeSet<String>>,
     unverifiable: RefCell<BTreeSet<String>>,
-    installed: RefCell<Option<String>>,
+    live: RefCell<Option<String>>,
     candidate: RefCell<Option<String>>,
     applied: RefCell<Option<Applied>>,
-    check_fails: Cell<bool>,
     reload_fails: Cell<bool>,
     writes: Cell<u32>,
-    checks: Cell<u32>,
     reloads: Cell<u32>,
 }
 
@@ -97,6 +109,14 @@ impl Disk {
             .extend([PEM.to_owned(), CA.to_owned()]);
         d
     }
+
+    /// Revision `revision` of the fixture live and recorded.
+    fn running(revision: u64) -> Self {
+        let d = Self::with_files();
+        *d.live.borrow_mut() = Some(at_revision(revision));
+        *d.applied.borrow_mut() = Some(applied_at(&at_revision(revision), revision));
+        d
+    }
 }
 
 impl Apply for &Disk {
@@ -106,40 +126,22 @@ impl Apply for &Disk {
         }
         Ok(self.present.borrow().contains(path))
     }
-    fn installed_digest(&self) -> Option<String> {
-        self.installed
-            .borrow()
-            .as_ref()
-            .map(|t| sha256_hex(t.as_bytes()))
-    }
     fn write_new(&self, text: &str) -> Result<(), String> {
         self.writes.set(self.writes.get() + 1);
         *self.candidate.borrow_mut() = Some(text.to_owned());
         Ok(())
     }
-    fn check_new(&self) -> Result<(), String> {
-        self.checks.set(self.checks.get() + 1);
-        if self.check_fails.get() {
-            Err("exit status: 1".into())
-        } else {
-            Ok(())
-        }
-    }
     fn discard_new(&self) {
         *self.candidate.borrow_mut() = None;
-    }
-    fn install_new(&self) -> Result<(), String> {
-        let c = self.candidate.borrow_mut().take().ok_or("no candidate")?;
-        *self.installed.borrow_mut() = Some(c);
-        Ok(())
     }
     fn reload(&self) -> Result<(), String> {
         self.reloads.set(self.reloads.get() + 1);
         if self.reload_fails.get() {
-            Err("the helper refused".into())
-        } else {
-            Ok(())
+            return Err("the helper refused".into());
         }
+        let c = self.candidate.borrow_mut().take().ok_or("no candidate")?;
+        *self.live.borrow_mut() = Some(c);
+        Ok(())
     }
     fn read_applied(&self) -> Option<Applied> {
         self.applied.borrow().clone()
@@ -150,31 +152,31 @@ impl Apply for &Disk {
     }
 }
 
-/// Every audit record: (outcome, revision).
+/// Every audit record, and whether the next writes fail.
 #[derive(Default)]
-struct Audit(RefCell<Vec<(String, Option<u64>)>>);
+struct Audit {
+    records: RefCell<Vec<Change>>,
+    fail: Cell<bool>,
+}
 
-impl FetchAudit for &Audit {
-    fn fetched(&self, b: &Binding, outcome: FetchOutcome<'_>) {
+impl ChangeAudit for &Audit {
+    fn record(&self, b: &Binding, change: &Change) -> Result<(), String> {
         assert_eq!(*b, binding());
-        self.0.borrow_mut().push(match outcome {
-            FetchOutcome::Served { revision, .. } => ("served".into(), Some(revision)),
-            FetchOutcome::Failed(_) => ("failed".into(), None),
-        });
+        if self.fail.get() {
+            return Err("the journal is full".into());
+        }
+        self.records.borrow_mut().push(change.clone());
+        Ok(())
     }
 }
 
-fn reconciler<'a>(
-    source: Source,
-    disk: &'a Disk,
-    audit: &'a Audit,
-) -> Reconciler<Source, &'a Disk, &'a Audit> {
-    Reconciler {
-        binding: binding(),
-        source,
-        apply: disk,
-        audit,
-    }
+fn reconciler<A: Apply>(source: Source, apply: A, audit: &Audit) -> Reconciler<Source, A, &Audit> {
+    Reconciler::new(binding(), source, apply, audit)
+}
+
+/// `n` fetches of the fixture at revision 17.
+fn fetches(n: usize) -> Source {
+    Source::of((0..n).map(|_| Ok(fetched(FIXTURE, 17))).collect())
 }
 
 #[test]
@@ -184,55 +186,43 @@ fn s58r_fixture_names_the_bound_group_files() {
     assert_eq!(nv_stx_net::haproxy::lint(FIXTURE), Ok(()));
 }
 
-/// ALLOW: a new digest is applied (check, write, binary check, install, reload, record); the same digest next pass is
-/// a no-op.
+/// ALLOW: a new digest is applied (checks, candidate, reload, record) and audited once; the same digest next pass is a
+/// no-op, counted, not audited.
 #[test]
 fn s58r_apply_on_a_new_digest_then_no_op_on_the_same() {
-    let disk = Disk::with_files();
+    let disk = Disk::running(16);
     let audit = Audit::default();
-    let r = reconciler(
-        Source::of(vec![Ok(fetched(FIXTURE, 17)), Ok(fetched(FIXTURE, 17))]),
-        &disk,
-        &audit,
-    );
-    assert_eq!(r.pass(), Pass::Applied { revision: 17 });
-    assert_eq!(disk.installed.borrow().as_deref(), Some(FIXTURE));
+    let mut r = reconciler(fetches(2), &disk, &audit);
     assert_eq!(
-        (disk.writes.get(), disk.checks.get(), disk.reloads.get()),
-        (1, 1, 1)
+        r.pass(),
+        Pass::Applied {
+            prior: 16,
+            revision: 17
+        }
     );
-    assert_eq!(
-        *disk.applied.borrow(),
-        Some(Applied {
-            revision: "17".into(),
-            digest: sha256_hex(FIXTURE.as_bytes())
-        })
-    );
+    assert_eq!(disk.live.borrow().as_deref(), Some(FIXTURE));
+    assert_eq!((disk.writes.get(), disk.reloads.get()), (1, 1));
+    assert_eq!(*disk.applied.borrow(), Some(applied_at(FIXTURE, 17)));
     assert_eq!(r.pass(), Pass::Unchanged);
+    assert_eq!((disk.writes.get(), disk.reloads.get()), (1, 1));
     assert_eq!(
-        (disk.writes.get(), disk.checks.get(), disk.reloads.get()),
-        (1, 1, 1)
+        *audit.records.borrow(),
+        [Change::Applied {
+            prior: 16,
+            revision: 17
+        }]
     );
-    assert_eq!(
-        *audit.0.borrow(),
-        [
-            ("served".to_owned(), Some(17)),
-            ("served".to_owned(), Some(17))
-        ]
-    );
+    assert_eq!(r.unchanged, 1);
 }
 
-/// A refused pass: nothing written, checked or reloaded, the old file and record kept.
+/// A refused pass: nothing written or reloaded, the live configuration and the record kept, one audit record.
 fn refused(disk: &Disk, f: Fetched, want: impl Fn(&Refusal) -> bool) {
     let old = at_revision(16);
-    *disk.installed.borrow_mut() = Some(old.clone());
-    *disk.applied.borrow_mut() = Some(Applied {
-        revision: "16".into(),
-        digest: sha256_hex(old.as_bytes()),
-    });
+    *disk.live.borrow_mut() = Some(old.clone());
+    *disk.applied.borrow_mut() = Some(applied_at(&old, 16));
     let audit = Audit::default();
     let rev = f.revision;
-    let r = reconciler(Source::of(vec![Ok(f)]), disk, &audit);
+    let mut r = reconciler(Source::of(vec![Ok(f)]), disk, &audit);
     match r.pass() {
         Pass::Refused { revision, reason } => {
             assert_eq!(revision, rev);
@@ -242,9 +232,12 @@ fn refused(disk: &Disk, f: Fetched, want: impl Fn(&Refusal) -> bool) {
     }
     assert_eq!(disk.writes.get(), 0, "written");
     assert_eq!(disk.reloads.get(), 0, "reloaded");
-    assert_eq!(disk.installed.borrow().as_deref(), Some(old.as_str()));
+    assert_eq!(disk.live.borrow().as_deref(), Some(old.as_str()));
     assert_eq!(disk.applied.borrow().as_ref().unwrap().revision, "16");
-    assert_eq!(audit.0.borrow().len(), 1);
+    assert!(
+        matches!(audit.records.borrow().as_slice(), [Change::Refused { .. }]),
+        "one refusal record"
+    );
 }
 
 #[test]
@@ -283,6 +276,7 @@ fn s58r_refuse_a_crt_of_another_group() {
     );
 }
 
+/// DENY: a missing pem or CA is refused; so is a file whose existence cannot be established.
 #[test]
 fn s58r_refuse_a_missing_pem_or_ca_or_an_unverifiable_file() {
     let disk = Disk::with_files();
@@ -302,84 +296,72 @@ fn s58r_refuse_a_missing_pem_or_ca_or_an_unverifiable_file() {
     });
 }
 
-/// DENY: the binary's check fails: the candidate is discarded, nothing installed or reloaded, the old file kept.
-#[test]
-fn s58r_refuse_a_check_failure() {
-    let disk = Disk::with_files();
-    disk.check_fails.set(true);
-    let old = at_revision(16);
-    *disk.installed.borrow_mut() = Some(old.clone());
-    let audit = Audit::default();
-    let r = reconciler(Source::of(vec![Ok(fetched(FIXTURE, 17))]), &disk, &audit);
-    assert!(matches!(
-        r.pass(),
-        Pass::Refused {
-            revision: 17,
-            reason: Refusal::Check(_)
-        }
-    ));
-    assert_eq!(disk.checks.get(), 1);
-    assert_eq!(disk.reloads.get(), 0);
-    assert!(
-        disk.candidate.borrow().is_none(),
-        "the candidate is discarded"
-    );
-    assert_eq!(disk.installed.borrow().as_deref(), Some(old.as_str()));
-    assert!(disk.applied.borrow().is_none());
-}
-
-/// A reload failure leaves `applied` unchanged; the next pass retries and applies.
+/// A reload failure leaves the live configuration and `applied` unchanged and is audited; the next pass retries and
+/// applies.
 #[test]
 fn s58r_a_reload_failure_leaves_applied_and_the_next_pass_retries() {
-    let disk = Disk::with_files();
-    let old = Applied {
-        revision: "16".into(),
-        digest: sha256_hex(at_revision(16).as_bytes()),
-    };
-    *disk.installed.borrow_mut() = Some(at_revision(16));
-    *disk.applied.borrow_mut() = Some(old.clone());
+    let disk = Disk::running(16);
+    let old = disk.applied.borrow().clone();
     disk.reload_fails.set(true);
     let audit = Audit::default();
-    let r = reconciler(
-        Source::of(vec![Ok(fetched(FIXTURE, 17)), Ok(fetched(FIXTURE, 17))]),
-        &disk,
-        &audit,
-    );
+    let mut r = reconciler(fetches(2), &disk, &audit);
     assert!(matches!(r.pass(), Pass::ReloadFailed { revision: 17, .. }));
-    assert_eq!(*disk.applied.borrow(), Some(old));
+    assert_eq!(*disk.applied.borrow(), old);
+    assert_eq!(
+        disk.live.borrow().as_deref(),
+        Some(at_revision(16).as_str())
+    );
     disk.reload_fails.set(false);
-    assert_eq!(r.pass(), Pass::Applied { revision: 17 });
+    assert_eq!(
+        r.pass(),
+        Pass::Applied {
+            prior: 16,
+            revision: 17
+        }
+    );
     assert_eq!(disk.reloads.get(), 2);
     assert_eq!(disk.applied.borrow().as_ref().unwrap().revision, "17");
+    assert_eq!(
+        *audit.records.borrow(),
+        [
+            Change::Refused {
+                code: "ERR_DEPENDENCY_UNAVAILABLE"
+            },
+            Change::Applied {
+                prior: 16,
+                revision: 17
+            }
+        ]
+    );
 }
 
-/// After a restart (a new reconciler over the persisted state), the same digest with the file installed gives no
-/// reload; a wiped install of the same digest re-applies.
+/// After a restart (a new reconciler over the persisted state) the recorded digest gives no reload; a record of
+/// another digest re-applies.
 #[test]
 fn s58r_after_a_restart_the_same_digest_gives_no_reload() {
-    let disk = Disk::with_files();
-    *disk.installed.borrow_mut() = Some(FIXTURE.to_owned());
-    *disk.applied.borrow_mut() = Some(Applied {
-        revision: "17".into(),
-        digest: sha256_hex(FIXTURE.as_bytes()),
-    });
+    let disk = Disk::running(17);
     let audit = Audit::default();
-    let r = reconciler(Source::of(vec![Ok(fetched(FIXTURE, 17))]), &disk, &audit);
+    let mut r = reconciler(fetches(1), &disk, &audit);
     assert_eq!(r.pass(), Pass::Unchanged);
     assert_eq!((disk.writes.get(), disk.reloads.get()), (0, 0));
-    // the installed file is gone (a wiped directory): the same digest is applied again
-    *disk.installed.borrow_mut() = None;
-    let r = reconciler(Source::of(vec![Ok(fetched(FIXTURE, 17))]), &disk, &audit);
-    assert_eq!(r.pass(), Pass::Applied { revision: 17 });
+    *disk.applied.borrow_mut() = Some(applied_at(&at_revision(16), 16));
+    let mut r = reconciler(fetches(1), &disk, &audit);
+    assert_eq!(
+        r.pass(),
+        Pass::Applied {
+            prior: 16,
+            revision: 17
+        }
+    );
     assert_eq!(disk.reloads.get(), 1);
 }
 
-/// A failed fetch changes nothing and is audited.
+/// A failed fetch changes nothing and is audited with CP-023's registered code.
 #[test]
 fn s58r_a_failed_fetch_changes_nothing_and_is_audited() {
     let disk = Disk::with_files();
     let audit = Audit::default();
-    let r = reconciler(
+    let mut r = reconciler(
         Source::of(vec![Err(FetchError::Refused(
             "ERR_CONCEALED_NOT_FOUND".into(),
         ))]),
@@ -391,12 +373,296 @@ fn s58r_a_failed_fetch_changes_nothing_and_is_audited() {
         Pass::FetchFailed(FetchError::Refused(_))
     ));
     assert_eq!((disk.writes.get(), disk.reloads.get()), (0, 0));
-    assert_eq!(*audit.0.borrow(), [("failed".to_owned(), None)]);
+    assert_eq!(
+        *audit.records.borrow(),
+        [Change::Refused {
+            code: "ERR_CONCEALED_NOT_FOUND"
+        }]
+    );
 }
 
-// ---- the production applier's disk half, with a fake `haproxy -c` ----
+// ---- the audit rule (XO ruling R2) ----
 
-fn tmp(tag: &str) -> std::path::PathBuf {
+/// A change emits exactly one record: a new revision applied, then (a later render refused) the refusal.
+#[test]
+fn s58r_audit_a_change_emits_one_record() {
+    let disk = Disk::running(16);
+    let audit = Audit::default();
+    let bad = at_revision(18).replace("balance roundrobin", "balance source");
+    let mut r = reconciler(
+        Source::of(vec![Ok(fetched(FIXTURE, 17)), Ok(fetched(&bad, 18))]),
+        &disk,
+        &audit,
+    );
+    r.pass();
+    assert_eq!(audit.records.borrow().len(), 1);
+    r.pass();
+    assert_eq!(
+        *audit.records.borrow(),
+        [
+            Change::Applied {
+                prior: 16,
+                revision: 17
+            },
+            Change::Refused {
+                code: "NET_FRONTEND_RENDER_INVALID"
+            }
+        ]
+    );
+}
+
+/// A repeated identical refusal emits none; another reason emits one; the first reason again (no longer the last
+/// recorded) emits one.
+#[test]
+fn s58r_audit_a_repeated_identical_refusal_emits_none() {
+    let disk = Disk::running(16);
+    disk.present.borrow_mut().remove(PEM);
+    let audit = Audit::default();
+    let mut r = reconciler(fetches(3), &disk, &audit);
+    for _ in 0..3 {
+        assert!(matches!(
+            r.pass(),
+            Pass::Refused {
+                reason: Refusal::MissingFile(_),
+                ..
+            }
+        ));
+    }
+    assert_eq!(
+        *audit.records.borrow(),
+        [Change::Refused {
+            code: "ERR_FAILED_PREREQUISITE"
+        }]
+    );
+    let mut r2 = Reconciler {
+        source: Source::of(vec![
+            Err(FetchError::Unavailable("timeout 1".into())),
+            Err(FetchError::Unavailable("timeout 2".into())),
+            Ok(fetched(FIXTURE, 17)),
+        ]),
+        ..r
+    };
+    r2.pass();
+    r2.pass();
+    r2.pass();
+    assert_eq!(
+        *audit.records.borrow(),
+        [
+            Change::Refused {
+                code: "ERR_FAILED_PREREQUISITE"
+            },
+            Change::Refused {
+                code: "ERR_PROVIDER_UNAVAILABLE"
+            },
+            Change::Refused {
+                code: "ERR_FAILED_PREREQUISITE"
+            }
+        ],
+        "the varying detail of an unavailable fetch is one reason"
+    );
+}
+
+/// Unchanged polls emit none; each is counted.
+#[test]
+fn s58r_audit_unchanged_polls_emit_none() {
+    let disk = Disk::running(17);
+    let audit = Audit::default();
+    let mut r = reconciler(fetches(5), &disk, &audit);
+    for _ in 0..5 {
+        assert_eq!(r.pass(), Pass::Unchanged);
+    }
+    assert!(audit.records.borrow().is_empty());
+    assert_eq!(r.unchanged, 5);
+    assert_eq!((disk.writes.get(), disk.reloads.get()), (0, 0));
+}
+
+/// A record that could not be written is not taken as recorded: the same refusal next pass is recorded.
+#[test]
+fn s58r_audit_an_unwritten_record_is_retried() {
+    let disk = Disk::running(16);
+    disk.present.borrow_mut().remove(CA);
+    let audit = Audit::default();
+    audit.fail.set(true);
+    let mut r = reconciler(fetches(3), &disk, &audit);
+    r.pass();
+    assert!(audit.records.borrow().is_empty());
+    audit.fail.set(false);
+    r.pass();
+    r.pass();
+    assert_eq!(audit.records.borrow().len(), 1);
+}
+
+/// Every refusal's code is a registered SEAM-20 code (the producer's check), never the ERR_INTERNAL fallback; an
+/// unregistered CP-023 code is ERR_UNKNOWN_CODE.
+#[test]
+fn s58r_every_refusal_code_is_registered() {
+    let refusals = [
+        Refusal::Lint("x".into()),
+        Refusal::DigestMismatch,
+        Refusal::Header,
+        Refusal::ForeignFile("p".into()),
+        Refusal::MissingFile("p".into()),
+        Refusal::Unverifiable("p".into()),
+        Refusal::Write("e".into()),
+    ];
+    let mut passes: Vec<Pass> = refusals
+        .into_iter()
+        .map(|reason| Pass::Refused {
+            revision: 1,
+            reason,
+        })
+        .collect();
+    passes.extend([
+        Pass::ReloadFailed {
+            revision: 1,
+            reason: "x".into(),
+        },
+        Pass::FetchFailed(FetchError::Unavailable("x".into())),
+        Pass::FetchFailed(FetchError::Refused("ERR_CONCEALED_NOT_FOUND".into())),
+        Pass::FetchFailed(FetchError::Malformed("x")),
+    ]);
+    for p in &passes {
+        let (_, code) = p.refusal().unwrap();
+        assert!(
+            nv_stx_errors::registry::lookup_name(code).is_some() && code != "ERR_INTERNAL",
+            "{p:?}: {code}"
+        );
+    }
+    let p = Pass::FetchFailed(FetchError::Refused("status 404".into()));
+    assert_eq!(p.refusal().unwrap().1, "ERR_UNKNOWN_CODE");
+    assert_eq!(Pass::Unchanged.refusal(), None);
+}
+
+/// The record's bytes equal the SEAM-18 reference's goldens (`tools/fixture-ref/telemetry/audit_ref.py`, an
+/// independent encoder): the applied change and a refusal.
+#[test]
+fn s58r_the_change_record_matches_the_seam18_goldens() {
+    const T0: i64 = 1_793_000_000_123_456_789;
+    let node = {
+        let mut b = [0u8; 16];
+        b[..2].copy_from_slice(b"nd");
+        b[15] = 1;
+        b
+    };
+    let group = {
+        let mut b = [0u8; 16];
+        b[..2].copy_from_slice(b"ig");
+        b[15] = 0x26;
+        IngressGroupId::from_bytes(b).unwrap()
+    };
+    for (n, change, case) in [
+        (
+            120u8,
+            Change::Applied {
+                prior: 1,
+                revision: 2,
+            },
+            "kind-mgt-frontend-config-internal-read",
+        ),
+        (
+            121,
+            Change::Refused {
+                code: "NET_FRONTEND_RENDER_INVALID",
+            },
+            "mgt-frontend-config-internal-read-refused",
+        ),
+    ] {
+        let mut eid = [0u8; 16];
+        eid[0] = 0xA0;
+        eid[1] = n;
+        eid[15] = n;
+        let ev = audit::event(eid, node, T0 + i64::from(n), &group, &change, None);
+        assert_eq!(
+            nv_stx_telemetry::audit::encode(&ev).unwrap(),
+            vector(case),
+            "{case}"
+        );
+    }
+}
+
+/// The hex of SEAM-18 golden `case`.
+fn vector(case: &str) -> Vec<u8> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt"
+    );
+    let text = std::fs::read_to_string(path).expect("harness: the SEAM-18 vectors");
+    let block = text
+        .split(&format!("== {case}\n"))
+        .nth(1)
+        .and_then(|b| b.split("\n\n").next())
+        .expect("harness: the case");
+    let hex: String = block
+        .lines()
+        .filter_map(|l| l.strip_prefix("hex: "))
+        .collect();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("harness: hex"))
+        .collect()
+}
+
+/// The change record lands in the host journal as one J1 audit frame the SEAM-18 codec reads as this kind: actor the
+/// system `agent`, no principal, target the bound group, the revisions, the development stamp when given.
+#[test]
+fn s58r_the_change_record_lands_in_the_host_journal() {
+    use nv_stx_telemetry::audit::kinds::MGT_FRONTEND_CONFIG_INTERNAL_READ;
+    use nv_stx_telemetry::audit::proto;
+
+    let d = tmp("journal");
+    let node = nv_stx_types::id::NodeId::from_bytes([0x4e; 16]).unwrap();
+    let store =
+        Mutex::new(crate::journal::store::Store::open_settled(&d, *node.as_bytes()).unwrap());
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(4).unwrap();
+    production::write_change(
+        &store,
+        &node,
+        7,
+        &binding().group,
+        &Change::Applied {
+            prior: 16,
+            revision: 17,
+        },
+        Some(epoch),
+    )
+    .unwrap();
+    let j = store.lock().unwrap();
+    let frames = j.frames();
+    let audits: Vec<_> = frames
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .collect();
+    assert_eq!(audits.len(), 1);
+    let ev = nv_stx_telemetry::audit::decode(&audits[0].payload).unwrap();
+    let ev = ev.event();
+    assert_eq!(ev.kind_code, MGT_FRONTEND_CONFIG_INTERNAL_READ);
+    assert_eq!(MGT_FRONTEND_CONFIG_INTERNAL_READ, 0x0007_0023);
+    assert_eq!(
+        ev.stream.as_ref().unwrap().stream_kind,
+        proto::StreamKind::J1 as i32
+    );
+    assert!(matches!(
+        ev.actor.as_ref().unwrap().actor,
+        Some(proto::actor::Actor::System(ref s)) if s.service == "agent"
+    ));
+    let t = ev.target.as_ref().unwrap();
+    assert_eq!(
+        (t.resource_kind.as_str(), t.resource_id.as_slice()),
+        ("ingress_group", binding().group.as_bytes().as_slice())
+    );
+    let rv = ev.revisions.as_ref().unwrap();
+    assert_eq!((rv.old_revision, rv.new_revision), (16, 17));
+    assert!(matches!(
+        ev.mode.as_ref().unwrap().mode,
+        Some(proto::mode_stamp::Mode::Development(ref m)) if m.epoch == 4
+    ));
+    drop(j);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- the production applier on a real directory, with a fake helper ----
+
+fn tmp(tag: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let d = std::env::temp_dir().join(format!(
         "s58r-{tag}-{}-{}",
@@ -408,76 +674,321 @@ fn tmp(tag: &str) -> std::path::PathBuf {
     d
 }
 
-/// A fake check binary: a shell script that records its argv and exits `code`.
-fn script(dir: &std::path::Path, code: i32) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-    let p = dir.join(format!("haproxy-{code}"));
-    std::fs::write(
-        &p,
-        format!(
-            "#!/bin/sh\necho \"$@\" > {}/argv\nexit {code}\n",
-            dir.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
+/// A bed: the kit's frontend directory, the helper's queue and results, and (under `root`) the key files.
+struct Bed {
+    root: PathBuf,
 }
 
-fn disk_apply(dir: &std::path::Path, haproxy: std::path::PathBuf) -> DiskApply {
-    DiskApply {
-        dir: dir.join("services/frontend"),
-        haproxy,
-        queue: dir.join("queue"),
-        results: dir.join("results"),
-        node: nv_stx_types::id::NodeId::from_bytes([1; 16]).unwrap(),
-        // no journal sequence: the reload asks nothing (fail closed)
-        inputs: Arc::new(|| (None, None)),
-        reload_wait: std::time::Duration::from_millis(10),
+impl Bed {
+    fn new(tag: &str) -> Self {
+        let root = tmp(tag);
+        for d in ["services/frontend", "queue", "results"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        Self { root }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root.join("services/frontend")
+    }
+
+    /// `path` (absolute, as the rendering names it) under the bed's root.
+    fn under(&self, path: &str) -> PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+
+    /// Creates the key file `path` with some bytes.
+    fn key(&self, path: &str) {
+        let p = self.under(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"not key material").unwrap();
+    }
+
+    fn apply(&self) -> DiskApply {
+        DiskApply {
+            dir: self.dir(),
+            fs_root: self.root.clone(),
+            queue: self.root.join("queue"),
+            results: self.root.join("results"),
+            node: nv_stx_types::id::NodeId::from_bytes([1; 16]).unwrap(),
+            inputs: Arc::new(|| {
+                (
+                    Some(9),
+                    Some(nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap()),
+                )
+            }),
+            reload_wait: std::time::Duration::from_secs(10),
+        }
     }
 }
 
-/// ALLOW: the candidate is written, the configured binary runs `-c -f <candidate>` and passes, the rename installs it,
-/// `applied.json` round-trips. DENY: a failing binary refuses the candidate; a missing binary refuses; a reload without
-/// a journal sequence asks nothing.
+/// The production applier by reference, so a test keeps it to read the disk after a pass.
+impl Apply for &DiskApply {
+    fn file_present(&self, path: &str) -> Result<bool, String> {
+        (**self).file_present(path)
+    }
+    fn write_new(&self, text: &str) -> Result<(), String> {
+        (**self).write_new(text)
+    }
+    fn discard_new(&self) {
+        (**self).discard_new();
+    }
+    fn reload(&self) -> Result<(), String> {
+        (**self).reload()
+    }
+    fn read_applied(&self) -> Option<Applied> {
+        (**self).read_applied()
+    }
+    fn write_applied(&self, applied: &Applied) -> Result<(), String> {
+        (**self).write_applied(applied)
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&self.root)
+            .status();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A fake `nv-stx-helper`: takes the one queued request, checks it is the frontend unit's Reload, and answers
+/// `executed` after doing what the unit's ExecReload does (`mv haproxy.cfg.new haproxy.cfg`), or `refused` with the
+/// live configuration untouched (the ExecReload's check refused the candidate). Returns the request it saw.
+fn fake_helper(bed: &Bed, execute: bool) -> std::thread::JoinHandle<String> {
+    let queue = bed.root.join("queue");
+    let results = bed.root.join("results");
+    let dir = bed.dir();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        loop {
+            let entry = std::fs::read_dir(&queue)
+                .unwrap()
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().ends_with(".json"));
+            if let Some(e) = entry {
+                let name = e.file_name();
+                let req = std::fs::read_to_string(e.path()).unwrap();
+                std::fs::remove_file(e.path()).unwrap();
+                assert!(req.contains(nv_stx_config::helper::FRONTEND_UNIT), "{req}");
+                assert!(req.contains("reload"), "{req}");
+                let body = if execute {
+                    std::fs::rename(dir.join("haproxy.cfg.new"), dir.join("haproxy.cfg")).unwrap();
+                    r#"{"outcome":"executed","detail":"nv-stx-frontend.service reloaded"}"#
+                } else {
+                    r#"{"outcome":"refused","code":"DEP_UNIT_ACTION_FAILED","detail":"systemctl reload exit 1"}"#
+                };
+                let tmp = results.join("result.tmp");
+                std::fs::write(&tmp, body).unwrap();
+                std::fs::rename(&tmp, results.join(name)).unwrap();
+                return req;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "harness: no request queued"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })
+}
+
+/// ALLOW (XO ruling R1; same user, modes): the pem and the CA of mode 0000, each in a directory of mode 0100 (traverse
+/// only, as the kit's `keys/frontend` 0710 is for the agent's group), pass the existence check. The oracle: as this
+/// user a read of the pem and a listing of its directory both fail, so the check needed neither.
 #[test]
-fn s58r_disk_apply_writes_checks_with_the_configured_binary_and_installs() {
-    let d = tmp("disk");
-    let ok = disk_apply(&d, script(&d, 0));
-    ok.write_new(FIXTURE).unwrap();
-    ok.check_new().unwrap();
-    let argv = std::fs::read_to_string(d.join("argv")).unwrap();
+fn s58r_allow_existence_check_with_a_mode_0000_pem_in_a_traverse_only_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bed = Bed::new("stat");
+    bed.key(PEM);
+    bed.key(CA);
+    let mode =
+        |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for f in [PEM, CA] {
+        mode(&bed.under(f), 0o000);
+    }
+    let keys = bed.under("/var/lib/nv-stx/keys/frontend");
+    for d in [
+        bed.under(PEM).parent().unwrap().to_owned(),
+        bed.under(CA).parent().unwrap().to_owned(),
+        keys.clone(),
+    ] {
+        mode(&d, 0o100);
+    }
+    // the oracle: the modes bite for this user (a root run would read and list, and fail here)
     assert_eq!(
-        argv.trim(),
-        format!(
-            "-c -f {}",
-            d.join("services/frontend/haproxy.cfg.new").display()
-        )
+        std::fs::read(bed.under(PEM)).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "harness: the pem must be unreadable"
     );
-    ok.install_new().unwrap();
-    assert_eq!(ok.installed_digest(), Some(sha256_hex(FIXTURE.as_bytes())));
-    assert!(!d.join("services/frontend/haproxy.cfg.new").exists());
-    let a = Applied {
-        revision: "17".into(),
-        digest: sha256_hex(FIXTURE.as_bytes()),
-    };
-    ok.write_applied(&a).unwrap();
-    assert_eq!(ok.read_applied(), Some(a));
-    let bad = disk_apply(&d, script(&d, 1));
-    bad.write_new("x").unwrap();
-    assert!(bad.check_new().is_err());
-    bad.discard_new();
-    assert!(!d.join("services/frontend/haproxy.cfg.new").exists());
-    assert!(disk_apply(&d, d.join("absent")).check_new().is_err());
-    assert!(ok.reload().unwrap_err().contains("fail closed"));
-    // the installed file is the checked one, untouched by the refused candidate
     assert_eq!(
-        std::fs::read_to_string(d.join("services/frontend/haproxy.cfg")).unwrap(),
+        std::fs::read_dir(&keys).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "harness: the directory must be unlistable"
+    );
+    let apply = bed.apply();
+    assert_eq!(apply.file_present(PEM), Ok(true));
+    assert_eq!(apply.file_present(CA), Ok(true));
+    // and a whole pass over them applies (the fake helper executes the reload)
+    let helper = fake_helper(&bed, true);
+    let audit = Audit::default();
+    let mut r = reconciler(fetches(1), &apply, &audit);
+    assert_eq!(
+        r.pass(),
+        Pass::Applied {
+            prior: 0,
+            revision: 17
+        }
+    );
+    helper.join().unwrap();
+}
+
+/// DENY: on disk, a missing pem or a missing CA is refused: nothing written, no request to the helper.
+#[test]
+fn s58r_deny_a_missing_pem_or_ca_on_disk() {
+    for (present, missing) in [(CA, PEM), (PEM, CA)] {
+        let bed = Bed::new("missing");
+        bed.key(present);
+        let apply = bed.apply();
+        assert_eq!(apply.file_present(missing), Ok(false));
+        let audit = Audit::default();
+        let mut r = reconciler(fetches(1), &apply, &audit);
+        assert_eq!(
+            r.pass(),
+            Pass::Refused {
+                revision: 17,
+                reason: Refusal::MissingFile(missing.into())
+            }
+        );
+        assert!(
+            !bed.dir().join("haproxy.cfg.new").exists(),
+            "nothing written"
+        );
+        assert_eq!(
+            std::fs::read_dir(bed.root.join("queue")).unwrap().count(),
+            0,
+            "nothing asked"
+        );
+    }
+}
+
+/// DENY: a Reload failure (the fake helper refuses, as when the ExecReload's check refuses the candidate) leaves
+/// `haproxy.cfg` byte-identical and `applied.json` unchanged, records the refusal, and the next pass retries.
+#[test]
+fn s58r_deny_a_reload_failure_leaves_haproxy_cfg_and_applied_unchanged() {
+    let bed = Bed::new("reload-refused");
+    bed.key(PEM);
+    bed.key(CA);
+    let apply = bed.apply();
+    let old = at_revision(16);
+    std::fs::write(bed.dir().join("haproxy.cfg"), &old).unwrap();
+    apply.write_applied(&applied_at(&old, 16)).unwrap();
+    let applied_before = std::fs::read(bed.dir().join("applied.json")).unwrap();
+    let helper = fake_helper(&bed, false);
+    let audit = Audit::default();
+    let mut r = reconciler(fetches(1), &apply, &audit);
+    assert!(
+        matches!(r.pass(), Pass::ReloadFailed { revision: 17, ref reason } if reason.contains("refused"))
+    );
+    let req = helper.join().unwrap();
+    assert!(req.contains("nv-stx-frontend.service"));
+    assert_eq!(
+        std::fs::read(bed.dir().join("haproxy.cfg")).unwrap(),
+        old.as_bytes(),
+        "the live configuration"
+    );
+    assert_eq!(
+        std::fs::read(bed.dir().join("applied.json")).unwrap(),
+        applied_before,
+        "applied"
+    );
+    assert_eq!(apply.read_applied(), Some(applied_at(&old, 16)));
+    assert_eq!(
+        *audit.records.borrow(),
+        [Change::Refused {
+            code: "ERR_DEPENDENCY_UNAVAILABLE"
+        }]
+    );
+}
+
+/// ALLOW: a Reload success marks applied. The agent wrote only `haproxy.cfg.new`; the live file is the unit's (the fake
+/// helper's ExecReload `mv`).
+#[test]
+fn s58r_allow_a_reload_success_marks_applied() {
+    let bed = Bed::new("reload-ok");
+    bed.key(PEM);
+    bed.key(CA);
+    let apply = bed.apply();
+    let old = at_revision(16);
+    std::fs::write(bed.dir().join("haproxy.cfg"), &old).unwrap();
+    apply.write_applied(&applied_at(&old, 16)).unwrap();
+    let helper = fake_helper(&bed, true);
+    let audit = Audit::default();
+    let mut r = reconciler(fetches(1), &apply, &audit);
+    assert_eq!(
+        r.pass(),
+        Pass::Applied {
+            prior: 16,
+            revision: 17
+        }
+    );
+    helper.join().unwrap();
+    assert_eq!(apply.read_applied(), Some(applied_at(FIXTURE, 17)));
+    assert_eq!(
+        std::fs::read_to_string(bed.dir().join("haproxy.cfg")).unwrap(),
         FIXTURE
     );
-    assert_eq!(ok.file_present(d.join("argv").to_str().unwrap()), Ok(true));
-    assert_eq!(ok.file_present(d.join("nope").to_str().unwrap()), Ok(false));
-    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        *audit.records.borrow(),
+        [Change::Applied {
+            prior: 16,
+            revision: 17
+        }]
+    );
+}
+
+/// The applier writes only the candidate (never `haproxy.cfg`), needs the kit's directory (it creates none), and a
+/// reload without a journal sequence or epoch asks nothing (fail closed). `applied.json` round-trips.
+#[test]
+fn s58r_disk_apply_writes_only_the_candidate() {
+    let bed = Bed::new("disk");
+    let apply = bed.apply();
+    std::fs::write(bed.dir().join("haproxy.cfg"), "live").unwrap();
+    apply.write_new(FIXTURE).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(bed.dir().join("haproxy.cfg.new")).unwrap(),
+        FIXTURE
+    );
+    assert_eq!(
+        std::fs::read_to_string(bed.dir().join("haproxy.cfg")).unwrap(),
+        "live"
+    );
+    apply.write_new("again").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(bed.dir().join("haproxy.cfg.new")).unwrap(),
+        "again"
+    );
+    apply.discard_new();
+    assert!(!bed.dir().join("haproxy.cfg.new").exists());
+    let a = applied_at(FIXTURE, 17);
+    apply.write_applied(&a).unwrap();
+    assert_eq!(apply.read_applied(), Some(a));
+    let no_dir = DiskApply {
+        dir: bed.root.join("absent"),
+        ..bed.apply()
+    };
+    assert!(no_dir.write_new(FIXTURE).is_err());
+    assert!(!bed.root.join("absent").exists(), "no directory created");
+    let no_inputs = DiskApply {
+        inputs: Arc::new(|| (None, None)),
+        ..bed.apply()
+    };
+    assert!(no_inputs.reload().unwrap_err().contains("fail closed"));
+    assert_eq!(
+        std::fs::read_dir(bed.root.join("queue")).unwrap().count(),
+        0
+    );
 }
 
 // ---- the production source ----
@@ -787,5 +1298,4 @@ fn s58r_the_answer_is_strict() {
         decode_answer(&problem),
         Err(FetchError::Refused("ERR_CONCEALED_NOT_FOUND".into()))
     );
-    let _ = production::CONFIG_FILE;
 }

@@ -1322,6 +1322,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(f) = frontend {
         let journal = node.journal.clone();
         let mode = devmode.clone();
+        let stamp = devmode.clone();
         crate::frontend::production::spawn(crate::frontend::production::Wiring {
             frontend: f,
             cluster: crate::attest::agent_cluster(&identity, {
@@ -1342,6 +1343,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             inputs: std::sync::Arc::new(move || {
                 mgmt::unit_requests::inputs(&*journal, mode.as_deref())
+            }),
+            journal: node.journal.clone(),
+            // SEAM-18 INV-TEL-44: the change records carry the development epoch while the node is in Development
+            development: std::sync::Arc::new(move || {
+                let s = stamp.as_deref()?.state();
+                (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
             }),
         });
     }

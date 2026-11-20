@@ -6,24 +6,49 @@
 //! ([`Reconciler::pass`]):
 //! 1. fetches the rendering through [`FrontendSource`]: in production CP-023's closed internal op
 //!    `ingress_group.frontend_config.internal` ([`production::Cp023Source`]), which carries no principal and names no
-//!    group or frontend (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)). Each fetch is audited
-//!    ([`FetchAudit`]), naming the agent as the actor and no principal;
-//! 2. does nothing when the digest is the one `applied.json` records and the installed `haproxy.cfg` still has it
-//!    (after a HAProxy restart the file persists, so nothing is reloaded);
+//!    group or frontend (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b));
+//! 2. does nothing when the digest is the one `applied.json` records (after a HAProxy restart the installed file
+//!    persists, so nothing is reloaded): the pass only counts as unchanged;
 //! 3. re-checks the text, whatever CP-023 checked: `nv_stx_net::haproxy::lint` (INV-NET-07), SHA-256(text) = digest,
 //!    the header names the bound frontend at the fetched revision, every `crt` is this group's readiness client pem and
-//!    every `ca-file` the service-plane CA, and each named file exists. Any failure REFUSES the pass: nothing written,
-//!    nothing reloaded, the old configuration stays live, and a `tracing::warn!` names the reason and the revision;
-//! 4. writes `haproxy.cfg.new` with `fsync`, runs `<haproxy> -c -f` on it (a failure refuses as in 3), renames it over
-//!    `haproxy.cfg` and `fsync`s the directory;
-//! 5. asks the helper for `UnitControl { nv-stx-frontend.service, Reload }` and waits for its result; only then does it
-//!    record `applied {revision, digest}` in `applied.json` (atomically). A failed reload leaves `applied` as it was, so
-//!    the next pass retries.
+//!    every `ca-file` the service-plane CA, and each named file EXISTS. Existence is metadata only ([`Apply::
+//!    file_present`]: one `stat`, never an open, a read or a directory listing; XO ruling R1: `keys/frontend` is
+//!    traverse-only for the agent's group). Any failure REFUSES the pass: nothing written, nothing reloaded, the old
+//!    configuration stays live;
+//! 4. writes ONLY `haproxy.cfg.new` (`fsync`, then the directory's `fsync`). The agent never writes, renames or reads
+//!    `haproxy.cfg` and runs no HAProxy binary;
+//! 5. asks the helper for `UnitControl { nv-stx-frontend.service, Reload }` and waits for its result. The unit's
+//!    `ExecReload`, run as `nvstx-frontend`, checks the candidate, installs it and signals HAProxy ("ExecReload"
+//!    below). Only a successful Reload records `applied {revision, digest}` in `applied.json` (atomically). A failed
+//!    Reload (the check refused the candidate, or the helper refused or did not answer) leaves the old configuration
+//!    live and `applied` unchanged, and records the refusal reason; the next pass retries.
 //!
-//! The files live in the agent-owned `/var/lib/nv-stx/services/frontend/` (SEAM-19 §3.9 "third-party config",
-//! agent-owned; D2: HAProxy reads it through group read). No new `HelperAction`: the reload is the existing `Reload`
-//! of the one unit the helper accepts it for.
+//! **ExecReload** (XO ruling R1, 20 November 2026; the kit of row 53s58 copies it). The command, run as
+//! `nvstx-frontend` in the frontend directory, is exactly
+//! `haproxy -c -q -f haproxy.cfg.new && mv haproxy.cfg.new haproxy.cfg && kill -USR2 $MAINPID`. As unit lines (a
+//! shell for `&&`; systemd turns `$$` into `$`, and the shell reads `MAINPID` from the environment systemd sets for
+//! `ExecReload`):
+//!
+//! ```text
+//! WorkingDirectory=/var/lib/nv-stx/services/frontend
+//! ExecReload=/bin/sh -c 'haproxy -c -q -f haproxy.cfg.new && mv haproxy.cfg.new haproxy.cfg && kill -USR2 $$MAINPID'
+//! ```
+//!
+//! A refused check exits non-zero before the `mv`: the live `haproxy.cfg` is untouched, `systemctl reload` fails and
+//! the helper answers a refusal.
+//!
+//! **Audit** (XO ruling R2; the SEAM-14 ruling's condition 5): ONE `mgt.frontend_config.internal_read` record per
+//! change ([`ChangeAudit`]): a new revision applied, or a refusal reason other than the last recorded one. A repeated
+//! identical refusal and an unchanged poll write nothing; unchanged polls only increment [`Reconciler::unchanged`] (no
+//! `nvstx_` metric: the agent has no cheap in-process counter pattern for one). The actor is this agent service
+//! instance; no principal is ever stamped.
+//!
+//! The files live in `/var/lib/nv-stx/services/frontend/` (SEAM-19 §3.9 "third-party config"). The directory is the
+//! kit's (the agent never creates it): writable by the agent and by `nvstx-frontend` (the `mv`), with its group
+//! inherited by the candidate so HAProxy can read it. No new `HelperAction`: the reload is the existing `Reload` of the
+//! one unit the helper accepts it for.
 
+pub(crate) mod audit;
 pub(crate) mod production;
 
 use std::fmt;
@@ -74,52 +99,45 @@ pub(crate) trait FrontendSource {
     fn fetch(&self) -> Result<Fetched, FetchError>;
 }
 
-/// What a fetch ended as, for its audit record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FetchOutcome<'a> {
-    /// A rendering at this revision and digest.
-    Served { revision: u64, digest: &'a str },
-    /// No rendering.
-    Failed(&'a FetchError),
+/// A change one pass made, the subject of its one audit record (module docs, "Audit").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// A new revision is live: `prior` the revision `applied.json` held before (0: none).
+    Applied { prior: u64, revision: u64 },
+    /// The pass was refused with this registered SEAM-20 code (a reason other than the last recorded one).
+    Refused { code: &'static str },
 }
 
-/// The audit record of each internal fetch (the XO's condition 3; SEAM-18 owns the fields). The actor is this agent
-/// service instance; no principal is ever stamped.
-pub(crate) trait FetchAudit {
-    /// Records one fetch of `binding`.
-    fn fetched(&self, binding: &Binding, outcome: FetchOutcome<'_>);
+/// The audit sink of reconcile changes (production: [`production::JournalAudit`], the J1
+/// `mgt.frontend_config.internal_read` record). The actor is this agent service instance; no principal is ever stamped.
+pub(crate) trait ChangeAudit {
+    /// Records one change of `binding`.
+    ///
+    /// # Errors
+    /// The record was not written: the change stays unrecorded and the next pass that sees it records it.
+    fn record(&self, binding: &Binding, change: &Change) -> Result<(), String>;
 }
 
-/// The disk, the check binary and the helper (production: [`production::DiskApply`]).
+/// The disk and the helper (production: [`production::DiskApply`]).
 pub(crate) trait Apply {
-    /// Whether the file at `path` exists. `Err` when it cannot be established (a refusal: never assumed present).
+    /// Whether a regular file exists at `path`, from its metadata only: never an open, a read or a directory listing
+    /// (XO ruling R1). `Err` when it cannot be established (a refusal: never assumed present).
     ///
     /// # Errors
     /// The reason it cannot be established.
     fn file_present(&self, path: &str) -> Result<bool, String>;
-    /// The SHA-256 (lowercase hex) of the installed `haproxy.cfg`, `None` when absent or unreadable.
-    fn installed_digest(&self) -> Option<String>;
-    /// Writes `haproxy.cfg.new` with `text` and `fsync`s it.
+    /// Writes `haproxy.cfg.new` with `text`, `fsync`s it and `fsync`s its directory. The only file the agent writes for
+    /// HAProxy.
     ///
     /// # Errors
     /// The write's failure.
     fn write_new(&self, text: &str) -> Result<(), String>;
-    /// Runs `<haproxy> -c -f haproxy.cfg.new`.
-    ///
-    /// # Errors
-    /// Why the check did not pass.
-    fn check_new(&self) -> Result<(), String>;
-    /// Removes `haproxy.cfg.new` (a refused candidate).
+    /// Removes `haproxy.cfg.new` (a candidate that could not be written whole).
     fn discard_new(&self);
-    /// Renames `haproxy.cfg.new` over `haproxy.cfg` and `fsync`s the directory.
+    /// Asks the helper to reload `nv-stx-frontend.service` (module docs, "ExecReload") and waits for its result.
     ///
     /// # Errors
-    /// The rename's or the directory sync's failure.
-    fn install_new(&self) -> Result<(), String>;
-    /// Asks the helper to reload `nv-stx-frontend.service` and waits for its result.
-    ///
-    /// # Errors
-    /// The helper's refusal, or no result.
+    /// The helper's refusal (the check refused the candidate, or the request was refused), or no result.
     fn reload(&self) -> Result<(), String>;
     /// The persisted `applied.json`, `None` when absent or unreadable.
     fn read_applied(&self) -> Option<Applied>;
@@ -160,7 +178,7 @@ impl Binding {
     }
 }
 
-/// Why a pass refused a rendering: nothing was written or reloaded.
+/// Why a pass refused a rendering before any reload: nothing reloaded, the old configuration live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// `lint` found violations (INV-NET-07); the first rule's name.
@@ -171,16 +189,12 @@ pub(crate) enum Refusal {
     Header,
     /// A `crt` other than this group's readiness client pem, or a `ca-file` other than the service-plane CA.
     ForeignFile(String),
-    /// A named file is missing.
+    /// A named file does not exist.
     MissingFile(String),
-    /// A named file's presence cannot be established.
+    /// A named file's existence cannot be established.
     Unverifiable(String),
     /// The candidate could not be written.
     Write(String),
-    /// `haproxy -c` did not pass.
-    Check(String),
-    /// The rename over `haproxy.cfg` failed.
-    Install(String),
 }
 
 impl fmt::Display for Refusal {
@@ -195,8 +209,6 @@ impl fmt::Display for Refusal {
             Self::MissingFile(p) => write!(f, "a file the text names is missing: {p}"),
             Self::Unverifiable(p) => write!(f, "a file the text names cannot be checked: {p}"),
             Self::Write(e) => write!(f, "the candidate could not be written: {e}"),
-            Self::Check(e) => write!(f, "the haproxy check did not pass: {e}"),
-            Self::Install(e) => write!(f, "the candidate could not be installed: {e}"),
         }
     }
 }
@@ -204,16 +216,71 @@ impl fmt::Display for Refusal {
 /// What one pass did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pass {
-    /// The digest is the applied one and installed: nothing done.
+    /// The digest is the applied one: nothing done.
     Unchanged,
-    /// Installed and reloaded; `applied.json` records it.
-    Applied { revision: u64 },
-    /// Refused (nothing written, nothing reloaded).
+    /// The candidate was written and the Reload succeeded; `applied.json` records it. `prior`: the revision it held
+    /// before (0: none).
+    Applied { prior: u64, revision: u64 },
+    /// Refused before any reload (nothing reloaded).
     Refused { revision: u64, reason: Refusal },
     /// No rendering this pass.
     FetchFailed(FetchError),
-    /// Installed, but the reload failed: `applied` unchanged, retried next pass.
+    /// The candidate was written, but the Reload failed: the old configuration live, `applied` unchanged, retried
+    /// next pass.
     ReloadFailed { revision: u64, reason: String },
+}
+
+/// The registered name of a SEAM-20 code (the producer checks registration, SEAM-18 §3.5); `ERR_INTERNAL` if absent.
+fn registered(code: nv_stx_errors::ErrorCode) -> &'static str {
+    nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |e| e.name())
+}
+
+impl Pass {
+    /// A refused pass's audit key (equal keys are the same reason: recorded once) and its registered SEAM-20 code;
+    /// `None` for [`Pass::Unchanged`] and [`Pass::Applied`]. A key never holds a varying error text, so a repeated
+    /// failure keeps its key.
+    pub(crate) fn refusal(&self) -> Option<(String, &'static str)> {
+        use nv_stx_errors::{err, net};
+        let render = registered(net::NET_FRONTEND_RENDER_INVALID);
+        Some(match self {
+            Self::Unchanged | Self::Applied { .. } => return None,
+            Self::Refused { reason, .. } => match reason {
+                Refusal::Lint(rule) => (format!("lint:{rule}"), render),
+                Refusal::DigestMismatch => ("digest".to_owned(), render),
+                Refusal::Header => ("header".to_owned(), render),
+                Refusal::ForeignFile(p) => (format!("foreign_file:{p}"), render),
+                Refusal::MissingFile(p) => (
+                    format!("missing_file:{p}"),
+                    registered(err::ERR_FAILED_PREREQUISITE),
+                ),
+                Refusal::Unverifiable(p) => (
+                    format!("unverifiable:{p}"),
+                    registered(err::ERR_FAILED_PREREQUISITE),
+                ),
+                Refusal::Write(_) => ("write".to_owned(), registered(err::ERR_PERSISTENCE_FAILED)),
+            },
+            Self::ReloadFailed { .. } => (
+                "reload".to_owned(),
+                registered(err::ERR_DEPENDENCY_UNAVAILABLE),
+            ),
+            Self::FetchFailed(e) => match e {
+                FetchError::Unavailable(_) => (
+                    "fetch_unavailable".to_owned(),
+                    registered(err::ERR_PROVIDER_UNAVAILABLE),
+                ),
+                // CP-023's own code when it is registered; an absent or unknown one is ERR_UNKNOWN_CODE
+                FetchError::Refused(c) => (
+                    format!("fetch_refused:{c}"),
+                    nv_stx_errors::registry::lookup_name(c)
+                        .map_or_else(|| registered(err::ERR_UNKNOWN_CODE), |e| e.name()),
+                ),
+                FetchError::Malformed(w) => (
+                    format!("fetch_malformed:{w}"),
+                    registered(err::ERR_MALFORMED_MESSAGE),
+                ),
+            },
+        })
+    }
 }
 
 /// SHA-256 of `b`, lowercase hex.
@@ -240,73 +307,121 @@ fn named_files(text: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The pure decide-and-apply over a source, an applier and an audit sink (module docs).
+/// The decide-and-apply over a source, an applier and an audit sink (module docs), with the audit state of this run.
 pub(crate) struct Reconciler<S, A, U> {
     pub(crate) binding: Binding,
     pub(crate) source: S,
     pub(crate) apply: A,
     pub(crate) audit: U,
+    /// The last recorded change: `applied` or a refusal's key. In memory: after a restart the first change is
+    /// recorded again.
+    last: Option<String>,
+    /// Passes that found nothing to do since start (the XO's R2 counter; no `nvstx_` metric, module docs).
+    pub(crate) unchanged: u64,
 }
 
-impl<S: FrontendSource, A: Apply, U: FetchAudit> Reconciler<S, A, U> {
-    /// One pass (module docs, steps 1-5).
-    pub(crate) fn pass(&self) -> Pass {
-        let fetched = self.source.fetch();
-        match &fetched {
-            Ok(f) => self.audit.fetched(
-                &self.binding,
-                FetchOutcome::Served {
-                    revision: f.revision,
-                    digest: &f.digest,
+/// The [`Reconciler::last`] value of an applied change.
+const LAST_APPLIED: &str = "applied";
+
+impl<S: FrontendSource, A: Apply, U: ChangeAudit> Reconciler<S, A, U> {
+    /// A reconciler with no change recorded yet.
+    pub(crate) fn new(binding: Binding, source: S, apply: A, audit: U) -> Self {
+        Self {
+            binding,
+            source,
+            apply,
+            audit,
+            last: None,
+            unchanged: 0,
+        }
+    }
+
+    /// One pass (module docs, steps 1-5), then its audit (module docs, "Audit").
+    pub(crate) fn pass(&mut self) -> Pass {
+        let pass = self.reconcile();
+        self.account(&pass);
+        pass
+    }
+
+    /// The audit half of a pass: count an unchanged poll, record an applied revision, record a refusal whose reason
+    /// is not the last recorded one.
+    fn account(&mut self, pass: &Pass) {
+        let (key, change) = match pass {
+            Pass::Unchanged => {
+                self.unchanged = self.unchanged.saturating_add(1);
+                return;
+            }
+            Pass::Applied { prior, revision } => (
+                LAST_APPLIED.to_owned(),
+                Change::Applied {
+                    prior: *prior,
+                    revision: *revision,
                 },
             ),
-            Err(e) => self.audit.fetched(&self.binding, FetchOutcome::Failed(e)),
+            p => {
+                let Some((key, code)) = p.refusal() else {
+                    return;
+                };
+                if self.last.as_deref() == Some(key.as_str()) {
+                    // the same reason as the last record: no record, the reason is not new
+                    return;
+                }
+                (key, Change::Refused { code })
+            }
+        };
+        match self.audit.record(&self.binding, &change) {
+            Ok(()) => self.last = Some(key),
+            // SEAM-18 INV-TEL-02: an unwritten record is not taken as recorded; the next pass that sees the change
+            // records it
+            Err(e) => tracing::warn!(f.reason = %e, f.change = ?change,
+                "frontend: the reconcile change's audit record was not written"),
         }
-        let f = match fetched {
+    }
+
+    /// Steps 1-5 (module docs).
+    fn reconcile(&self) -> Pass {
+        let f = match self.source.fetch() {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!(f.reason = %e, "frontend: no rendering this pass; HAProxy keeps its configuration");
+                tracing::debug!(f.reason = %e, "frontend: no rendering this pass; HAProxy keeps its configuration");
                 return Pass::FetchFailed(e);
             }
         };
         let revision = f.revision;
-        let installed = self.apply.installed_digest();
-        if self
-            .apply
-            .read_applied()
-            .is_some_and(|a| a.digest == f.digest && installed.as_deref() == Some(&a.digest))
-        {
+        let applied = self.apply.read_applied();
+        if applied.as_ref().is_some_and(|a| a.digest == f.digest) {
             return Pass::Unchanged;
         }
+        let prior = applied
+            .and_then(|a| a.revision.parse::<u64>().ok())
+            .unwrap_or(0);
         if let Err(reason) = self.checked(&f) {
             // SEAM-12 INV-NET-07: a refused rendering is never written or reloaded; the old configuration stays live
-            tracing::warn!(f.reason = %reason, f.revision = revision,
+            tracing::debug!(f.reason = %reason, f.revision = revision,
                 "frontend: the rendering is refused; HAProxy keeps its configuration");
             return Pass::Refused { revision, reason };
         }
-        if let Err(reason) = self.installed(&f.text) {
-            tracing::warn!(f.reason = %reason, f.revision = revision,
-                "frontend: the rendering is refused; HAProxy keeps its configuration");
-            return Pass::Refused { revision, reason };
+        if let Err(e) = self.apply.write_new(&f.text) {
+            self.apply.discard_new();
+            return Pass::Refused {
+                revision,
+                reason: Refusal::Write(e),
+            };
         }
         if let Err(reason) = self.apply.reload() {
-            tracing::warn!(f.reason = %reason, f.revision = revision,
-                "frontend: the reload failed; applied is unchanged and the next pass retries");
+            tracing::debug!(f.reason = %reason, f.revision = revision,
+                "frontend: the reload failed; the old configuration is live, applied is unchanged and the next pass retries");
             return Pass::ReloadFailed { revision, reason };
         }
-        let applied = Applied {
+        let record = Applied {
             revision: revision.to_string(),
             digest: f.digest,
         };
-        if let Err(e) = self.apply.write_applied(&applied) {
-            // the reload ran; the next pass sees no record, re-checks the same text and reloads once more
+        if let Err(e) = self.apply.write_applied(&record) {
+            // the reload ran; the next pass sees the old record, re-checks the same text and reloads once more
             tracing::warn!(f.reason = %e, f.revision = revision, "frontend: applied.json could not be written");
         }
-        tracing::info!(
-            f.revision = revision,
-            "frontend: the rendering is installed and HAProxy reloaded"
-        );
-        Pass::Applied { revision }
+        Pass::Applied { prior, revision }
     }
 
     /// Step 3's checks (module docs).
@@ -346,22 +461,6 @@ impl<S: FrontendSource, A: Apply, U: FetchAudit> Reconciler<S, A, U> {
             }
         }
         Ok(())
-    }
-
-    /// Step 4 (module docs): candidate, check, rename.
-    fn installed(&self, text: &str) -> Result<(), Refusal> {
-        if let Err(e) = self.apply.write_new(text) {
-            self.apply.discard_new();
-            return Err(Refusal::Write(e));
-        }
-        if let Err(e) = self.apply.check_new() {
-            self.apply.discard_new();
-            return Err(Refusal::Check(e));
-        }
-        self.apply.install_new().map_err(|e| {
-            self.apply.discard_new();
-            Refusal::Install(e)
-        })
     }
 }
 

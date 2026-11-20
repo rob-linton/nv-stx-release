@@ -4,14 +4,14 @@
 //! - ALLOW: both binding keys with the documented defaults, and every key set; the drop-in lines name exactly the
 //!   binding, for CP-023 only.
 //! - DENY: an absent table binds nothing; a bad token, a non-canonical or foreign-kind group ID, a missing key, a
-//!   relative or dotted check path, a poll period of 0 or over 3600, a wrong type and an unknown key all refuse the file
-//!   with their path (the agent exits 78); a value that fails its rule is never written into a drop-in.
+//!   poll period of 0 or over 3600, a wrong type and an unknown key (`haproxy` among them: the agent runs no HAProxy
+//!   binary, XO ruling R1) all refuse the file with their path (the agent exits 78); a value that fails its rule is never
+//!   written into a drop-in.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use nv_stx_config::bootstrap::{
     BootstrapError, CP023_ENV_FRONTEND_ID, CP023_ENV_FRONTEND_INGRESS_GROUP,
-    DEFAULT_FRONTEND_HAPROXY, DEFAULT_FRONTEND_POLL_S, Frontend, NodeBootstrap,
-    frontend_environment,
+    DEFAULT_FRONTEND_POLL_S, Frontend, NodeBootstrap, frontend_environment,
 };
 use nv_stx_types::id::IngressGroupId;
 
@@ -58,20 +58,16 @@ fn s58r_frontend_binding_parses_with_defaults_and_in_full() {
         Some(Frontend {
             ingress_group: ig(),
             frontend: "fe-01".into(),
-            haproxy: DEFAULT_FRONTEND_HAPROXY.into(),
             poll_s: DEFAULT_FRONTEND_POLL_S,
         })
     );
     let b = NodeBootstrap::parse(&with_frontend(&format!(
-        "ingress_group = \"{}\"\nfrontend = \"fe_a\"\nhaproxy = \"/opt/haproxy/sbin/haproxy\"\npoll_s = 3600",
+        "ingress_group = \"{}\"\nfrontend = \"fe_a\"\npoll_s = 3600",
         ig()
     )))
     .unwrap();
     let f = b.frontend.unwrap();
-    assert_eq!(
-        (f.haproxy.as_str(), f.poll_s),
-        ("/opt/haproxy/sbin/haproxy", 3600)
-    );
+    assert_eq!((f.frontend.as_str(), f.poll_s), ("fe_a", 3600));
 }
 
 #[test]
@@ -112,12 +108,9 @@ fn s58r_frontend_bad_values_refuse_the_file_with_their_path() {
         ("frontend = \"fe\"".to_owned(), "frontend.ingress_group"),
         (format!("ingress_group = \"{g}\""), "frontend.frontend"),
         (
-            format!("ingress_group = \"{g}\"\nfrontend = \"fe\"\nhaproxy = \"haproxy\""),
-            "frontend.haproxy",
-        ),
-        (
-            format!("ingress_group = \"{g}\"\nfrontend = \"fe\"\nhaproxy = \"/usr/../bin/sh\""),
-            "frontend.haproxy",
+            // the agent runs no HAProxy binary (XO ruling R1): the key is gone, so any value is refused
+            format!("ingress_group = \"{g}\"\nfrontend = \"fe\"\nhaproxy = \"/usr/sbin/haproxy\""),
+            "unknown:frontend.haproxy",
         ),
         (
             format!("ingress_group = \"{g}\"\nfrontend = \"fe\"\npoll_s = 0"),
@@ -153,7 +146,6 @@ fn s58r_frontend_environment_is_cp023_only_and_checked_again() {
     let f = Frontend {
         ingress_group: ig(),
         frontend: "fe-01".into(),
-        haproxy: DEFAULT_FRONTEND_HAPROXY.into(),
         poll_s: 5,
     };
     assert_eq!(

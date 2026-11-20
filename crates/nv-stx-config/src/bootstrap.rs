@@ -87,20 +87,13 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
     // S4.28 R2b (interim, like `[providers]`): the nvi-11-bmc adapter's BMC address and certificate pin
     ("bmc", &["base_url", "tls_pin"]),
     // S5.8 slice 9, interim (D3), replaced by the assignment record (SEAM-11/12): this node's frontend binding
-    (
-        "frontend",
-        &["ingress_group", "frontend", "haproxy", "poll_s"],
-    ),
+    ("frontend", &["ingress_group", "frontend", "poll_s"]),
 ];
 
-/// `[frontend] haproxy`'s default: the pinned HAProxy binary the agent runs `-c` with (S5.8 slice 9).
-pub const DEFAULT_FRONTEND_HAPROXY: &str = "/usr/sbin/haproxy";
 /// `[frontend] poll_s`'s default (S5.8 slice 9).
 pub const DEFAULT_FRONTEND_POLL_S: u32 = 5;
 /// `[frontend] poll_s`'s largest value.
 pub const MAX_FRONTEND_POLL_S: u32 = 3600;
-/// The longest `[frontend] haproxy` path, in bytes.
-pub const MAX_FRONTEND_HAPROXY_BYTES: usize = 256;
 
 /// CP-023's service drop-in variable carrying `[frontend] ingress_group` (S5.8 slice 9, SEAM-14 owner ruling, nv-stx7,
 /// 20 Nov 2026 (S5.8 slice 9, option b)): the binding the closed internal frontend-config op renders, written by the
@@ -110,8 +103,8 @@ pub const CP023_ENV_FRONTEND_INGRESS_GROUP: &str = "NVSTX_CP023_FRONTEND_INGRESS
 pub const CP023_ENV_FRONTEND_ID: &str = "NVSTX_CP023_FRONTEND_ID";
 
 /// `[frontend]` (S5.8 slice 9, interim (D3), replaced by the assignment record (SEAM-11/12)): the ingress group and
-/// frontend this node serves as an agent-managed HAProxy frontend (SEAM-12 §3.10.4 `Managed`), the check binary and
-/// the poll period. An absent table binds nothing: the agent runs no frontend reconciler and CP-023's closed internal
+/// frontend this node serves as an agent-managed HAProxy frontend (SEAM-12 §3.10.4 `Managed`) and the poll period. The
+/// agent runs no HAProxy binary (XO ruling R1, 20 November 2026): the frontend unit's `ExecReload` checks the candidate. An absent table binds nothing: the agent runs no frontend reconciler and CP-023's closed internal
 /// frontend-config op answers nothing (fail closed, no default and no first-frontend fallback). Every set value is
 /// checked at load; a bad one refuses the file (exit 78).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,8 +113,6 @@ pub struct Frontend {
     pub ingress_group: String,
     /// `frontend`: the SEAM-12 frontend token ([`check_frontend_token`]).
     pub frontend: String,
-    /// `haproxy`: the absolute path of the check binary ([`DEFAULT_FRONTEND_HAPROXY`] when absent).
-    pub haproxy: String,
     /// `poll_s`: seconds between passes, 1..=[`MAX_FRONTEND_POLL_S`] ([`DEFAULT_FRONTEND_POLL_S`] when absent).
     pub poll_s: u32,
 }
@@ -154,24 +145,6 @@ pub fn check_frontend_ingress_group(s: &str) -> Result<(), &'static str> {
         .filter(|g| g.to_text() == s)
         .map(|_| ())
         .ok_or("must be the canonical text of an ingress group ID (ig_...)")
-}
-
-/// `[frontend] haproxy`: an absolute path of at most [`MAX_FRONTEND_HAPROXY_BYTES`] bytes of printable ASCII with no
-/// space, `.` or `..` component, or empty component.
-///
-/// # Errors
-/// The rule; the value is never echoed.
-pub fn check_frontend_haproxy(s: &str) -> Result<(), &'static str> {
-    let rest = s.strip_prefix('/').ok_or("must be an absolute path")?;
-    if s.len() > MAX_FRONTEND_HAPROXY_BYTES
-        || !s.bytes().all(|b| b.is_ascii_graphic())
-        || rest
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-    {
-        return Err("must be a plain absolute path of printable ASCII, at most 256 bytes");
-    }
-    Ok(())
 }
 
 /// The `Environment=` lines of CP-023's service drop-in that carry this node's `[frontend]` binding (S5.8 slice 9):
@@ -1168,14 +1141,6 @@ impl NodeBootstrap {
                     rule(v).map_err(|reason| invalid(&path, reason))?;
                     Ok(v.to_owned())
                 };
-                let haproxy = match opt(t, "frontend", "haproxy")? {
-                    None => DEFAULT_FRONTEND_HAPROXY.to_owned(),
-                    Some(v) => {
-                        let (v, path) = string(v)?;
-                        check_frontend_haproxy(v).map_err(|reason| invalid(&path, reason))?;
-                        v.to_owned()
-                    }
-                };
                 let poll_s = match opt(t, "frontend", "poll_s")? {
                     None => DEFAULT_FRONTEND_POLL_S,
                     Some((Value::Integer(n), path)) => u32::try_from(*n)
@@ -1189,7 +1154,6 @@ impl NodeBootstrap {
                 Some(Frontend {
                     ingress_group: checked("ingress_group", check_frontend_ingress_group)?,
                     frontend: checked("frontend", check_frontend_token)?,
-                    haproxy,
                     poll_s,
                 })
             }
@@ -1290,7 +1254,6 @@ impl NodeBootstrap {
         if let Some(f) = &self.frontend {
             put("frontend.ingress_group", s(&f.ingress_group));
             put("frontend.frontend", s(&f.frontend));
-            put("frontend.haproxy", s(&f.haproxy));
             put("frontend.poll_s", ConfigValue::Integer(i64::from(f.poll_s)));
         }
         out

@@ -1,6 +1,6 @@
 //! S5.8 slice 9: the production halves of the frontend reconciler (module docs of [`super`]): CP-023's closed internal
-//! op as the source, the agent-owned directory with the `haproxy -c` check and the helper's reload as the applier, the
-//! audit sink, and the `frontend-reconcile` thread.
+//! op as the source, the frontend directory's candidate file and the helper's reload as the applier, the J1 audit sink,
+//! and the `frontend-reconcile` thread.
 //!
 //! **The fetch** (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)). The request rides
 //! `METHOD_FRONTEND_CONFIG_INTERNAL` on CP-023's supervised `nvpv/1` session, which CP-023 accepted only from the
@@ -15,7 +15,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nv_stx_config::helper::{
@@ -29,13 +29,14 @@ use nv_stx_mgmt_api::dispatch::{
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{ClusterId, NodeId, OperationId};
+use nv_stx_types::id::{ClusterId, IngressGroupId, NodeId, OperationId};
 use prost::Message as _;
 
 use super::{
-    Applied, Apply, Binding, FetchAudit, FetchError, FetchOutcome, Fetched, FrontendSource,
+    Applied, Apply, Binding, Change, ChangeAudit, FetchError, Fetched, FrontendSource,
     InternalRoute, Pass, Reconciler,
 };
+use crate::journal::store::Store;
 use crate::mgmt::cluster_dispatch::RouteFailure;
 use crate::mgmt::cluster_session::{SccFailure, StorageScc};
 use crate::mgmt::listener::OsEntropy;
@@ -193,62 +194,114 @@ pub(crate) fn decode_answer(r: &dispatch::DispatchResponse) -> Result<Fetched, F
     })
 }
 
-/// The interim audit sink (the XO's condition 3): one structured record per fetch on the agent's log, naming this
-/// agent as the actor, the binding, the outcome and, when served, the revision and digest; never a principal. A SEAM-18
-/// audit kind for it is owed (none fits; its code comes from the SEAM-18 ledger).
-pub(crate) struct LogAudit;
+/// The persisted development epoch while the node is in Development (`None` in production), for the audit mode stamp.
+pub(crate) type DevelopmentNow = Arc<dyn Fn() -> Option<DevelopmentEpoch> + Send + Sync>;
 
-impl FetchAudit for LogAudit {
-    fn fetched(&self, binding: &Binding, outcome: FetchOutcome<'_>) {
-        match outcome {
-            FetchOutcome::Served { revision, digest } => tracing::info!(
-                audit = "frontend_config.internal_read",
+/// The J1 audit sink (XO ruling R2): each change is one `mgt.frontend_config.internal_read` event through the host
+/// journal's audit-only door ([`super::audit`]), and the same change as one structured log line. It blocks on one
+/// `fdatasync`; the reconcile thread is off the runtime.
+pub(crate) struct JournalAudit {
+    pub(crate) journal: Arc<Mutex<Store>>,
+    pub(crate) node: NodeId,
+    pub(crate) development: DevelopmentNow,
+}
+
+/// Nanoseconds since the Unix epoch now (0 before it, never expected).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "S5.8 slice 9: the change record's occurred_unix_ns, stamped clock Unqualified (as every agent J1 record); \
+              no SEAM-06 trusted time in the agent yet, and nothing is decided on it"
+)]
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+/// Writes `change` of `group` as one J1 record into `journal` for `node` at `occurred_unix_ns`.
+///
+/// # Errors
+/// The record could not be built or written: nothing is recorded.
+pub(crate) fn write_change(
+    journal: &Mutex<Store>,
+    node: &NodeId,
+    occurred_unix_ns: i64,
+    group: &IngressGroupId,
+    change: &Change,
+    development: Option<DevelopmentEpoch>,
+) -> Result<(), String> {
+    let ev = super::audit::decoded(
+        *node.as_bytes(),
+        occurred_unix_ns,
+        group,
+        change,
+        development,
+    )?;
+    journal
+        .lock()
+        .map_err(|_| "the host journal's lock is poisoned".to_owned())?
+        .append_audit_event(&ev)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+impl ChangeAudit for JournalAudit {
+    fn record(&self, binding: &Binding, change: &Change) -> Result<(), String> {
+        write_change(
+            &self.journal,
+            &self.node,
+            now_ns(),
+            &binding.group,
+            change,
+            (self.development)(),
+        )?;
+        match change {
+            Change::Applied { prior, revision } => tracing::info!(
+                audit = "mgt.frontend_config.internal_read",
                 actor = "agent",
                 f.ingress_group = %binding.group,
                 f.frontend = binding.frontend.as_str(),
-                f.outcome = "served",
+                f.outcome = "applied",
+                f.prior_revision = prior,
                 f.revision = revision,
-                f.digest = digest,
-                "frontend: internal frontend-config read"
+                "frontend: a new rendering is live (HAProxy reloaded)"
             ),
-            FetchOutcome::Failed(e) => tracing::info!(
-                audit = "frontend_config.internal_read",
+            Change::Refused { code } => tracing::warn!(
+                audit = "mgt.frontend_config.internal_read",
                 actor = "agent",
                 f.ingress_group = %binding.group,
                 f.frontend = binding.frontend.as_str(),
-                f.outcome = "failed",
-                f.reason = %e,
-                "frontend: internal frontend-config read"
+                f.outcome = "refused",
+                f.code = code,
+                "frontend: the reconcile is refused; HAProxy keeps its configuration"
             ),
         }
+        Ok(())
     }
 }
 
-/// The installed configuration's file name.
-pub(crate) const CONFIG_FILE: &str = "haproxy.cfg";
-/// The candidate's file name.
+/// The candidate's file name: the only file the agent writes for HAProxy (`haproxy.cfg` is the unit's `ExecReload`'s).
 pub(crate) const CANDIDATE_FILE: &str = "haproxy.cfg.new";
 /// The applied record's file name.
 pub(crate) const APPLIED_FILE: &str = "applied.json";
-/// How long the check binary may run.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a reload's result is waited for.
 const RELOAD_WAIT: Duration = Duration::from_secs(60);
 /// The largest `applied.json` read.
 const MAX_APPLIED_BYTES: u64 = 4096;
-/// The largest installed configuration hashed.
-const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 /// The journal sequence and persisted development epoch a helper request is bound to.
 pub(crate) type HelperInputs =
     Arc<dyn Fn() -> (Option<u64>, Option<DevelopmentEpoch>) + Send + Sync>;
 
-/// The agent-owned directory, the check binary and the helper's queue (module docs of [`super`]).
+/// The frontend directory and the helper's queue (module docs of [`super`]).
 pub(crate) struct DiskApply {
-    /// `/var/lib/nv-stx/services/frontend`.
+    /// `/var/lib/nv-stx/services/frontend` (the kit's; never created here).
     pub(crate) dir: PathBuf,
-    /// `[frontend] haproxy`.
-    pub(crate) haproxy: PathBuf,
+    /// The root the rendering's absolute file paths are resolved under: `/` in production (a test's directory in
+    /// tests). The paths reaching it are only the two the checks admitted (this group's pem and the CA).
+    pub(crate) fs_root: PathBuf,
     /// `<runtime>/helper/queue`.
     pub(crate) queue: PathBuf,
     /// `<runtime>/helper/results`.
@@ -286,27 +339,21 @@ fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
 
 impl Apply for DiskApply {
     fn file_present(&self, path: &str) -> Result<bool, String> {
-        match std::fs::metadata(path) {
+        // XO ruling R1: existence from metadata only (one stat(2); traverse permission on the directories suffices):
+        // the key material is never opened or read, and no directory is listed
+        let rel = path
+            .strip_prefix('/')
+            .ok_or_else(|| "not an absolute path".to_owned())?;
+        match std::fs::metadata(self.fs_root.join(rel)) {
             Ok(m) => Ok(m.is_file()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.kind().to_string()),
         }
     }
 
-    fn installed_digest(&self) -> Option<String> {
-        read_bounded(&self.dir.join(CONFIG_FILE), MAX_CONFIG_BYTES).map(|b| super::sha256_hex(&b))
-    }
-
     fn write_new(&self, text: &str) -> Result<(), String> {
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-        // the directory is packaging's; a bed without it gets one the agent owns
-        if !self.dir.is_dir() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o750)
-                .create(&self.dir)
-                .map_err(|e| e.to_string())?;
-        }
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // the directory is the kit's: writable by the agent and by nvstx-frontend, its group inherited by the candidate
         let p = self.dir.join(CANDIDATE_FILE);
         let _ = std::fs::remove_file(&p);
         let mut f = std::fs::OpenOptions::new()
@@ -317,44 +364,16 @@ impl Apply for DiskApply {
             .map_err(|e| e.to_string())?;
         f.write_all(text.as_bytes())
             .and_then(|()| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(f);
+        // the candidate's directory entry is durable before the unit's ExecReload renames it
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
             .map_err(|e| e.to_string())
-    }
-
-    fn check_new(&self) -> Result<(), String> {
-        let mut child = std::process::Command::new(&self.haproxy)
-            .arg("-c")
-            .arg("-f")
-            .arg(self.dir.join(CANDIDATE_FILE))
-            .env_clear()
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", self.haproxy.display()))?;
-        let start = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(s)) if s.success() => return Ok(()),
-                Ok(Some(s)) => return Err(format!("exit {s}")),
-                Ok(None) if start.elapsed() >= CHECK_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("timed out".into());
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
     }
 
     fn discard_new(&self) {
         let _ = std::fs::remove_file(self.dir.join(CANDIDATE_FILE));
-    }
-
-    fn install_new(&self) -> Result<(), String> {
-        std::fs::rename(self.dir.join(CANDIDATE_FILE), self.dir.join(CONFIG_FILE))
-            .and_then(|()| std::fs::File::open(&self.dir)?.sync_all())
-            .map_err(|e| e.to_string())
     }
 
     fn reload(&self) -> Result<(), String> {
@@ -418,6 +437,9 @@ pub(crate) struct Wiring {
     pub(crate) runtime_dir: PathBuf,
     pub(crate) node: NodeId,
     pub(crate) inputs: HelperInputs,
+    /// The host journal the change records go to.
+    pub(crate) journal: Arc<Mutex<Store>>,
+    pub(crate) development: DevelopmentNow,
 }
 
 /// Starts the `frontend-reconcile` thread: a pass at start, then one every `poll_s`. Nothing starts without a typed
@@ -435,31 +457,37 @@ pub(crate) fn spawn(w: Wiring) {
         }
     };
     let poll = Duration::from_secs(u64::from(w.frontend.poll_s));
-    let reconciler = Reconciler {
+    let mut reconciler = Reconciler::new(
         binding,
-        source: Cp023Source {
+        Cp023Source {
             route: w.route,
             storage: w.storage,
             cluster,
         },
-        apply: DiskApply {
+        DiskApply {
             dir: w.services_root.join("frontend"),
-            haproxy: PathBuf::from(&w.frontend.haproxy),
+            fs_root: PathBuf::from("/"),
             queue: w.runtime_dir.join("helper/queue"),
             results: w.runtime_dir.join("helper/results"),
             node: w.node,
             inputs: w.inputs,
             reload_wait: RELOAD_WAIT,
         },
-        audit: LogAudit,
-    };
+        JournalAudit {
+            journal: w.journal,
+            node: w.node,
+            development: w.development,
+        },
+    );
     let spawned = std::thread::Builder::new()
         .name("frontend-reconcile".to_owned())
         .spawn(move || {
             loop {
+                // unchanged polls only count (Reconciler::unchanged); a change is audited by the reconciler
                 match reconciler.pass() {
                     Pass::Unchanged => {}
-                    p => tracing::debug!(f.pass = ?p, "frontend: reconcile pass"),
+                    p => tracing::debug!(f.pass = ?p, f.unchanged_polls = reconciler.unchanged,
+                        "frontend: reconcile pass"),
                 }
                 std::thread::sleep(poll);
             }
