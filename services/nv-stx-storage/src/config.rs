@@ -260,6 +260,11 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     scrub: ScrubValues,
+    /// S3.8 (`[plugins] capabilities`, [`PLUGIN_CAPABILITIES_KEY`]): the operator's grant to bound plugin workers on the
+    /// product binding route. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    plugins: PluginsValues,
     /// S4.4 task 5b (`[rebalance] bytes_per_pass`, XO MAJOR of 17 November 2026): the bytes one reclaimer pass may move
     /// off pools past high-water to pools below it; absent is 1 GiB, 0 is no rebalance. `data-path` builds only (every
     /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
@@ -398,6 +403,47 @@ struct AcceleratorsValues {
 /// S4.13 slice 2: the key path of the selected shim release (R34 (1): `"sha256:"` + 64 lowercase hex, digest only).
 #[cfg(feature = "provider-cp-015")]
 pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECTOR_KEY;
+
+/// S3.8: the `[plugins]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginsValues {
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// S3.8: the key path of the operator's grant to bound plugin workers ([`StorageConfig::plugin_capabilities`]).
+#[cfg(feature = "data-path")]
+pub(crate) const PLUGIN_CAPABILITIES_KEY: &str = "plugins.capabilities";
+
+/// S3.8: the capabilities `[plugins] capabilities` may name: those a worker unit implements
+/// (`nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES`) except the webhook egress, which only the
+/// `[dev_worker]` route configures destinations for.
+#[cfg(feature = "data-path")]
+pub(crate) const PRODUCT_PLUGIN_CAPABILITIES: [&str; 3] =
+    ["log.emit", "metric.emit", "state.private"];
+
+/// S3.8: the operator's grant, checked: each name one of [`PRODUCT_PLUGIN_CAPABILITIES`], none twice.
+#[cfg(feature = "data-path")]
+fn plugin_capabilities(v: &PluginsValues) -> Result<Vec<String>, StorageConfigError> {
+    if v.capabilities
+        .iter()
+        .any(|c| !PRODUCT_PLUGIN_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Err(field(
+            PLUGIN_CAPABILITIES_KEY,
+            "each must be one a bound worker is granted on this route (log.emit, metric.emit, state.private)",
+        ));
+    }
+    let mut seen = v.capabilities.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != v.capabilities.len() {
+        return Err(field(PLUGIN_CAPABILITIES_KEY, "names a capability twice"));
+    }
+    Ok(v.capabilities.clone())
+}
 
 /// S4.4 slice 2: the `[scrub]` table.
 #[cfg(feature = "data-path")]
@@ -1287,8 +1333,9 @@ struct DevWorkerValues {
     #[serde(default)]
     output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
-    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; (S3.8) without one the local route grants the
+    /// rest as far as local development implements them. Absent or empty: no grant, so every host call is denied.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1306,6 +1353,10 @@ struct DevWorkerValues {
     /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
     #[serde(default)]
     get_admit: bool,
+    /// S3.8 slice 8: `true` also runs `put.inspect` on this worker on every whole PutObject's first window, before it
+    /// is staged (a required gate: a veto or a failure refuses the PUT). Absent or `false`: no put.inspect gate runs.
+    #[serde(default)]
+    put_inspect: bool,
 }
 
 /// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
@@ -1409,6 +1460,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) pre_publish: bool,
     /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
     pub(crate) get_admit: bool,
+    /// S3.8 slice 8: whether this worker also answers `put.inspect` on every whole PutObject's first window
+    /// (`[dev_worker] put_inspect`).
+    pub(crate) put_inspect: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -1455,6 +1509,7 @@ fn dev_worker(
         webhooks,
         pre_publish: v.pre_publish,
         get_admit: v.get_admit,
+        put_inspect: v.put_inspect,
     }))
 }
 
@@ -1474,13 +1529,19 @@ fn dev_worker_grant(
         return Err(field(
             DEV_WORKER_KEY,
             "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1)",
+             egress:https-webhook-v1, state.private)",
         ));
     }
-    if !v.capabilities.is_empty() && !slot {
+    // S3.8: the local route applies a grant too (as far as local development implements it); the webhook egress is the
+    // worker unit route's only
+    if v.capabilities
+        .iter()
+        .any(|c| c == "egress:https-webhook-v1")
+        && !slot
+    {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities need slot_uid: only the worker unit route applies a grant",
+            "capabilities: egress:https-webhook-v1 needs slot_uid (only the worker unit route has the egress)",
         ));
     }
     Ok((
@@ -2295,6 +2356,11 @@ pub(crate) struct StorageConfig {
     /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
     #[cfg(feature = "data-path")]
     pub(crate) scrub_bytes_per_s: u64,
+    /// S3.8: the capabilities the operator grants bound plugin workers on the product binding route
+    /// ([`PLUGIN_CAPABILITIES_KEY`]). A worker gets the ones its release also requests (SEAM-16 INV-EXT-14: no input
+    /// adds a capability); empty (the default) grants none, so every host call is denied.
+    #[cfg(feature = "data-path")]
+    pub(crate) plugin_capabilities: Vec<String>,
     /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
     #[cfg(feature = "data-path")]
     pub(crate) rebalance_bytes_per_pass: u64,
@@ -3030,6 +3096,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
+        plugin_capabilities: plugin_capabilities(&v.plugins)?,
         #[cfg(feature = "data-path")]
         rebalance_bytes_per_pass: v.rebalance.bytes_per_pass,
         #[cfg(feature = "data-path")]

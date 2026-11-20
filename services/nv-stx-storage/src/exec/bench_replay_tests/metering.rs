@@ -750,7 +750,7 @@ fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
 /// behaviour of each publisher under that value is the tests above (an independent oracle: the double's committed
 /// rows). A reading check, not a run: it is green only while each site names the host's field in these spellings.
 ///
-/// Sites: `ExecHost::bench_replay`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
+/// Sites: `ExecHost::replay_scanned`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
 /// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
 /// `MdPublisher` (route_put.rs), and (S4.18 T2-1c-1) `RepositoryWriter::put`'s `MdPublisher` (repository_write.rs, a
 /// backup writer's repository object, E10 under the writer's switch). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
@@ -769,7 +769,7 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
             ("exec/derived.rs", "publish", "MdPublisher"),
             ("exec/repository_write.rs", "put", "MdPublisher"),
             ("exec/route_put.rs", "port", "MdPublisher"),
-            ("exec/serve.rs", "bench_replay", "MdBackground"),
+            ("exec/serve.rs", "replay_scanned", "MdBackground"),
             ("exec/serve.rs", "put", "MdPublisher"),
             ("exec/serve.rs", "put", "MdBackground"),
             ("exec/serve.rs", "complete_one_sync", "MdBackground"),

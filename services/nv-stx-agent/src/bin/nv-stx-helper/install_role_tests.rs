@@ -629,8 +629,8 @@ fn b1_allow_a_kms_service_release_installs_inertly_and_then_activates() {
 }
 
 /// DENY (slice (b1)): every kind InstallRelease still does not install (all but provider, plugin, native-dependency,
-/// kms-service and, since storage admission PR2, data-service) is refused, even on a KMS card, and leaves no release,
-/// no `roles/` and no systemctl call.
+/// kms-service, since storage admission PR2 data-service, and since OQ-D0-17 (B) slice 2 third-party-runtime, whose
+/// own tests are below) is refused, even on a KMS card, and leaves no release, no `roles/` and no systemctl call.
 #[test]
 fn b1_deny_install_of_every_kind_install_release_does_not_take() {
     let takes = [
@@ -639,12 +639,22 @@ fn b1_deny_install_of_every_kind_install_release_does_not_take() {
         ArtifactKind::NativeDependency,
         ArtifactKind::KmsService,
         ArtifactKind::DataService,
+        ArtifactKind::ThirdPartyRuntime,
     ];
     let others: Vec<ArtifactKind> = ArtifactKind::ALL
         .into_iter()
         .filter(|k| !takes.contains(k))
         .collect();
-    assert_eq!(others.len(), 4, "{others:?}");
+    // core, management-service and profile, spelled out
+    assert_eq!(
+        others,
+        [
+            ArtifactKind::Core,
+            ArtifactKind::ManagementService,
+            ArtifactKind::Profile
+        ],
+        "{others:?}"
+    );
     for (n, kind) in others.into_iter().enumerate() {
         let b = kms_bed();
         let mut fs = files(KMS_EP);
@@ -1079,5 +1089,349 @@ fn storage_adopted_activation_interrupted_after_the_link_is_finished_by_a_rerun(
         "DEP_HELPER_REFUSED",
         "roles/kms/active exists without its generation file",
         &before,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// OQ-D0-17 (B) slice 2: InstallRelease takes a third-party-runtime release (the TiKV or PD member), inertly, held to its
+// interim upstream build record (OD-DEP-30); the installed release then activates as role metadata-tikv or metadata-pd.
+// The oracles are spelled out here: each unit, role, entrypoint and account, and the entrypoint's SHA-256 (of the
+// install fixture's b"abc", the FIPS 180-2 test vector), never read from the compiled row or computed by the helper.
+
+/// (unit, role, entrypoint, `ServiceRole`) of each third-party-runtime member, spelled out.
+const TPR: [(&str, &str, &str, ServiceRole); 2] = [
+    (
+        "nv-stx-tikv.service",
+        "metadata-tikv",
+        "tikv-server",
+        ServiceRole::MetadataTikv,
+    ),
+    (
+        "nv-stx-pd.service",
+        "metadata-pd",
+        "pd-server",
+        ServiceRole::MetadataPd,
+    ),
+];
+
+/// SHA-256 of b"abc", the install fixture's entrypoint bytes (FIPS 180-2 appendix B.1).
+const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// The members' account (both units' `User=`, SEAM-19 §3.4), spelled out.
+const TIKV_PW: &str =
+    "nvstx-tikv:x:993:993:nv-stx metadata store (TiKV, PD):/var/lib/nv-stx/tikv:/usr/sbin/nologin";
+
+/// The interim upstream build record's bytes, written as literal JSON here (not by the library's writer), naming
+/// `bin/<ep>` with `binary_sha256`.
+fn upstream_record(ep: &str, binary_sha256: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": "nv-stx.upstream-build.interim.v1",
+        "component": ep.trim_end_matches("-server"),
+        "version": "v8.5.8",
+        "upstream_url": format!("https://tiup-mirrors.pingcap.com/{ep}-v8.5.8-linux-arm64.tar.gz"),
+        "tarball_sha256": "24".repeat(32),
+        "tarball_bytes": 421_225_932,
+        "entrypoint": format!("bin/{ep}"),
+        "binary_sha256": binary_sha256
+    }))
+    .unwrap()
+}
+
+/// The third-party-runtime release files of `ep`: the install fixture's files, the unit file of `unit` and the
+/// upstream build record `record`.
+fn tpr_files(ep: &'static str, unit: &str, record: Vec<u8>) -> Vec<F> {
+    let mut fs = files(ep);
+    assert_eq!(fs[0].1, b"abc", "the fixture entrypoint");
+    let unit_path: &'static str = Box::leak(format!("units/{unit}").into_boxed_str());
+    fs.push((
+        unit_path,
+        format!("[Unit]\nDescription={unit}\n").into_bytes(),
+        "0444",
+    ));
+    fs.push(("share/upstream-build.json", record, "0444"));
+    fs
+}
+
+/// The JCS manifest of a third-party-runtime release of `ep` listing `fs` and the units `units` (each bound to the
+/// first `units/` file).
+fn tpr_manifest(ep: &str, fs: &[F], units: &[&str]) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&manifest(
+        "third-party-runtime",
+        "third-party-runtime",
+        ep,
+        fs,
+    ))
+    .unwrap();
+    let unit_file = fs.iter().find(|(p, _, _)| p.starts_with("units/")).unwrap();
+    v["units"] = Value::Array(
+        units
+            .iter()
+            .map(|u| {
+                json!({"unit": u, "path": unit_file.0,
+                       "sha256": hex(&nv_stx_package::sha256(&unit_file.1))})
+            })
+            .collect(),
+    );
+    jcs(&v).unwrap()
+}
+
+/// The bed's `/etc/passwd` with the members' account.
+fn tikv_passwd(b: &Bed) {
+    let etc = b.dir.join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    mode(&etc, 0o755);
+    let text = format!(
+        "{}{}\n{TIKV_PW}\n",
+        crate::tests::BASE_PASSWD,
+        crate::tests::AGENT_PW
+    );
+    std::fs::write(etc.join("passwd"), text).unwrap();
+    mode(&etc.join("passwd"), 0o644);
+}
+
+/// A `RoleActivation` frame of `role` at `seq`, encoded by the one codec.
+fn role_at(
+    role: ServiceRole,
+    seq: u64,
+    d: &ArtifactDigest,
+    generation: u64,
+    state: ActivationState,
+) -> (u64, Vec<u8>) {
+    let r = RoleActivation {
+        role,
+        artifact: *d,
+        generation: NonZeroU64::new(generation).unwrap(),
+        state,
+    };
+    (seq, role_activation::encode(&r).unwrap())
+}
+
+/// A refused InstallRelease: `code`, naming `cause`, a `refused` result, no release or tmp tree, and inert.
+fn tpr_refused(b: &Bed, id: &str, d: &ArtifactDigest, code: &str, cause: &str) {
+    let mut sys = Rec::default();
+    let e = install(b, id, d, &mut sys).unwrap_err();
+    assert_eq!(e.code, code, "{}", e.detail);
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert_eq!(result(b, id)["outcome"], "refused");
+    assert!(!b.state.join(format!("releases/{}", hex(&d.0))).exists());
+    assert!(
+        !b.state
+            .join(format!("releases/.tmp-{}", hex(&d.0)))
+            .exists()
+    );
+    inert(b, &sys);
+}
+
+/// ALLOW: for TiKV and for PD, InstallRelease installs the third-party-runtime release (its entrypoint 0555 with the
+/// fixture's bytes, the upstream build record and the unit file 0444) into `releases/<hex>`, inertly (no systemctl
+/// call, nothing under `roles/`), on a node that is not a metadata member; a second install is "already installed".
+/// Then, on a node holding `nvstx-tikv`, `ActivateGeneration {target: {role: <role>}}` bound to the role's
+/// `activating` record writes `roles/<role>/active` and `generation` 1, and the independent role reader admits the
+/// release under `(role, entrypoint)`.
+#[test]
+fn tpr_allow_tikv_and_pd_releases_install_inertly_and_then_activate() {
+    for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
+        let b = bed();
+        let fs = tpr_files(ep, unit, upstream_record(ep, ABC_SHA256));
+        let d = stage_in(&b.state, &tpr_manifest(ep, &fs, &[unit]), &fs);
+        let id = |k: u32| op(u32::try_from(n).unwrap() * 10 + k);
+        let mut sys = Rec::default();
+        assert_eq!(
+            install(&b, &id(1), &d, &mut sys),
+            Ok(Done::Executed),
+            "{unit}"
+        );
+        assert_eq!(result(&b, &id(1))["outcome"], "executed");
+        let rel = b.state.join(format!("releases/{}", hex(&d.0)));
+        for (p, bytes, m) in &fs {
+            let md = std::fs::metadata(rel.join(p)).unwrap();
+            let want = if *m == "0555" { 0o555 } else { 0o444 };
+            assert_eq!(&std::fs::read(rel.join(p)).unwrap(), bytes, "{unit}: {p}");
+            assert_eq!(
+                (md.permissions().mode() & 0o7777, md.uid()),
+                (want, b.uid),
+                "{unit}: {p}"
+            );
+        }
+        assert_eq!(
+            hex(&nv_stx_package::sha256(
+                &std::fs::read(rel.join(format!("bin/{ep}"))).unwrap()
+            )),
+            ABC_SHA256
+        );
+        inert(&b, &sys);
+        assert_eq!(install(&b, &id(2), &d, &mut sys), Ok(Done::Executed));
+        assert!(
+            result(&b, &id(2))["detail"]
+                .as_str()
+                .unwrap()
+                .contains("already installed")
+        );
+        inert(&b, &sys);
+        tikv_passwd(&b);
+        let j = vec![role_at(service_role, 5, &d, 1, ActivationState::Activating)];
+        put(&b, &id(3), 5, json!({ "role": role }), &d, 0);
+        assert_eq!(
+            run_with(&b, &j, &mut NoFailpoints),
+            Ok(Done::Executed),
+            "{unit}"
+        );
+        assert_eq!(result(&b, &id(3))["outcome"], "executed");
+        let dir = b.state.join("roles").join(role);
+        assert_eq!(
+            std::fs::read_link(dir.join("active"))
+                .unwrap()
+                .to_string_lossy(),
+            format!("../../releases/{}", hex(&d.0))
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("generation")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            crate::release::admitted_role_release(
+                &ReleaseRoot {
+                    root: &b.host.root,
+                    root_path: &b.dir,
+                    state: &CARD_STATE,
+                    owner_uid: b.uid,
+                },
+                (role, ep),
+            ),
+            Ok(d),
+            "{unit}"
+        );
+        assert!(sys.0.is_empty(), "an activation ran systemctl: {:?}", sys.0);
+    }
+}
+
+/// DENY: a third-party-runtime release whose binary's SHA-256 differs from its upstream build record's
+/// `binary_sha256` is refused `DEP_ARTIFACT_DIGEST_MISMATCH` before anything is written, for TiKV and PD (the binary
+/// itself matches its manifest entry, so only the record binding refuses it). So is a staged record whose bytes are
+/// not the ones the manifest lists, a record that is absent, and one that does not parse. PRESERVE: the same releases
+/// with the record naming the binary's real digest install (the ALLOW test above).
+#[test]
+fn tpr_deny_a_binary_whose_digest_differs_from_the_upstream_record() {
+    let other = "cd".repeat(32);
+    assert_ne!(other, ABC_SHA256);
+    for (unit, _, ep, _) in TPR {
+        // the record names another binary
+        let b = bed();
+        let fs = tpr_files(ep, unit, upstream_record(ep, &other));
+        let d = stage_in(&b.state, &tpr_manifest(ep, &fs, &[unit]), &fs);
+        tpr_refused(
+            &b,
+            &op(1),
+            &d,
+            "DEP_ARTIFACT_DIGEST_MISMATCH",
+            "binary digest differs from entrypoint",
+        );
+        // the staged record is not the listed one (same length, other bytes)
+        let b = bed();
+        let fs = tpr_files(ep, unit, upstream_record(ep, ABC_SHA256));
+        let d = stage_in(&b.state, &tpr_manifest(ep, &fs, &[unit]), &fs);
+        let staged = b
+            .state
+            .join(format!("packages/staged/{d}/share/upstream-build.json"));
+        let swapped = upstream_record(ep, &other);
+        assert_eq!(swapped.len(), fs.last().unwrap().1.len());
+        mode(&staged, 0o640);
+        std::fs::write(&staged, &swapped).unwrap();
+        tpr_refused(
+            &b,
+            &op(2),
+            &d,
+            "DEP_ARTIFACT_DIGEST_MISMATCH",
+            "does not match the verified manifest",
+        );
+        // no record listed at all
+        let b = bed();
+        let mut fs = tpr_files(ep, unit, upstream_record(ep, ABC_SHA256));
+        fs.pop();
+        let d = stage_in(&b.state, &tpr_manifest(ep, &fs, &[unit]), &fs);
+        tpr_refused(
+            &b,
+            &op(3),
+            &d,
+            "DEP_HELPER_REFUSED",
+            "lists its upstream build record",
+        );
+        // a record that is not the interim schema (a cargo build record in its place)
+        let b = bed();
+        let fs = tpr_files(
+            ep,
+            unit,
+            br#"{"schema":"nv-stx.build-record.v1","toolchain":{"rustc":"rustc 1.98.1"}}"#.to_vec(),
+        );
+        let d = stage_in(&b.state, &tpr_manifest(ep, &fs, &[unit]), &fs);
+        tpr_refused(
+            &b,
+            &op(4),
+            &d,
+            "DEP_HELPER_REFUSED",
+            "upstream build record",
+        );
+    }
+}
+
+/// DENY: a third-party-runtime release whose `units[]` names both member units, neither, or any other unit (a role of
+/// another kind, or an unknown one) is refused before anything is written, and so is one whose entrypoint is not its
+/// unit's (a TiKV unit over `bin/pd-server`) or whose class is not third-party-runtime. PRESERVE: exactly one member
+/// unit installs (the ALLOW test above).
+#[test]
+fn tpr_deny_a_manifest_naming_both_units_neither_or_another() {
+    let (tikv, _, tikv_ep, _) = TPR[0];
+    let (pd, _, _, _) = TPR[1];
+    let record = || upstream_record(tikv_ep, ABC_SHA256);
+    let cases: [(&[&str], &str); 5] = [
+        (&[tikv, pd], "not 2 units"),
+        (&[], "not 0 units"),
+        (
+            &["nv-stx-storage.service"],
+            "nv-stx-storage.service is not a third-party-runtime role unit",
+        ),
+        (
+            &["nv-stx-kms.service"],
+            "nv-stx-kms.service is not a third-party-runtime role unit",
+        ),
+        (
+            &["nv-stx-frontend.service"],
+            "nv-stx-frontend.service is not a third-party-runtime role unit",
+        ),
+    ];
+    for (n, (units, cause)) in cases.into_iter().enumerate() {
+        let b = bed();
+        let fs = tpr_files(tikv_ep, tikv, record());
+        let d = stage_in(&b.state, &tpr_manifest(tikv_ep, &fs, units), &fs);
+        let id = op(u32::try_from(n).unwrap() + 1);
+        tpr_refused(&b, &id, &d, "DEP_HELPER_REFUSED", cause);
+    }
+    // the TiKV unit over the PD binary
+    let b = bed();
+    let fs = tpr_files("pd-server", tikv, upstream_record("pd-server", ABC_SHA256));
+    let d = stage_in(&b.state, &tpr_manifest("pd-server", &fs, &[tikv]), &fs);
+    tpr_refused(
+        &b,
+        &op(8),
+        &d,
+        "DEP_HELPER_REFUSED",
+        "has exactly one entrypoint, bin/tikv-server",
+    );
+    // a third-party-runtime kind with a data-service class
+    let b = bed();
+    let fs = tpr_files(tikv_ep, tikv, record());
+    let mut v: Value = serde_json::from_slice(&tpr_manifest(tikv_ep, &fs, &[tikv])).unwrap();
+    v["execution_class"] = json!("data-service");
+    let d = stage_in(&b.state, &jcs(&v).unwrap(), &fs);
+    tpr_refused(
+        &b,
+        &op(9),
+        &d,
+        "DEP_HELPER_REFUSED",
+        "execution_class third-party-runtime",
     );
 }

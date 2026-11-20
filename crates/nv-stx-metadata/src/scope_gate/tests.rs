@@ -194,6 +194,19 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
     }
+    // (SEAM-06 §3.15.5) the time policy's change always carries its grant's facts, as its product constructor does;
+    // harness: its binding is its own (0xB5), never the 0xB6 the other purposes' DENY cases name
+    if purpose == ScopePurpose::TimePolicyWrite {
+        return MetadataScope::for_test_time_policy_write(
+            crate::authority::TimePolicyWriteFacts {
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+                principal_state_generation: 3,
+                binding: nv_stx_types::id::RoleBindingId::from_bytes([0xB5; 16]).unwrap(),
+                binding_revision: 2,
+            },
+            deadline(),
+        );
+    }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
         return MetadataScope::for_test_system_role_binding_admin(
@@ -1456,6 +1469,87 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
+/// S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2): the `HeldKeyMarker` scope (39) admits ONLY a put of its
+/// own namespace's HeldKeyMarker `0x1D` rows. DENY: a get, a range read or a delete of `0x1D`; a put of ObjectHead
+/// `0x10`, ObjectVersion `0x11` or NodeWindow `0x1B` (the families a fenced node must never write); another namespace's
+/// `0x1D` key; a commit marker; the unchecked operations.
+#[test]
+fn s623_majb_the_held_key_marker_scope_puts_only_its_own_markers() {
+    use crate::authority::{HeldKeyMarkerKey, NodeWindowKey, ObjectHeadKey, ObjectVersionKey};
+    use crate::records::held_key_marker::HeldKeyMarker;
+    use crate::records::node_window::NodeWindow;
+    use crate::records::publication::{ObjectHead, ObjectVersion};
+    use nv_stx_types::name::ObjectKey;
+    let s = scope(ScopePurpose::HeldKeyMarker, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let bucket = BucketId::from_bytes([3; 16]).unwrap();
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let marker = HeldKeyMarker {
+        bucket: bucket.as_bytes().to_vec(),
+        key: b"k".to_vec(),
+        node: vec![7; 16],
+        instance: vec![8; 16],
+        generation: 1,
+        carrier: Vec::new(),
+        at_tso: 1,
+    };
+    let own = HeldKeyMarkerKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    // ALLOW: the upsert (a plain put) and an insert-if-absent
+    g.put::<HeldKeyMarker>(&own, &marker, None).unwrap();
+    g.put::<HeldKeyMarker>(&own, &marker, Some(None)).unwrap();
+    // DENY: no read, range read or delete of its own markers
+    scope_violation(g.get::<HeldKeyMarker>(&own), "0x1D get");
+    scope_violation(g.scan_of::<HeldKeyMarker>(), "0x1D scan");
+    scope_violation(g.delete::<HeldKeyMarker>(&own), "0x1D delete");
+    // DENY: the families a fenced node must never write
+    let head = ObjectHeadKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<ObjectHead>(&head, &ObjectHead::default(), None),
+        "0x10 put",
+    );
+    let version = ObjectVersionKey {
+        bucket,
+        key: key.clone(),
+        generation: nv_stx_types::id::InternalGenerationId::from_bytes([4; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<ObjectVersion>(&version, &ObjectVersion::default(), None),
+        "0x11 put",
+    );
+    let window = NodeWindowKey {
+        node: nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<NodeWindow>(&window, &NodeWindow::default(), None),
+        "0x1B put",
+    );
+    // DENY: another namespace's marker key, though the family is admitted
+    let foreign = HeldKeyMarkerKey { bucket, key }
+        .encode(&scope(ScopePurpose::HeldKeyMarker, 3))
+        .unwrap();
+    scope_violation(
+        g.put::<HeldKeyMarker>(&foreign, &marker, None),
+        "another namespace's 0x1D",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
 /// Builds `EVERY_PURPOSE` and `listed` from one list. `listed`'s match has no wildcard, so a purpose missing from the
 /// list is a compile error, and a purpose listed twice is an unreachable pattern (clippy `-D warnings`). The array's
 /// length is the list's, never a hand-kept count.
@@ -1490,6 +1584,7 @@ every_purpose! {
     FeedDelivery,
     FolderSecurityAdmin,
     GcPlanning,
+    HeldKeyMarker,
     IdentityAdmin,
     IngressGroups,
     IngressGroupsWrite,
@@ -1509,6 +1604,7 @@ every_purpose! {
     RoleBindingAdmin,
     RoleBindingRead,
     SystemRoleBindingAdmin,
+    TimePolicyWrite,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2028,6 +2124,10 @@ mod system_grant;
 #[path = "tests_system_root.rs"]
 mod system_root;
 
+// (S3.6 slice 2) the one PrincipalAdmin arm: the grant-built scope's exact 0x0F point get, the S3 context unchanged
+#[path = "tests_tenant_user.rs"]
+mod tenant_user;
+
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
 /// range). DENY: ParityScrub with no operation or any other operation; OP_PARITY_SCRUB or OP_SCRUB_OPEN under every
@@ -2070,4 +2170,90 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     }
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
+}
+
+/// (SEAM-06 §3.15.5; nv-stx5's condition 4) The `TimePolicyWrite` scope reaches nothing through the gate: every family
+/// of every domain, by every operation, is refused, and so is its marker. Its writer is named only by its own purpose:
+/// ALLOW the product-shaped scope's [`MetadataScope::time_policy_writer`]; DENY every other purpose's (`None`).
+#[test]
+fn ttp_the_time_policy_write_scope_reaches_nothing_through_the_gate_and_only_it_names_a_writer() {
+    for domain in DOMAINS {
+        for family in 0u8..=0xFF {
+            for op in OPS {
+                assert!(
+                    !family_admitted(ScopePurpose::TimePolicyWrite, domain, family, op),
+                    "{domain:?} {family:#04x} {op:?}"
+                );
+            }
+        }
+    }
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    assert_eq!(
+        s.time_policy_writer().map(|p| *p.as_bytes()),
+        Some([0xA1; 16])
+    );
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_writer().is_none(), "{p:?}");
+        others += 1;
+    }
+    // harness: every other purpose was asked
+    assert_eq!(others, EVERY_PURPOSE.len() - 1);
+}
+
+/// (SEAM-06 §3.15.5, XO ruling M1) The `TimePolicyWrite` scope's key encoders name exactly the two rows its change
+/// transaction locks. ALLOW: the grant principal's system-home Principal `0x04` and the granting System RoleBinding
+/// `0x06`, with the grant's facts (state generation, binding revision) carried by the scope. DENY: another principal, the
+/// grant principal under a tenant home, and another binding; every other purpose carries no time-policy facts.
+#[test]
+fn ttp_m1_the_time_policy_write_scope_names_only_its_grant_principal_and_binding() {
+    use crate::authority::{PrincipalKey, RecordKey as _, RoleBindingKey};
+    use nv_stx_types::id::{PrincipalId, RoleBindingId};
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    let f = *s.time_policy_write().unwrap();
+    assert_eq!((f.principal_state_generation, f.binding_revision), (3, 2));
+    let me = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+    let mine = RoleBindingId::from_bytes([0xB5; 16]).unwrap();
+    // ALLOW
+    assert!(
+        PrincipalKey {
+            home: None,
+            principal: me,
+        }
+        .encode(&s)
+        .is_ok()
+    );
+    assert!(RoleBindingKey { binding: mine }.encode(&s).is_ok());
+    // DENY
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    for p in [
+        PrincipalKey {
+            home: None,
+            principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+        },
+        PrincipalKey {
+            home: Some(TenantId::from_bytes([0x71; 16]).unwrap()),
+            principal: me,
+        },
+    ] {
+        assert_eq!(p.encode(&s).unwrap_err().code(), violation, "{p:?}");
+    }
+    assert_eq!(
+        RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_write().is_none(), "{p:?}");
+    }
 }

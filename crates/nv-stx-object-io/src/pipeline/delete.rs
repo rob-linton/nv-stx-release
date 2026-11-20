@@ -1454,7 +1454,7 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
     md: &Md,
     req: &WithdrawRequest<'_>,
 ) -> Result<Withdrawn, NvStxError> {
-    withdraw_as(md, req, WithdrawActor::Delete).await
+    withdraw_as(md, req, WithdrawActor::Delete, false).await
 }
 
 /// S6.23 M6b-2 (option R-a): [`withdraw_given_up_only`] by a returning released node's start, which withdraws its own
@@ -1470,13 +1470,31 @@ pub async fn withdraw_reconciled<Md: MetadataAuthority>(
     service: &'static str,
     action: u32,
 ) -> Result<Withdrawn, NvStxError> {
-    withdraw_as(md, req, WithdrawActor::Reconcile { service, action }).await
+    withdraw_as(md, req, WithdrawActor::Reconcile { service, action }, false).await
+}
+
+/// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes of 18 November 2026, item 3): [`withdraw_reconciled`] by a returning
+/// node that has rejoined (its membership fence no longer refuses it), which resolves its held key: each batch that
+/// writes a withdrawal also deletes the key's HeldKeyMarker `0x1D` row (absent: a no-op delete) in the same
+/// transaction, so the key stops answering 503 in the commit that resolves it. Never under the fence: the withdraw-only
+/// exemption refuses any delete (`withdraw_reconciled` stays the fenced form).
+///
+/// # Errors
+/// As [`withdraw_given_up_only`].
+pub async fn withdraw_reconciled_resolving<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+    service: &'static str,
+    action: u32,
+) -> Result<Withdrawn, NvStxError> {
+    withdraw_as(md, req, WithdrawActor::Reconcile { service, action }, true).await
 }
 
 async fn withdraw_as<Md: MetadataAuthority>(
     md: &Md,
     req: &WithdrawRequest<'_>,
     actor: WithdrawActor,
+    held_marker: bool,
 ) -> Result<Withdrawn, NvStxError> {
     // SEAM-05 INV-IO-14: the withdrawal never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
@@ -1493,7 +1511,7 @@ async fn withdraw_as<Md: MetadataAuthority>(
         .chunks(WITHDRAW_BATCH)
         .zip(req.withdraw_ids.chunks(WITHDRAW_BATCH))
     {
-        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids, actor).await?);
+        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids, actor, held_marker).await?);
     }
     Ok(Withdrawn { withdrawn })
 }
@@ -1506,6 +1524,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
     batch: &[(CommitId, InternalGenerationId)],
     ids: &[WithdrawalIds],
     actor: WithdrawActor,
+    held_marker: bool,
 ) -> Result<Vec<CommitId>, NvStxError> {
     let mut retries = 0u32;
     loop {
@@ -1581,6 +1600,16 @@ async fn withdraw_batch<Md: MetadataAuthority>(
         if queued.is_ok() {
             // one partition head read, so the batch's records take consecutive orders
             queued = txn.emit_all(events).await.map(|_| ());
+        }
+        // S6.23 MAJOR-B (nv-stx5's yes, item 3): a rejoined node's withdrawal resolves its held key: the key's
+        // HeldKeyMarker goes in this same transaction
+        if held_marker && queued.is_ok() {
+            queued = txn.delete::<nv_stx_metadata::records::held_key_marker::HeldKeyMarker>(
+                &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                    bucket: req.bucket,
+                    key: req.key.clone(),
+                },
+            );
         }
         if let Err(e) = queued {
             let _ = txn.rollback().await;

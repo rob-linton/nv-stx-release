@@ -735,6 +735,135 @@ fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
     assert!(s.forwards.lock().unwrap().is_empty());
 }
 
+/// The config route of binding `binding` (its text) with `method` (`GET` or `PATCH`): its row, params and a request
+/// with `if_match`, `key` and `body`.
+fn config_outer(
+    s: &VerifiedClusterSession,
+    method: &str,
+    binding: &str,
+    if_match: Result<Option<&'static str>, ()>,
+    key: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{binding}/config").into_boxed_str());
+    let (row, p) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match,
+            idempotency_key: Ok(key),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// The slice 4 PATCH body the agent forwards unread.
+const CONFIG_PATCH: &[u8] = br#"{"schema_digest":"sha256:5bf3bef28ad41bb7fb5a3bf2f6709eb5ad659bd780ef6ca2fe0d67586be76140","changes":[{"op":"set","path":"/mode","value":"enforce"}]}"#;
+
+/// S2.7 task 3 slice 4, ALLOW (tenancy; ruling R27): the config GET and PATCH chain is exactly `[home tenant,
+/// namespace, bucket]` with the binding only as field 6. The GET (a T0 read) carries no If-Match, no idempotency
+/// binding and no body; the PATCH carries the tag's revision (`"r3"` → 3), the key's binding and its body unread.
+#[test]
+fn s27g_config_routes_target_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    let get = config_outer(&session(), "GET", &bd.to_text(), Ok(None), None, b"").unwrap();
+    let patch = config_outer(
+        &session(),
+        "PATCH",
+        &bd.to_text(),
+        Ok(Some("\"r3\"")),
+        Some(KEY),
+        CONFIG_PATCH,
+    )
+    .unwrap();
+    for (o, op) in [
+        (&get, "namespaces.buckets.plugin_bindings.config.get"),
+        (&patch, "namespaces.buckets.plugin_bindings.config.update"),
+    ] {
+        assert_eq!(o.operation, op);
+        let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ScopeKind::Tenant as i32,
+                ScopeKind::Namespace as i32,
+                ScopeKind::Bucket as i32,
+            ]
+        );
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            }]
+        );
+        assert!(o.query.is_empty());
+        assert!(dispatch::check_request(o).is_ok(), "{op}");
+    }
+    assert!(get.if_match.is_none() && get.idempotency.is_none() && get.body.is_empty());
+    assert_eq!(patch.if_match, Some(3));
+    assert!(patch.idempotency.is_some());
+    assert_eq!(patch.body, CONFIG_PATCH.to_vec());
+}
+
+/// S2.7 task 3 slice 4, DENY (ruling R27 item 2): a PATCH with no If-Match is 428 `ERR_PRECONDITION_REQUIRED`, several
+/// or a weak tag `ERR_REVISION_CONFLICT`, no key `ERR_IDEMPOTENCY_KEY_REQUIRED`; on both routes a malformed or
+/// another kind's binding ID and a system principal are the concealed not-found. Nothing is built, so nothing is sent.
+#[test]
+fn s27g_config_routes_refuse_a_missing_if_match_and_conceal_bad_ids() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let patch = |s: &VerifiedClusterSession, b: &str, m, k| {
+        config_outer(s, "PATCH", b, m, k, CONFIG_PATCH).unwrap_err()
+    };
+    assert_eq!(
+        patch(&session(), &bd, Ok(None), Some(KEY)),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    for m in [Err(()), Ok(Some("W/\"r3\""))] {
+        assert_eq!(
+            patch(&session(), &bd, m, Some(KEY)),
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+            "{m:?}"
+        );
+    }
+    assert_eq!(
+        patch(&session(), &bd, Ok(Some("\"r3\"")), None),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let cb = bd.replacen("bd_", "cb_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+        assert_eq!(
+            config_outer(&session(), "GET", bad, Ok(None), None, b"").unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+        assert_eq!(
+            patch(&session(), bad, Ok(Some("\"r3\"")), Some(KEY)),
+            concealed,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        config_outer(&system, "GET", &bd, Ok(None), None, b"").unwrap_err(),
+        concealed
+    );
+    assert_eq!(
+        patch(&system, &bd, Ok(Some("\"r3\"")), Some(KEY)),
+        concealed
+    );
+}
+
 /// The read route of binding `binding` (its text): a request with `if_match` and `key` as the headers gave them.
 fn read_outer(
     s: &VerifiedClusterSession,

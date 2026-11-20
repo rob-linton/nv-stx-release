@@ -15,6 +15,14 @@
 //!   a rule, a launch that fails, or a worker that crashes or misses its deadline refuses with the supervisor's code.
 //! - **Unbound buckets** take the empty plan before anything here is asked: no lookup, launch or worker RPC
 //!   (INV-EXT-38; the callers in `put_admit`).
+//! - **Withdrawn releases** (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii)): every dispatch first checks that
+//!   its binding's release is not withdrawn (`ReleaseStore::refuse_withdrawn`: one `fstatat` beneath a held
+//!   directory), before a warm worker is reused or a new one launched; a withdrawn release is refused
+//!   `EXT_PROVIDER_UNAVAILABLE` and its workers are retired ([`Resolver::retire`]): calls in flight finish, then the
+//!   workers end and are never reused.
+//! - **Grant** (S3.8, INV-EXT-14): a worker's host grant is the capabilities its release requests that the operator's
+//!   `[plugins] capabilities` also names, and the worker unit implements (`HostGrant::of`). No input adds one: an
+//!   unrequested or ungranted capability is never granted, and with none every host call is denied.
 //!
 //! The resolver never reads metadata: the bucket's records decide which binding runs (`binding_gate`), and this module
 //! only turns that binding into its worker. Ending a replaced or evicted worker runs systemd's kill and stop while the
@@ -26,10 +34,10 @@ use std::time::{Duration, Instant};
 use nv_stx_extension::broker::meters::PluginMeters;
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
 use nv_stx_extension::supervisor::{
-    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor, charge_of,
+    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor,
 };
 use nv_stx_extension_api::dispatch::{
-    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -45,8 +53,8 @@ pub(crate) const MAX_WORKERS: usize = 7;
 
 /// Makes the launcher of one slot for one release's executable.
 pub(crate) trait SlotLaunch: Send + Sync {
-    /// The launcher of slot `slot` serving `exe`, whose release declares `capabilities` (the most its worker's host
-    /// grant may hold, S4.23 task 5).
+    /// The launcher of slot `slot` serving `exe`, whose worker's host grant holds at most `capabilities` (S4.23 task 5):
+    /// the release's requests the operator grants (S3.8; module doc).
     ///
     /// # Errors
     /// Why no launcher exists for the slot (a uid outside the pool).
@@ -166,15 +174,29 @@ impl SlotLaunch for SystemdSlots {
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
         use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
         SystemdLauncher::for_release(WorkerUnits::system(crate::workers::POOL), slot, exe)
-            .map(|l| {
-                Box::new(l.with_grants(grant_resolver(capabilities, self.reach.clone())))
-                    as Box<dyn WorkerLauncher>
+            .map(|l| match grant_of(capabilities, self.reach.clone()) {
+                Some(g) => l.with_grants(g),
+                None => l,
             })
+            .map(|l| Box::new(l) as Box<dyn WorkerLauncher>)
             .map_err(|e| {
                 tracing::error!(slot, error = ?e, "resolver: no launcher for a storage slot");
                 ExtError::ProviderUnavailable
             })
     }
+}
+
+/// (S3.8) The unit's host grant of `granted` (the release's requests the operator grants), with `reach` as
+/// [`grant_resolver`] takes it: `None` when nothing is granted, so no grant is installed and every host call is denied,
+/// as before S3.8.
+pub(crate) fn grant_of(
+    granted: &[String],
+    reach: Option<WebhookReach>,
+) -> Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver> {
+    if granted.is_empty() {
+        return None;
+    }
+    Some(grant_resolver(granted, reach))
 }
 
 /// (S4.23 task 5; nv-stx2's SEAM-19 answer 10) Stops each of `slots`' worker units before storage serves, so a unit a
@@ -215,6 +237,9 @@ struct Entry {
     slot: u32,
     supervisor: Arc<WorkerSupervisor<DynLauncher>>,
     used: u64,
+    /// Its release was withdrawn ([`Resolver::retire`]): never handed out again; it leaves, freeing its slot, once no
+    /// call holds it.
+    retired: bool,
 }
 
 struct State {
@@ -225,10 +250,29 @@ struct State {
     stopped: bool,
 }
 
+impl State {
+    /// Takes out every retired entry no call holds any more, freeing its slot; dropping its supervisor ends its
+    /// worker, if one is still up.
+    fn reap(&mut self) {
+        let mut i = 0;
+        while let Some(e) = self.entries.get(i) {
+            if e.retired && Arc::strong_count(&e.supervisor) == 1 {
+                let gone = self.entries.swap_remove(i);
+                gone.supervisor.stop();
+                self.free.push(gone.slot);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 /// The binding resolver (module doc).
 pub(crate) struct Resolver {
     store: Arc<dyn ReleaseStore>,
     slots: Arc<dyn SlotLaunch>,
+    /// The operator's grant (`[plugins] capabilities`; module doc).
+    operator: Vec<String>,
     state: Mutex<State>,
     /// S3.3 (WP-D2-03 task 1): the node bound gates mint receipts on ([`Self::with_node`]); `None` mints none.
     node: Option<nv_stx_types::id::NodeId>,
@@ -252,6 +296,7 @@ impl Resolver {
         Resolver {
             store,
             slots,
+            operator: Vec::new(),
             state: Mutex::new(State {
                 entries: Vec::new(),
                 free,
@@ -289,9 +334,21 @@ impl Resolver {
         &self.jobs
     }
 
-    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through `slots`.
-    pub(crate) fn product(store: Arc<dyn ReleaseStore>, slots: SystemdSlots) -> Self {
-        Self::new(store, Arc::new(slots), product_slots())
+    /// This resolver with the operator's grant `capabilities` (`[plugins] capabilities`; module doc).
+    #[must_use]
+    pub(crate) fn with_operator_grant(mut self, capabilities: Vec<String>) -> Self {
+        self.operator = capabilities;
+        self
+    }
+
+    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through `slots`, under the
+    /// operator's grant `capabilities`.
+    pub(crate) fn product(
+        store: Arc<dyn ReleaseStore>,
+        slots: SystemdSlots,
+        capabilities: Vec<String>,
+    ) -> Self {
+        Self::new(store, Arc::new(slots), product_slots()).with_operator_grant(capabilities)
     }
 
     /// The worker of the binding `b` (module rules): its entry, or a new one on a free or evicted slot.
@@ -306,6 +363,13 @@ impl Resolver {
         let Some(namespace) = b.namespace else {
             return Err(ExtError::ProviderUnavailable);
         };
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): every dispatch checks its release is not withdrawn
+        // (one fstatat beneath a held directory) before any worker, warm or new, is handed out; a withdrawn release
+        // retires its workers
+        if self.store.refuse_withdrawn(&b.release).is_err() {
+            self.retire(&b.release);
+            return Err(ExtError::ProviderUnavailable);
+        }
         let key = WorkerKey {
             binding: b.binding,
             generation: b.generation,
@@ -340,8 +404,8 @@ impl Resolver {
         }
         s.tick = s.tick.wrapping_add(1);
         let tick = s.tick;
-        // another request may have started it meanwhile
-        if let Some(e) = s.entries.iter_mut().find(|e| e.key == key) {
+        // another request may have started it meanwhile (never a retired one)
+        if let Some(e) = s.entries.iter_mut().find(|e| e.key == key && !e.retired) {
             e.used = tick;
             return Ok(BoundWorker {
                 supervisor: Arc::clone(&e.supervisor),
@@ -378,10 +442,13 @@ impl Resolver {
                 }
             },
         };
-        let launcher = match self
-            .slots
-            .launcher(slot, release.exe, &release.capabilities)
-        {
+        // SEAM-16 INV-EXT-14: the release's requests the operator grants, never more
+        let granted: Vec<String> = release
+            .capabilities
+            .into_iter()
+            .filter(|c| self.operator.contains(c))
+            .collect();
+        let launcher = match self.slots.launcher(slot, release.exe, &granted) {
             Ok(l) => l,
             Err(e) => {
                 s.free.push(slot);
@@ -399,6 +466,7 @@ impl Resolver {
             slot,
             supervisor: Arc::clone(&supervisor),
             used: tick,
+            retired: false,
         });
         Ok(BoundWorker {
             supervisor,
@@ -417,16 +485,52 @@ impl Resolver {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
+        s.reap();
         s.tick = s.tick.wrapping_add(1);
         let tick = s.tick;
-        Ok(s.entries.iter_mut().find(|e| e.key == *key).map(|e| {
-            e.used = tick;
-            BoundWorker {
-                supervisor: Arc::clone(&e.supervisor),
-                key: *key,
-                config: config.clone(),
-            }
-        }))
+        Ok(s.entries
+            .iter_mut()
+            .find(|e| e.key == *key && !e.retired)
+            .map(|e| {
+                e.used = tick;
+                BoundWorker {
+                    supervisor: Arc::clone(&e.supervisor),
+                    key: *key,
+                    config: config.clone(),
+                }
+            }))
+    }
+
+    /// Retires every worker of the withdrawn release `release` (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii)),
+    /// so removing its last installation stops the plugin node-wide within one request:
+    /// - a worker's call already in flight finishes with its own answer; then the worker is retired: ended, and never
+    ///   reused (`WorkerSupervisor::retire_release`), idle or busy;
+    /// - every entry of the release is marked retired at once, so no dispatch is handed it again (a warm worker is
+    ///   never reused); an idle one leaves now, freeing its slot, and a busy one when its last call ends (`reap`);
+    /// - a later dispatch of the release is refused before anything is looked up or launched, for as long as its
+    ///   marker stands; once a reinstall removes the marker, a dispatch launches a fresh worker under a fresh supervisor.
+    ///
+    /// Never waits for a worker: retiring only marks, and ends a worker only when no call holds it.
+    fn retire(&self, release: &[u8; 32]) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut retired = 0usize;
+        for e in s
+            .entries
+            .iter_mut()
+            .filter(|e| e.key.digest == *release && !e.retired)
+        {
+            e.retired = true;
+            e.supervisor.retire_release(release);
+            retired = retired.saturating_add(1);
+        }
+        s.reap();
+        if retired > 0 {
+            tracing::info!(
+                f.release = %crate::releases::hex(release),
+                f.workers = retired,
+                "resolver: the withdrawn release's workers are retired after their calls in flight"
+            );
+        }
     }
 
     /// S3.4 (SEAM-25 owner condition (b), 19 November 2026): the graceful stop, before the plugin-work producer's final
@@ -475,8 +579,8 @@ impl Resolver {
     }
 }
 
-/// One binding's worker, as the gate a request runs (put.admit, get.admit, object.pre-publish). The worker key and
-/// settings travel with it, so a call never runs under another binding's key or settings.
+/// One binding's worker, as the gate a request runs (put.admit, put.inspect, get.admit, object.pre-publish). The worker
+/// key and settings travel with it, so a call never runs under another binding's key or settings.
 pub(crate) struct BoundWorker {
     supervisor: Arc<WorkerSupervisor<DynLauncher>>,
     key: WorkerKey,
@@ -504,6 +608,48 @@ impl BoundWorker {
         self.supervisor
             .observe_configured(&self.key, &self.config, hook, object, deadline, lease)
     }
+
+    /// (S2.8) Runs the release's `config.validate` callback on `query` on this worker, within the callback wall time.
+    ///
+    /// # Errors
+    /// The supervisor's: a launch, crash, deadline or session failure, or a verdict the session refused.
+    pub(crate) fn validate(
+        &self,
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        self.supervisor.validate_configured(
+            &self.key,
+            &self.config,
+            query,
+            nv_stx_extension::rpc::callback::CALLBACK_WALL_TIME,
+        )
+    }
+}
+
+/// (S2.8) A release's `config.validate` callback runs on a preview worker of that release: keyed to no binding (the
+/// all-zero binding ID, generation 0) in the create's namespace, launched with no settings. It is never the worker of a
+/// binding, so a candidate never reaches a binding's worker as its configuration, and the key names no `BindingId`, so
+/// the host grant holds no egress (SEAM-17 §3.16.7: no network; [`grant_resolver`]).
+impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        let preview = Bound {
+            binding: [0; 16],
+            generation: 0,
+            release,
+            settings: None,
+            namespace: Some(namespace),
+            // no derived-output grant: a preview worker publishes nothing
+            output: None,
+            // no stored read names a preview: it writes no gate receipt and no release row
+            set_generation: 0,
+        };
+        self.bound(&preview)?.validate(query)
+    }
 }
 
 impl HookDispatcher for BoundWorker {
@@ -512,6 +658,7 @@ impl HookDispatcher for BoundWorker {
         Ok(PlanRef::Empty)
     }
 
+    // S3.8 correlated state: the request's hooks share its context (SEAM-16 §3.11), on this binding's supervisor
     fn metadata_gate(
         &self,
         ctx: &RequestContext,
@@ -519,15 +666,8 @@ impl HookDispatcher for BoundWorker {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        // WP-D2-04 task 7 (SEAM-16 INV-EXT-61): charged from the kernel's context, as the supervised gate charges
-        self.supervisor.gate_configured(
-            &self.key,
-            &self.config,
-            Some(&charge_of(ctx)),
-            hook,
-            input,
-            deadline,
-        )
+        self.supervisor
+            .gate_request(&self.key, &self.config, ctx, hook, input, deadline)
     }
 
     fn metadata_gate_bound(
@@ -552,14 +692,20 @@ impl HookDispatcher for BoundWorker {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.supervisor.pre_publish_configured(
-            &self.key,
-            &self.config,
-            Some(&charge_of(ctx)),
-            hook,
-            input,
-            deadline,
-        )
+        self.supervisor
+            .pre_publish_request(&self.key, &self.config, ctx, hook, input, deadline)
+    }
+
+    // S3.8: put.inspect under this binding's own key and settings, in the request's context
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.supervisor
+            .inspect_request(&self.key, &self.config, ctx, hook, input, deadline)
     }
 }
 

@@ -67,6 +67,9 @@ pub use nv_stx_types::context::SystemRoleBindingGrant;
 pub use nv_stx_types::context::SystemWriteAllow;
 pub use nv_stx_types::context::SystemWriteAllowFacts;
 pub use nv_stx_types::context::TenantInstallationGrant;
+pub use nv_stx_types::context::TenantUserCreateGrant;
+pub use nv_stx_types::context::TenantUserTarget;
+pub use nv_stx_types::context::TimePolicyWriteGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
@@ -2141,6 +2144,68 @@ pub fn mint_ingress_groups_write_grant(
     ))
 }
 
+/// SEAM-06 §3.15.5: the one action a [`TimePolicyWriteGrant`] is minted for (SEAM-14 §3.9, nv-stx7's ruling of 20
+/// November 2026: `mgmt:system.time_policy.update`, held by `system.super-admin` alone).
+#[cfg(feature = "namespace-profile-mint")]
+pub const TIME_POLICY_UPDATE_ACTION: &str = "mgmt:system.time_policy.update";
+
+/// SEAM-06 §3.15.5, `PATCH S/time-policy` (SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; kernel
+/// feature `namespace-profile-mint`, as the ingress-group grants'): the [`TimePolicyWriteGrant`] one forwarded
+/// `metadata.time_policy.put` dispatch replaces the infrastructure TimePolicy `0x0F` row under
+/// (`MetadataScope::for_time_policy_write`). It CONSUMES the System evaluator's sealed `allow`
+/// ([`seal_system_write_allow`]), so it exists only on the path that has already decided the SEAM-14 action: the allow's
+/// action must be [`TIME_POLICY_UPDATE_ACTION`], its target the cluster this storage instance verified (`cluster`), and
+/// the dispatch's `origin` CP-023 under host method `0x0101`. Nothing of the request names it. The deadline is the
+/// dispatch's own, cut to [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`; the allow is for another action (the read, an
+///   ingress-group write) or another cluster; this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_time_policy_write_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    allow: SystemWriteAllow,
+    cluster: ClusterId,
+    deadline: Deadline,
+) -> Result<TimePolicyWriteGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 4) kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "time-policy write grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-15: the time policy's change on this cluster's System target, nothing else
+    if allow.action().as_str() != TIME_POLICY_UPDATE_ACTION || allow.cluster() != cluster {
+        tracing::warn!(
+            "time-policy write grant refused: the allow is for another action or cluster"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(TimePolicyWriteGrant::mint(
+        &SEAL,
+        allow,
+        local.issuer,
+        deadline,
+    ))
+}
+
 /// S5.8 slice 2 (SEAM-14 owner nv-stx7's write-mint ruling, condition 1 and the approved design: "constructible ONLY by
 /// the evaluator (sealed ctor taking kernel MintToken)"; kernel feature `cluster-session-mint`, granted to nv-stx-storage
 /// alone, whose System `internal.auz.evaluate` path is the one caller): seals the System evaluator's `ALLOW` of one write
@@ -2242,6 +2307,116 @@ pub fn mint_ingress_write_authz_read_grant(
     Ok(RoleBindingReadGrant::mint(
         &SEAL,
         subject,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S3.6 slice 2) The one action a [`TenantUserCreateGrant`] is minted for: `mgmt:` + SEAM-17's `tenants.users.create`
+/// (`nv_stx_auth::catalogue::ACTION_TENANTS_USERS_CREATE`; the kernel has no `nv-stx-auth` edge, a test compares them).
+#[cfg(feature = "namespace-profile-mint")]
+pub const TENANT_USERS_CREATE_ACTION: &str = "mgmt:tenants.users.create";
+
+/// (S3.6 slice 2, `POST /v1/tenants/{tenant_id}/users`; SEAM-14 owner nv-stx7's rulings Q5/Q6 of 20 November 2026, the
+/// S5.8 slice 2 write-mint design) The [`RoleBindingReadGrant`] storage's own System evaluate of
+/// `mgmt:tenants.users.create` reads its subject's system-home `0x04` and the System `0x06` rows under, for CP-023's
+/// forwarded `metadata.tenant_user.create` dispatch ONLY: the same shape, feature and cap as
+/// [`mint_ingress_write_authz_read_grant`], one per dispatch, named for the dispatch's own principal (field 4), never
+/// cached; it grants nothing (the decision is made on the rows read, and only its sealed allow mints the write's grant,
+/// [`mint_tenant_user_create_grant`]).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`, or this instance is not an admitted storage
+///   instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-03 INV-MD-02: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: CP-023's forwarded write, through an admitted storage instance, now; nothing else
+#[cfg(all(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
+pub fn mint_tenant_user_authz_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    subject: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<RoleBindingReadGrant, DomainError> {
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "tenant user create evaluate read grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(RoleBindingReadGrant::mint(
+        &SEAL,
+        subject,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S3.6 slice 2, `POST /v1/tenants/{tenant_id}/users`; SEAM-03 owner nv-stx's ruling Q1 option (b) and Q4 of 20
+/// November 2026; SEAM-14 owner nv-stx7's rulings Q5/Q6; kernel feature `namespace-profile-mint`, the CP-023-forwarded
+/// metadata dispatch's one mint feature, enabled only by nv-stx-storage's CP-019 build) The one-use
+/// [`TenantUserCreateGrant`] one forwarded `metadata.tenant_user.create` dispatch creates its principal and first S3
+/// credential under (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`). It CONSUMES the System
+/// evaluator's sealed `allow` ([`seal_system_write_allow`]): the allow's action must be [`TENANT_USERS_CREATE_ACTION`],
+/// its target the cluster this storage instance verified (`cluster`), and the dispatch's `origin` CP-023 under host
+/// method `0x0101`; no allow, no grant. The grant carries the allow's principal (the write's actor), `target`'s tenant
+/// (the path's) and namespace (the body's) and CommitId. Neither the tenant nor the namespace is read here (nv-stx's
+/// Q4: no pre-mint read): CP-019 point-reads the namespace's own record in the write's transaction and refuses,
+/// concealed, a namespace that is not the tenant's or not Active. The deadline is the dispatch's own, cut to
+/// [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`; the allow is for another action or cluster;
+///   this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_tenant_user_create_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    allow: SystemWriteAllow,
+    cluster: ClusterId,
+    target: TenantUserTarget,
+    deadline: Deadline,
+) -> Result<TenantUserCreateGrant, DomainError> {
+    // SEAM-03 INV-MD-02: kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "tenant user create grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-15: the create action on this cluster's System target, nothing else
+    if allow.action().as_str() != TENANT_USERS_CREATE_ACTION || allow.cluster() != cluster {
+        tracing::warn!(
+            "tenant user create grant refused: the allow is for another action or cluster"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(TenantUserCreateGrant::mint(
+        &SEAL,
+        allow,
+        target,
         local.issuer,
         deadline,
     ))
@@ -4755,6 +4930,137 @@ mod tests {
             );
         }
 
+        /// SEAM-06 §3.15.5 (nv-stx5's condition 4, nv-stx7's ruling of 20 November 2026). ALLOW: CP-023's forwarded
+        /// dispatch with the evaluator's sealed `mgmt:system.time_policy.update` allow for this cluster mints a grant
+        /// carrying the allow's principal, generation and binding, its actor this instance, its deadline capped; the
+        /// scope built from it is `TimePolicyWrite`. DENY: the host, another provider, the READ allow, an ingress-group
+        /// write allow, another cluster's allow, a stale admission and a spent deadline.
+        #[cfg(all(feature = "namespace-profile-mint", feature = "cluster-session-mint"))]
+        #[test]
+        fn ttp_a_time_policy_write_grant_consumes_an_update_allow_for_cp_023_only() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::{ClusterId, RoleBindingId};
+            let l = storage_live();
+            let here = ClusterId::from_bytes([0xC1; 16]).unwrap();
+            let elsewhere = ClusterId::from_bytes([0xC2; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let allow = |action: &str, cluster: ClusterId| {
+                seal_system_write_allow(SystemWriteAllowFacts {
+                    action: action.parse().unwrap(),
+                    cluster,
+                    principal: PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+                    principal_state_generation: 3,
+                    binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+                    binding_revision: 2,
+                })
+                .unwrap()
+            };
+            // independent oracle: the action text as SEAM-14's catalogue spells it
+            assert_eq!(TIME_POLICY_UPDATE_ACTION, "mgmt:system.time_policy.update");
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_time_policy_write_grant(
+                &l,
+                &local(),
+                cp_023,
+                allow(TIME_POLICY_UPDATE_ACTION, here),
+                here,
+                far,
+            )
+            .unwrap();
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.principal().as_bytes(), &[0xA1; 16]);
+            assert_eq!(g.principal_state_generation(), 3);
+            assert_eq!(g.binding().as_bytes(), &[0xB6; 16]);
+            // XO ruling M1: the binding's record revision travels with the grant for CP-019's in-transaction re-check
+            assert_eq!(g.binding_revision(), 2);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_time_policy_write(g);
+            assert_eq!(s.purpose(), ScopePurpose::TimePolicyWrite);
+            assert_eq!(
+                s.time_policy_writer().map(|p| *p.as_bytes()),
+                Some([0xA1; 16])
+            );
+            let f = s.time_policy_write().unwrap();
+            assert_eq!(
+                (
+                    f.principal_state_generation,
+                    *f.binding.as_bytes(),
+                    f.binding_revision
+                ),
+                (3, [0xB6; 16], 2)
+            );
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+                DispatchOriginRef::Provider {
+                    code: 0x0102,
+                    provider: "cp-023",
+                },
+            ] {
+                assert_eq!(
+                    mint_time_policy_write_grant(
+                        &l,
+                        &local(),
+                        origin,
+                        allow(TIME_POLICY_UPDATE_ACTION, here),
+                        here,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            for (action, cluster) in [
+                ("mgmt:system.time_policy.read", here),
+                (INGRESS_GROUPS_WRITE_ACTION, here),
+                (TIME_POLICY_UPDATE_ACTION, elsewhere),
+            ] {
+                assert_eq!(
+                    mint_time_policy_write_grant(
+                        &l,
+                        &local(),
+                        cp_023,
+                        allow(action, cluster),
+                        here,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{action} {cluster:?}"
+                );
+            }
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, d) in [(&stale, deadline()), (&l, spent)] {
+                assert_eq!(
+                    mint_time_policy_write_grant(
+                        live,
+                        &local(),
+                        cp_023,
+                        allow(TIME_POLICY_UPDATE_ACTION, here),
+                        here,
+                        d
+                    )
+                    .unwrap_err(),
+                    DomainError::StaleGeneration
+                );
+            }
+        }
+
         /// S5.8 slice 1, SEAM-14 part I (nv-stx5's ruling on RoleBindingRead (25), item (a)). ALLOW: the agent's own
         /// evaluate dispatch through an admitted storage instance mints a grant naming the subject, its actor this
         /// instance and its deadline cut to CLUSTER_SESSION_GRANT_MAX, and `MetadataScope::for_role_binding_read`
@@ -4878,6 +5184,181 @@ mod tests {
                 assert_eq!(
                     mint_ingress_write_authz_read_grant(live, &who, cp_023, subject, d)
                         .unwrap_err(),
+                    want
+                );
+            }
+        }
+
+        /// (S3.6 slice 2; SEAM-03 owner nv-stx's ruling Q1 (b), SEAM-14 owner nv-stx7's Q5) ALLOW: CP-023's forwarded
+        /// dispatch with the evaluator's sealed allow of `mgmt:tenants.users.create` for this cluster mints a grant
+        /// carrying the allow's principal as its actor, the target's tenant, namespace and CommitId, its deadline
+        /// capped; `MetadataScope::for_tenant_user_create` takes it: a `PrincipalAdmin` scope of CreatePrincipal,
+        /// self-marked, the actor its one `0x0B` actor. Its evaluate read grant is minted for CP-023 only. DENY: the host,
+        /// another provider or method, another action's allow (the ingress write's, the tenant limits'), another
+        /// cluster's allow, an lb instance, a stale admission and a spent deadline; no allow, no grant (the type).
+        #[cfg(all(feature = "namespace-profile-mint", feature = "cluster-session-mint"))]
+        #[test]
+        fn s36u_a_tenant_user_create_grant_consumes_its_allow_for_cp_023_only() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_CREATE_PRINCIPAL, ScopePurpose};
+            use nv_stx_types::id::{ClusterId, CommitId, RoleBindingId};
+            let l = storage_live();
+            let here = ClusterId::from_bytes([0xC1; 16]).unwrap();
+            let elsewhere = ClusterId::from_bytes([0xC2; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let actor = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+            let allow = |action: &str, cluster: ClusterId| {
+                seal_system_write_allow(SystemWriteAllowFacts {
+                    action: action.parse().unwrap(),
+                    cluster,
+                    principal: actor,
+                    principal_state_generation: 3,
+                    binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+                    binding_revision: 2,
+                })
+                .unwrap()
+            };
+            let target = TenantUserTarget {
+                tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
+                namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+                commit: CommitId::from_bytes([0xC9; 16]).unwrap(),
+            };
+            // independent oracle: the action text as SEAM-14's catalogue spells it
+            assert_eq!(TENANT_USERS_CREATE_ACTION, "mgmt:tenants.users.create");
+            // ALLOW
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_tenant_user_create_grant(
+                &l,
+                &local(),
+                cp_023,
+                allow(TENANT_USERS_CREATE_ACTION, here),
+                here,
+                target,
+                far,
+            )
+            .unwrap();
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(
+                (g.actor(), g.tenant(), g.namespace(), g.commit()),
+                (actor, target.tenant, target.namespace, target.commit)
+            );
+            // (the M2 re-check) the decision's own state generation, binding and binding revision, from the allow
+            let decided = RoleBindingId::from_bytes([0xB6; 16]).unwrap();
+            assert_eq!(
+                (
+                    g.actor_state_generation(),
+                    g.binding(),
+                    g.binding_revision()
+                ),
+                (3, decided, 2)
+            );
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_tenant_user_create(g);
+            let f = s.tenant_user_allow().unwrap();
+            assert_eq!(
+                (
+                    f.principal,
+                    f.principal_state_generation,
+                    f.binding,
+                    f.binding_revision
+                ),
+                (actor, 3, decided, 2)
+            );
+            assert_eq!(s.purpose(), ScopePurpose::PrincipalAdmin);
+            assert_eq!(s.operation(), Some(OP_CREATE_PRINCIPAL));
+            assert_eq!(
+                (s.tenant_id(), s.namespace_id()),
+                (Some(target.tenant), Some(target.namespace))
+            );
+            assert_eq!(s.profile_actor(), Some(&actor));
+            assert_eq!(s.self_marked_commit(), Some(&target.commit));
+            // the evaluate's read grant: CP-023 only
+            let r = mint_tenant_user_authz_read_grant(&l, &local(), cp_023, actor, far).unwrap();
+            assert_eq!(r.subject(), actor);
+            // DENY: the origin, for both
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+                DispatchOriginRef::Provider {
+                    code: 0x0102,
+                    provider: "cp-023",
+                },
+            ] {
+                assert_eq!(
+                    mint_tenant_user_create_grant(
+                        &l,
+                        &local(),
+                        origin,
+                        allow(TENANT_USERS_CREATE_ACTION, here),
+                        here,
+                        target,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+                assert_eq!(
+                    mint_tenant_user_authz_read_grant(&l, &local(), origin, actor, deadline())
+                        .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            // DENY: another action's allow, another cluster's allow
+            for (action, cluster) in [
+                (INGRESS_GROUPS_WRITE_ACTION, here),
+                ("mgmt:tenants.limits.update", here),
+                (TENANT_USERS_CREATE_ACTION, elsewhere),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_create_grant(
+                        &l,
+                        &local(),
+                        cp_023,
+                        allow(action, cluster),
+                        here,
+                        target,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{action} {cluster:?}"
+                );
+            }
+            // DENY: the instance, its admission, the deadline
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_create_grant(
+                        live,
+                        &who,
+                        cp_023,
+                        allow(TENANT_USERS_CREATE_ACTION, here),
+                        here,
+                        target,
+                        d
+                    )
+                    .unwrap_err(),
                     want
                 );
             }

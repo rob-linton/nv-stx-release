@@ -78,6 +78,18 @@
 //!   records journalled since its `running` rev, when there are any: `active` of its release is `succeeded`, `failed`
 //!   of it is `failed`, `activating` stays unsettled, another release's is `failed` `ERR_FAILED_PREREQUISITE`. With none,
 //!   the activation never began, and the job runs again from `InstallRelease` (the gate included).
+//!
+//! **third-party-runtime: the roll of one TiKV store or PD member** (OQ-D0-17 (B); SEAM-19 §3.19). Its plan runs
+//! [`tpr_gate`] where a data-service plan runs its role gate: the member (`nv-stx-pd.service` or `nv-stx-tikv.service`,
+//! exactly one, from the kept manifest; else `MGT_FIELD_INVALID` on `staged_artifact_digest`), then PD's view from the
+//! CP-019 broker in storage (`storage.broker.local`'s scope-free meta-health read; the agent holds no meta-plane
+//! credential) and the verdict (`super::roll_safety`). Not quorum-safe, or unknown (no broker, no answer, a refusal, no
+//! single local member), is `DEP_ROLL_QUORUM_UNSAFE`, after the replay and staged-artifact checks and before any
+//! write; on a 1 PD + 1 TiKV node every plan is refused by construction. A quorum-safe plan is journalled (slice 3). Its
+//! start's job is `super::meta_roll`'s: `InstallRelease`, the gate read again immediately before the drain, the drain,
+//! the boundary journalled, the activation, the restart, readiness and the resume, journal first, so [`resume`] picks
+//! it up at the next agent start. Its `succeeded` rev is shown `activated`. `/cancel` stays a Reserved route, so it is
+//! refused before and after the install/restart boundary.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -108,7 +120,7 @@ use nv_stx_types::topology::ServiceRole;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
-use super::{InstallTxn, PackageHost, eligible, idempotency_key};
+use super::{InstallTxn, PackageHost, eligible, idempotency_key, roll_safety};
 use crate::journal::store::PersistPhase;
 use crate::mgmt::idempotency::{self as idem, Prior};
 use crate::mgmt::listener::OsEntropy;
@@ -117,6 +129,7 @@ use crate::mgmt::operations as ops;
 use crate::mgmt::role_launch::Activated;
 use crate::mgmt::session::{Answer, Head, read_body};
 use crate::mgmt::upgrade_audit::{self, Origin as AuditOrigin, ServiceStep, UpgradeActor};
+use nv_stx_topology::meta_quorum::Verdict;
 
 /// The plan's operation name (route registry `system.service_upgrades.create`), its idempotency binding's operation.
 const CREATE_OPERATION: &str = "system.service_upgrades.create";
@@ -200,7 +213,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
                 Err(r) => return refuse(r),
             };
             match read_body(s, &head, MAX_BODY_BYTES).await {
-                Ok(body) => plan(p, by, &key, &body),
+                Ok(body) => plan(p, by, &key, &body).await,
                 Err(r) => refuse(r),
             }
         }
@@ -237,20 +250,58 @@ fn unsupported(field: &'static str) -> Refusal {
     }
 }
 
-/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency` and
-/// (storage admission PR2) `data-service`. `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation
-/// routes, so they are `validation_failed`; the other service kinds belong here but are not served, so they are
+/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency`,
+/// (storage admission PR2) `data-service` and (OQ-D0-17 (B) slice 1) `third-party-runtime`, which goes on to its
+/// safety gate ([`tpr_gate`]). `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation routes, so
+/// they are `validation_failed`; the other service kinds belong here but are not served, so they are
 /// `unsupported_feature`.
 fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
     match kind {
-        ArtifactKind::NativeDependency | ArtifactKind::DataService => None,
+        ArtifactKind::NativeDependency
+        | ArtifactKind::DataService
+        | ArtifactKind::ThirdPartyRuntime => None,
         ArtifactKind::Core | ArtifactKind::Plugin | ArtifactKind::Provider => {
             Some(Refusal::field("artifact_kind"))
         }
-        ArtifactKind::KmsService
-        | ArtifactKind::ManagementService
-        | ArtifactKind::ThirdPartyRuntime
-        | ArtifactKind::Profile => Some(unsupported("artifact_kind")),
+        ArtifactKind::KmsService | ArtifactKind::ManagementService | ArtifactKind::Profile => {
+            Some(unsupported("artifact_kind"))
+        }
+    }
+}
+
+/// The gate of a third-party-runtime release `digest` (OQ-D0-17 (B) slice 1; SEAM-19 §3.19 step (2)), read before the
+/// store's hold (it waits for the broker) and applied under it after the replay and staged-artifact checks, so nothing is
+/// journalled or started on any answer. The target member comes from the kept manifest
+/// ([`roll_safety::roll_target`]; neither or both units is `MGT_FIELD_INVALID` on `staged_artifact_digest`), the
+/// verdict from PD's view through the CP-019 broker on a blocking thread ([`roll_safety::assess`]). `Unsafe` and
+/// `Unknown` are `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe, SEAM-11's `SafetyReport` rule); `Safe` is `None`:
+/// the plan is journalled, and the roll (slice 3, `super::meta_roll`) reads the gate again immediately before its drain.
+async fn tpr_gate(p: &PackageHost, digest: &ArtifactDigest) -> Option<Refusal> {
+    let target = match roll_safety::roll_target(p, digest) {
+        Ok(t) => t,
+        Err(why) => {
+            tracing::warn!(f.artifact = %digest, reason = %why,
+                "service upgrade: third-party-runtime refused before any write (no single member)");
+            return Some(Refusal::field("staged_artifact_digest"));
+        }
+    };
+    let broker = p.broker();
+    let verdict = tokio::task::spawn_blocking(move || {
+        roll_safety::assess(broker.as_ref(), target, roll_safety::local_addrs)
+    })
+    .await
+    .unwrap_or_else(|e| Verdict::Unknown(format!("the gate's thread failed: {e}")));
+    match verdict {
+        Verdict::Safe => {
+            tracing::info!(f.artifact = %digest, member = ?target,
+                "service upgrade: third-party-runtime roll is quorum-safe at plan");
+            None
+        }
+        Verdict::Unsafe(why) | Verdict::Unknown(why) => {
+            tracing::warn!(f.artifact = %digest, member = ?target, reason = %why,
+                "service upgrade: third-party-runtime refused before any write (the roll is not quorum-safe)");
+            Some(Refusal::problem(dep::DEP_ROLL_QUORUM_UNSAFE))
+        }
     }
 }
 
@@ -464,7 +515,12 @@ fn state_of(s: OperationState, kind: ArtifactKind) -> ServiceUpgradeState {
         OperationState::Running
         | OperationState::Cancelling
         | OperationState::AwaitingReconciliation => ServiceUpgradeState::Installing,
-        OperationState::Succeeded if kind == ArtifactKind::DataService => {
+        OperationState::Succeeded
+            if matches!(
+                kind,
+                ArtifactKind::DataService | ArtifactKind::ThirdPartyRuntime
+            ) =>
+        {
             ServiceUpgradeState::Activated
         }
         OperationState::Succeeded => ServiceUpgradeState::Installed,
@@ -645,23 +701,23 @@ enum Decided {
 
 /// One helper request a started upgrade (or a restart) makes.
 #[derive(Debug, Clone, Copy)]
-struct Job {
-    upgrade_id: OperationId,
-    node: NodeId,
-    artifact: ArtifactDigest,
-    epoch: DevelopmentEpoch,
+pub(super) struct Job {
+    pub(super) upgrade_id: OperationId,
+    pub(super) node: NodeId,
+    pub(super) artifact: ArtifactDigest,
+    pub(super) epoch: DevelopmentEpoch,
     /// The seq of the operation's latest record (`running` for a fresh start): the request's `journal_seq`.
-    seq: u64,
+    pub(super) seq: u64,
     /// The staged artifact's kind: a data-service is activated after its install (module doc, "data-service").
-    kind: ArtifactKind,
+    pub(super) kind: ArtifactKind,
     /// A data-service's role ([`data_role`]): the launcher that activates it; `None` for another kind, or a resumed
     /// data-service whose role cannot be read now (its activation is then refused).
-    role: Option<ServiceRole>,
+    pub(super) role: Option<ServiceRole>,
     /// The seq of the operation's first `running` record: a data-service activation's `RoleActivation` records come
     /// after it ([`resume_activations`]).
-    since: u64,
+    pub(super) since: u64,
     /// Asked again at the agent's start: a data-service job first settles from the journal ([`settled_activation`]).
-    resumed: bool,
+    pub(super) resumed: bool,
 }
 
 /// A replay's body renderer: (frames, link, entity tag) to the body, `None` when it cannot be rendered.
@@ -763,7 +819,7 @@ fn decide(p: &PackageHost, f: impl FnOnce(InstallTxn<'_>) -> Result<Decided, Ref
     }
 }
 
-fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
+async fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
     let req = match read_plan(body) {
         Ok(r) => r,
         Err(r) => return Answer::Refused(r),
@@ -771,6 +827,12 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
     // read before the store's hold: it reads the kept manifest and asks systemd (module doc, "data-service")
     let gate = (req.artifact_kind == ArtifactKind::DataService)
         .then(|| data_gate(p, &req.staged_artifact_digest));
+    // OQ-D0-17 (B) slice 1: a third-party-runtime member's safety gate, read before the hold too (it asks the broker)
+    let tpr = if req.artifact_kind == ArtifactKind::ThirdPartyRuntime {
+        Some(tpr_gate(p, &req.staged_artifact_digest).await)
+    } else {
+        None
+    };
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         // S6-R18b: an unreadable store is never appended to
@@ -807,6 +869,11 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         // SEAM-19 INV-DEP-21: a data-service is planned only for its one role's first admission (storage or lb), on a
         // card of that role whose unit is not running; refused before any write
         if let Some(Err(r)) = gate {
+            return Err(r);
+        }
+        // OQ-D0-17 (B) slice 1, SEAM-19 §3.19 step (2): a third-party-runtime member is planned only when restarting it
+        // keeps PD's and TiKV's quorums (unknown is unsafe); refused before any write
+        if let Some(Some(r)) = tpr {
             return Err(r);
         }
         // nv-stx ruling (a): the ID comes only from the agent's entropy
@@ -932,6 +999,35 @@ fn start(
                 return Err(gate_refusal(why, &digest, role));
             }
             Some(role)
+        } else if rec.kind == ArtifactKind::ThirdPartyRuntime {
+            // OQ-D0-17 (B) slice 3: the member from the kept manifest; the roll's own gate runs before its drain
+            let target = roll_safety::roll_target(p, &digest).map_err(|why| {
+                tracing::warn!(f.artifact = %digest, reason = %why,
+                    "service upgrade: third-party-runtime start refused before any write (no single member)");
+                code(err::ERR_FAILED_PREREQUISITE)
+            })?;
+            // pilot review HIGH-2 (a): one metadata member roll at a time on this node. Another third-party-runtime
+            // upgrade still running or awaiting reconciliation has a worker that drains, restarts and resumes (its
+            // abort would also undo this one's drain), so this start is refused before anything is journalled or
+            // spawned, as the data-service gate refuses a role's second admission
+            let frames = t.journal.frames();
+            if let Some(other) = t.ops.newest().into_iter().find(|r| {
+                r.operation_id != id
+                    && r.kind == OperationKind::ServiceUpgrade
+                    && matches!(
+                        r.state,
+                        OperationState::Running | OperationState::AwaitingReconciliation
+                    )
+                    && digest_of_target(&r.target).is_some_and(|d| {
+                        kind_of(staged.get(&d.0), frames, &d) == ArtifactKind::ThirdPartyRuntime
+                    })
+            }) {
+                tracing::warn!(f.artifact = %digest, f.upgrade_id = %id.to_text(),
+                    f.other_upgrade_id = %other.operation_id.to_text(), state = ?other.state,
+                    "service upgrade: third-party-runtime start refused before any write (another metadata member roll is unsettled on this node)");
+                return Err(code(err::ERR_FAILED_PREREQUISITE));
+            }
+            Some(super::meta_roll::role_of(target))
         } else {
             None
         };
@@ -1016,7 +1112,7 @@ fn get(
 
 /// What one helper request came to.
 #[derive(Debug, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     Executed,
     /// Refused or failed, with the registered SEAM-20 code name to journal.
     Refused(String),
@@ -1024,7 +1120,7 @@ enum Step {
     Unknown,
 }
 
-fn name(code: ErrorCode) -> String {
+pub(super) fn name(code: ErrorCode) -> String {
     code.name().unwrap_or("ERR_INTERNAL").to_owned()
 }
 
@@ -1053,6 +1149,10 @@ fn spawn(p: &Arc<PackageHost>, jobs: Vec<Job>) {
 /// ([`admit`]); a resumed data-service job first settles from the journal when its activation already ran
 /// ([`settled_activation`]).
 fn run_job(p: &PackageHost, job: &Job) -> Step {
+    // OQ-D0-17 (B) slice 3: a metadata member's roll, fresh or resumed from its journalled phase
+    if job.kind == ArtifactKind::ThirdPartyRuntime {
+        return super::meta_roll::run_job(p, job);
+    }
     if job.kind == ArtifactKind::DataService
         && job.resumed
         && let Some(step) = settled_activation(p, job)
@@ -1150,20 +1250,29 @@ fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
 /// Queues `InstallRelease` of `job` and waits for its result (one request in the helper queue at a time). A failed
 /// submit is a refusal only when the request provably never reached the helper; otherwise the outcome is unknown.
 fn ask(p: &PackageHost, job: &Job) -> Step {
+    let action = HelperAction::InstallRelease {
+        artifact: job.artifact,
+    };
+    ask_action(p, job, job.seq, action)
+}
+
+/// Queues `action` for `job`, bound to the journal record at `seq` and the job's epoch, and waits for its result
+/// ([`ask`]'s rules: a refusal only when provably refused or never taken, otherwise unknown).
+pub(super) fn ask_action(p: &PackageHost, job: &Job, seq: u64, action: HelperAction) -> Step {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
         return Step::Refused(name(err::ERR_INTERNAL));
     };
+    let verb = action.verb();
     let req = HelperRequest {
         request_id,
         node_id: job.node,
-        journal_seq: job.seq,
+        journal_seq: seq,
         expected_development_epoch: job.epoch,
-        action: HelperAction::InstallRelease {
-            artifact: job.artifact,
-        },
+        action,
     };
     let id = job.upgrade_id.to_text();
+    tracing::info!(f.upgrade_id = %id, f.verb = verb, f.journal_seq = seq, "service upgrade: helper request");
     match helper::submit(queue, results, &req, wait) {
         Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
         Ok(Some((Outcome::Refused, code, _))) => {
@@ -1171,7 +1280,7 @@ fn ask(p: &PackageHost, job: &Job) -> Step {
             let code = code
                 .filter(|c| registry::lookup_name(c).is_some())
                 .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
-            tracing::warn!(f.upgrade_id = %id, f.dep_code = %code, "service upgrade: the helper refused InstallRelease");
+            tracing::warn!(f.upgrade_id = %id, f.verb = verb, f.dep_code = %code, "service upgrade: the helper refused the request");
             Step::Refused(code)
         }
         Ok(None) => {
@@ -1254,7 +1363,58 @@ fn finish(p: &PackageHost, job: &Job, step: &Step) {
 /// `InstallRelease` again (module doc, "Restart"), bound to its latest record's seq and its plan's epoch, on one worker
 /// thread. A data-service one is [`resume_activations`]'s.
 pub(crate) fn resume(p: &Arc<PackageHost>) {
-    resume_where(p, |k, _| k != ArtifactKind::DataService);
+    resume_where(p, |k, _| {
+        !matches!(
+            k,
+            ArtifactKind::DataService | ArtifactKind::ThirdPartyRuntime
+        )
+    });
+}
+
+/// At agent start, once the CP-019 broker client is attached (OQ-D0-17 (B) slice 3): every third-party-runtime
+/// service upgrade left `running` or `awaiting_reconciliation` resumes its roll from its journalled phase
+/// (`super::meta_roll`), re-deriving PD's state through the broker.
+pub(crate) fn resume_meta_rolls(p: &Arc<PackageHost>) {
+    resume_where(p, |k, _| k == ArtifactKind::ThirdPartyRuntime);
+}
+
+/// The newest `failed` TiKV member roll of this node, while no third-party-runtime upgrade is unsettled (`running` or
+/// `awaiting_reconciliation`, whose own resume settles the store): the roll whose store
+/// [`super::meta_roll::reconcile_left_scheduler`] may resume. `None` when there is none or the store cannot be read.
+pub(super) fn failed_tikv_roll(p: &PackageHost) -> Option<OperationId> {
+    let found = p.install_txn(|t| {
+        let frames = t.journal.frames();
+        let mut failed = None;
+        // newest first
+        for r in t.ops.newest() {
+            if r.kind != OperationKind::ServiceUpgrade {
+                continue;
+            }
+            let Some(artifact) = digest_of_target(&r.target) else {
+                continue;
+            };
+            if kind_of(t.staged.get(&artifact.0), frames, &artifact)
+                != ArtifactKind::ThirdPartyRuntime
+            {
+                continue;
+            }
+            match r.state {
+                OperationState::Running | OperationState::AwaitingReconciliation => {
+                    return Ok(None);
+                }
+                OperationState::Failed
+                    if failed.is_none()
+                        && roll_safety::roll_target(p, &artifact).ok()
+                            == Some(nv_stx_topology::meta_quorum::MetaRollTarget::Tikv) =>
+                {
+                    failed = Some(r.operation_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(failed)
+    });
+    found.ok().flatten()
 }
 
 /// At agent start, once `role`'s launcher's start has reconciled an interrupted activation of the role (or at once on
@@ -1291,9 +1451,13 @@ fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind, Option<Service
                 continue;
             };
             let kind = kind_of(t.staged.get(&artifact.0), frames, &artifact);
-            let role = (kind == ArtifactKind::DataService)
-                .then(|| data_role(p, &artifact).ok())
-                .flatten();
+            let role = match kind {
+                ArtifactKind::DataService => data_role(p, &artifact).ok(),
+                ArtifactKind::ThirdPartyRuntime => roll_safety::roll_target(p, &artifact)
+                    .ok()
+                    .map(super::meta_roll::role_of),
+                _ => None,
+            };
             if !take(kind, role) {
                 continue;
             }
