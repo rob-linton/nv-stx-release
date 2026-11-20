@@ -17061,7 +17061,9 @@ mod put_inspect_w2 {
     /// - S3.8 limits, under the binding's default settings: ALLOW a record of exactly 16 KiB (`max_record_bytes`'s
     ///   default); DENY one byte more, CP-007's `record.length` veto.
     ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21). It needs `dev-worker` too (the module is
+    /// `bed-config-source` only): the bed-features build has no `[dev_worker]` route.
+    #[cfg(feature = "dev-worker")]
     #[test]
     fn s3_8_cp007_inspect_body_checks_the_records_on_the_first_window() {
         let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
