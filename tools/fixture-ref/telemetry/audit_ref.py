@@ -1253,6 +1253,9 @@ ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
+# S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
+# reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
+K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
 # S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
 K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
 NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
@@ -2243,6 +2246,22 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
+    # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
+    # no details, no request ID
+    for n, name, outcome, revisions in (
+            (120, "kind-mgt-frontend-config-internal-read", {"succeeded": {}},
+             {"old_revision": 1, "new_revision": 2}),
+            (121, "mgt-frontend-config-internal-read-refused",
+             {"failed": {"error_code": "NET_FRONTEND_RENDER_INVALID"}}, None)):
+        ev = base(n, K_FRONTEND_CONFIG_INTERNAL_READ)
+        ev.update(source={"live": {"node_id": NODE, "service": "agent"}},
+                  actor={"system": {"service": "agent"}}, action=UNROUTED, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "ingress_group", "resource_id": INGRESS_GROUP},
+                  outcome=outcome)
+        if revisions:
+            ev["revisions"] = revisions
+        g[name] = ev
     # S3.6 slice 2: CP-019 creates a tenant user and its first S3 credential for a super administrator's POST
     # /v1/tenants/{tenant_id}/users, its T1 record the create transaction's own audit.required event in the namespace
     # the user joins (outbox partition 0); actor the dispatch's principal, target the namespace, action 146

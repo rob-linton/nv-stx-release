@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
+use nv_stx_net::egress::IpNet;
 use nv_stx_net::haproxy::Token;
 use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 #[cfg(feature = "bed-file-identity")]
@@ -151,6 +152,10 @@ struct ReadinessValues {
     /// `frontend/q/<ingress-group-id>` certificate may carry. Required: absent is refused, never an unbound verifier.
     #[serde(default)]
     ingress_group: Option<String>,
+    /// S5.8 slice 7: the approved HAProxy frontend source addresses (IP literals or CIDR prefixes) `lb.readiness`
+    /// accepts TCP connections from. Required and non-empty: absent or empty is refused, never "allow all".
+    #[serde(default)]
+    allowed_sources: Option<Vec<String>>,
 }
 
 /// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
@@ -908,6 +913,8 @@ pub(crate) struct ReadinessConfig {
     pub(crate) member: Token,
     /// This lb's ingress group: the `frontend` certificate qualifier `lb.readiness` accepts (S5.8 slice 6).
     pub(crate) ingress_group: IngressGroupId,
+    /// The approved HAProxy frontend source networks (S5.8 slice 7): never empty, never a /0.
+    pub(crate) allowed_sources: Vec<IpNet>,
 }
 
 /// The validated configuration.
@@ -1594,6 +1601,20 @@ fn readiness_config(
                 )
             })
         })?;
+    // SEAM-12 INV-NET-18: lb.readiness takes TCP from approved HAProxy frontend addresses only (§3.3 row 0x0012, §3.13
+    // firewall table): absent, empty or any-source refuses the start, never an open listener
+    let allowed_sources = match v.allowed_sources.as_deref() {
+        None | Some([]) => {
+            return Err(field(
+                "readiness.allowed_sources",
+                "is required with [readiness]: the approved HAProxy frontend source addresses",
+            ));
+        }
+        Some(list) => list
+            .iter()
+            .map(|s| source_net(s).map_err(|rule| field("readiness.allowed_sources", rule)))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     Ok(Some(ReadinessConfig {
         management: PlaneBinding {
             plane: NetworkPlane::Management,
@@ -1612,7 +1633,54 @@ fn readiness_config(
         pool: token(&v.pool, "readiness.pool")?,
         member: token(&v.member, "readiness.member")?,
         ingress_group,
+        allowed_sources,
     }))
+}
+
+/// One `readiness.allowed_sources` entry: an IP literal (a host) or `<ip>/<prefix>` in canonical form, as a typed
+/// network. Refused, with the rule: no DNS names, no prefix outside 1..=32 (IPv4) or 1..=128 (IPv6) and no other
+/// prefix spelling, no host bits below the prefix, no unspecified address and no IPv4-mapped IPv6 entry (peers are
+/// matched in their IPv4 form, so it would never match).
+pub(crate) fn source_net(s: &str) -> Result<IpNet, &'static str> {
+    let (addr, prefix) = s.split_once('/').map_or((s, None), |(a, p)| (a, Some(p)));
+    let addr: IpAddr = addr
+        .parse()
+        .map_err(|_| "each entry must be an IP literal or <ip>/<prefix> (no DNS names)")?;
+    let width: u8 = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        None => width,
+        // decimal digits only, no sign and no leading zero
+        Some(p)
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && !p.starts_with('0') =>
+        {
+            p.parse::<u8>()
+                .ok()
+                .filter(|n| *n <= width)
+                .ok_or("a prefix length must be 1-32 for IPv4 and 1-128 for IPv6")?
+        }
+        Some("0") => {
+            return Err("an any-source prefix (/0) is not an allowlist");
+        }
+        Some(_) => return Err("a prefix length must be 1-32 for IPv4 and 1-128 for IPv6"),
+    };
+    if addr.is_unspecified() {
+        return Err("the unspecified address is not a source");
+    }
+    if let IpAddr::V6(a) = addr
+        && a.to_ipv4_mapped().is_some()
+    {
+        return Err("write an IPv4-mapped IPv6 source in its IPv4 form");
+    }
+    let net = IpNet { addr, prefix };
+    // canonical form: the network address itself, so the entry means what it reads as
+    let host_bits = match addr {
+        IpAddr::V4(a) => u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) & a.to_bits() != 0,
+        IpAddr::V6(a) => u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) & a.to_bits() != 0,
+    };
+    if host_bits {
+        return Err("an entry has host bits set below its prefix: write the network address");
+    }
+    Ok(net)
 }
 
 /// A refused `placement` table as the field refusal it is (exit 78).

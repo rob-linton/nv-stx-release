@@ -82,6 +82,11 @@ pub const MAX_REQUEST_BYTES: u64 = 64 << 10;
 /// The longest unit name accepted.
 const MAX_UNIT_BYTES: usize = 128;
 
+/// (S5.8 slice 9) The HAProxy frontend unit (SEAM-19 §3.5 `nv-stx-frontend.service`, `ExecReload=`): the helper's
+/// `UnitControl` accepts it for [`UnitOp::Reload`] only, with no instance token and an all-zero `expected_release`
+/// (a third-party runtime, no admitted nv-stx release); every other op on it is refused.
+pub const FRONTEND_UNIT: &str = "nv-stx-frontend.service";
+
 /// The `UnitControl` operations (SEAM-19 §3.6 `UnitOp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

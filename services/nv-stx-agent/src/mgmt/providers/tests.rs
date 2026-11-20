@@ -195,6 +195,7 @@ impl Provider {
         let cfg = ProviderConfig {
             release_digest: digest,
             host_uid,
+            frontend: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -358,6 +359,7 @@ fn hosted_and_up_is_running_lost_is_unavailable_and_it_comes_back() {
             &ProviderConfig {
                 release_digest: exe_digest(),
                 host_uid: uid,
+                frontend: None,
             },
         );
         // the listener goes with the thread: the provider is down
@@ -540,6 +542,7 @@ fn cp023_killable(b: &Bed, digest: [u8; 32], host_uid: u32) -> Killable {
     let cfg = ProviderConfig {
         release_digest: digest,
         host_uid,
+        frontend: None,
     };
     Killable::start(b.0.join("run").join(SOCKET), move |c| {
         cp023::serve_one(c, &cfg);
