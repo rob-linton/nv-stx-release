@@ -255,7 +255,8 @@ pub(crate) async fn search(body: &[u8], principal: PrincipalId, host: &ClaimHost
         // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
         Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
         // an index list or counts never answer a search (decode_answer_for refuses them)
-        Ok(BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_)) | Err(_) => {
+        Ok(BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_))
+        | Err(_) => {
             tracing::warn!(
                 listener = "storage.broker.local",
                 "the broker's answer did not decode"

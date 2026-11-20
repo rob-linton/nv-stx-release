@@ -1099,6 +1099,11 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                }
+                // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
+                // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
+                // window (`BenchAck::require_window`), so a multi-holder node's reads wait on the other nodes' rows too
+                if let Some(ack) = &bench {
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -1290,6 +1295,9 @@ pub(crate) async fn product_prestart(
                         release: staged,
                         descriptor: staged_descriptor,
                         releases: Some(releases),
+                        // S2.8: a release's declared validate callback runs on the binding resolver's workers
+                        callback: Some(Arc::clone(&resolver)
+                            as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
@@ -2279,8 +2287,9 @@ async fn start_and_serve(
     drop(acceptors);
     // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
     // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
-    // the rows are written through it). A process that keeps no rows does nothing
-    #[cfg(feature = "bed-config-source")]
+    // the rows are written through it). A process that keeps no rows does nothing (S6.29-P4a: a multi-holder product
+    // start keeps them too; a single-holder one keeps none)
+    #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
     // final seal, so no binding call counts after it
