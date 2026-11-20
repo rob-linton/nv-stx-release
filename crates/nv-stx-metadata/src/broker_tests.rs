@@ -285,6 +285,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: err::ERR_INTERNAL.get(),
         indexes: None,
         counts: None,
+        health: None,
     };
     assert!(decode_answer(&both.encode_to_vec()).is_err());
     // a page and an index list together, and an index list beside a refusal
@@ -293,6 +294,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: 0,
         indexes: Some(pb::IndexList::default()),
         counts: None,
+        health: None,
     };
     assert!(decode_answer(&page_and_list.encode_to_vec()).is_err());
     let list_and_refusal = pb::BrokerAnswer {
@@ -300,6 +302,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: err::ERR_INTERNAL.get(),
         indexes: Some(pb::IndexList::default()),
         counts: None,
+        health: None,
     };
     assert!(decode_answer(&list_and_refusal.encode_to_vec()).is_err());
     let odd = pb::BrokerAnswer {
@@ -307,6 +310,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: 0x8000_0001,
         indexes: None,
         counts: None,
+        health: None,
     };
     assert!(decode_answer(&odd.encode_to_vec()).is_err());
     // S4.2 C1: counts beside a page or a refusal, and counts read at timestamp 0
@@ -321,6 +325,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: 0,
         indexes: None,
         counts: Some(counts()),
+        health: None,
     };
     assert!(decode_answer(&page_and_counts.encode_to_vec()).is_err());
     let counts_and_refusal = pb::BrokerAnswer {
@@ -328,6 +333,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: err::ERR_INTERNAL.get(),
         indexes: None,
         counts: Some(counts()),
+        health: None,
     };
     assert!(decode_answer(&counts_and_refusal.encode_to_vec()).is_err());
     let at_zero = pb::BrokerAnswer {
@@ -338,6 +344,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             snapshot_ts: 0,
             ..counts()
         }),
+        health: None,
     };
     assert!(decode_answer(&at_zero.encode_to_vec()).is_err());
     let zero_bucket = pb::BrokerAnswer {
@@ -348,6 +355,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             bucket_id: vec![0; 16],
             ..counts()
         }),
+        health: None,
     };
     assert!(decode_answer(&zero_bucket.encode_to_vec()).is_err());
     let good = pb::BrokerAnswer {
@@ -355,6 +363,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         refused: 0,
         indexes: None,
         counts: Some(counts()),
+        health: None,
     };
     match decode_answer(&good.encode_to_vec()).unwrap() {
         BrokerAnswer::Counts(c) => {
@@ -492,4 +501,171 @@ fn an_index_list_is_bounded_and_a_ready_index_names_its_watermark() {
         .is_err()
     );
     assert!(check_answer_op(&list_request().op, &list).is_ok());
+}
+
+fn health() -> MetaHealth {
+    MetaHealth {
+        members: vec![PdMember {
+            name: "pd-1".into(),
+            client_urls: vec!["https://127.0.0.1:2379".into()],
+            healthy: true,
+        }],
+        stores: vec![TikvStore {
+            id: 1,
+            address: "127.0.0.1:20160".into(),
+            up: true,
+        }],
+        max_replicas: 1,
+        down_peer_regions: 0,
+        miss_peer_regions: 0,
+    }
+}
+
+/// OQ-D0-17 (B) slice 1. ALLOW: the meta-health read round-trips with and without a trace, and its view round-trips.
+/// DENY: the read carries no principal or scope (one set is refused), never beside another operation, and the scoped
+/// decoder refuses it.
+#[test]
+fn the_meta_health_read_carries_no_scope() {
+    for trace in [None, Some([7u8; 32])] {
+        let r = MetaHealthRequest { trace };
+        assert_eq!(
+            decode_call(&encode_meta_health_request(&r)).unwrap(),
+            BrokerCall::MetaHealth(r)
+        );
+        assert!(decode_request(&encode_meta_health_request(&r)).is_err());
+    }
+    let with = |f: &dyn Fn(&mut pb::BrokerRequest)| {
+        let mut w = pb::BrokerRequest::decode(
+            encode_meta_health_request(&MetaHealthRequest::default()).as_slice(),
+        )
+        .unwrap();
+        f(&mut w);
+        decode_call(&w.encode_to_vec())
+    };
+    for (why, f) in [
+        (
+            "principal",
+            &(|w: &mut pb::BrokerRequest| w.principal = vec![0x41; 16])
+                as &dyn Fn(&mut pb::BrokerRequest),
+        ),
+        ("tenant", &|w: &mut pb::BrokerRequest| {
+            w.tenant = vec![0x11; 16]
+        }),
+        ("namespace", &|w: &mut pb::BrokerRequest| {
+            w.namespace = vec![0x22; 16]
+        }),
+        ("a search too", &|w: &mut pb::BrokerRequest| {
+            w.search = Some(pb::SearchKeyPrefix {
+                bucket_name: b"photos".to_vec(),
+                page_size: 1,
+                ..pb::SearchKeyPrefix::default()
+            })
+        }),
+        ("counts too", &|w: &mut pb::BrokerRequest| {
+            w.count_versions = Some(pb::CountVersions {
+                bucket_id: vec![0x42; 16],
+            })
+        }),
+        ("a short trace", &|w: &mut pb::BrokerRequest| {
+            w.trace = vec![1; 31]
+        }),
+    ] {
+        assert!(with(f).is_err(), "{why}");
+    }
+    // a scoped request still decodes as one
+    assert!(matches!(
+        decode_call(&encode_request(&search(b"a", 5, None)).unwrap()).unwrap(),
+        BrokerCall::Scoped(_)
+    ));
+}
+
+/// OQ-D0-17 (B) slice 1: the meta-health view's bounds and pairing. ALLOW: the view round-trips. DENY: no member, a
+/// member or store twice, a member with no URL, a store ID 0, `max_replicas` 0, empty or over-long text, and the
+/// view beside another answer; the scoped operations refuse a view, and the meta-health decoder refuses a page.
+#[test]
+fn the_meta_health_view_is_bounded_and_paired() {
+    let a = BrokerAnswer::Health(health());
+    let bytes = encode_answer(&a).unwrap();
+    assert_eq!(decode_answer(&bytes).unwrap(), a);
+    assert_eq!(decode_health_answer(&bytes).unwrap(), a);
+    let refused = BrokerAnswer::Refused(err::ERR_DEADLINE_EXCEEDED);
+    assert_eq!(
+        decode_health_answer(&encode_answer(&refused).unwrap()).unwrap(),
+        refused
+    );
+    let page = encode_answer(&BrokerAnswer::Page(SearchPage::default())).unwrap();
+    assert!(decode_health_answer(&page).is_err());
+    for op in [search(b"", 1, None).op, list_request().op] {
+        assert!(check_answer_op(&op, &a).is_err());
+    }
+    type Break = Box<dyn Fn(&mut MetaHealth)>;
+    let bad: Vec<(&str, Break)> = vec![
+        ("no member", Box::new(|h| h.members.clear())),
+        (
+            "member twice",
+            Box::new(|h| {
+                let m = h.members[0].clone();
+                h.members.push(m);
+            }),
+        ),
+        ("no url", Box::new(|h| h.members[0].client_urls.clear())),
+        ("empty name", Box::new(|h| h.members[0].name.clear())),
+        (
+            "long url",
+            Box::new(|h| h.members[0].client_urls[0] = "u".repeat(HEALTH_TEXT_MAX + 1)),
+        ),
+        ("store id 0", Box::new(|h| h.stores[0].id = 0)),
+        (
+            "store twice",
+            Box::new(|h| {
+                let s = h.stores[0].clone();
+                h.stores.push(s);
+            }),
+        ),
+        ("empty address", Box::new(|h| h.stores[0].address.clear())),
+        ("max_replicas 0", Box::new(|h| h.max_replicas = 0)),
+    ];
+    for (why, f) in &bad {
+        let mut h = health();
+        f(&mut h);
+        assert!(
+            encode_answer(&BrokerAnswer::Health(h.clone())).is_err(),
+            "{why}"
+        );
+        // the reader refuses what the writer would not send
+        let w = pb::BrokerAnswer {
+            health: Some(pb::MetaHealthAnswer {
+                members: h
+                    .members
+                    .iter()
+                    .map(|m| pb::PdMember {
+                        name: m.name.clone(),
+                        client_urls: m.client_urls.clone(),
+                        healthy: m.healthy,
+                    })
+                    .collect(),
+                stores: h
+                    .stores
+                    .iter()
+                    .map(|s| pb::TikvStore {
+                        id: s.id,
+                        address: s.address.clone(),
+                        up: s.up,
+                    })
+                    .collect(),
+                max_replicas: h.max_replicas,
+                down_peer_regions: 0,
+                miss_peer_regions: 0,
+            }),
+            ..pb::BrokerAnswer::default()
+        };
+        assert!(decode_answer(&w.encode_to_vec()).is_err(), "{why}");
+    }
+    // the view beside a refusal or a page
+    let mut w = pb::BrokerAnswer::decode(bytes.as_slice()).unwrap();
+    w.refused = err::ERR_INTERNAL.get();
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
+    let mut w = pb::BrokerAnswer::decode(bytes.as_slice()).unwrap();
+    w.page = Some(pb::SearchPage::default());
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
 }

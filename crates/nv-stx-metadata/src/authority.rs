@@ -7413,6 +7413,25 @@ pub trait GuardedTxn: Send {
         let _ = m;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
     }
+    /// S6.29-P4b: the infrastructure ClusterMembership `0x22` record, POINT-READ LOCKED inside this transaction (a
+    /// locking read of [`crate::records::cluster_membership::cluster_membership_key`], decoded through its codec's
+    /// checks), never a cached view: a member release or rejoin, which writes the record, and this transaction
+    /// serialise on it. `None`: no record (membership off). A storage node's cross-node fences (DeleteBucket, a
+    /// writer-lock change on a multi-holder product) read it after the bucket record's lock and before the fresh
+    /// NodeWindow scan, and skip only the rows [`crate::records::cluster_membership::window_row_counts`] does not count.
+    /// Nothing is written. The default refuses: an implementor that cannot read the record in its transaction never
+    /// lets a fence skip a row.
+    ///
+    /// # Errors
+    /// `ERR_UNSUPPORTED` (the default); `MD_VALUE_MALFORMED` for a record that does not decode; the store's failure
+    /// class.
+    fn cluster_membership_for_update(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<Option<crate::records::cluster_membership::ClusterMembership>, MdError>,
+    > + Send {
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build()) }
+    }
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (A): two scopes, one transaction) Joins `audit`, the `AdminAudit` scope
     /// [`MetadataScope::for_admin_audit`] built of this transaction's own scope, as this transaction's administrative
     /// audit scope: from then on the AuditEvent `0x20`, AuditHead `0x21` and AuditBatch `0x22` reads and writes are

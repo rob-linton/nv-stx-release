@@ -526,11 +526,14 @@ where
         let bound = crate::broker::bound_for(body);
         // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
         // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        // OQ-D0-17 (B) slice 1: the meta-health read reads PD's view, no published head, so it never waits on the barrier
         #[cfg(feature = "data-path")]
-        if let Err(code) = search_barrier(
-            self.bench.get().map(|b| &**b),
-            self.replayed.get().map(|r| &**r),
-        ) {
+        if !crate::broker::is_meta_health(body)
+            && let Err(code) = search_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+            )
+        {
             return crate::broker::refusal(code);
         }
         let served = self.rt.block_on(async {

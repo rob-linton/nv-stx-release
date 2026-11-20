@@ -842,6 +842,29 @@ mod bench {
         ack.finish(&t);
     }
 
+    /// S6.29-P4d DENY: a multi-holder product node that requires its window (`BenchAck::require_window`, behind
+    /// `bench_ack::product_read_gate`) and has none refuses a META listing (retryable), never passes it. ALLOW: without
+    /// the gate (a bed's barrier, a lone product node, every product start today) the same listing passes as before.
+    #[test]
+    fn p4d_a_windowless_multi_holder_node_refuses_a_meta_read() {
+        let rt = runtime();
+        let gated = BenchAck::default();
+        gated.require_window();
+        assert!(!rt.block_on(gated.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(None),
+            Duration::ZERO
+        )));
+        // a method that reads no object of a bucket does not wait, gated or not
+        assert!(rt.block_on(gated.meta_barrier(method::LIST_BUCKETS, b"", Duration::ZERO)));
+        let plain = BenchAck::default();
+        assert!(rt.block_on(plain.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(None),
+            Duration::ZERO
+        )));
+    }
+
     /// DENY: a ResolveRead (a GET or HEAD) of a key with a background publication is not served until it finishes,
     /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
     /// that reads no object of the bucket (LookupCredential) is served at once meanwhile; S6.25 (q77): so is the
