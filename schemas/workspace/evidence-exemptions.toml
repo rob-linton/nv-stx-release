@@ -779,3 +779,13 @@ schema = "nv-stx.evidence.run.v1"
 reason = "unpublished run record, not evidence for any CT: runner output kept for transparency; its ct_ids name the probe's input only and the run's README claims no CT; the run was not published (secrets_removed false); redact.py scan found no hit in it"
 until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md"
 sha256 = "9af6b9dc4a73115c32fe31577f04e0cc388f3159fe37aa0c6510707fec5a526e"
+
+# WP-M0-14 (S0.14) task 3, card row 44p (19 Nov 2026): the runner's unpublished record of the P-31 rerun, kept as the
+# ones above are (runner output, never rewritten). Its ct_ids (CT-TEL-32) name the probe's input only; the run's README
+# claims no CT.
+[[exempt]]
+path   = "evidence/runs/s014-tel-fsp01-p31-20261119/raw/out-07-p31-oob/m0-tel-p31-oob-r2/run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence for any CT: runner output kept for transparency; its ct_ids name the probe's input only and the run's README claims no CT; the run was not published (secrets_removed false); redact.py scan found no hit in it"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md"
+sha256 = "64211a5edfa02500cd9948ebfb8cf34da1b3db3e305c7515f711e7e8bc62899c"
