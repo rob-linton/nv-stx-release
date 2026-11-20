@@ -819,6 +819,10 @@ pub enum HelperAction {
     ResetDevWorkspace { workspace: WorkspaceId },
     /// `launch_debugger`: retired by operator ruling q78 (9 November 2026); refused with `ERR_UNSUPPORTED`; never reused (`RETIRED_VERBS`).
     RemoveRelease { artifact: ArtifactDigest }, // refused while any process maps it (§3.17)
+    /// Plugin release withdraw (§3.17; ruling of 20 November 2026): bound to the `removed` plugin `0x8032` record of the
+    /// last live installation of `artifact`; writes the marker `releases-withdrawn/<hex>` beside `releases/`, never
+    /// inside it (`nv_stx_config::helper`, `HelperAction::WithdrawRelease`).
+    WithdrawRelease { artifact: ArtifactDigest },
 }
 
 /// SEAM-26 §3.8 ownership claim: meaning SEAM-26, Rust declaration and JSON schema this seam. It is built only from L0
@@ -2092,6 +2096,21 @@ Retention [PROPOSED]: a release tree stays while any running process maps it, an
 it, or any `active` link names it; then it is removed under the staging/cache capacity policy. Cache eviction
 never frees an active executable mapping or in-flight transfer [ARCH] (DIST §4 L119). The framework retains no
 obsolete versions for historical data [ARCH] (MKT §16 L718; MVP §20 L1448).
+
+Plugin release withdraw [PROPOSED] (ruling of 20 November 2026, (i)-(iv) with amendments A-C, nv-stx3; as built by
+#3432):
+
+- **The request.** When the agent removes the last live plugin installation of an artifact, it journals a
+  `WithdrawRelease` bound to the `removed` `0x8032` record, as `InstallRelease` is bound to an installed one
+  (`services/nv-stx-agent/src/mgmt/installations.rs:2039`, `:2190`). The helper accepts it only for a `removed`
+  plugin record whose artifact equals the request's (i) (`services/nv-stx-agent/src/bin/nv-stx-helper/withdraw.rs:69`).
+- **(A) The marker.** The helper writes the empty marker `releases-withdrawn/<hex>` beside `releases/`, under the
+  same state directory, and leaves `releases/<hex>/` in place (`withdraw.rs:46`, `:93`). Storage refuses a release
+  with a marker at tenant-installation create and binding (`installations.rs:135`).
+- **(B) Superseded.** The request is a no-op (`Superseded`) when an installed plugin record of the same artifact has a
+  journal seq above the removed record's (`withdraw.rs:87`). The helper drains its requests in journal order.
+- **(C) A reinstall.** A later `InstallRelease` of the artifact unlinks the marker once it has verified the release
+  tree (`services/nv-stx-agent/src/bin/nv-stx-helper/install.rs:61`; `withdraw.rs:141`).
 
 ### 3.18 Core upgrade
 
