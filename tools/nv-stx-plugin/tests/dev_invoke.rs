@@ -133,7 +133,6 @@ const CONFIGURED_WORKER: &str = r#"#![forbid(unsafe_code)]
 use nv_stx_plugin_sdk::prelude::*;
 
 #[config]
-#[allow(dead_code, reason = "declared for the schema; the gate echoes the raw settings")]
 pub struct Settings {
     #[config(one_of = ["enforce", "observe"])]
     pub mode: String,
@@ -141,11 +140,24 @@ pub struct Settings {
     pub max_id_len: u32,
     #[config(max_len = 8)]
     pub probe_key: Option<String>,
+    #[config(min = "0.1", max = "0.9", step = "0.2")]
+    pub offset: Option<Decimal>,
 }
 
 #[hook("put.admit")]
 fn echo_config(ctx: &MetadataContext) -> Decision {
-    Decision::deny(ctx.config_json())
+    // the raw settings, then the typed read of them (SDK slice C2)
+    match ctx.config::<Settings>() {
+        Ok(s) => Decision::deny(&format!(
+            "{} | mode={} max_id_len={} probe_key={:?} offset={:?}",
+            ctx.config_json(),
+            s.mode,
+            s.max_id_len,
+            s.probe_key,
+            s.offset.map(|d| d.to_string())
+        )),
+        Err(e) => Decision::deny(&e.to_string()),
+    }
 }
 
 nv_stx_plugin_sdk::plugin!("configured", config = Settings, echo_config);
@@ -154,8 +166,9 @@ nv_stx_plugin_sdk::plugin!("configured", config = Settings, echo_config);
 /// S2.8 (EX-D1-05, the configuration path): `dev --config` validates the author's settings against the worker's own
 /// `#[config]` schema with the agent's PCFG engine before any worker runs.
 /// - ALLOW: settings inside the schema reach the worker, canonicalised.
-/// - DENY: an unknown key, a wrong type, a value out of range and a value outside the enum each fail the run with
-///   exit 2 (`validation_failed`), name the field's pointer, reason and code, never echo the value, and print no
+/// - DENY: an unknown key, a wrong type, a value out of range, a value outside the enum and a decimal off its step or
+///   too long each fail the run with exit 2 (`validation_failed`), name the field's pointer, reason and code, never
+///   echo the value, and print no
 ///   report (nothing ran).
 #[test]
 fn dev_config_is_validated_against_the_worker_schema() {
@@ -165,14 +178,23 @@ fn dev_config_is_validated_against_the_worker_schema() {
     let cfg = file.to_str().unwrap();
     std::fs::write(
         &file,
-        r#"{"mode": "observe", "max_id_len": 16, "probe_key": "team"}"#,
+        r#"{"mode": "observe", "max_id_len": 16, "probe_key": "team", "offset": "0.3"}"#,
     )
     .unwrap();
     let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
     assert_eq!(code, 0, "{err}\n{j}");
+    // ALLOW: canonicalised, and read back typed by the worker (WP-D1-08 slice C2); the decimal is PCFG §7's golden
+    // offset value, 0.3 on base 0.1 and step 0.2, exact through the agent's engine and the worker's read (S3.8)
     assert_eq!(
         j["result"]["reason"],
-        r#"{"max_id_len":16,"mode":"observe","probe_key":"team"}"#
+        r#"{"max_id_len":16,"mode":"observe","offset":"0.3","probe_key":"team"} | mode=observe max_id_len=16 probe_key=Some("team") offset=Some("0.3")"#
+    );
+    std::fs::write(&file, r#"{"mode": "enforce", "max_id_len": 4}"#).unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"]["reason"],
+        r#"{"max_id_len":4,"mode":"enforce"} | mode=enforce max_id_len=4 probe_key=None offset=None"#
     );
     for (settings, pointer, reason, code_name) in [
         (
@@ -204,6 +226,19 @@ fn dev_config_is_validated_against_the_worker_schema() {
             r#"{"max_id_len": 4}"#,
             "/mode",
             "required",
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            // on multipleOf's zero-based grid (0.4 = 2 x 0.2), off the field's offset grid
+            r#"{"mode": "enforce", "max_id_len": 4, "offset": "0.4"}"#,
+            "/offset",
+            "step",
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            r#"{"mode": "enforce", "max_id_len": 4, "offset": "0.9e0"}"#,
+            "/offset",
+            "max_length",
             "MGT_FIELD_INVALID",
         ),
     ] {

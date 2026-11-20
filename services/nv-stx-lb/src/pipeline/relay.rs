@@ -196,6 +196,16 @@ pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
 }
 
+/// (S6.23 MAJOR-B) A `ResolveRead` refused with `e`, answered as code `c`: the peer's `Retry-After` hint is kept when
+/// `c` is the peer's own code (CP-019's held-key `MD_AUTHORITY_UNAVAILABLE` 503 carries one; SEAM-20 §3.20 renders
+/// `Retry-After` for it only with a known hint), else as [`code`].
+fn resolve_refusal(c: ErrorCode, e: &crate::meta::MetaError) -> S3Error {
+    match e.retry_after_for(c) {
+        Some(ms) => S3Error::new(NvStxError::builder(c).retry_after(ms).build()),
+        None => code(c),
+    }
+}
+
 /// S3.5 slice 3b-i: the origin of the `EXT_LINEAGE_DENIED` an unresolved GET answers when storage refused its unpinned
 /// read of a derived version (storage serves a derived version only to a read that pinned its generation, after the
 /// lb's [`Pipeline::guard_lineage`]). No response renders it; [`Pipeline::relay`] reads it and takes the resolved path.
@@ -749,8 +759,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 self.policy_cache
                     .evict(&r.ev.credential, &r.decided.bucket.bucket);
             }
-            // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-            code(c)
+            // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code;
+            // (S6.23 MAJOR-B) a held key's 503 keeps CP-019's Retry-After hint
+            resolve_refusal(c, &e)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
             // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19), marked so the
@@ -1180,7 +1191,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     self.policy_cache
                         .evict(&r.ev.credential, &r.decided.bucket.bucket);
                 }
-                code(c)
+                resolve_refusal(c, &e)
             })?;
             let version_id = match selected {
                 PublicVersionSelector::Id(t) => PublicVersionId::Versioned(t),
@@ -1260,7 +1271,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Err(e) => {
                     tracing::debug!(class = e.class(), "ResolveRead refused");
                     // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-                    return Err(code(e.resolve_code()));
+                    return Err(resolve_refusal(e.resolve_code(), &e));
                 }
             };
             // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only

@@ -266,6 +266,7 @@ fn main() -> std::process::ExitCode {
         lib,
         ContextConfig {
             development_mode: true,
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
             ..ContextConfig::default()
         },
     )

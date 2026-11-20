@@ -13,7 +13,7 @@ use core::pin::Pin;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, PrincipalId};
+use nv_stx_types::id::{BucketId, DestinationGrantId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 
 use crate::errors::ExtError;
@@ -108,6 +108,31 @@ pub struct DerivedOutputProposal {
     /// input); `None` when the version names none. In a bucket with folders the kernel decides the output's creation
     /// for it, and `None` is refused there.
     pub invoker: Option<PrincipalId>,
+    /// (S3.5 part (c)) Where the output's DestinationGrant pointer comes from: the job's binding as the kernel read it
+    /// with the committed event (never provider input), or the host's own when the job runs under no binding record.
+    pub grant: OutputGrant,
+}
+
+/// (S3.5 part (c), SEAM-16 §3.8 `output`, SEAM-14 §3.16) The source of a derived output's DestinationGrant pointer. A
+/// pointer only: the sink reads the grant's record in each publication attempt and the record is the authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputGrant {
+    /// The job runs under no PluginBinding record: the sink's own pointer (a development bed's configured one; a
+    /// product sink has none, so the output is refused).
+    Host,
+    /// The job runs under a PluginBinding: its field 17 `output.destination_grant` (`grant`, `None` when the binding
+    /// names no output; the host's pointer never stands in for it, so a binding without an output publishes nothing),
+    /// with (S4.23 t5 slice 2, nv-stx6's SEAM-16 ruling of 19 November 2026) the binding the job runs under and the
+    /// release it pins. The host fills all three from the job's own binding record as its feed read it, never from
+    /// anything the worker sends; the sink keys the job principal and the grant check on them.
+    Binding {
+        /// Field 17 `output.destination_grant`.
+        grant: Option<DestinationGrantId>,
+        /// The PluginBinding's ID.
+        binding: [u8; 16],
+        /// The release digest the binding pins.
+        release_digest: [u8; 32],
+    },
 }
 
 /// What a publication came to.

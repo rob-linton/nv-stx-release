@@ -62,7 +62,8 @@ fn ctx_of(t: u8, n: u8, bucket: u8) -> Arc<RequestContext> {
     mint_request_context(&authority, &lb_service(), parts).unwrap()
 }
 
-/// An active binding `n` of bucket `bucket` pinned to `release`, subscribed to `hooks` (sync), `required` as given.
+/// An active binding `n` of bucket `bucket` pinned to `release`, subscribed to `hooks` (each in its catalogue mode),
+/// `required` as given.
 fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) -> PluginBinding {
     PluginBinding {
         binding_id: vec![n; 16],
@@ -80,13 +81,20 @@ fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) 
             .iter()
             .map(|h| Subscription {
                 hook: *h,
-                mode: HookMode::Sync as i32,
+                // the catalogue's mode: put.inspect is streaming only, the metadata gates sync
+                mode: if *h == INSPECT {
+                    HookMode::Streaming
+                } else {
+                    HookMode::Sync
+                } as i32,
                 required,
                 deadline_ms: 2_000,
             })
             .collect(),
         order: u32::from(n),
         settings: Some(br#"{"mode":"enforce"}"#.to_vec()),
+        output: None,
+        created_by: None,
     }
 }
 
@@ -119,6 +127,7 @@ fn seed(mem: &Mem, ctx: &RequestContext, bucket: u8, bindings: &[PluginBinding])
 }
 
 const PUT: u32 = 1;
+const INSPECT: u32 = 2;
 const PRE: u32 = 6;
 const GET: u32 = 9;
 
@@ -206,6 +215,77 @@ fn s27_3e_a_bound_put_is_allowed_or_denied_by_its_bindings_worker() {
         launches.lock().unwrap()[0].2,
         br#"{"mode":"enforce"}"#.to_vec()
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The window `bytes` of a whole 3-byte-or-more PUT, as storage shows it at W2.
+fn window(bytes: &[u8]) -> nv_stx_extension_api::dispatch::WindowView<'_> {
+    nv_stx_extension_api::dispatch::WindowView {
+        bucket: b"b",
+        key: b"k",
+        size: bytes.len() as u64,
+        content_type: b"application/x-ndjson",
+        user_metadata: &[],
+        offset: 0,
+        eos: true,
+        bytes,
+        sha256: crate::releases::sha256(bytes),
+    }
+}
+
+/// S3.8 (WP-D2-08 inspect-body on the product route). ALLOW: a bucket binding subscribed to put.inspect installs its
+/// own worker as the PUT's required put.inspect gate, launched once with the binding's key and settings, and a window
+/// the worker accepts continues. DENY: a window it rejects is vetoed (the PUT arm then abandons the PUT before staging,
+/// `put_inspect_w2`); a bucket whose binding does not subscribe put.inspect, or an unbound one, installs none.
+#[test]
+fn s3_8_a_bound_put_inspect_runs_on_its_bindings_worker_with_its_settings() {
+    let root = scratch("e2e-inspect");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[INSPECT], true)],
+    );
+    let g = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |g| g).unwrap();
+    assert!(g.pre_publish.is_none(), "no pre-publish subscription");
+    let inspect = g
+        .put_inspect
+        .expect("the binding's put.inspect gate is installed");
+    assert_eq!((inspect.package, inspect.optional), (release, false));
+    let hook = HookId::from_name("put.inspect").unwrap();
+    let ask = |bytes: &[u8]| {
+        inspect
+            .gate
+            .inspect_window(&ctx, hook, window(bytes), Duration::from_secs(2))
+    };
+    // ALLOW
+    assert_eq!(
+        ask(b"{\"dataset-id\":\"ds-1\"}\n"),
+        Ok(GateOutcome::Continue)
+    );
+    // DENY
+    assert!(matches!(
+        ask(b"{\"classification\":\"public\"}\n"),
+        Ok(GateOutcome::Deny { .. })
+    ));
+    assert_eq!(launched(&launches), vec![([1; 16], release)]);
+    assert_eq!(
+        launches.lock().unwrap()[0].2,
+        br#"{"mode":"enforce"}"#.to_vec()
+    );
+    // no put.inspect subscription, or no records: no gate
+    for bindings in [&[binding(1, BUCKET, release, &[PUT, PRE], true)][..], &[]] {
+        let mem = Mem::default();
+        if !bindings.is_empty() {
+            seed(&mem, &ctx, BUCKET, bindings);
+        }
+        let g = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(true), |g| g).unwrap();
+        assert!(g.put_inspect.is_none());
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -519,8 +599,9 @@ fn s27_3e_a_create_multipart_upload_on_a_put_admit_bound_bucket_is_refused_and_s
     let release = Plugin::new(WORKER).install(&root);
     let (_r, launches) = resolver(&root, 2, Answer::Policy);
     let ctx = put_ctx();
-    // S3.3: a bound put.inspect (2) or multipart.part-ready (4) gate refuses the create too: neither runs on parts here
-    for hooks in [&[PUT][..], &[PUT, PRE][..], &[2][..], &[4][..]] {
+    // S3.8: a put.inspect binding too (the parts would carry bytes it never inspects); S3.3: and a bound
+    // multipart.part-ready (4) gate, which does not run on parts here either
+    for hooks in [&[PUT][..], &[PUT, PRE][..], &[INSPECT][..], &[4][..]] {
         let mem = Mem::default();
         let mut b = binding(1, BUCKET, release, hooks, true);
         // put.inspect offers the streaming mode only (SEAM-16 hook catalogue)

@@ -3,7 +3,8 @@
 //!
 //! The unit files carry `RestartPreventExitStatus=64 69 78`: a usage error, an unsupported platform and an invalid
 //! configuration stay failed and never become a restart loop (SEAM-19 INV-DEP-30). Every service main takes its
-//! statuses from here, so there is one definition.
+//! statuses from here, so there is one definition. One status is not a main's: 150, a native (CP-015) fail-stop, is
+//! `nv_stx_nvidia::FAIL_STOP_EXIT_STATUS` (S0.9 task 5), which this crate cannot link; it is always restarted.
 
 /// A clean stop (after `STOPPING=1`).
 pub const OK: u8 = 0;

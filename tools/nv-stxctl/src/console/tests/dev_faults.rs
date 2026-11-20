@@ -29,6 +29,8 @@ use crate::remote::EXIT_USAGE;
 const DS: &str = "ds_00000000000000000000000001";
 const ND1: &str = "nd_00000000000000000000000001";
 const ND2: &str = "nd_00000000000000000000000002";
+const NS: &str = "ns_00000000000000000000000001";
+const BK: &str = "bk_00000000000000000000000001";
 const DIGEST: &str = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const PATH: &str = "/dev/v1/sessions/ds_00000000000000000000000001/faults";
 /// The console's `FaultView` (`api/dev.rs`) of a create the card armed (its 201).
@@ -57,7 +59,8 @@ const LIMIT: &str = "{\"type\":\"urn:nv-stx:problem:limit_exceeded\",\"title\":\
 \"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
 
 /// The smallest create: every required option once, in the grammar's order. Word indexes: ds 4, failpoint 6, card
-/// 8, service 10, action 12, trigger 14, max hits 16, expires 18.
+/// 8, service 10, action 12, trigger 14, max hits 16, expires 18. The service is not `nv-stx-storage`, which takes a
+/// selector (the selector tests below).
 const CREATE: [&str; 19] = [
     "console",
     "dev",
@@ -69,7 +72,7 @@ const CREATE: [&str; 19] = [
     "--fault-card",
     ND1,
     "--fault-service",
-    "nv-stx-storage",
+    "nv-stx-agent",
     "--fault-action",
     "crash",
     "--fault-trigger",
@@ -101,7 +104,7 @@ fn body(
 fn with_at(action: &str, trigger: &str) -> String {
     body(
         "io.put.before_publish",
-        &format!(r#"{{"node_id":"{ND1}","service":"nv-stx-storage"}}"#),
+        &format!(r#"{{"node_id":"{ND1}","service":"nv-stx-agent"}}"#),
         action,
         trigger,
         r#"{"max_hits":1,"expires_ms":60000}"#,
@@ -326,8 +329,7 @@ fn dev_faults_create_sends_exactly_the_grammar_body() {
         v[14] = word;
         cases.push((v, with_at(r#""crash""#, &json)));
     }
-    let target =
-        |extra: &str| format!(r#"{{"node_id":"{ND1}","service":"nv-stx-storage"{extra}}}"#);
+    let target = |extra: &str| format!(r#"{{"node_id":"{ND1}","service":"nv-stx-agent"{extra}}}"#);
     let i64s = "z".repeat(64);
     for (extra, want) in [
         (
@@ -997,7 +999,7 @@ fn fault_options_and_other_verbs_options_are_refused_both_ways() {
         vec!["console", "groups", "list"],
         vec!["console", "authorizations", "list"],
     ];
-    let fault_opts: [(&str, &str); 9] = [
+    let fault_opts: [(&str, &str); 12] = [
         ("--failpoint", "io.put.before_publish"),
         ("--fault-card", ND1),
         ("--fault-service", "nv-stx-storage"),
@@ -1007,6 +1009,9 @@ fn fault_options_and_other_verbs_options_are_refused_both_ways() {
         ("--fault-max-hits", "1"),
         ("--fault-expires", "60000"),
         ("--fault-cleanup", "auto"),
+        ("--fault-selector-namespace", NS),
+        ("--fault-selector-bucket", BK),
+        ("--fault-selector-key-prefix", "fp-"),
     ];
     // each refusal names the fault option, so it is that option, not the rest of the verb, that is refused
     for o in &others {
@@ -1075,6 +1080,97 @@ fn fault_options_and_other_verbs_options_are_refused_both_ways() {
         vec!["console", "dev", "fault", "list", DS],
         with(&["extra"]),
     ]);
+    for verb in bad {
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
+        assert!(out.is_empty(), "{verb:?}");
+        assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// A storage create: `CREATE` on `nv-stx-storage` (word 10) with `extra` appended.
+fn storage_with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut v: Vec<&str> = CREATE.to_vec();
+    v[10] = "nv-stx-storage";
+    v.extend(extra.iter().copied());
+    v
+}
+
+/// ALLOW (selector): a `nv-stx-storage` fault with all three selector options sends the console's `selector` member, after
+/// the rest of the body, with the namespace and bucket IDs canonical and the key prefix as given; exit 0.
+#[test]
+fn dev_faults_create_sends_the_storage_selector() {
+    let f = Fixture::new("faults-selector");
+    let prefix1024 = "p/".repeat(512);
+    for (prefix, extra) in [
+        ("fp-", vec![]),
+        // after the cleanup, and in another order
+        (prefix1024.as_str(), vec!["--fault-cleanup", "auto"]),
+    ] {
+        let mut opts = extra.clone();
+        opts.extend([
+            "--fault-selector-key-prefix",
+            prefix,
+            "--fault-selector-bucket",
+            BK,
+            "--fault-selector-namespace",
+            NS,
+        ]);
+        let verb = storage_with(&opts);
+        let cleanup = if extra.is_empty() {
+            ""
+        } else {
+            r#","cleanup":"auto""#
+        };
+        let want = format!(
+            r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{ND1}","service":"nv-stx-storage"}},"action":"crash","trigger":"always","lifetime":{{"max_hits":1,"expires_ms":60000}}{cleanup},"selector":{{"namespace_id":"{NS}","bucket_id":"{BK}","key_prefix":"{prefix}"}}}}"#
+        );
+        let got = serve_script(&f.l, &f.cfg, vec![(201, VIEW)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{VIEW}\n"));
+        assert_eq!(posted(&got.recv().unwrap(), PATH), want);
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// DENY (selector): before any connection (exit 2, nothing sent), to the console's rule (a selector exactly with
+/// `nv-stx-storage`): a storage fault without a selector or with only one or two of its options; a selector, whole or
+/// partial, on any other service; a namespace or bucket that is not its ID kind, or malformed; an empty or 1025-byte
+/// prefix; and a selector option given twice.
+#[test]
+fn dev_faults_selector_is_checked_to_the_console_rule_before_any_connection() {
+    let f = Fixture::new("faults-selector-deny");
+    let p1025 = "p".repeat(1025);
+    let ns = ["--fault-selector-namespace", NS];
+    let bk = ["--fault-selector-bucket", BK];
+    let kp = ["--fault-selector-key-prefix", "fp-"];
+    let all: Vec<&str> = [ns, bk, kp].concat();
+    let bad: Vec<Vec<&str>> = vec![
+        // storage without a selector, or a partial one
+        storage_with(&[]),
+        storage_with(&ns),
+        storage_with(&[ns, bk].concat()),
+        storage_with(&[bk, kp].concat()),
+        storage_with(&kp),
+        // a selector on another service (the agent's, the lb's), whole or partial
+        with(&all),
+        with(&ns),
+        with(&kp),
+        {
+            let mut v = with(&all);
+            v[10] = "nv-stx-lb";
+            v
+        },
+        // the wrong ID kinds, a malformed ID, a bad prefix, a repeat
+        storage_with(&[ns[0], BK, bk[0], bk[1], kp[0], kp[1]]),
+        storage_with(&[ns[0], ns[1], bk[0], NS, kp[0], kp[1]]),
+        storage_with(&[ns[0], "ns_x", bk[0], bk[1], kp[0], kp[1]]),
+        storage_with(&[ns[0], ns[1], bk[0], bk[1], kp[0], ""]),
+        storage_with(&[ns[0], ns[1], bk[0], bk[1], kp[0], p1025.as_str()]),
+        storage_with(&[all.as_slice(), ns.as_slice()].concat()),
+    ];
     for verb in bad {
         let (code, out, err) = f.call(&f.pin, &verb);
         assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");

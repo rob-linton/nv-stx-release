@@ -27,6 +27,8 @@
 //!   - S6: B's record planted at A's key is refused to A (`MD_OWNERSHIP_MISMATCH`), and A's own publication there
 //!     resolves.
 //!   - S1, S2, S4 and S5: publication, duplicate marker, stale revision, and `commit(None)` refused.
+//! - **Meta health** (OQ-D0-17 (B) slice 1): `meta_health_on_pinned_tikv_pd`, also `#[ignore]`, starts its own 1+1 and
+//!   reads it through CP-019's meta-health reader; run it alone with `-- --ignored meta_health`.
 //! - **Teardown.** The children are stopped (SIGTERM, then kill), the run directory is removed, and both facts are
 //!   checked and printed in the one JSON evidence line. Drop guards do the same on every panic path.
 #![allow(
@@ -481,8 +483,11 @@ fn tikv_authority_on_pinned_tikv_pd() {
         t.pd_get(path)
             .ok_or_else(|| format!("PD GET {path}: no 200 answer"))
     };
+    // one PD member here: every member's answer is its answer
+    let pd_get_all = |path: &str| pd_get(path).map(|b| vec![b]);
     let server = scenarios::ServerProbe {
         pd_get: &pd_get,
+        pd_get_all: &pd_get_all,
         pd_post: &pd_post,
     };
     let results =
@@ -547,4 +552,130 @@ fn tikv_authority_on_pinned_tikv_pd() {
         }
         _ => panic!("PRODUCT FAILURE: {reason}"),
     }
+}
+
+/// Whether the host of `url_or_addr` (`scheme://host:port` or `host:port`) is a loopback IP: every listener of the 1+1
+/// harness is on 127.0.0.1, so this is the agent's local-identity rule on this host.
+fn loopback_host(url_or_addr: &str) -> bool {
+    let rest = url_or_addr
+        .split_once("://")
+        .map_or(url_or_addr, |(_, r)| r);
+    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// OQ-D0-17 (B) slice 1, the DENY on the real pinned 1+1 PD/TiKV. CP-019's meta-health reader, over the run's
+/// meta-plane mTLS with the storage/q/cp-019 leaf (the credential storage holds, never an agent one), reads one PD
+/// member healthy, one store Up, `max-replicas` 1 and no degraded region; the harness's own PD client (another TLS
+/// client and parser) must agree on the member and the store. The view crosses the broker codec unchanged, and SEAM-11's
+/// member-roll verdict, which the agent applies, refuses both a PD and a TiKV roll on it (Unsafe): restarting either
+/// member of a 1+1 cluster loses its quorum.
+#[test]
+#[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV; run with --ignored (XO GO 3 Nov 2026)"]
+fn meta_health_on_pinned_tikv_pd() {
+    use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
+    use nv_stx_cp_019_tikv_metadata::meta_health::{MetaHealthReader, READ_BUDGET};
+    use nv_stx_metadata::broker::{self, BrokerAnswer};
+    use nv_stx_topology::meta_quorum::{
+        MemberHealth, MetaQuorumView, MetaRollTarget, StoreHealth, Verdict, meta_roll_verdict,
+    };
+    let _ = tracing::subscriber::set_global_default(StderrWarn);
+    let t = real_tikv::start(Path::new(env!("CARGO_TARGET_TMPDIR")), "meta-health");
+    let link = MetaLink::Mtls(MetaTls {
+        ca: MetaCaBundle::from_meta_plane_pem(t.ca.clone()),
+        cert: t.client_cert.clone(),
+        key: t.client_key.clone(),
+    });
+    let reader = MetaHealthReader::new(vec![t.pd_addr.to_string()], link);
+    let t0 = Instant::now();
+    let read = reader.read(Instant::now() + READ_BUDGET);
+    let read_ms = t0.elapsed().as_millis();
+    // the independent oracle: the harness's probe client and a plain JSON read of the same routes
+    let oracle_health: Option<serde_json::Value> = t
+        .pd_get("/pd/api/v1/health")
+        .and_then(|b| serde_json::from_str(&b).ok());
+    let oracle_stores: Option<serde_json::Value> = t
+        .pd_get("/pd/api/v1/stores")
+        .and_then(|b| serde_json::from_str(&b).ok());
+    let end = t.finish(read.is_err());
+    if !end.healthy {
+        no_data(format!("the harness gate failed: {:?}", end.pre_stop));
+    }
+    let view = read.unwrap_or_else(|e| {
+        panic!(
+            "PRODUCT FAILURE: no meta-health view from the real PD ({}); logs {:?}",
+            e.code(),
+            end.logs
+        )
+    });
+    // the view as read
+    assert_eq!(view.members.len(), 1, "{view:?}");
+    assert!(view.members[0].healthy, "{view:?}");
+    assert_eq!(view.stores.len(), 1, "{view:?}");
+    assert!(view.stores[0].up, "{view:?}");
+    assert_eq!(view.max_replicas, 1);
+    assert_eq!((view.down_peer_regions, view.miss_peer_regions), (0, 0));
+    // the oracle agrees on the member and the store
+    let oh = oracle_health.expect("NO DATA: the harness's PD health read");
+    assert_eq!(oh[0]["name"].as_str(), Some(view.members[0].name.as_str()));
+    assert_eq!(oh[0]["health"].as_bool(), Some(true));
+    let os = oracle_stores.expect("NO DATA: the harness's PD stores read");
+    assert_eq!(
+        os["stores"][0]["store"]["id"].as_u64(),
+        Some(view.stores[0].id)
+    );
+    assert_eq!(
+        os["stores"][0]["store"]["address"].as_str(),
+        Some(view.stores[0].address.as_str())
+    );
+    // the view crosses the broker codec unchanged
+    let wire = broker::encode_answer(&BrokerAnswer::Health(view.clone())).unwrap();
+    assert_eq!(
+        broker::decode_health_answer(&wire).unwrap(),
+        BrokerAnswer::Health(view.clone())
+    );
+    // the verdict the agent applies, with this host's loopback as the local identity
+    let judged = MetaQuorumView {
+        members: view
+            .members
+            .iter()
+            .map(|m| MemberHealth {
+                local: m.client_urls.iter().any(|u| loopback_host(u)),
+                healthy: m.healthy,
+            })
+            .collect(),
+        stores: view
+            .stores
+            .iter()
+            .map(|s| StoreHealth {
+                local: loopback_host(&s.address),
+                up: s.up,
+            })
+            .collect(),
+        max_replicas: view.max_replicas,
+        down_peer_regions: view.down_peer_regions,
+        miss_peer_regions: view.miss_peer_regions,
+        other_rolls: 0,
+    };
+    let pd = meta_roll_verdict(MetaRollTarget::Pd, &judged);
+    let kv = meta_roll_verdict(MetaRollTarget::Tikv, &judged);
+    let evidence = serde_json::json!({
+        "tool": "tests/tikv_authority.rs meta_health_on_pinned_tikv_pd",
+        "host": "generic-host (x86_64 AWS builder; not a card, not the D35 bed)",
+        "client": {"identity": "storage/q/cp-019 (run-scoped meta CA)", "tls": "mTLS 1.3, aws-lc-rs"},
+        "read_ms": read_ms,
+        "members": view.members.iter().map(|m| serde_json::json!({"name": m.name, "urls": m.client_urls, "healthy": m.healthy})).collect::<Vec<_>>(),
+        "stores": view.stores.iter().map(|s| serde_json::json!({"id": s.id, "address": s.address, "up": s.up})).collect::<Vec<_>>(),
+        "max_replicas": view.max_replicas, "down_peer_regions": view.down_peer_regions,
+        "miss_peer_regions": view.miss_peer_regions,
+        "verdict": {"pd": format!("{pd:?}"), "tikv": format!("{kv:?}")},
+        "stopped": end.stopped, "data_removed": end.data_removed,
+    });
+    println!("META-HEALTH-EVIDENCE {evidence}");
+    assert!(matches!(pd, Verdict::Unsafe(_)), "{pd:?}");
+    assert!(matches!(kv, Verdict::Unsafe(_)), "{kv:?}");
+    assert!(end.stopped, "PD/TiKV did not stop");
+    assert!(end.data_removed, "the run directory was not removed");
 }

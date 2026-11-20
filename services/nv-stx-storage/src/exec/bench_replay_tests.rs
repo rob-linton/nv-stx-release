@@ -85,7 +85,7 @@ fn ns(n: u8) -> NamespaceScope {
 }
 
 const NS: u8 = 0xA1;
-const BUCKET: u8 = 0x14;
+pub(crate) const BUCKET: u8 = 0x14;
 const OTHER_BUCKET: u8 = 0x15;
 
 fn principal() -> PrincipalContext {
@@ -154,7 +154,7 @@ fn live() -> RecoveryLive {
 }
 
 /// A 1-sync meta of `key` in `bucket`, generation and commit `g`, answered at `at`, with its carrier's receipt.
-fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+pub(crate) fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
     let mut id = [0u8; 16];
     id[15] = g;
     let mut commit = [0xC0u8; 16];
@@ -1169,12 +1169,12 @@ fn a_late_older_publication_never_replaces_a_newer_version() {
 }
 
 /// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
-fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+pub(crate) fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
     job_within(m, Duration::from_secs(5))
 }
 
 /// [`job_of`] with its context's deadline `budget` from now.
-fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
+pub(crate) fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
     use std::cell::Cell;
     let captured: Cell<Option<Job>> = Cell::new(None);
     struct Capture<'a>(&'a Cell<Option<Job>>);
