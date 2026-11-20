@@ -216,7 +216,12 @@ fn create_allow_writes_the_upload_initiated_with_its_pins() {
     assert_eq!(u.key, KEY);
     assert_eq!(u.upload_id, vec![UPLOAD; 16]);
     assert_eq!(u.owner_principal, vec![6; 16]);
-    assert!(u.initiator.is_empty() && u.writer_fence.is_empty());
+    assert!(u.initiator.is_empty());
+    // S5.12 step 2a: the key has no writer-lock record, so the upload pins the absent form
+    assert_eq!(
+        u.writer_fence,
+        nv_stx_metadata::records::writer_lock::WriterFencePin::Absent.to_bytes()
+    );
     assert_eq!(u.policy_generation, 4);
     assert_eq!(u.pipeline_generation, 1);
     assert_eq!(u.placement_generation, 7);
