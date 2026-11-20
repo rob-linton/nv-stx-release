@@ -5509,6 +5509,7 @@ mod put_admit_gate {
                 webhooks: None,
                 pre_publish: false,
                 get_admit: false,
+                put_inspect: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
@@ -6089,6 +6090,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         })
         .unwrap();
         assert_eq!(
@@ -6159,6 +6161,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -6268,6 +6271,7 @@ mod put_admit_gate {
             webhooks: None,
             pre_publish: false,
             get_admit: false,
+            put_inspect: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

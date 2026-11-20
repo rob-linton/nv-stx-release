@@ -2290,6 +2290,40 @@
         "required": ["binding_id", "generation"],
         "type": "object"
       },
+      "PluginBindingConfig": {
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "properties": {
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "schema_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "values": { "type": "object" }
+        },
+        "required": ["revision", "schema_digest"],
+        "type": "object"
+      },
+      "PluginBindingConfigPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "op": { "enum": ["set", "unset"], "type": "string" },
+                "path": { "pattern": "^(/[a-z][a-z0-9_]{0,63})+$", "type": "string" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              },
+              "required": ["op", "path"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "schema_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["schema_digest", "changes"],
+        "type": "object"
+      },
       "PluginBindingCreate": {
         "additionalProperties": false,
         "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
@@ -4881,6 +4915,114 @@
           "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config": {
+      "get": {
+        "operationId": "namespaces.buckets.plugin_bindings.config.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfig" } }
+            },
+            "description": "The binding's values at its current revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Read a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.5 GET P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope; a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404. Answers the binding's live row: values (its bucket_binding settings object, {} for a configless binding), revision (the binding's generation, a JSON decimal string, also the ETag) and schema_digest (the schema the binding pins, sha256: and 64 lowercase hex). A read: nothing is written and nothing is audited. No If-Match (a tag sent is ignored), no Idempotency-Key",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.config.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "plugin_binding_id",
+          "required": true,
+          "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "namespaces.buckets.plugin_bindings.config.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfigPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfig" } }
+            },
+            "description": "The binding's values at its revision after the change (unchanged when the values were)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.6 PATCH P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; the binding is a path parameter beside the [tenant, namespace, bucket] chain, as on the GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. If-Match is required (the binding's revision, the GET's ETag: 428 ERR_PRECONDITION_REQUIRED missing, 412 ERR_REVISION_CONFLICT stale) and Idempotency-Key is required (a replay answers the first outcome; the same key with another request is 409 ERR_IDEMPOTENCY_KEY_REUSED). The body is schema_digest (the binding's pinned digest, else 422 MGT_FIELD_INVALID) and changes, set or unset by JSON Pointer, applied to the stored values and the complete candidate validated against the pinned release's bucket_binding schema (a refused path 422 MGT_PATCH_PATH_INVALID, a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER; the problem never echoes a value). A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; one declaring a validate callback is 503 MGT_VALIDATION_UNAVAILABLE. One CP-019 transaction writes the binding's next generation with the new settings, advances the bucket's binding set generation, emits binding.changed and the T1 ext.binding.config_updated row (a changed count only: never a value, a pointer or schema text) with the idempotency record. Values left unchanged write no generation: 200 at the same revision, with the audit row and the record only. The patch never changes the binding's desired or effective state, which may be any. Answers values, revision (also the ETag) and schema_digest, as the GET; a replay whose revision was since superseded answers revision and schema_digest without values (only the revision is recorded with the outcome)",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.config.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 32768,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable": {
       "parameters": [

@@ -324,6 +324,7 @@ message AuditDetails {
     ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
     ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
     ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
+    ExtBindingConfigUpdated ext_binding_config_updated = 524306;      // 0x00080012, SEAM-16 (S2.7 task 3 slice 4)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
@@ -1224,6 +1225,19 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019
+// transaction that wrote them (or found unchanged, when the generations are unchanged and changed_count is 0). The bucket
+// is the envelope's target, never a details field. IDs, digest, generations and a count only (ruling R27): never a
+// value, a JSON Pointer or schema text.
+message ExtBindingConfigUpdated {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint64 binding_generation = 4;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 5;            // the bucket's BindingSetGeneration after, >= 1
+  uint32 changed_count = 6;                     // the request's changes that changed a value, 0..=256 (0: none)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

@@ -1,0 +1,234 @@
+# A bucket binding's dynamic configuration, read and changed by its owner through the cluster management API, and every
+# refusal of the change holds (S2.9 part B, WP-D1-09 §9.5.17 configuration scenarios; S2.7 task 3 slice 4, #2711).
+# Format: tests/scenarios/src/scenario/mod.rs (`mgmt` steps). Routes (SEAM-17 API-B29, cluster authority, CP-023
+# forwarding to CP-019 through storage's `scc_metadata`; route registry operations
+# namespaces.buckets.plugin_bindings.config.get / .update):
+#   GET   /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config
+#         200 {"values","revision","schema_digest"}; revision is the binding's generation, a decimal string
+#   PATCH the same path, body {"schema_digest","changes":[{"op":"set"|"unset","path":<JSON Pointer>,"value"}]}
+#         200 with the GET's body at the revision after the change
+# The PATCH needs If-Match, the revision as the ETag names it: `"r<revision>"` (agent cluster_dispatch.rs
+# `revision_of`; a bare `"1"` is a malformed tag, 412). Without one it is ERR_PRECONDITION_REQUIRED (428, agent, before
+# anything is sent); a stale one ERR_REVISION_CONFLICT (412, CP-019, after the replay check). It needs an Idempotency-Key:
+# the same key and request replays the first outcome (200, the first revision, with values while that revision is
+# current), the same key with another body is ERR_IDEMPOTENCY_KEY_REUSED (409). The body's schema_digest must be the one
+# the binding pins (else MGT_FIELD_INVALID, 422) and the merged values must pass the pinned release's bucket_binding
+# schema: a path the schema does not declare is MGT_PATCH_PATH_INVALID, a value outside an enum MGT_FIELD_INVALID, a
+# non-integer for an integer field MGT_FIELD_NOT_INTEGER (all 422, storage descriptor.rs `binding_patch`). Values left
+# unchanged write no generation (200 at the same revision). Another tenant's principal is answered as an absent target,
+# ERR_CONCEALED_NOT_FOUND (404). A problem document's `code` is the error KIND (`expect.code`, a negative's `guard`) and
+# `detail_code` the registered name, which a concealed refusal never carries (SEAM-20 INV-ERR-06).
+# THE RELEASE is pdk-probe (plugins/pdk-probe): its bucket_binding schema (`#[config] Settings`) declares `mode`
+# (enum enforce|observe, required), `max_id_len` (integer 4..=256 step 4, required) and `probe_key` (optional string),
+# no validate callback (a declared one makes the PATCH 503 MGT_VALIDATION_UNAVAILABLE) and no secret field. The bind
+# carries the two required settings; the PATCH changes `mode`. The setting pointers and values are written here, not
+# taken from `--var`: an `expect.json` or `save` pointer is never placeholder-filled, and a placeholder in a body only
+# ever yields a string (`max_id_len` must be a JSON integer), so the scenario is pdk-probe's.
+# Bed preconditions:
+#   - storage is a `dev-gate` build with `[dev_gate] release_digest` = `{release_digest}`, pdk-probe's release, and
+#     `[dev_gate] descriptor` = that release's packed `config/descriptor.json` (without a descriptor the binding pins the
+#     configless schema and every change is MGT_FIELD_INVALID; with another release's, EXT_PROVIDER_MISSING, 503);
+#     `{schema_digest}` is that descriptor's `schema_digest` (sha256:...), the digest the binding must pin;
+#   - actor `a`'s management session is tenant A's ACTIVE ROOT principal, and `{bucket_id}` is a THROWAWAY bucket that
+#     principal OWNS (no route deletes a binding: the required sync `put.admit` binding stays on the bucket);
+#   - `{run}` is unique per run, so an earlier run's idempotency keys never replay into this one.
+# Actor `b` is tenant B's admin: its GET and PATCH of tenant A's binding are the concealed not-found.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --mgmt-actor a=<https://host[:port]>,<root token-a 0600 file> --mgmt-actor b=<https://host[:port]>,<token-b 0600 file>
+#      --var tenant=<tenant A id> --var namespace=<namespace A id> --var bucket_id=<throwaway bucket A id>
+#      --var release_digest=<pdk-probe sha256:...> --var schema_digest=<its descriptor's sha256:...> --var run=<unique slug>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "plugin-binding-config"
+seed    = 20261120
+purpose = "A tenant root reads and changes its bucket binding's configuration: the GET answers the values at revision 1, a PATCH needs the current If-Match, an Idempotency-Key and the pinned schema_digest, refuses paths and values the release's schema refuses, replays the first outcome, moves to revision 2 only when a value changes, and another tenant's admin sees no binding."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+# --- the binding: pdk-probe installed by the tenant root and bound to its throwaway bucket ---
+
+[[step]]
+actor           = "a"
+id              = "install"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations"
+body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
+idempotency_key = "ext-config-install-{run}"
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation = "/installation_id" }
+
+[[step]]
+actor           = "a"
+id              = "bind"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }], settings = { mode = "enforce", max_id_len = 256 } }
+idempotency_key = "ext-config-bind-{run}"
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding = "/binding_id" }
+
+# --- the configuration at revision 1 ---
+
+[[step]]
+actor  = "a"
+id     = "config-get"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+expect = { status = 200, json = { "/revision" = "1", "/schema_digest" = "{schema_digest}", "/values/mode" = "enforce", "/values/max_id_len" = "256" } }
+save   = { rev1 = "/revision" }
+
+# --- a change: revision 1 -> 2, and its replay ---
+
+[[step]]
+actor           = "a"
+id              = "patch"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "observe" }] }
+idempotency_key = "ext-config-patch-{run}"
+if_match        = '"r{rev1}"'
+expect          = { status = 200, json = { "/revision" = "2", "/schema_digest" = "{schema_digest}", "/values/mode" = "observe", "/values/max_id_len" = "256" } }
+save            = { rev2 = "/revision" }
+
+[[step]]
+actor           = "a"
+id              = "patch-replay"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "observe" }] }
+idempotency_key = "ext-config-patch-{run}"
+if_match        = '"r{rev1}"'
+expect          = { status = 200, json = { "/revision" = "{rev2}", "/values/mode" = "observe" } }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "enforce" }] }
+idempotency_key = "ext-config-patch-{run}"
+if_match        = '"r{rev1}"'
+expect          = { status = 409, json = { "/detail_code" = "ERR_IDEMPOTENCY_KEY_REUSED" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "idempotency_conflict", falsified_by = "known-invalid" }
+
+# --- the PATCH's refusals, each under its own key; none writes anything ---
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "enforce" }] }
+idempotency_key = "ext-config-no-if-match-{run}"
+expect          = { status = 428, json = { "/detail_code" = "ERR_PRECONDITION_REQUIRED" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "precondition_required", falsified_by = "deliberate-omission" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "enforce" }] }
+idempotency_key = "ext-config-stale-{run}"
+if_match        = '"r{rev1}"'
+expect          = { status = 412, json = { "/detail_code" = "ERR_REVISION_CONFLICT" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "revision_conflict", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "sha256:abababababababababababababababababababababababababababababababab", changes = [{ op = "set", path = "/mode", value = "enforce" }] }
+idempotency_key = "ext-config-digest-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 422, json = { "/detail_code" = "MGT_FIELD_INVALID" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "validation_failed", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/nope", value = "enforce" }] }
+idempotency_key = "ext-config-path-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 422, json = { "/detail_code" = "MGT_PATCH_PATH_INVALID" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "validation_failed", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "turbo" }] }
+idempotency_key = "ext-config-value-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 422, json = { "/detail_code" = "MGT_FIELD_INVALID" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "validation_failed", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/max_id_len", value = "16" }] }
+idempotency_key = "ext-config-integer-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 422, json = { "/detail_code" = "MGT_FIELD_NOT_INTEGER" } }
+negative        = { paired_positive = "patch", pairing = "denied-vs-permitted-same-fixture", guard = "validation_failed", falsified_by = "known-invalid" }
+
+# --- the configuration at revision 2: the change, and only the change, is visible ---
+
+[[step]]
+actor  = "a"
+id     = "config-get-2"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+expect = { status = 200, json = { "/revision" = "{rev2}", "/schema_digest" = "{schema_digest}", "/values/mode" = "observe", "/values/max_id_len" = "256" } }
+
+# the same value again, under a new key at the current revision: nothing changes, so no new revision
+[[step]]
+actor           = "a"
+id              = "patch-unchanged"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "observe" }] }
+idempotency_key = "ext-config-unchanged-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 200, json = { "/revision" = "{rev2}", "/values/mode" = "observe" } }
+
+# --- another tenant's admin: tenant A's binding does not exist for it ---
+
+[[step]]
+actor  = "b"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+expect = { status = 404 }
+negative = { paired_positive = "config-get-2", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
+
+[[step]]
+actor           = "b"
+op              = "mgmt"
+method          = "PATCH"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}/config"
+body            = { schema_digest = "{schema_digest}", changes = [{ op = "set", path = "/mode", value = "enforce" }] }
+idempotency_key = "ext-config-foreign-{run}"
+if_match        = '"r{rev2}"'
+expect          = { status = 404 }
+negative        = { paired_positive = "patch-unchanged", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }

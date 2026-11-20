@@ -3114,6 +3114,57 @@
       }
     },
     {
+      "operation": "namespaces.buckets.plugin_bindings.config.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.config.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "PluginBindingConfig",
+      "openapi": {
+        "summary": "Read a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.5 GET P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope; a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404. Answers the binding's live row: values (its bucket_binding settings object, {} for a configless binding), revision (the binding's generation, a JSON decimal string, also the ETag) and schema_digest (the schema the binding pins, sha256: and 64 lowercase hex). A read: nothing is written and nothing is audited. No If-Match (a tag sent is ignored), no Idempotency-Key",
+        "success": { "status": 200, "description": "The binding's values at its current revision" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.plugin_bindings.config.update",
+      "method": "PATCH",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.config.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 32768 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 117,
+      "request_schema": "PluginBindingConfigPatch",
+      "response_schema": "PluginBindingConfig",
+      "openapi": {
+        "summary": "Change a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.6 PATCH P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; the binding is a path parameter beside the [tenant, namespace, bucket] chain, as on the GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. If-Match is required (the binding's revision, the GET's ETag: 428 ERR_PRECONDITION_REQUIRED missing, 412 ERR_REVISION_CONFLICT stale) and Idempotency-Key is required (a replay answers the first outcome; the same key with another request is 409 ERR_IDEMPOTENCY_KEY_REUSED). The body is schema_digest (the binding's pinned digest, else 422 MGT_FIELD_INVALID) and changes, set or unset by JSON Pointer, applied to the stored values and the complete candidate validated against the pinned release's bucket_binding schema (a refused path 422 MGT_PATCH_PATH_INVALID, a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER; the problem never echoes a value). A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; one declaring a validate callback is 503 MGT_VALIDATION_UNAVAILABLE. One CP-019 transaction writes the binding's next generation with the new settings, advances the bucket's binding set generation, emits binding.changed and the T1 ext.binding.config_updated row (a changed count only: never a value, a pointer or schema text) with the idempotency record. Values left unchanged write no generation: 200 at the same revision, with the audit row and the record only. The patch never changes the binding's desired or effective state, which may be any. Answers values, revision (also the ETag) and schema_digest, as the GET; a replay whose revision was since superseded answers revision and schema_digest without values (only the revision is recorded with the outcome)",
+        "success": { "status": 200, "description": "The binding's values at its revision after the change (unchanged when the values were)" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.buckets.plugin_bindings.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",

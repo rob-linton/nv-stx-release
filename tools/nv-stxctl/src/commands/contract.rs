@@ -436,6 +436,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.config.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         read, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         PATCH, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.get",
         ApiCallOnly,
         Some("a later slice"),
