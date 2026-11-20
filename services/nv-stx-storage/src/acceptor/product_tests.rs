@@ -1331,6 +1331,17 @@ fn lb_handshake(
     path: &std::path::Path,
     requests: &[proto::Envelope],
 ) -> Saw {
+    lb_handshake_then(w, lb, sock, path, |sock| ready_requests(sock, requests))
+}
+
+/// [`lb_handshake`] up to Ready (the PING answered), then `ready` drives the session.
+fn lb_handshake_then(
+    w: &World,
+    lb: &ProductLb,
+    sock: &SeqpacketSocket,
+    path: &std::path::Path,
+    ready: impl FnOnce(&SeqpacketSocket) -> Saw,
+) -> Saw {
     use std::os::unix::ffi::OsStrExt;
     let share = CapKeyShare::generate().unwrap();
     let share_pub = share.public_share();
@@ -1508,6 +1519,11 @@ fn lb_handshake(
             t => panic!("expected PONG, got {t:?}"),
         }
     }
+    ready(sock)
+}
+
+/// Each of `requests` on its own stream, one at a time, each answer awaited within 5 s.
+fn ready_requests(sock: &SeqpacketSocket, requests: &[proto::Envelope]) -> Saw {
     let mut statuses = Vec::new();
     for (stream, env) in (1u64..).step_by(2).zip(requests) {
         send(
@@ -1562,6 +1578,19 @@ fn one_session_with(
     ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
     requests: &[proto::Envelope],
 ) -> Saw {
+    one_session_then(tag, foreign_ca, lb_role, ctx, |sock| {
+        ready_requests(sock, requests)
+    })
+}
+
+/// [`one_session_with`] with `ready` driving the session once Ready.
+fn one_session_then(
+    tag: &str,
+    foreign_ca: bool,
+    lb_role: u16,
+    ctx: impl FnOnce(&World, &std::path::Path) -> ProcessCtx,
+    ready: impl FnOnce(&SeqpacketSocket) -> Saw,
+) -> Saw {
     let w = World::new(tag);
     let path = w.dir.join("rpc.sock");
     let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
@@ -1581,7 +1610,7 @@ fn one_session_with(
         .unwrap();
     let ca = if foreign_ca { &foreign } else { &w.svc_ca };
     let lb = w.product_lb(tag, ca, lb_role);
-    let saw = lb_handshake(&w, &lb, &lb_sock, &path, requests);
+    let saw = lb_handshake_then(&w, &lb, &lb_sock, &path, ready);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(lb_sock);
     t.join().unwrap();
@@ -1814,6 +1843,136 @@ fn product_acceptor_routes_exec_to_its_exec_host() {
         *seen.opened.lock().unwrap(),
         vec![([0x49; 16], 3)],
         "the session opened as the holders[] row's instance"
+    );
+}
+
+/// A fake exec server whose every Dispatch runs a [`SLOW_DISPATCH`] resolve before it answers OK, as a 6158-part GET's
+/// resolve held storage's session thread for 19-21 s (card row 45b). The resolve runs as the GET's does, through
+/// `exec::serve::resolve_off_session`.
+#[cfg(feature = "data-path")]
+struct SlowExec;
+
+#[cfg(feature = "data-path")]
+struct SlowConn;
+
+/// How long [`SlowExec`]'s Dispatch runs.
+#[cfg(feature = "data-path")]
+const SLOW_DISPATCH: Duration = Duration::from_secs(3);
+
+#[cfg(feature = "data-path")]
+impl super::ExecServe for SlowExec {
+    fn open(
+        self: Arc<Self>,
+        _lb: super::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        _instance: ([u8; 16], u64),
+        _own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
+    ) -> Option<Box<dyn super::ExecConn>> {
+        Some(Box::new(SlowConn))
+    }
+}
+
+#[cfg(feature = "data-path")]
+impl super::ExecConn for SlowConn {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        panic!("no ReserveCredits is sent");
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        crate::exec::serve::resolve_off_session(io, || std::thread::sleep(SLOW_DISPATCH))
+            .expect("the resolve ran");
+        proto::ResponseEnvelope {
+            status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// S4.3 max-object GET (MAJOR, XO 20 Nov; card row 45b: the lb closed whole storage sessions while a 6158-part GET's
+/// resolve ran, its PINGs unanswered for ~17.5 s). RED until fixed: a session's liveness does not depend on how long
+/// one request runs. The lb sends a Dispatch that runs [`SLOW_DISPATCH`], then a PING: the PONG comes back within 1 s,
+/// before the Dispatch's RESPONSE. PRESERVE: the Dispatch is still answered OK on its stream.
+#[cfg(feature = "data-path")]
+#[test]
+fn red_a_ping_is_answered_while_a_long_exec_dispatch_runs() {
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x4A; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((Arc::new(SlowExec) as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    // (frame, ms since the Dispatch was sent), in arrival order
+    let mut order: Vec<(&'static str, u128)> = Vec::new();
+    let saw = one_session_then("s43-ping-exec", false, super::LB_ROLE, ctx, |sock| {
+        let env = crate::exec::tests::get(0x02, "token-get-a", 7);
+        send(sock, FrameType::Request, END_STREAM, 1, &env.encode_to_vec());
+        let sent = std::time::Instant::now();
+        // the lb's next liveness PING, while the Dispatch runs
+        std::thread::sleep(Duration::from_millis(200));
+        send(
+            sock,
+            FrameType::Ping,
+            0,
+            0,
+            &proto::Ping { nonce: 45 }.encode_to_vec(),
+        );
+        let mut statuses = Vec::new();
+        while statuses.is_empty() || !order.iter().any(|(f, _)| *f == "pong") {
+            let (h, body) = recv(sock).expect("a PONG and the RESPONSE");
+            let at = sent.elapsed().as_millis();
+            match h.frame_type() {
+                // storage's own liveness PING is answered and skipped
+                FrameType::Ping => send(sock, FrameType::Pong, 0, 0, &body),
+                FrameType::Pong => order.push(("pong", at)),
+                FrameType::Response => {
+                    assert_eq!(h.stream_id(), 1);
+                    order.push(("response", at));
+                    statuses.push(
+                        proto::ResponseEnvelope::decode(body.as_slice())
+                            .unwrap()
+                            .status,
+                    );
+                }
+                t => panic!("unexpected {t:?}"),
+            }
+        }
+        Saw::Ready { statuses }
+    });
+    assert_eq!(
+        saw,
+        Saw::Ready {
+            statuses: vec![nv_stx_rpc::status::RpcStatus::Ok.to_wire()]
+        },
+        "the Dispatch is answered OK"
+    );
+    let pong = order.iter().find(|(f, _)| *f == "pong").map(|&(_, at)| at);
+    assert!(
+        order.first().map(|&(f, _)| f) == Some("pong") && pong.is_some_and(|ms| ms < 1_200),
+        "the PING waited for the {} ms Dispatch: {order:?} (frame, ms after the Dispatch was sent)",
+        SLOW_DISPATCH.as_millis()
     );
 }
 

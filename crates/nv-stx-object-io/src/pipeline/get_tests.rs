@@ -228,6 +228,9 @@ struct MetaInner {
     opens: AtomicUsize,
     /// `(after, pause)`: a snapshot stalls for `pause` after its `after`-th read.
     stall: Mutex<Option<(usize, Duration)>>,
+    /// Metadata round trips over every snapshot opened: one per `get`, one per `get_many` batch, one per `scan` (S4.3
+    /// max-object GET: the plan's round trips before the first byte).
+    trips: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Default)]
@@ -251,6 +254,9 @@ impl MemMeta {
     fn opens(&self) -> usize {
         self.0.opens.load(Ordering::Relaxed)
     }
+    fn trips(&self) -> usize {
+        self.0.trips.load(Ordering::Relaxed)
+    }
     /// Every snapshot opened from now on stalls for `pause` after its `after`-th read (a slow store), so a later read
     /// can find the snapshot past its deadline.
     fn stall_after(&self, after: usize, pause: Duration) {
@@ -263,6 +269,32 @@ struct MemSnap {
     cells: Cells,
     reads: usize,
     stall: Option<(usize, Duration)>,
+    trips: Arc<AtomicUsize>,
+}
+
+impl MemSnap {
+    /// One key's read, as `get` answers it (the stall, the read count and the §3.7b key builder), without counting a
+    /// round trip: `get` counts one per key, `get_many` one per batch.
+    fn read_one<R: SnapshotRecord>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        if let Some((after, pause)) = self.stall
+            && self.reads == after
+        {
+            std::thread::sleep(pause);
+        }
+        self.reads += 1;
+        // the SEAM-03 §3.7b key builder, which also rechecks the snapshot's deadline on every read
+        snapshot_key::<R>(&self.scope, k, Instant::now()).and_then(|key| {
+            match self.cells.get(&key) {
+                None => Ok(None),
+                Some((v, body)) => R::decode_body(body, *v).map(|record| {
+                    Some(Versioned {
+                        record,
+                        revision: 1,
+                    })
+                }),
+            }
+        })
+    }
 }
 
 impl ReadSnapshot for MemSnap {
@@ -276,24 +308,17 @@ impl ReadSnapshot for MemSnap {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
-        if let Some((after, pause)) = self.stall
-            && self.reads == after
-        {
-            std::thread::sleep(pause);
-        }
-        self.reads += 1;
-        // the SEAM-03 §3.7b key builder, which also rechecks the snapshot's deadline on every read
-        let out = snapshot_key::<R>(&self.scope, k, Instant::now()).and_then(|key| {
-            match self.cells.get(&key) {
-                None => Ok(None),
-                Some((v, body)) => R::decode_body(body, *v).map(|record| {
-                    Some(Versioned {
-                        record,
-                        revision: 1,
-                    })
-                }),
-            }
-        });
+        self.trips.fetch_add(1, Ordering::Relaxed);
+        let out = self.read_one::<R>(k);
+        async move { out }
+    }
+    fn get_many<R: SnapshotRecord>(
+        &mut self,
+        ks: &[R::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        // one round trip for the batch, as CP-019's batch get; each answer is the per-key read's
+        self.trips.fetch_add(1, Ordering::Relaxed);
+        let out = ks.iter().map(|k| self.read_one::<R>(k)).collect();
         async move { out }
     }
     fn scan<R: SnapshotRecord>(
@@ -305,6 +330,7 @@ impl ReadSnapshot for MemSnap {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
+        self.trips.fetch_add(1, Ordering::Relaxed);
         // the §3.7b range builder: deadline, limit and both bounds under the snapshot's scope
         let out =
             nv_stx_metadata::authority::snapshot_range::<R>(&self.scope, r, limit, Instant::now())
@@ -345,6 +371,7 @@ impl SnapshotSource for MemMeta {
             cells: self.0.cells.lock().unwrap().clone(),
             reads: 0,
             stall: *self.0.stall.lock().unwrap(),
+            trips: Arc::clone(&self.0.trips),
         });
         async move { snap }
     }
@@ -4718,6 +4745,7 @@ impl HeldRead for HeldMem {
             cells: self.cells,
             reads: 0,
             stall: None,
+            trips: Arc::default(),
         })
     }
 }
@@ -5979,4 +6007,32 @@ async fn s629p_a_get_cancelled_while_it_waits_leaks_no_slot() {
     let d = drain(&mut next).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
+}
+
+/// S4.3 max-object GET (MAJOR, XO 20 Nov; card row 45b: a 6158-part GET planned for 19-21 s before its first byte).
+/// RED until fixed: the metadata round trips a GET makes before `get` returns its session (its first byte) do not grow
+/// with the part count. Today the plan reads each part's root page and its directory entries one part at a time, so a
+/// 400-part assembly costs about eight times the round trips of a 50-part one before any byte. PRESERVE: both still
+/// read back whole and exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn red_an_assembly_gets_round_trips_before_its_first_byte_do_not_grow_with_its_parts() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let mut trips = Vec::new();
+    for (key, count) in [(&b"mpu-50"[..], 50usize), (&b"mpu-400"[..], 400)] {
+        let parts: Vec<Vec<u8>> = (0..count).map(|i| data(100, (i % 251) as u8)).collect();
+        let all = parts.concat();
+        put_assembly(&w, &ctx, key, &parts);
+        let before = w.meta.trips();
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        trips.push((count, w.meta.trips() - before));
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{count} parts: {:?}", d.failure);
+        assert_eq!(d.bytes, all, "{count} parts read back whole and exact");
+    }
+    let (small, large) = (trips[0], trips[1]);
+    assert!(
+        large.1 <= small.1,
+        "metadata round trips before the first byte grow with the part count: {small:?} vs {large:?} (parts, trips)"
+    );
 }
