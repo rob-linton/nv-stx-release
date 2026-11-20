@@ -328,6 +328,9 @@ message AuditDetails {
     ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
     ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
+    ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
+    ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
+    ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -1139,6 +1142,58 @@ message ExtTenantInstallationCreated {
   bytes allowed_hooks = 4;                      // 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly
                                                 // increasing (packed: §3.5 has no repeated field)
   uint64 generation = 5;                        // >= 1 (1 at create)
+}
+
+// How a hook delivery job ended (SEAM-16 §3.18.1). Closed and append-only; 0 is refused.
+enum ExtJobOutcome {
+  EXT_JOB_OUTCOME_UNSPECIFIED = 0;
+  EXT_JOB_OUTCOME_SUCCEEDED = 1;
+  EXT_JOB_OUTCOME_DEAD_LETTER = 2;              // refused for good, or its attempts spent
+  EXT_JOB_OUTCOME_CANCELLED = 3;
+}
+
+// ext.job.finished (S3.7 task 4a; nv-stx3's SEAM-18 allocation of 18 November 2026): the job step that ended a hook
+// delivery job, in its own transaction (T1, outbox partition 0). The bucket is target.resource_id. IDs, generations,
+// counts and closed code names only: no object key, user metadata or payload (CT-TEL-12).
+message ExtJobFinished {
+  bytes job_id = 1;                             // 16 B, the SEAM-02 JobId, never all-zero
+  string hook = 2;                              // the catalogue hook the job delivered (1-64 B, [a-z][a-z0-9.-]*)
+  ExtJobOutcome outcome = 3;                    // never UNSPECIFIED
+  string outcome_code = 4;                      // DEAD_LETTER only: the SEAM-20 code name that ended it; else empty
+  uint64 lease_fence = 5;                       // the job's fence when it ended
+  uint32 attempts = 6;                          // the attempts spent; 0 for a job cancelled before its first claim
+  uint32 replays = 7;                           // the authorised dead-letter replays before this end
+  bytes binding_id = 8;                         // empty, or 16 B, the SEAM-02 PluginBindingId
+  uint64 binding_generation = 9;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
+  bytes input_commit_id = 10;                   // empty, or 16 B, the CommitId of the publication the event announced
+  bytes output_generation = 11;                 // empty, or 16 B, the InternalGenerationId of its derived output
+}
+
+// ext.hook.denied (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026: via S1 + emission fold): a metadata
+// gate refused a PUT. One record per (namespace, bucket, hook, refusal code) per 60 s window, naming the window's
+// first refusal (the envelope's request_id). The envelope's outcome is denied with refusal_code. Code names, the
+// bucket ID and counts only: no object key, user metadata or payload (CT-TEL-12).
+message ExtHookDenied {
+  string hook = 1;                              // put.admit or object.pre-publish
+  string refusal_code = 2;                      // the SEAM-20 code name the caller saw
+  bytes bucket_id = 3;                          // 16 B, the SEAM-02 BucketId; empty exactly on an overflow record
+  uint32 suppressed = 4;                        // the window's later refusals folded into this record (saturating)
+  bool overflow = 5;                            // the hook's overflow record: refusals of keys the full table held not
+}
+
+// ext.job.replayed (S3.7 follow-up; nv-stx3's SEAM-18 ruling R45 of 18 November 2026): a dead-letter hook delivery
+// job was replayed (SEAM-16 §3.18.1 dead_letter --> queued), in the replay's own transaction (T1, outbox partition 0).
+// The bucket is target.resource_id. (job_id, replays) lines up with ext.job.finished's: finished(r), replayed(r + 1),
+// finished(r + 1). IDs, generations, counts and closed code names only: no object key, user metadata or payload
+// (CT-TEL-12).
+message ExtJobReplayed {
+  bytes job_id = 1;                             // 16 B, the SEAM-02 JobId, never all-zero
+  string hook = 2;                              // the catalogue hook the job delivers (1-64 B, [a-z][a-z0-9.-]*)
+  uint32 replays = 3;                           // the job's authorised replays after this one (>= 1)
+  uint64 lease_fence = 4;                       // the job's fence, kept by the replay (>= 1: a spent job was claimed)
+  string last_outcome_code = 5;                 // the SEAM-20 code name that dead-lettered it, kept by the replay
+  bytes binding_id = 6;                         // empty, or 16 B, the SEAM-02 PluginBindingId
+  uint64 binding_generation = 7;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
 }
 
 // ext.binding.enabled (0x0008000E, S2.7 task 3 slice 3): a bucket's plugin binding enabled in the CP-019 transaction that
