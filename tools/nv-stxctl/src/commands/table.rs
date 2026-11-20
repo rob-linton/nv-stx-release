@@ -2843,6 +2843,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
+    ("namespaces.keys.list", "KeyList"),
     (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",

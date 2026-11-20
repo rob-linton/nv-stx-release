@@ -404,6 +404,7 @@ fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
             action: RACKS.parse().unwrap(),
             tenant: TenantId::from_bytes(TENANT).unwrap(),
             namespace: nv_stx_types::id::NamespaceId::from_bytes([0x2A; 16]).unwrap(),
+            kms_op: None,
         })
     };
     for path in [true, false] {
