@@ -35,6 +35,10 @@
 # returns `a`'s whole PUT (4096 bytes), never the 12288-byte part. Step 7's fresh-break refusal is LK_LOCK_HELD, kind
 # lock_conflict (s3-mapping.v1.toml:98-102): 409 OperationAborted with Retry-After, as in slice 1.
 #
+# Steps 12-18, the allow half: `b` acquires the released lock and its own CompleteMultipartUpload under its token
+# publishes (step 15); `a`'s stale completion retried while `b` holds the lock is still fenced (step 16, paired with
+# step 15: the same operation on the same key, denied to the stale owner and permitted to the current one).
+#
 # PRODUCT FINDING, main at the time of writing (code reading, not a card run): CP-021 refuses a signed
 # `x-nv-stx-lock-token` on every multipart step with 501 `S3_HEADER_UNSUPPORTED` (CreateMultipartUpload:
 # adapter.rs:1544-1556 `create_args` through `put_header_unsupported`, adapter.rs:736-743; UploadPart:
@@ -168,6 +172,76 @@ id     = "a-get-after-stale"
 op     = "get"
 key    = "scenarios/lk/single-member-mpu/object-1"
 expect = { status = 200, body = "same-as-put" }
+
+# 12. b, the new owner, acquires the key's writer lock (released at step 9)
+[[step]]
+actor = "b"
+id    = "b-acquire"
+op    = "lock"
+lock  = "acquire"
+key   = "scenarios/lk/single-member-mpu/object-1"
+save  = { b_token = "LockToken", b_counter = "FencingCounter" }
+
+# 13. b initiates its own multipart upload under its token
+[[step]]
+actor      = "b"
+id         = "b-mpu-create"
+op         = "mpu-create"
+key        = "scenarios/lk/single-member-mpu/object-1"
+lock_token = "{b_token}"
+save       = { b_upload = "UploadId" }
+
+# 14. b uploads its one part under its token
+[[step]]
+actor       = "b"
+id          = "b-mpu-part"
+op          = "mpu-part"
+key         = "scenarios/lk/single-member-mpu/object-1"
+upload_id   = "{b_upload}"
+part_number = 1
+size        = 8192
+lock_token  = "{b_token}"
+save        = { b_etag1 = "ETag" }
+
+# 15. the current owner's CompleteMultipartUpload under its token publishes: the allow half of steps 10 and 16
+[[step]]
+actor      = "b"
+id         = "b-mpu-complete"
+op         = "mpu-complete"
+key        = "scenarios/lk/single-member-mpu/object-1"
+upload_id  = "{b_upload}"
+parts      = ["{b_etag1}"]
+lock_token = "{b_token}"
+
+# 16. the stale owner retries its completion while b holds the lock: still fenced (its token's counter is not the
+# lock's, `held_refusal`), paired with step 15 (the same operation on the same key by the current owner)
+[[step]]
+actor      = "a"
+id         = "a-mpu-complete-stale-again"
+op         = "mpu-complete"
+key        = "scenarios/lk/single-member-mpu/object-1"
+upload_id  = "{a_upload}"
+parts      = ["{a_etag1}"]
+lock_token = "{a_token}"
+expect     = { status = 409, retry_after = false }
+negative   = { paired_positive = "b-mpu-complete", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+# 17. b releases its lock
+[[step]]
+actor      = "b"
+id         = "b-release"
+op         = "lock"
+lock       = "release"
+key        = "scenarios/lk/single-member-mpu/object-1"
+lock_token = "{b_token}"
+
+# 18. the key now serves b's published multipart object (`same-as-put` cannot name a put across a positive completion)
+[[step]]
+actor  = "b"
+id     = "b-get-after-complete"
+op     = "get"
+key    = "scenarios/lk/single-member-mpu/object-1"
+expect = { status = 200 }
 
 # cleanup: a aborts its upload (not lock-guarded, SEAM-06 §3.9) and deletes the key; the lock is released, so neither
 # carries a token (a scenario deletes what it creates)

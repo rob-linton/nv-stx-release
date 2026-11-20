@@ -2716,7 +2716,8 @@ mod tests {
     /// The committed multipart writer-lock scenario: one unsigned-header refusal (400 `InvalidRequest`, its pair the
     /// same heartbeat signed), the fresh-break refusal (`Retry-After`) and the stale owner's CompleteMultipartUpload
     /// refused as fenced (409 `OperationAborted`, no `Retry-After`), after one wait longer than the 60 s orphan delay;
-    /// the GET after it expects the bytes of `a`'s whole PUT, not its part's.
+    /// the GET after it expects the bytes of `a`'s whole PUT, not its part's; then the allow half, `b`'s completion
+    /// under its own token, and `a`'s stale completion retried and still fenced, paired with it.
     #[test]
     fn the_lk_mpu_scenario_parses() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-mpu/scenario.toml");
@@ -2768,6 +2769,14 @@ mod tests {
                     Some(false),
                     "a-put"
                 ),
+                (
+                    "a-mpu-complete-stale-again",
+                    Op::MpuComplete,
+                    409,
+                    "OperationAborted",
+                    Some(false),
+                    "b-mpu-complete"
+                ),
             ]
         );
         let unsigned: Vec<_> = sc
@@ -2792,8 +2801,8 @@ mod tests {
                 &unsigned[0].key
             )
         );
-        // every mpu step and the stale complete carry a's token; the part's size is not the whole PUT's, so a
-        // published multipart object never matches the GET's `same-as-put`
+        // every mpu step carries its own actor's token (a's stale ones, b's current ones); no part's size is the whole
+        // PUT's, so a published multipart object never matches the GET's `same-as-put`
         let i = sc
             .steps
             .iter()
@@ -2806,8 +2815,18 @@ mod tests {
             .iter()
             .filter(|s| matches!(s.op, Op::MpuCreate | Op::MpuPart | Op::MpuComplete))
         {
-            assert_eq!(s.lock_token.as_deref(), Some("{a_token}"), "{:?}", s.id);
+            let token = format!("{{{}_token}}", s.actor.as_deref().unwrap());
+            assert_eq!(s.lock_token.as_deref(), Some(token.as_str()), "{:?}", s.id);
             assert_ne!(s.size, Some(put));
         }
+        // the allow half: b's completion under its own token is positive and precedes the retried stale one
+        let b = sc
+            .steps
+            .iter()
+            .position(|s| s.id.as_deref() == Some("b-mpu-complete"))
+            .unwrap();
+        assert!(sc.steps[b].negative.is_none());
+        assert_eq!(sc.steps[b].actor.as_deref(), Some("b"));
+        assert!(b > i, "b completes after the GET of a's bytes");
     }
 }
