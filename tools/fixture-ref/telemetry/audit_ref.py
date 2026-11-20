@@ -626,6 +626,43 @@ def validate_member(name, m):
         n = m.get("sink_count", 0)
         need(n <= 16, "details.sink_count")
         need(m.get("audit_sink_count", 0) <= n, "details.audit_sink_count")
+    elif name == "tel_capture_created":
+        # S2.11 slice 2b, from the proto's field comments: ids of 16 bytes, an instance name, epochs and seqs >= 1, the
+        # digests as lowercase hex, at least one ELF header of core, and always a secret-bearing dev-capture
+        hx = lambda s: len(s) == 64 and all(c in "0123456789abcdef" for c in s)  # noqa: E731
+        common_ok(m.get("common"))
+        need(id16(m.get("capture_id", b"")), "details.capture_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        i = m.get("instance", "")
+        need(0 < len(i) <= 32 and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in i), "details.instance")
+        need(id16(m.get("dev_session_id", b"")), "details.dev_session_id")
+        need(m.get("development_epoch", 0) >= 1, "details.development_epoch")
+        need(m.get("journal_seq", 0) >= 1, "details.journal_seq")
+        need(hx(m.get("release_sha256", "")), "details.release_sha256")
+        need(m.get("core_size", 0) >= 64, "details.core_size")
+        need(hx(m.get("core_sha256", "")), "details.core_sha256")
+        need(m.get("may_contain_secrets", False), "details.may_contain_secrets")
+        need(m.get("class", "") == "dev-capture", "details.class")
+    elif name == "tel_profile_created":
+        # S2.11 slice 3, from the proto's field comments: ids of 16 bytes, an instance name, epochs and seqs >= 1, the
+        # digests as lowercase hex, a non-empty perf.data, the seconds (1-5) and frequency (1-999) actually used,
+        # samples_lost any value when present, and always a secret-bearing dev-profile
+        hx = lambda s: len(s) == 64 and all(c in "0123456789abcdef" for c in s)  # noqa: E731
+        common_ok(m.get("common"))
+        need(id16(m.get("capture_id", b"")), "details.capture_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        i = m.get("instance", "")
+        need(0 < len(i) <= 32 and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in i), "details.instance")
+        need(id16(m.get("dev_session_id", b"")), "details.dev_session_id")
+        need(m.get("development_epoch", 0) >= 1, "details.development_epoch")
+        need(m.get("journal_seq", 0) >= 1, "details.journal_seq")
+        need(hx(m.get("release_sha256", "")), "details.release_sha256")
+        need(m.get("profile_size", 0) >= 1, "details.profile_size")
+        need(hx(m.get("profile_sha256", "")), "details.profile_sha256")
+        need(1 <= m.get("seconds", 0) <= 5, "details.seconds")
+        need(1 <= m.get("frequency_hz", 0) <= 999, "details.frequency_hz")
+        need(m.get("may_contain_secrets", False), "details.may_contain_secrets")
+        need(m.get("class", "") == "dev-profile", "details.class")
     elif name == "mgt_recovery_policy_set":
         # WP-D1-18 D118a-R5: generation +1 (from 0 = none); 1..8 packed 32-byte SHA-256 key IDs, never key bytes
         common_ok(m.get("common"))
@@ -1144,6 +1181,12 @@ K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ru
 # S4.22 S1: PUT /v1/system/observability/config's J1 record, action 81 = system.observability.config.update (SEAM-17
 # MGT audit_code, renumbered from 25 by the owner's ruling of 11 November 2026)
 K_OBS_CONFIG_CHANGED, SYSTEM_OBSERVABILITY_CONFIG_UPDATE = 0x000C0003, 81
+# S2.11 slice 2b: the card's J1 record of one development core dump, action 121 = dev.dumps.capture (nv-stx3 as SEAM-18
+# owner, 18 Nov 2026)
+K_CAPTURE_CREATED, DEV_DUMPS_CAPTURE = 0x000C0004, 121
+# S2.11 slice 3: the card's J1 record of one development CPU profile, action 123 = dev.profiles.start (nv-stx3 as
+# SEAM-18 owner, 18 Nov 2026)
+K_PROFILE_CREATED, DEV_PROFILES_START = 0x000C0005, 123
 K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
 K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
 SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
@@ -1919,6 +1962,34 @@ def goldens():
         "common": common("system.observability.config.update", origin=1), "from_generation": 0, "to_generation": 1,
         "document_sha256": "fedcba9876543210" * 4, "sink_count": 2, "audit_sink_count": 1}}
     g["kind-tel-observability-config-changed"] = ev
+    # S2.11 slice 2b: the card's helper wrote a development core dump of cp-023 for a PDK session (dev.dumps.capture
+    # over the console channel): the binding's delegate as the actor, the development session as the target, the mode
+    # Development; details ids, digests, sizes and counts only
+    ev = base(84, K_CAPTURE_CREATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=DEV_DUMPS_CAPTURE, request_id=b"", claim_class=3,
+              mode={"development": {"epoch": 3, "signature_policy": 2}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "development_session", "resource_id": DEV_SESSION})
+    ev["details"] = {"tel_capture_created": {
+        "common": common("dev.dumps.capture", origin=4), "capture_id": bytes.fromhex("63700000000000000000000000000029"),
+        "installation_id": INSTALLATION, "instance": "cp-023", "dev_session_id": DEV_SESSION, "development_epoch": 3,
+        "journal_seq": 9, "release_sha256": "ab" * 32, "core_size": 1052672, "core_sha256": "0123456789abcdef" * 4,
+        "truncated_bytes": 0, "unreadable_segments": 1, "may_contain_secrets": True, "class": "dev-capture"}}
+    g["kind-tel-capture-created"] = ev
+    # S2.11 slice 3: the card's helper recorded a development CPU profile of cp-023 for a PDK session
+    # (dev.profiles.start over the console channel): the binding's delegate as the actor, the development session as
+    # the target, the mode Development; details ids, digests, sizes and the parameters actually used, samples_lost read
+    ev = base(85, K_PROFILE_CREATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=DEV_PROFILES_START, request_id=b"", claim_class=3,
+              mode={"development": {"epoch": 3, "signature_policy": 2}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "development_session", "resource_id": DEV_SESSION})
+    ev["details"] = {"tel_profile_created": {
+        "common": common("dev.profiles.start", origin=4), "capture_id": bytes.fromhex("63700000000000000000000000000031"),
+        "installation_id": INSTALLATION, "instance": "cp-023", "dev_session_id": DEV_SESSION, "development_epoch": 3,
+        "journal_seq": 11, "release_sha256": "ab" * 32, "profile_size": 262144, "profile_sha256": "fedcba9876543210" * 4,
+        "seconds": 5, "frequency_hz": 99, "samples_lost": 0, "may_contain_secrets": True, "class": "dev-profile"}}
+    g["kind-tel-profile-created"] = ev
     # S1.6 S6-R27 (C4): node-root reprovisions over agent.admin.local (action 12 = local.trust.reprovision, origin
     # local socket) from the highest readable generation 5 to 7, skipping one record whose generation was unreadable
     ev = base(45, K_TRUST_REPROVISIONED)
@@ -2826,6 +2897,18 @@ def refusals(g):
     mutate("refuse-observability-more-audit-sinks-than-sinks", "kind-tel-observability-config-changed",
            "Invalid(details.audit_sink_count)",
            lambda e: e["details"]["tel_observability_config_changed"].update(audit_sink_count=3))
+    # S2.11 slice 2b: a capture is always secret-bearing and always a dev-capture
+    mutate("refuse-capture-not-secret-bearing", "kind-tel-capture-created", "Invalid(details.may_contain_secrets)",
+           lambda e: e["details"]["tel_capture_created"].update(may_contain_secrets=False))
+    mutate("refuse-capture-wrong-class", "kind-tel-capture-created", "Invalid(details.class)",
+           lambda e: e["details"]["tel_capture_created"].update({"class": "trace"}))
+    # S2.11 slice 3: a profile is always secret-bearing, always a dev-profile, and records at most 5 seconds
+    mutate("refuse-profile-not-secret-bearing", "kind-tel-profile-created", "Invalid(details.may_contain_secrets)",
+           lambda e: e["details"]["tel_profile_created"].update(may_contain_secrets=False))
+    mutate("refuse-profile-wrong-class", "kind-tel-profile-created", "Invalid(details.class)",
+           lambda e: e["details"]["tel_profile_created"].update({"class": "dev-capture"}))
+    mutate("refuse-profile-seconds-out-of-range", "kind-tel-profile-created", "Invalid(details.seconds)",
+           lambda e: e["details"]["tel_profile_created"].update(seconds=6))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
     mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",

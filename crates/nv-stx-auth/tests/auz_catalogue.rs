@@ -154,7 +154,8 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
 /// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in
 /// the JSON and the Rust catalogue alike: System scope, system only, exactly the catalogue action
 /// `mgmt:tenants.limits.update` and no wildcard. The action: System scope, system only, no reason, assurance 1, held by
-/// that role alone (never by `system.infrastructure-admin`).
+/// that role alone (never by `system.infrastructure-admin`). (S5.8 slice 3) Row 1 also holds every
+/// `system.infrastructure-admin` action.
 #[test]
 fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const LIMITS: &str = "mgmt:tenants.limits.update";
@@ -163,15 +164,22 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[14] = 0x01;
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
-    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, and (S3.6 slice 1a, nv-stx7's
-    // ruling of 19 November 2026, condition 1) the tenant create: exactly these three
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S5.8 slice 3, nv-stx7 SEAM-14
+    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov,
+    // standing rule (a)) write; and (S3.6 slice 1a, nv-stx7's ruling of 19 November 2026, condition 1) the tenant
+    // create: exactly these five
     const GRANT: &str = "mgmt:system.role_bindings.create";
+    const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
+    const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
-    assert_eq!(rust.actions, [LIMITS, GRANT, TENANTS_CREATE]);
+    assert_eq!(
+        rust.actions,
+        [LIMITS, GRANT, INGRESS_READ, INGRESS_WRITE, TENANTS_CREATE]
+    );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
         .as_array()
@@ -184,8 +192,24 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["system_only"], true);
     assert_eq!(
         row["actions"],
-        serde_json::json!([LIMITS, GRANT, TENANTS_CREATE])
+        serde_json::json!([LIMITS, GRANT, INGRESS_READ, INGRESS_WRITE, TENANTS_CREATE])
     );
+    // every system.infrastructure-admin action is super-admin's too, so may_grant rule 6 lets a super administrator
+    // grant that role (in both files)
+    let infra = catalogue::builtin_role(
+        &RoleId::from_bytes(catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN).unwrap(),
+    )
+    .unwrap();
+    assert!(infra.actions.iter().all(|a| rust.allows(a)));
+    let json_infra = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "system.infrastructure-admin")
+        .unwrap();
+    for a in json_infra["actions"].as_array().unwrap() {
+        assert!(row["actions"].as_array().unwrap().contains(a), "{a}");
+    }
     assert!(
         !row["actions"]
             .as_array()

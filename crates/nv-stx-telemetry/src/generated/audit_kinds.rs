@@ -322,6 +322,12 @@ pub const TEL_AUDIT_REFUSAL_CEILING_REACHED: u32 = 0x000C_0002;
 /// `tel.observability.config_changed` (owner SEAM-18).
 pub const TEL_OBSERVABILITY_CONFIG_CHANGED: u32 = 0x000C_0003;
 
+/// `tel.capture.created` (owner SEAM-18).
+pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
+
+/// `tel.profile.created` (owner SEAM-18).
+pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
+
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
 
@@ -1297,6 +1303,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#TelObservabilityConfigChanged",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_CAPTURE_CREATED,
+        name: "tel.capture.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelCaptureCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_PROFILE_CREATED,
+        name: "tel.profile.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
     },

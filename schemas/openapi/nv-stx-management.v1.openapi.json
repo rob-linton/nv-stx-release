@@ -3606,11 +3606,14 @@
       },
       "SystemRoleBindingCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin or system.infrastructure-admin (the system root's first grant is system.super-admin only); an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
         "properties": {
           "not_after": { "format": "date-time", "type": "string" },
           "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-          "role": { "enum": ["system.super-admin"], "type": "string" }
+          "role": {
+            "enum": ["system.super-admin", "system.infrastructure-admin"],
+            "type": "string"
+          }
         },
         "required": ["principal_id", "role"],
         "type": "object"

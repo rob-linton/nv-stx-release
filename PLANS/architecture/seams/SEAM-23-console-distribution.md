@@ -2036,6 +2036,7 @@ pub enum JobAction {
     Update { installation_id: InstallationId, patch: serde_json::Value, expected_revision: String },
     SetState { installation_id: InstallationId, desired: DesiredInstallState }, // enable/disable/remove
     CoreUpgrade { drain: bool },                // S/upgrades plan + start; terminal success needs loaded digest
+    ServiceUpgrade,                             // S/service-upgrades plan + start + read; see below
 }
 pub struct TargetSelector { pub devices: Vec<NodeId>, pub groups: Vec<DeviceGroupId>, pub roles: Vec<ServiceRole> }
 pub struct RolloutPolicy {
@@ -2064,6 +2065,23 @@ pub struct DeviceRollout {
     pub warnings: Vec<ChangeWarning>,           // as returned by the card's install/update/disable/remove route
 }
 ```
+
+`ServiceUpgrade` [PROPOSED] (code-first, as built on main: S1.10 #2284 for `native-dependency`, the OQ-D0-17 change for
+`data-service`; DEV-0 plan OQ-D0-17, WP-D1-02 follow-up).
+- **Which kinds.** It takes exactly the kinds the card serves on `S/service-upgrades` (SEAM-17 §3.12, §3.14.2):
+  `native-dependency` and `data-service`. Any other `artifact_kind` is refused at create with `MGT_FIELD_INVALID`,
+  nothing recorded and nothing sent (INV-CON-31). That includes `third-party-runtime`, `kms-service`,
+  `management-service` and `profile`, which the card answers `unsupported_feature`.
+- **How it runs.** After staging (group `packages`), the console, as the binding's delegate under group
+  `core_upgrade`, sends one plan `{artifact_kind, staged_artifact_digest}` and one bodiless start, each under its
+  derived `Idempotency-Key` (§3.17). It then reads the card's record. The accepted start is never success.
+- **When it is done.** Only the card's own terminal record makes the target `Active` (INV-CON-22):
+  - `installed` for a `native-dependency`: installed, never activated;
+  - `activated` for a `data-service`: the release is installed and the role's `RoleActivation` names it (SEAM-19
+    INV-DEP-21).
+- **Active roles.** A `data-service` job affects active roles. Its `group_size` is 1, and a larger value is refused,
+  not reduced. It records `offline_safety: not_applicable` while the console has no cluster association (§3.18.3).
+  A `third-party-runtime` job waits for the card to serve that kind with SEAM-19 §3.19's rolling procedure.
 
 `affects_active_roles` is true when `artifact_kind ∈ {core, data-service, kms-service, management-service, provider,
 native-dependency, third-party-runtime}` (SEAM-19 OD-DEP-09 values) and the target reports any active role

@@ -2029,9 +2029,27 @@ pub enum ReleaseOutcome {
 /// process of the protocol held a lease, so it sees the fence), or it has no NodeWindow `0x1B` row in any bed
 /// namespace (nothing of it to settle). A member with window rows and no lease row may be a pre-protocol writer, which
 /// never sees a release: never released.
+///
+/// q162 option A (XO, 20 Nov 2026): a member whose entry declares windowless acks (`Member::windowless_acks`) is never
+/// released either. No window row lists which keys it may hold unpublished, so a release would let every other member
+/// serve those keys at their prior version until it returned (the S1 window); kept, the others' META reads stay refused
+/// (retryable) until it returns, publishes and clears its flag. There is no administrator path past it yet (a DELETE
+/// refuses an Active member, `removed_record`); the dead-disk step is q134's, and q162 option C replaces this pause.
 #[must_use]
-pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: bool) -> bool {
-    created_on_empty || lease_row || !window_rows
+pub fn release_allowed(
+    created_on_empty: bool,
+    lease_row: bool,
+    window_rows: bool,
+    windowless_acks: bool,
+) -> bool {
+    // q162 option A: a member that may hold acks no window row lists is never released by silence
+    !windowless_acks && (created_on_empty || lease_row || !window_rows)
+}
+
+/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+#[must_use]
+pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.member(victim).is_some_and(|m| m.windowless_acks)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2092,6 +2110,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
+        declares_windowless_acks(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
