@@ -1219,7 +1219,8 @@ mod storage_rpc {
         assert!(matches!(e, Some(SessionError::Identity { .. })), "{e:?}");
         // S6.29 H2 DENY: storage's leaf without its admission URI (SAN URI 2), as provision-identity issued it before
         // H2, is refused in the TLS handshake itself (`tls.service`'s server verifier: not a §3.12 leaf), before any
-        // HELLO, so never Ready (`mtls_names_decision`'s `ID_ADMISSION_MISSING` is the check behind it). The ALLOW is
+        // HELLO, so never Ready (`service_peer` check 3a, "exactly one admission
+        // URI", `ID_CERT_CHAIN_INVALID`). The ALLOW is
         // the Conformant case (the shape provision-identity issue now signs; its own test checks the same names)
         let (e, r) = refused("tls-no-adm", Leaf::NoAdmissionUri, Fault::None);
         assert!(matches!(e, Some(SessionError::Transport(_))), "{e:?}");

@@ -51,7 +51,8 @@
 //!   decision has no key 39 reader, so `--role lb --instance` is a usage error, as is a non-canonical or all-zero ID.
 //! - (S6.29 H2) every `issue` leaf carries two SAN URIs (SEAM-13 §3.12): the identity URI and the admission URI
 //!   `nvstx://<td>/<cluster>/admission/<ad_…>` naming the decision's `admission_id`, drawn before the leaf. Both peers
-//!   of a `tls.service` session (lb to a `tcp://` storage) refuse a leaf without it (`ID_ADMISSION_MISSING`).
+//!   of a `tls.service` session (lb to a `tcp://` storage) refuse a leaf without it in the TLS handshake
+//!   (`service_peer` check 3a, `ID_CERT_CHAIN_INVALID`).
 //! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
 //!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
 //!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
@@ -943,7 +944,8 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
         id[0] |= 1;
     }
     // S6.29 H2 (SEAM-13 §3.12 SAN URI 2): the leaf names its decision's admission, which both peers of a tls.service
-    // session require (lb `mtls_names_decision` of storage's leaf, storage's of the lb's: ID_ADMISSION_MISSING without)
+    // session require (lb `mtls_names_decision` of storage's leaf, storage's of the lb's); without it the
+    // TLS handshake refuses the leaf (`service_peer` check 3a, ID_CERT_CHAIN_INVALID)
     let adm_uri = format!(
         "nvstx://{td}/{}/admission/{}",
         cluster.to_text(),
@@ -1782,7 +1784,7 @@ mod tests {
         // S6.29 H2 (SEAM-13 §3.12): the leaf names its decision exactly as both tls.service peers check it (lb and
         // storage `mtls_names_decision`, through these same two functions): SAN URI 1 the decision's node and the
         // role, SAN URI 2 the decision's admission. A leaf without SAN URI 2 is the lb handshake's DENY
-        // (`session::product_tests`, `Leaf::NoAdmissionUri`: ID_ADMISSION_MISSING)
+        // (`session::product_tests`, `Leaf::NoAdmissionUri`: refused in the TLS handshake, check 3a)
         let names_its_decision = |out: &Path, role: ServiceRole| {
             let (leaf, d) = verified(out);
             let uri = names::svc_uri_of(&leaf).unwrap();
