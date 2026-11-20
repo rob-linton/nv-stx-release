@@ -1,7 +1,16 @@
-//! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2):
-//! SEAM-19 §3.17 steps 1-4 of a provider installation, through the helper's `InstallRelease` and `ActivateGeneration`
-//! verbs (S1.7 PR-1), then the provider's start (S2.2 task 5d-b-1): after `active` is journalled, the agent queues the
-//! helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
+//! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2)
+//! has two forms, chosen by the staged release's kind (S2.7 3e B1):
+//!
+//! - **The plugin form** (no `target_instance`; [`create_plugin`], [`accept_plugin`]): a staged `plugin` release is
+//!   journalled `installed` and answered `201` with state `installed`; the worker queues the helper's `InstallRelease`
+//!   only ([`run_plugin`]), never `ActivateGeneration` and never a provider unit. A plugin named with a
+//!   `target_instance` is `MGT_FIELD_INVALID` on `target_instance`. A plugin is never activated at node level; it runs
+//!   per bucket, through a tenant installation and a binding the storage resolver reads (Rule (SEAM-16 §3.7.3)).
+//! - **The provider form** (a `target_instance`): SEAM-19 §3.17 steps 1-4 of a provider installation, through the
+//!   helper's `InstallRelease` and `ActivateGeneration` verbs (S1.7 PR-1), then the provider's start (S2.2 task
+//!   5d-b-1). The rest of this doc is the provider form's, unless it names the plugin form.
+//!
+//! The provider's start: after `active` is journalled, the agent queues the helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
 //! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
 //! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
@@ -34,7 +43,8 @@
 //!      service kinds (`data-service`, `kms-service`, `management-service`, `native-dependency`,
 //!      `third-party-runtime`, `profile`) are `validation_failed` (`MGT_FIELD_INVALID` on
 //!      `release.artifact_digest`), since SEAM-17 §3.14.2 gives them to `/v1/system/upgrades` and
-//!      `/v1/system/service-upgrades`; a `plugin` stays `DEP_HELPER_REFUSED`, the helper's own code for it;
+//!      `/v1/system/service-upgrades`; a `plugin` is `MGT_FIELD_INVALID` on `target_instance`, since a plugin
+//!      release takes the plugin form (no `target_instance`, `201` `installed`, `InstallRelease` only; see above);
 //!   5. the `InstallationId` (0x0042) and `OperationId` are drawn from the OS CSPRNG, and one batch journals the
 //!      `0x8032` `activating{n + 1}` record, the `plugin_installation` operation (`running`) and the
 //!      `ext.installation.activating` audit record. The 202 is answered only after that batch's `fdatasync`
@@ -527,9 +537,11 @@ fn kind_field(kind: Option<ArtifactKind>) -> &'static str {
 ///   `/v1/system/service-upgrades` (SEAM-19 §3.19), so the request names the wrong release for this route.
 ///   `MGT_FIELD_INVALID`, which [`create`] answers on [`RELEASE_DIGEST_FIELD`] (as `upgrades.rs` answers a non-core
 ///   `staged_artifact_digest`).
-/// - `plugin` (S2.7 3e B1): installed by the plugin form only, with no `target_instance`; the provider form is
-///   `MGT_FIELD_INVALID` on [`TARGET_INSTANCE_FIELD`] ([`kind_field`]). [`create`] refuses it before the store step;
-///   this arm is the store step's own check of the same rule.
+/// - `plugin` (S2.7 3e B1): installed by the plugin form only, with no `target_instance` (`201` `installed`,
+///   `InstallRelease` only; [`create_plugin`]); the provider form is `MGT_FIELD_INVALID` on [`TARGET_INSTANCE_FIELD`]
+///   ([`kind_field`]). [`create`] refuses it before the store step from its own read of the staged kind; this arm is
+///   the provider form's guard in the store step, reached only if the staged record's kind changed between that read
+///   and [`accept`].
 const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
     match kind {
         ArtifactKind::Provider => None,

@@ -219,3 +219,9 @@ required-features = ["bed-config-source"]
 name = "tikv_authority"
 path = "tests/tikv_authority.rs"
 required-features = ["test-doubles"]
+
+# OQ-D0-17 (B) slice 3: the 3 PD + 3 TiKV member roll reruns the same scenarios after its rolls
+[[test]]
+name = "meta_roll_3x3"
+path = "tests/meta_roll_3x3.rs"
+required-features = ["test-doubles"]

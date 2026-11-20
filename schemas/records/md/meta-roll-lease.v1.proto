@@ -1,0 +1,22 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (OQ-D0-17 (B) slice 3, pilot HIGH-2; the SEAM-03 owner's yes for one infrastructure-scope
+// roll-lease key read and written only by CP-019 for the agent's MetaRoll role): a pilot allocation in MD's 0x03xx
+// range, `schema_version` 1. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Field numbers
+// are never reused.
+//
+// - MetaRollLease, infrastructure family 0x25, no tuple (key `01 10 25`): the cluster's one metadata-member roll
+//   lease. CP-019 writes it in one optimistic transaction when the row is absent, expired (`expires_at_ms` at or below
+//   the transaction's PD TSO physical milliseconds) or already the holder's, never over another holder's live lease,
+//   and deletes it at the holder's resume. The header's owner is all-zero (infrastructure, INV-MD-05).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x034E, infrastructure family 0x25.
+message MetaRollLease {
+  bytes holder = 1;          // the holding roll's operation ID, 16 B, never all-zero
+  string member = 2;         // the member it restarts (`store:<id>` or `pd:<name>`), 1..=256 bytes, for diagnosis
+  uint64 expires_at_ms = 3;  // PD TSO physical milliseconds after which the lease is not live, non-zero
+}
