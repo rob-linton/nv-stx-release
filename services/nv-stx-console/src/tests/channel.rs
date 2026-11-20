@@ -5618,6 +5618,7 @@ fn dev_session_stop_disarms_its_armed_faults_on_the_card() {
         let node = card.node.to_text();
         let mine = bundle_session(&b, &card.node, &["faults"]).await;
         let down = bundle_session(&b, &card.node, &["faults"]).await;
+        let racing = bundle_session(&b, &card.node, &["faults"]).await;
         let mut s = connect(
             &b,
             &card,
@@ -5625,7 +5626,7 @@ fn dev_session_stop_disarms_its_armed_faults_on_the_card() {
             &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
         )
         .await;
-        for ds in [&mine, &down] {
+        for ds in [&mine, &down, &racing] {
             let (st, body) = start_session(&b, ds).await;
             assert_eq!(st, 200, "{body}");
         }
@@ -5680,6 +5681,16 @@ fn dev_session_stop_disarms_its_armed_faults_on_the_card() {
             })
             .unwrap();
         assert_eq!(f.state, FaultState::Armed);
+        // a fault of `racing` whose arm is still in flight (requested) when that session stops
+        let raced = DevFault {
+            session: racing.clone(),
+            state: FaultState::Requested,
+            ..f.clone()
+        };
+        b.console
+            .store()
+            .transact(|_| Ok::<_, ()>((vec![Rec::Fault(raced)], ())))
+            .unwrap();
         b.console
             .store()
             .transact(|_| {
@@ -5787,6 +5798,34 @@ fn dev_session_stop_disarms_its_armed_faults_on_the_card() {
             "{audits:?}"
         );
         // DENY: the other administrator's armed fault on the same card is untouched
+        assert_eq!(fault_state(&theirs), FaultState::Armed);
+
+        // the arm still in flight at the stop and the card answers absent: the disarm may have overtaken the arm, so
+        // the record reads unknown (ERR_OUTCOME_UNKNOWN), never removed
+        let p = send(
+            "POST",
+            format!("/dev/v1/sessions/{racing}/stop"),
+            String::new(),
+        );
+        let (stream, req) = s.dev_request_of(DEV_FAULTS_DISARM_OP).await;
+        assert_eq!(
+            req.dev.clone().expect("key 14").dev_session_id.to_text(),
+            racing
+        );
+        let absent = DevFaultDisarmed {
+            state: FaultDisarmState::Absent,
+            hits: 0,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, absent.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = list(&racing).await;
+        assert_eq!(
+            (items[0]["state"].clone(), items[0]["detail_code"].clone()),
+            ("unknown".into(), "ERR_OUTCOME_UNKNOWN".into()),
+            "{items:?}"
+        );
         assert_eq!(fault_state(&theirs), FaultState::Armed);
 
         // an unreachable card: the stop completes and the record reads unknown, never armed

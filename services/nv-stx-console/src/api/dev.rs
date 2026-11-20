@@ -936,6 +936,23 @@ async fn disarm_at_stop(
                         return None;
                     }
                     Some(Rec::Fault(match o {
+                        // the arm was still in flight at the stop and the card answers absent: the disarm may have
+                        // overtaken it, so the card may arm it after this; never claim removed (it ends at expiry)
+                        Ok(answer)
+                            if f.state == FaultState::Requested
+                                && answer.state == FaultDisarmState::Absent =>
+                        {
+                            tracing::warn!(
+                                f.dev_session_id = %f.session,
+                                f.seq = f.seq,
+                                "console: session stop's disarm may have overtaken the fault's arm; its record reads unknown"
+                            );
+                            DevFault {
+                                state: FaultState::Unknown,
+                                detail_code: err::ERR_OUTCOME_UNKNOWN.name().map(str::to_owned),
+                                ..cur.clone()
+                            }
+                        }
                         Ok(answer) => disarmed(cur, answer, at),
                         Err(code) => DevFault {
                             state: FaultState::Unknown,
