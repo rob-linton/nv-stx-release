@@ -114,6 +114,7 @@ fn seed_bucket(mem: &Mem, job: &crate::exec::bench_ack::Job) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let scope = MetadataScope::from_verified(&job.ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
