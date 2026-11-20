@@ -36,6 +36,8 @@ pub mod bed_source;
 /// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
+/// S85: one plugin binding's private state, BindingState `0x85` (SEAM-16 §3.12.4), under the BindingState scope.
+pub mod binding_state;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
@@ -96,6 +98,8 @@ pub mod layout;
 pub mod lb_adapter;
 /// OQ-D0-17 (B) slice 1: the broker's meta-health read, PD's view of the metadata cluster over CP-019's own link.
 pub mod meta_health;
+/// OQ-D0-17 (B) slice 3, pilot HIGH-2: the cluster's one metadata-member roll lease (MetaRollLease `0x25`).
+pub mod meta_roll_lease;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.

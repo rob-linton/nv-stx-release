@@ -118,6 +118,12 @@ const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
 /// BindingAdmin in the administrative domain (nv-stx5's item 3): TenantInstallation 0x07 point get only (pinned to the
 /// scope tenant's prefix and one install_id by `ScopeGate`).
 const BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x07, Get)];
+/// BindingState (S85, nv-stx5's SEAM-03 owner ruling of 19 November 2026, purpose 53): BindingState 0x85 get and put
+/// (the put narrowed to insert-if-absent or compare-and-set by `ScopeGate::put`; keys pinned to the scope's binding),
+/// PluginBinding 0x80 get and range read (the Active check, pinned to the scope's bucket and binding). No range read or
+/// delete of 0x85, no administrative family, nothing else.
+const BINDING_STATE_ALLOWS: &[(u8, FamilyOp)] =
+    &[(0x80, Get), (0x80, Scan), (0x85, Get), (0x85, Put)];
 /// RoleBindingAdmin (S4.7 slice 5, nv-stx5's ruling of 14 November 2026, purpose 26): NamespaceRoleBinding 0x43 get,
 /// range read and put (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), PolicyStripe 0x05 get
 /// and put (the all-stripe NsPolicy bump, namespace stripes only), Idempotency 0x0B get and put, OutboxEvent 0x70 put
@@ -215,6 +221,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
         return MetadataScope::for_test_system_role_binding_admin(
             nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
             nv_stx_types::id::PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+            nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
+            deadline(),
+        );
+    }
+    // (S85) the binding state scope always names its bucket and binding, as its product constructor builds it
+    if purpose == ScopePurpose::BindingState {
+        return MetadataScope::for_binding_state(
+            tenant(),
+            ns(n),
+            BucketId::from_bytes([3; 16]).unwrap(),
+            nv_stx_types::id::BindingId::from_bytes([0xB1; 16]).unwrap(),
             nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
             deadline(),
         );
@@ -344,6 +361,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
                     (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
+                    (ScopePurpose::BindingState, BINDING_STATE_ALLOWS),
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
                 ] {
@@ -389,6 +407,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + NAMESPACE_PROFILE_ALLOWS.len()
             + BINDING_ADMIN_ALLOWS.len()
             + BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.len()
+            + BINDING_STATE_ALLOWS.len()
             + OUTBOX_SCAN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
     );
@@ -1646,6 +1665,7 @@ every_purpose! {
     BackupPolicyAdmin,
     BackupRead,
     BindingAdmin,
+    BindingState,
     BucketAdmin,
     Catalog,
     ClusterAccountLookup,
@@ -2137,6 +2157,10 @@ mod admin_audit;
 // (S2.7 task 3) the BindingAdmin bucket, actor, partition and deadline rules
 #[path = "tests_binding_admin.rs"]
 mod binding_admin;
+
+// (S85) the BindingState (53) scope: its binding's 0x85 rows, its 0x80 Active check, its writes and its deadline
+#[path = "tests_binding_state.rs"]
+mod binding_state;
 
 // (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
 #[path = "tests_cluster_issue.rs"]

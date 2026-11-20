@@ -413,6 +413,16 @@ const LB_METER_FNS: [&str; 1] = ["for_lb_meter_append"];
 /// acceptance rule.
 const LB_METER_CALLERS: &[(&str, &str)] =
     &[("nv-stx-cp-019-tikv-metadata", "src/lb_adapter_meter.rs")];
+/// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the package that defines the BindingState scope's
+/// constructor. It needs no grant (the broker session's binding is its authority), so this call-site scan is what
+/// keeps it with the one store that serves a worker's state calls.
+const BINDING_STATE_DEFINER: &str = "nv-stx-metadata";
+/// The constructor of the `BindingState` scope of one plugin binding's state call (SEAM-16 §3.12.4).
+const BINDING_STATE_FNS: [&str; 1] = ["for_binding_state"];
+/// `(package, file)` of its one product caller: storage's binding state store, built per binding by the product
+/// resolver's grant.
+const BINDING_STATE_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/exec/binding_state_store.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -4951,6 +4961,7 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
     v.extend(backup_read_call_violations(pkg, rel, text, test));
     v.extend(lb_meter_call_violations(pkg, rel, text, test));
     v.extend(job_source_call_violations(pkg, rel, text, test));
+    v.extend(binding_state_call_violations(pkg, rel, text, test));
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -5050,6 +5061,35 @@ fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
                         "{pkg} {rel} names {f} outside CP-019's adapter meter path (S4.20, SEAM-03 INV-MD-61)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the BindingState scope's constructor
+/// ([`BINDING_STATE_FNS`]) is named in product code only by storage's binding state store ([`BINDING_STATE_CALLERS`]);
+/// the package that defines it, a test target and a `#[cfg(test)]` item are not product callers. Every other file,
+/// CP-019's included, is refused: a scope of a binding no broker session serves is never built.
+fn binding_state_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == BINDING_STATE_DEFINER
+        || test
+        || is_dev_target(rel)
+        || BINDING_STATE_CALLERS.contains(&(pkg, rel))
+    {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in BINDING_STATE_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside storage's binding state store (S85, SEAM-03 INV-MD-02)"
                     ));
                 }
             }
@@ -8945,6 +8985,40 @@ mod tests {
             lb_meter_call_violations("nv-stx-lb", "src/pipeline/metering.rs", call, false).len(),
             1
         );
+    }
+
+    /// S85 (nv-stx5's SEAM-03 owner ruling of 19 November 2026): the BindingState scope is built in product code only
+    /// by storage's binding state store. PRESERVE: that file, the defining package, a test target, a `#[cfg(test)]`
+    /// item. DENY: another storage file, CP-019 (which serves the scope but never builds one), the extension crate.
+    #[test]
+    fn s85_binding_state_scope_has_one_call_site() {
+        let call = "fn f() { let _ = MetadataScope::for_binding_state(t, n, b, binding, commit, deadline); }";
+        let storage = "nv-stx-storage";
+        assert!(
+            binding_state_call_violations(storage, "src/exec/binding_state_store.rs", call, false)
+                .is_empty()
+        );
+        assert!(
+            binding_state_call_violations("nv-stx-metadata", "src/authority.rs", call, false)
+                .is_empty()
+        );
+        assert!(binding_state_call_violations(storage, "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            binding_state_call_violations(storage, "src/exec/resolver.rs", &in_test, false)
+                .is_empty()
+        );
+        for (pkg, rel) in [
+            (storage, "src/exec/resolver.rs"),
+            ("nv-stx-cp-019-tikv-metadata", "src/binding_state.rs"),
+            ("nv-stx-extension", "src/broker/state.rs"),
+        ] {
+            assert_eq!(
+                binding_state_call_violations(pkg, rel, call, false).len(),
+                1,
+                "{pkg} {rel}"
+            );
+        }
     }
 
     /// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), conditions 1 and 2): `nv-stx-kernel/bootstrap-mint` is storage's

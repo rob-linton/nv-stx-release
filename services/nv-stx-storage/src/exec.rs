@@ -233,6 +233,9 @@ pub(crate) mod pre_publish;
 // S2.7 3e: the binding resolver, a bound bucket's gates on its binding's own supervised worker (product starts)
 #[cfg(feature = "data-path")]
 pub(crate) mod resolver;
+// S85: the product binding state store (SEAM-16 §3.12.4 over MD 0x85), built per binding by the resolver's grant
+#[cfg(feature = "data-path")]
+pub(crate) mod binding_state_store;
 // WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_inspect;
