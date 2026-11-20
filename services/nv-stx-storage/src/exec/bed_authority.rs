@@ -21,7 +21,6 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_job_facts,
     read_part_facts_at, read_put_facts_at,
 };
-#[cfg(feature = "dev-gate")]
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     OwnerReadFacts, OwnerSource, read_owner_sources,
 };
@@ -373,7 +372,6 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     /// # Errors
     /// The failed read's code (logged with the scope IDs only): the caller retries an outage and refuses stored state
     /// that fails its checks.
-    #[cfg(feature = "dev-gate")]
     pub(crate) async fn owner_sources(
         &self,
         scope: &NamespaceScope,

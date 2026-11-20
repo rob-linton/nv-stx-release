@@ -319,6 +319,20 @@ pub enum HelperAction {
         /// The development session that asked (the capture label's `session`).
         session: DevSessionId,
     },
+    /// A development CPU profile (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): `perf record` of the running provider
+    /// process of `instance` for `spec`, bound as [`Self::DevDump`] is. Development mode only.
+    DevProfile {
+        /// The installation.
+        installation_id: InstallationId,
+        /// Its hosted provider instance.
+        instance: HostedInstance,
+        /// The capture's ID: the profile writer unit's instance and the profile files' stem.
+        capture_id: CaptureId,
+        /// The development session that asked (the profile label's `session`).
+        session: DevSessionId,
+        /// Seconds and samples per second, each in its range.
+        spec: crate::dev_dump::ProfileSpec,
+    },
 }
 
 impl HelperAction {
@@ -331,6 +345,7 @@ impl HelperAction {
             Self::ActivateGeneration { .. } => "activate_generation",
             Self::InstallUnit { .. } => "install_unit",
             Self::DevDump { .. } => "dev_dump",
+            Self::DevProfile { .. } => "dev_profile",
         }
     }
 }
@@ -403,6 +418,14 @@ enum RawAction {
         instance: String,
         capture_id: String,
         session: String,
+    },
+    DevProfile {
+        installation_id: String,
+        instance: String,
+        capture_id: String,
+        session: String,
+        seconds: u64,
+        hz: u64,
     },
 }
 
@@ -557,6 +580,24 @@ impl HelperRequest {
                 capture_id: text(&capture_id, "capture_id is not a capture ID")?,
                 session: text(&session, "session is not a development session ID")?,
             },
+            RawAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                seconds,
+                hz,
+            } => HelperAction::DevProfile {
+                installation_id: text(
+                    &installation_id,
+                    "installation_id is not an installation ID",
+                )?,
+                instance: instance.parse()?,
+                capture_id: text(&capture_id, "capture_id is not a capture ID")?,
+                session: text(&session, "session is not a development session ID")?,
+                spec: crate::dev_dump::ProfileSpec::new(seconds, hz)
+                    .ok_or(RequestInvalid("seconds or hz is out of range"))?,
+            },
         };
         Ok(Self {
             request_id: text(&raw.request_id, "request_id is not an operation ID")?,
@@ -668,6 +709,24 @@ impl HelperRequest {
                 action.insert("instance".into(), Value::String(instance.as_str().into()));
                 action.insert("capture_id".into(), Value::String(capture_id.to_string()));
                 action.insert("session".into(), Value::String(session.to_string()));
+            }
+            HelperAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                spec,
+            } => {
+                action.insert("verb".into(), Value::String("dev_profile".into()));
+                action.insert(
+                    "installation_id".into(),
+                    Value::String(installation_id.to_string()),
+                );
+                action.insert("instance".into(), Value::String(instance.as_str().into()));
+                action.insert("capture_id".into(), Value::String(capture_id.to_string()));
+                action.insert("session".into(), Value::String(session.to_string()));
+                action.insert("seconds".into(), Value::from(spec.seconds()));
+                action.insert("hz".into(), Value::from(spec.hz()));
             }
         }
         let mut m = serde_json::Map::new();
