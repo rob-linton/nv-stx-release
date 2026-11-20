@@ -694,6 +694,133 @@ fn s16_withdraw_an_unsettled_withdrawal_is_asked_again_at_restart() {
     assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
 }
 
+/// Removes `id` under `key` and expects the (β) refusal with nothing journalled.
+fn refused_while_pending(h: &Arc<ClaimHost>, admin: &str, key: &str, id: &str) {
+    let journalled = journal_frames(h).len();
+    let (s, _, r) = super::removal::delete(h, Some(admin), Some(key), id);
+    assert_eq!(
+        (s, detail(&r)),
+        (501, "ERR_FAILED_PREREQUISITE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(h).len(),
+        journalled,
+        "the refusal journals nothing"
+    );
+}
+
+/// The SEAM-19 ruling of 21 Nov 2026, (β): DENY, a plugin removal is refused while another installation of the same
+/// release is install-pending (its InstallRelease unanswered), nothing journalled and nothing queued; ALLOW, once it
+/// settles succeeded the same request is accepted unaided, and the settled installation is live, so no withdrawal.
+#[test]
+fn s16_withdraw_beta_a_removal_waits_for_a_pending_install_and_then_keeps_it_served() {
+    let d = tmp("withdraw-beta-ok");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+    drop(helper);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_plugin_0002",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // DENY: the sibling's InstallRelease is unanswered
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    // ALLOW: it executes, then the same removal is accepted and withdraws nothing
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Succeeded);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    assert!(answer.operation.is_none(), "{answer:?}");
+    assert_eq!(
+        verbs_settled(&helper, 1, Duration::from_millis(300)),
+        ["install_release"],
+        "no WithdrawRelease: the settled installation keeps the release served"
+    );
+}
+
+/// (β), the failed side: the pending sibling's InstallRelease is refused (its `failed` record), so the removal that
+/// follows ends the last live installation and queues WithdrawRelease bound to its removed record.
+#[test]
+fn s16_withdraw_beta_a_failed_pending_install_leaves_the_removal_withdrawing() {
+    let d = tmp("withdraw-beta-failed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+    drop(helper);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_plugin_0002",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Failed);
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.last().map(|r| (r.action.clone(), r.journal_seq)),
+        Some((
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        ))
+    );
+}
+
+/// (β) across a restart: a sibling whose InstallRelease got no answer is `awaiting_reconciliation`, which is pending,
+/// so the removal stays refused after the restart until the start-time reconcile settles it; then it is accepted.
+#[test]
+fn s16_withdraw_beta_awaiting_reconciliation_is_pending_until_the_restart_reconcile() {
+    use crate::mgmt::installations::reconcile::reconcile_pending;
+    let d = tmp("withdraw-beta-restart");
+    stage(&d.0);
+    let (x, p_op) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let helper = FakeHelper::start(&d.0, executes);
+        let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+        drop(helper);
+        let (s, _, r) = create(
+            &h,
+            &admin,
+            "ik_install_plugin_0002",
+            &plugin_body(&plugin(), "0"),
+        );
+        assert_eq!(s, 201, "{r}");
+        let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            settled_op(&h, &p_op).state,
+            OperationState::AwaitingReconciliation
+        );
+        (x, p_op)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let _helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Succeeded);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    assert!(answer.operation.is_none(), "{answer:?}");
+}
+
 /// A development-verified `plugin` release's manifest (its digest is the SHA-256 of these bytes).
 const DEV_PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p-dev"}"#;
 
