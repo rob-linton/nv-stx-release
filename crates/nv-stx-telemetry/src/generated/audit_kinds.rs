@@ -132,6 +132,7 @@ pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
 /// `mgt.bucket.ownership_transferred` (owner SEAM-14).
 pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
+
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
