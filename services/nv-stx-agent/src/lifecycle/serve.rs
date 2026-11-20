@@ -564,13 +564,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // position, and then no report is held (503)
     let report_seq = claim_host.store.journal_head().ok().flatten();
     let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
-        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
-            &i.snapshot,
-            i.memory_bytes,
-            i.nic_names,
-            seq,
-            at,
-        )),
+        (Some(i), Some(seq), Some(at)) => Some(
+            mgmt::inventory::InventoryFacts::from_startup(
+                &i.snapshot,
+                i.memory_bytes,
+                i.nic_names,
+                seq,
+                at,
+            )
+            // S2.11 task 1: the debug qualification, read once here, read-only, from /proc and /sys
+            .with_debug(mgmt::inventory::debug_qualification(std::path::Path::new(
+                "/",
+            ))),
+        ),
         _ => None,
     };
     // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its

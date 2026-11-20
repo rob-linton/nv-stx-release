@@ -948,6 +948,9 @@ pub(crate) struct ProductHandler {
     /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
     /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
     releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of a release's declared `config.validate` callback (the binding resolver on a product start),
+    /// or `None`: a binding create under such a release is refused `MGT_VALIDATION_UNAVAILABLE`.
+    callback: Option<Arc<dyn descriptor::SettingsCallback>>,
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
@@ -1418,6 +1421,7 @@ impl ProductHandler {
             staged_release: None,
             staged_descriptor: None,
             releases: None,
+            callback: None,
             backup_development: false,
             #[cfg(feature = "dev-gate")]
             repository: None,
@@ -1470,6 +1474,15 @@ impl ProductHandler {
         self.staged_descriptor
             .as_deref()
             .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.8) This handler with `callback` as the runner of declared `config.validate` callbacks.
+    pub(crate) fn with_callback(
+        mut self,
+        callback: Option<Arc<dyn descriptor::SettingsCallback>>,
+    ) -> Self {
+        self.callback = callback;
+        self
     }
 
     /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
@@ -1967,6 +1980,7 @@ pub(crate) fn start(
             .with_staged_release(staged.release)
             .with_staged_descriptor(staged.descriptor)
             .with_releases(staged.releases)
+            .with_callback(staged.callback)
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
@@ -2010,6 +2024,8 @@ pub(crate) struct Staged {
     pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
     /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
     pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of declared `config.validate` callbacks; `None` refuses every settings write under one.
+    pub(crate) callback: Option<Arc<dyn descriptor::SettingsCallback>>,
 }
 
 /// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind

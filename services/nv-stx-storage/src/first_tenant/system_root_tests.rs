@@ -32,6 +32,11 @@ use super::tenant_rows_tests::{
 };
 use super::*;
 
+/// The role of the grants these tests make (S5.8 slice 3 gave `grant_grounds` a role argument).
+fn super_admin_role() -> nv_stx_types::id::RoleId {
+    nv_stx_types::id::RoleId::from_bytes(nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap()
+}
+
 const DIGEST: [u8; 32] = [0xD5; 32];
 
 fn account() -> RootAccount {
@@ -402,6 +407,7 @@ fn s42d_bootstrap_then_first_grant_allowed_and_the_root_refused_elsewhere() {
             None,
             Some(root),
             p,
+            super_admin_role(),
             None
         ),
         Ok(SystemGrantGrounds::FirstGrant)
@@ -409,7 +415,13 @@ fn s42d_bootstrap_then_first_grant_allowed_and_the_root_refused_elsewhere() {
     // no record names a root: nobody holds the first-grant ground (fail closed)
     assert_eq!(
         crate::scc_metadata::system_role_binding::grant_grounds(
-            &grant, &facts, None, None, p, None
+            &grant,
+            &facts,
+            None,
+            None,
+            p,
+            super_admin_role(),
+            None
         ),
         Err(nv_stx_errors::auz::AUZ_DENIED)
     );
