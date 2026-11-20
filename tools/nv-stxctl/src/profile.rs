@@ -519,7 +519,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), the S4.19 inventory
-    // verbs (tenant, namespace, bucket and user show and list), `api call` of a cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
+    // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
+    // set, role-bindings grant|revoke), `api call` of a cluster row, and the login that gives their session and the
+    // logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -533,6 +535,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["search"]
                 | ["index", "list"]
                 | ["bucket", "versions"]
+                | ["namespace", "security-profile" | "role-bindings", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
@@ -554,6 +557,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::NsSecurityProfileSet { .. }
+            | remote::Command::NsRoleBindingGrant { .. }
+            | remote::Command::NsRoleBindingRevoke { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -568,6 +574,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
+            | remote::Command::NsSecurityProfileSet { .. }
+            | remote::Command::NsRoleBindingGrant { .. }
+            | remote::Command::NsRoleBindingRevoke { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -582,7 +591,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
                                    `racks watch`, `metrics`, `search`, `index list`, `bucket versions`, the `tenant`, \
-                                   `namespace`, `bucket` and `user` show and list verbs and `api call` of a \
+                                   `namespace`, `bucket` and `user` show and list verbs, `namespace security-profile \
+                                   set`, `namespace role-bindings grant|revoke` and `api call` of a \
                                    cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
