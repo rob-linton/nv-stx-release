@@ -408,6 +408,12 @@ pub(crate) struct DevMode {
     /// Test clock (a): storage's test-clock frontier operation, set once at start; unset, the fifth re-entry
     /// requirement stays pending (fail closed).
     frontiers: OnceLock<Arc<dyn test_clock::FrontierSource>>,
+    /// Test clock (c): storage's test-clock script operation, set once at start; unset, a development session's script
+    /// set or read is refused and a requalification is refused naming `test_clock_frontiers_discarded` (fail closed).
+    scripts: OnceLock<Arc<dyn test_clock::ScriptSink>>,
+    /// Test clock (a2): whether this node holds the storage role (the agent's start decision), set once at start;
+    /// unset reads as a storage role, so the fifth requirement is always asked through storage (fail closed).
+    storage_role: OnceLock<bool>,
     /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
     /// before `READY=1`; every durable transition after that rewrites the file under the write lock.
     publisher: OnceLock<Publisher>,
@@ -489,6 +495,8 @@ impl DevMode {
             storage: std::sync::OnceLock::new(),
             facts: OnceLock::new(),
             frontiers: OnceLock::new(),
+            scripts: OnceLock::new(),
+            storage_role: OnceLock::new(),
             publisher: OnceLock::new(),
             changed: tokio::sync::watch::Sender::new(ModeState { mode, epoch }),
         };
@@ -964,6 +972,28 @@ impl DevMode {
         true
     }
 
+    /// Test clock (c): writes the card's J1 `mgt.devmode.test_clock_script_set` record of a set storage accepted,
+    /// through the audit-only door (owner ruling "(C)", 19 November 2026). Blocking: one `fdatasync`. Logs nothing: the
+    /// caller clears storage's script on an error and logs once.
+    ///
+    /// # Errors
+    /// Why no record was written (the event did not build, the journal lock is poisoned, or the journal refused it).
+    pub(crate) fn audit_test_clock_script_set(
+        &self,
+        s: &crate::mgmt::console_audit::TestClockScriptSet,
+    ) -> Result<(), String> {
+        let ev =
+            crate::mgmt::console_audit::test_clock_script_set_decoded(self.node, self.now_ns(), s)
+                .map_err(|e| e.to_string())?;
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| crate::journal::store::PersistError::Locked.to_string())?;
+        j.append_audit_event(&ev)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn now_ns(&self) -> i64 {
         crate::mgmt::claim_audit::unix_ns(self.now_ms()).unwrap_or(0)
     }
@@ -1361,9 +1391,68 @@ impl DevMode {
         }
     }
 
+    /// Test clock (c): sets storage's test-clock script operation (once, at start, with the storage SCC); a second call
+    /// is ignored.
+    pub(crate) fn set_test_clock_scripts(&self, sink: Arc<dyn test_clock::ScriptSink>) {
+        if self.scripts.set(sink).is_err() {
+            tracing::warn!(
+                "development mode: the test-clock script sink was already set; the second is ignored"
+            );
+        }
+    }
+
+    /// Test clock (c): storage's test-clock script operation, when set.
+    pub(crate) fn test_clock_scripts(&self) -> Option<&dyn test_clock::ScriptSink> {
+        self.scripts.get().map(Arc::as_ref)
+    }
+
+    /// Test clock (c): production re-entry clears storage's test-clock script ([`test_clock::clear_script`]); true when
+    /// cleared or none was held, or on an agent-only card that never launched storage (a2's rule). No answer is false.
+    fn clear_test_clock_script(&self) -> bool {
+        if self.agent_only_without_storage_launch() {
+            return true;
+        }
+        test_clock::clear_script(self.test_clock_scripts())
+    }
+
+    /// Test clock (a2): sets whether this node holds the storage role (once, at start: the storage launcher exists, or
+    /// a bed storage token was given); a second call is ignored. Unset reads as a storage role.
+    pub(crate) fn set_storage_role(&self, storage_role: bool) {
+        if self.storage_role.set(storage_role).is_err() {
+            tracing::warn!(
+                "development mode: the storage role was already set; the second is ignored"
+            );
+        }
+    }
+
+    /// Test clock (a2), [`test_clock::agent_only_without_storage_launch`]: no storage role and no storage launch record
+    /// in the host journal. Takes the journal lock briefly; call it with no state lock held. A poisoned lock is false.
+    fn agent_only_without_storage_launch(&self) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            tracing::warn!(
+                "development re-entry: the host journal lock is poisoned; the test-clock frontier is asked through storage"
+            );
+            return false;
+        };
+        test_clock::agent_only_without_storage_launch(self.storage_role.get().copied(), &*j)
+    }
+
     /// Test clock (a): the stored frontier as storage's inspect answers it, read only (the view); `None`: no answer.
+    /// (a2): an agent-only card that never launched storage reads `Absent` with no storage call.
     fn inspect_frontiers(&self) -> Option<FrontierInspect> {
+        if self.agent_only_without_storage_launch() {
+            return Some(FrontierInspect::Absent);
+        }
         self.frontiers.get().and_then(|s| s.inspect())
+    }
+
+    /// Test clock (a): the re-entry's discard, then the read it evaluates ([`test_clock::discard_then_inspect`]).
+    /// (a2): an agent-only card that never launched storage reads `Absent` with no storage call.
+    fn discard_then_inspect_frontiers(&self) -> Option<FrontierInspect> {
+        if self.agent_only_without_storage_launch() {
+            return Some(FrontierInspect::Absent);
+        }
+        test_clock::discard_then_inspect(self.frontiers.get().map(Arc::as_ref))
     }
 
     /// When the disable that led to `ProductionIneligible` began: the time of the `dev.mode.disable` audit record in
@@ -1528,8 +1617,11 @@ impl DevMode {
         // SEAM-17 INV-MGT-26: (test clock (a), nv-stx3's condition 4) the discard runs before the evaluation, with no
         // state lock held (storage I/O), and only from the one state requalify leaves; in ProductionIneligible no
         // production build writes a test-clock frontier (CP-019 refuses one outside the bed), so the gap admits none
+        // SEAM-06 INV-LK-47: (test clock (c), nv-stx3's ruling (ii)) the re-entry also clears storage's test-clock script;
+        // no answer to the clear reads as a test-clock state not yet discarded (pending, the same requirement), fail closed
         let frontiers = if self.state().mode == NodeMode::ProductionIneligible {
-            test_clock::discard_then_inspect(self.frontiers.get().map(Arc::as_ref))
+            self.discard_then_inspect_frontiers()
+                .filter(|_| self.clear_test_clock_script())
         } else {
             None
         };
@@ -1674,7 +1766,8 @@ impl DevMode {
         // test clock (a): the fifth requirement from storage's read-only inspect (the view never discards). A
         // requalified node passed it at its requalify (the transition needs it) and no production build stores a
         // test-clock frontier (CP-019 refuses one outside the bed), so it reads as none without a storage call; a node
-        // that never entered owes nothing and asks nothing
+        // that never entered owes nothing and asks nothing; (a2) an agent-only card that never launched storage reads
+        // none without a storage call too (`inspect_frontiers`)
         let frontiers = if requalified {
             Some(FrontierInspect::Production)
         } else if entered {

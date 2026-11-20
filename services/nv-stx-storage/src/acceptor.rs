@@ -1446,6 +1446,22 @@ impl Identity {
         })
     }
 
+    /// (S4.14) The `KmsAdminAssertion` minter over storage's own `svc` leaf key and chain (SEAM-13 §3.19.1
+    /// `authz-assertion`, cluster authority) and its data-KMS client `keys`; `None` without a KMS client or without a
+    /// leaf and its issuing CA in the chain.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn kms_assertion_minter(
+        &self,
+        keys: nv_stx_kms_client::KeyProviderHandle,
+    ) -> Option<crate::scc_session::kms_assertion::ProductMinter> {
+        crate::scc_session::kms_assertion::ProductMinter::new(
+            Arc::clone(&self.keystore),
+            KEY_NAME,
+            &self.chain,
+            keys,
+        )
+    }
+
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn service_chain(&self) -> &[Vec<u8>] {
