@@ -1135,16 +1135,26 @@ fn ct_net_28_kms_peer_accepts_only_the_hybrid_profile() {
 // ---------------------------------------------------------------------------------------------------------------
 // the bind: SEAM-12 INV-NET-01 (CT-NET-01) on the loopback; CT-NET-29's Fabric/ClientRdma half stays multi-card
 
-/// A port free on 127.0.0.2 and on 127.0.0.1 at the time of the call (bound and released on both).
-fn free_port_on_both() -> u16 {
+/// A port free on 127.0.0.2 at the time of the call (bound and released), whose 127.0.0.1 twin the caller keeps: the
+/// returned socket is bound to 127.0.0.1 on that port and never listens, so no other test or process can listen
+/// there while it lives (its bind would fail), a connect to it is still refused, and `/proc/net/tcp` lists no
+/// LISTEN row for it.
+fn free_port_on_both() -> (u16, rustix::fd::OwnedFd) {
+    use rustix::net::{AddressFamily, SocketType, bind, socket};
     for _ in 0..64 {
         let port = TcpListener::bind("127.0.0.2:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        let guard = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        if bind(
+            &guard,
+            &std::net::SocketAddrV4::new([127, 0, 0, 1].into(), port),
+        )
+        .is_ok()
+        {
+            return (port, guard);
         }
     }
     panic!("HARNESS: no port free on both loopback addresses");
@@ -1207,17 +1217,16 @@ fn socket_inodes(pid: u32) -> Vec<u64> {
 #[test]
 fn kms_peer_listens_only_on_the_configured_plane_address() {
     let b = Bed::new("peer-bind");
-    let listen = SocketAddr::from(([127, 0, 0, 2], free_port_on_both()));
+    // each port's 127.0.0.1 guard lives to the end of the test (free_port_on_both)
+    let guards = std::cell::RefCell::new(Vec::new());
+    let pick = || {
+        let (port, guard) = free_port_on_both();
+        guards.borrow_mut().push(guard);
+        port
+    };
+    let listen = SocketAddr::from(([127, 0, 0, 2], pick()));
     let (args, socket) = b.a_args(listen, true);
-    let (a, listen) = spawn_on_free_port(
-        b.dir(),
-        "a",
-        args,
-        Some(&b.share),
-        socket,
-        listen,
-        free_port_on_both,
-    );
+    let (a, listen) = spawn_on_free_port(b.dir(), "a", args, Some(&b.share), socket, listen, pick);
     let port = listen.port();
     let on_port = listening_on(port);
     assert_eq!(
