@@ -48,7 +48,8 @@ SR="$WORK/sysroot"
 PROFILE=dev-bf3-b3220-doca-3_5_0098
 if [ "$on_builder" = 1 ]; then
   # Part B2: UCX 1.22.0 from the vendored release tarball (aarch64 builder only; configure output is host-specific).
-  expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR" --with-ucx "$JOBS"
+  # S0.9 task 4: NIXL 1.5.2 too (meson, offline, the UCX plugin only), for the NVSTX_UCX_NIXL library below.
+  expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR" --with-ucx --with-nixl "$JOBS"
   run sh -c "grep -E '^configure: +(UCT|IB|MLX5|UCM) modules:' '$SR/opt/ucx/share/nvstx/configure.log'"
 else
   expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR"
@@ -96,7 +97,7 @@ readelf_check() (  # readelf_check PINS_FILE: readelf -d SONAME of every libs en
   while read -r p s; do
     n=$((n + 1))
     if [ ! -e "$SR/$p" ]; then
-      case "$p" in opt/ucx/*) [ "$on_builder" = 1 ] || { echo "absent off the builder (no UCX build): $p"; continue; } ;; esac
+      case "$p" in opt/ucx/*|opt/nixl/*) [ "$on_builder" = 1 ] || { echo "absent off the builder (no UCX/NIXL build): $p"; continue; } ;; esac
       echo "ABSENT $p"; diff_n=$((diff_n + 1)); continue
     fi
     r=$(readelf -dW "$SR/$p" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
@@ -149,6 +150,42 @@ build_variant tsan tsan "${sr_args[@]}"
 build_variant "fi" "" -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
 build_variant asan-ubsan-fi asan-ubsan -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
 build_variant tsan-fi tsan -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
+
+if [ "$on_builder" = 1 ]; then
+  section "NIXL 1.5.2 build facts (S0.9 task 4): sonames, NEEDED, RUNPATH, glibc ceiling, unresolved symbols"
+  run cat "$SR/opt/nixl/share/nvstx/build-facts.txt"
+  NIXL_LD="$SR/opt/nixl/lib:$SR/opt/ucx/lib:$SR/usr/lib/aarch64-linux-gnu:$SR/lib/aarch64-linux-gnu"
+  nixl_libs_check() (  # every installed NIXL shared object: GLIBC_ <= 2.35 and ldd -r reports nothing unresolved
+    n=0; badn=0
+    while read -r rel; do
+      f="$SR/opt/nixl/$rel"; n=$((n + 1))
+      d=$(readelf -dW "$f" | grep -E 'SONAME|NEEDED|RUNPATH|RPATH') || d=""
+      echo "== $rel"; echo "$d"
+      top=$(objdump -T "$f" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1) || top=""
+      if [ -n "$top" ] && [ "$(printf '%s\n%s\n' "$top" 2.35 | sort -V | tail -1)" = 2.35 ]; then echo "glibc GLIBC_$top <= 2.35"
+      else echo "GLIBC CEILING: '${top:-none}' for $rel"; badn=$((badn + 1)); fi
+      u=$(LD_LIBRARY_PATH="$NIXL_LD" ldd -r "$f" 2>&1 | grep -E 'undefined symbol|not found') || u=""
+      if [ -z "$u" ]; then echo "ldd -r: all resolved"; else echo "UNRESOLVED in $rel:"; echo "$u"; badn=$((badn + 1)); fi
+    done < "$SR/opt/nixl/share/nvstx/libraries.txt"
+    echo "nixl shared objects=$n problems=$badn"
+    [ "$n" -gt 0 ] && [ "$badn" -eq 0 ]
+  )
+  expect_ok nixl_libs_check
+
+  # S0.9 task 4: the null library with NIXL/UCX linked and the UCX process-pin verifier compiled in; its ctest runs
+  # the null suites under the pins plus the pins_ctx_* cases (a stray ucx.conf, a UCX_CONFIG_DIR, pins set too late).
+  b="$WORK/build-ucx-nixl"
+  section "build ucx-nixl (NVSTX_UCX_NIXL=ON: NIXL 1.5.2 + UCX 1.22.0 linked, UCX process-pin verifier)"
+  expect_ok cmake -S "$SHIM" -B "$b" -DNVSTX_UCX_NIXL=ON "${sr_args[@]}"
+  expect_ok bash -c "set -o pipefail; cmake --build '$b' -j '$JOBS' 2>&1 | tee '$WORK/build-ucx-nixl-build.log'"
+  expect_ok ctest --test-dir "$b" --output-on-failure
+  run sh -c "readelf -dW '$b/libnvstx_nvidia_shim.so.1' | grep -E 'NEEDED|RUNPATH'"
+  run sh -c "objdump -T '$b/libnvstx_nvidia_shim.so.1' | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1"
+  # Paired: the plain null library has none of it (no NIXL/UCX NEEDED, no verifier message).
+  expect_fail sh -c "readelf -dW '$WORK/build-plain/libnvstx_nvidia_shim.so.1' | grep -qE 'NEEDED.*\\[lib(nixl|ucp|ucs)'"
+  expect_fail sh -c "strings '$WORK/build-plain/libnvstx_nvidia_shim.so.1' | grep -q 'UCX pin differs'"
+  expect_ok sh -c "strings '$b/libnvstx_nvidia_shim.so.1' | grep -q 'UCX pin differs'"
+fi
 
 section "shared library facts (plain build)"
 LIB="$WORK/build-plain/libnvstx_nvidia_shim.so.1"
@@ -336,6 +373,10 @@ mutant refs-released-at-submit-doca src/engine.cpp 's/^  ++eng->outstanding;$/  
 # tests (an error completion is never QUIESCED while fence_proof is unqualified).
 mutant cuobj-token-not-exclusive src/engine.cpp 's/if (!t->cuobj_token.empty() \&\& eng->cuobj_tokens.count(t->cuobj_token) != 0)/if (false)/' "" nvstx_backend_tests
 mutant cuobj-window-unchecked src/cuobj.cpp 's/if (offset > d.size || len > static_cast<uint64_t>(d.size) - offset) return false;/(void)len;/' "" nvstx_backend_tests
+# S0.9 task 4: the UCX process-pin verifier, killed by its own tests (every variant builds them).
+mutant pins-value-unchecked src/process_pins.cpp 's/if (std::strcmp(v, pins\[i\].value) != 0) return/if (false) return/' "" nvstx_process_pins_tests
+mutant pins-cwd-conf-ignored src/process_pins.cpp 's/if (exists("\.\/ucx\.conf")) return/if (false) return/' "" nvstx_process_pins_tests
+mutant pins-libc-disk-unchecked src/process_pins.cpp 's/if (std::memcmp(disk, now.code\[k\], kCodeBytes) != 0)/if (false)/' "" nvstx_process_pins_tests
 mutant cuobj-error-completion-quiesced src/backend_cuobj.cpp '/d.vendor_code = static_cast<int64_t>(ev\[i\].status);/{n;s/d.quiesced = false;/d.quiesced = true;/}' "" nvstx_cuobj_backend_tests
 
 section "fuzz (part B3a, plan E10): libFuzzer targets under ASan+UBSan"

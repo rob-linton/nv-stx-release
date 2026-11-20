@@ -12,8 +12,9 @@ use nv_stx_nvidia_sys::{LoadError, ShimHandle};
 
 use crate::admit::{AdmissionError, AdmittedArtifact, NodeMode, SignatureState, check_build};
 use crate::device::Device;
+use crate::engine::EngineKind;
 use crate::ffi::{self, CallError};
-use crate::lifecycle::{LifecycleError, Quarantine, StdSync};
+use crate::lifecycle::{FailStop, FailStopPolicy, LifecycleError, Quarantine, StdSync};
 
 /// Errors of this crate's loader surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,14 @@ pub enum NativeError {
     LimitExceeded(&'static str),
     /// The shim broke the completion contract (unknown or repeated completion, pin underflow): INV-FFI-10. S16.
     ProtocolViolation(LifecycleError),
+    /// S0.9 task 5 (CT-FFI-10). The engine or its context fail-stopped: memory went to the quarantine without proof
+    /// of quiescence, so the provider is not ready and no new work is accepted until the process restarts
+    /// (INV-FFI-08). Refused in Rust before any native call.
+    FailStopped,
+    /// S0.9 task 5. The context's fail-stop policy ends the process ([`FailStopPolicy::ExitProcess`], the product
+    /// policy) and no quarantine-budget path exists yet, so it takes no data-path work: every submit is refused in
+    /// Rust before any native call (INV-FFI-08). Discovery and capability queries stay allowed.
+    DataPathUnbudgeted,
 }
 
 impl From<AdmissionError> for NativeError {
@@ -169,6 +178,10 @@ pub struct ContextConfig {
     pub max_peers: u32,
     pub log_ring_entries: u32,
     pub development_mode: bool,
+    /// S0.9 task 5: what a fail-stop does. Default [`FailStopPolicy::ExitProcess`] with
+    /// [`crate::lifecycle::FAIL_STOP_EXIT_STATUS`] (the product policy); harnesses and tests choose
+    /// [`FailStopPolicy::Latch`].
+    pub on_fail_stop: FailStopPolicy,
 }
 
 impl Default for ContextConfig {
@@ -181,6 +194,7 @@ impl Default for ContextConfig {
             max_peers: 256,
             log_ring_entries: 256,
             development_mode: false,
+            on_fail_stop: FailStopPolicy::default(),
         }
     }
 }
@@ -281,6 +295,45 @@ pub(crate) struct ContextShared {
     /// Address windows `[start, end)` of every live or quarantined registration. A new registration overlapping one
     /// is refused, so CPU access through one `Region` can never race device access through another (S16).
     pub(crate) windows: std::sync::Mutex<Vec<(usize, usize)>>,
+    /// The fail-stop latch: the provider's readiness (S0.9 task 5, CT-FFI-10).
+    pub(crate) fail_stop: FailStop,
+    /// What the trip does next (S0.9 task 5): latch only, or end the process for a supervised restart.
+    pub(crate) on_fail_stop: FailStopPolicy,
+}
+
+impl ContextShared {
+    /// Closes readiness for the rest of the process, then (on the trip only) [`Self::fail_stopped`].
+    pub(crate) fn trip_fail_stop(&self, why: &'static str, engine: EngineKind) {
+        // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof closes readiness until a restart.
+        if self.fail_stop.trip() {
+            self.fail_stopped(why, engine);
+        }
+    }
+
+    /// After the call that tripped the latch: the one audit line, then the policy. Under
+    /// [`FailStopPolicy::ExitProcess`] this never returns.
+    pub(crate) fn fail_stopped(&self, why: &'static str, engine: EngineKind) {
+        let (action, exit_status) = match self.on_fail_stop {
+            FailStopPolicy::Latch => ("latch", None),
+            FailStopPolicy::ExitProcess(s) => ("exit_process", Some(s)),
+        };
+        // The one audit line: no address, handle or path, only what the operator needs on the next boot.
+        tracing::error!(
+            reason = why,
+            quarantined_bytes = self.quarantine.bytes(),
+            engine_kind = ?engine,
+            action,
+            exit_status,
+            "nvidia native context fail-stopped: provider not ready until the process restarts"
+        );
+        if let Some(status) = exit_status {
+            // SEAM-10 INV-FFI-08: no quiescence proof means only process exit releases the quarantine; exit at once
+            // (no atexit, no static destructors) so the supervisor restarts the role and discovery runs again.
+            // SEAM-19 INV-DEP-24: the exit is not DMA completion; the memory stays mapped until the kernel's
+            // teardown after every thread has stopped.
+            ffi::exit_process(status);
+        }
+    }
 }
 
 impl ContextShared {
@@ -365,6 +418,8 @@ impl NativeContext {
                 handle,
                 quarantine: Quarantine::default(),
                 windows: std::sync::Mutex::new(Vec::new()),
+                fail_stop: FailStop::default(),
+                on_fail_stop: cfg.on_fail_stop,
             }),
         })
     }
@@ -384,6 +439,13 @@ impl NativeContext {
     /// Bytes of registered memory that may still be reachable by a device and so are never freed (INV-FFI-06).
     pub fn quarantined_bytes(&self) -> u64 {
         self.shared.quarantine.bytes()
+    }
+
+    /// The provider's readiness (S0.9 task 5, CT-FFI-10): false once any engine of this context quarantined memory
+    /// without proof of quiescence, for the rest of the process; every engine then refuses new work
+    /// ([`NativeError::FailStopped`]). Under [`FailStopPolicy::ExitProcess`] the process ends at the trip instead.
+    pub fn ready(&self) -> bool {
+        self.shared.fail_stop.ready()
     }
 
     /// Discovery over the configured allowlist only (SEAM-10 INV-FFI-14): each allowed, present device is opened,
@@ -549,6 +611,7 @@ mod tests {
             dev_lib.clone(),
             ContextConfig {
                 development_mode: true,
+                on_fail_stop: FailStopPolicy::Latch,
                 ..ContextConfig::default()
             },
         )
@@ -577,7 +640,16 @@ mod tests {
             Some(NativeError::InvalidName)
         );
 
-        // Drop destroys the context.
+        // CT-FFI-10 (unit half): a context is ready until its fail-stop latch trips, then never again (paired).
+        assert!(ctx.ready());
+        // A Latch context carries on after the trip (it would not reach the next line under ExitProcess).
+        ctx.shared.trip_fail_stop("unit test", EngineKind::Dma);
+        assert!(!ctx.ready());
+        ctx.shared
+            .trip_fail_stop("unit test, again", EngineKind::Dma);
+        assert!(!ctx.ready());
+
+        // Drop destroys the context (a fail-stopped one too: its quarantine is empty here).
         let before = mock::CTX_DESTROYED.load(Ordering::SeqCst);
         drop(ctx);
         assert_eq!(mock::CTX_DESTROYED.load(Ordering::SeqCst), before + 1);

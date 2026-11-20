@@ -46,7 +46,8 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.
 /// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group write (`PUT
 /// S/ingress-groups/{ingress_group_id}`): scope System, system-only, held by the built-in `system.infrastructure-admin`
-/// ALONE (ruling (a): never `system.read-only`, whose `*.get`/`*.list` it is not, nor any tenant or namespace role). Its
+/// (ruling (a): never `system.read-only`, whose `*.get`/`*.list` it is not, nor any tenant or namespace role) and, by
+/// SEAM-14 standing rule (a) (super-admin ⊇ infra-admin; XO ruling 19 Nov, nv-stx7 confirmed), `system.super-admin`. Its
 /// write authority is the evaluator's sealed allow on a binding (`SystemWriteAllow`), so the system-home root's implicit
 /// grant, which names no binding, never writes.
 pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups.write";
@@ -57,6 +58,15 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups
 /// built-in `system.super-admin` alone, through an Active System-scope binding; the system-home root's closed implicit
 /// set does not hold it (S4.2-D).
 pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
+
+/// (S3.6 slice 2, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 20 November 2026) A tenant user's create with its first
+/// S3 key, `POST /v1/tenants/{tenant_id}/users`: `mgmt:` + SEAM-17's generated `tenants.users.create` (the route
+/// registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
+/// [`ACTION_TENANT_LIMITS_UPDATE`]: tenant administrator grant deferred (SEAM-14 line 3043); super administrator targets
+/// it today. Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home
+/// principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
 
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
@@ -183,6 +193,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the limits update's fields: the request names its tenant
+    ActionRow {
+        id: ACTION_TENANTS_USERS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
     ActionRow {
         id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -224,7 +244,7 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
 /// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
-/// `mgmt:system.role_bindings.create`.
+/// `mgmt:system.role_bindings.create`, and (S5.8 slice 3) `mgmt:system.ingress_groups.read` and `.write`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -286,7 +306,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.infrastructure-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
-        // (S5.8 slice 2) plus the ingress-group write, to this role alone (nv-stx7's ruling (a))
+        // (S5.8 slice 2) plus the ingress-group write (nv-stx7's ruling (a)); super-admin holds it too (slice 3)
         actions: &[
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
@@ -294,7 +314,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         never_combined_with: &[],
     },
     // (S4.2-B) the tenant limits change only, for now; the role's other §3.9 areas join route by route. Management only:
-    // no data action (§3.9: management roles imply no data rights). (S4.2-C) plus the System super-admin grant
+    // no data action (§3.9: management roles imply no data rights). (S4.2-C) plus the System super-admin grant; (S5.8
+    // slice 3) plus every system.infrastructure-admin action, so a super administrator grants that role (may_grant rule 6)
     BuiltinRole {
         id: ROLE_SYSTEM_SUPER_ADMIN,
         name: "system.super-admin",
@@ -303,6 +324,11 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+            // (S3.6 slice 2) the tenant user's create; a tenant administrator's grant is deferred (SEAM-14 line 3043)
+            ACTION_TENANTS_USERS_CREATE,
+            // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
+            ACTION_SYSTEM_INGRESS_GROUPS_READ,
+            ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
         ],
         never_combined_with: &[],
     },

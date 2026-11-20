@@ -1097,6 +1097,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             part_ready: None,
             #[cfg(feature = "data-path")]
             prior: Vec::new(),
+            #[cfg(feature = "data-path")]
             hook_audit: None,
         })
     }
@@ -2349,6 +2350,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),
                 release: None,
+                held_marker: false,
             };
             let req = PartCommitRequest {
                 leaves: &leaves,
@@ -2485,6 +2487,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             copies: ready.copies(),
             // S3.3: the gate's release decision, written into the version release row
             release: release.as_ref(),
+            held_marker: false,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

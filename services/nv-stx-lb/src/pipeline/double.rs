@@ -176,6 +176,9 @@ pub(crate) struct Double {
     pub(crate) lineage_aware: Mutex<Vec<bool>>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// (S6.23 MAJOR-B) With `serves_plan`: the `ResolveRead` calls (0-based) refused with this whole error instead
+    /// (checked before `resolve_refusals`).
+    pub(crate) resolve_errors: Vec<(usize, NvStxError)>,
     /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
     pub(crate) serves_marker_only: bool,
     /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
@@ -557,7 +560,11 @@ pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
 /// `code`'s kind for `method` (`meta_status_for`: a `ResolveRead` miss is `NOT_FOUND`), carrying `code`'s
 /// `ErrorStatus`.
 pub(crate) fn refusal(method: u32, code: ErrorCode) -> Vec<u8> {
-    let e = NvStxError::builder(code).build();
+    refusal_of(method, &NvStxError::builder(code).build())
+}
+
+/// [`refusal`] of the whole error `e` (its hints included).
+pub(crate) fn refusal_of(method: u32, e: &NvStxError) -> Vec<u8> {
     proto::ResponseEnvelope {
         status: nv_stx_rpc::meta::meta_status_for(method, e.kind()).to_wire(),
         error: Some(e.to_status().into()),
@@ -641,6 +648,7 @@ impl Double {
             plan_metadata: None,
             plan_holderless: false,
             resolve_refusals: Vec::new(),
+            resolve_errors: Vec::new(),
             serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
@@ -860,7 +868,16 @@ impl Double {
                 };
                 let by_head = !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
                 let moved = by_head && asked.expected_selection.is_some_and(|e| e != selected);
+                let error = self
+                    .resolve_errors
+                    .iter()
+                    .find(|(i, _)| *i == n)
+                    .map(|(_, e)| e);
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
+                    // (S6.23 MAJOR-B) a refusal with its whole error (CP-019's held-key 503 and its Retry-After hint)
+                    _ if error.is_some() => {
+                        error.map_or_else(Vec::new, |e| refusal_of(RESOLVE_READ, e))
+                    }
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
                     // (the existence-oracle fix) no head: CP-019's concealed miss, pinned to nothing or not

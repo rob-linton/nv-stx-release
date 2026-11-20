@@ -94,7 +94,7 @@ def count_versions(bucket=BUCKET):
 
 
 def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True, li=None,
-            cv=None):
+            cv=None, mh=False):
     body = f_bytes(1, principal) + f_bytes(2, tenant) + f_bytes(3, namespace) + f_bytes(4, trace)
     if with_op:
         body += f_msg(10, search() if op is None else op)
@@ -102,7 +102,34 @@ def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", 
         body += f_msg(11, li)
     if cv is not None:
         body += f_msg(12, cv)
+    if mh:
+        # MetaHealth has no field: an empty message, written because it is present
+        body += f_msg(13, b"")
     return body
+
+
+def meta_health(trace=b"", principal=b"", tenant=b"", namespace=b"", cv=None):
+    """OQ-D0-17 (B) slice 1: the scope-free meta-health read (no principal, tenant or namespace by default)."""
+    return request(principal=principal, tenant=tenant, namespace=namespace, trace=trace, with_op=False, cv=cv, mh=True)
+
+
+def pd_member(name=b"pd-1", urls=(b"https://127.0.0.1:2379",), healthy=True):
+    return f_bytes(1, name) + b"".join(f_str(2, u) for u in urls) + f_varint(3, 1 if healthy else 0)
+
+
+def tikv_store(sid=1, address=b"127.0.0.1:20160", up=True):
+    return f_varint(1, sid) + f_bytes(2, address) + f_varint(3, 1 if up else 0)
+
+
+def health(members=None, stores=None, max_replicas=1, down=0, miss=0):
+    members = [pd_member()] if members is None else members
+    stores = [tikv_store()] if stores is None else stores
+    return (b"".join(f_msg(1, m) for m in members) + b"".join(f_msg(2, s) for s in stores)
+            + f_varint(3, max_replicas) + f_varint(4, down) + f_varint(5, miss))
+
+
+def health_answer(refused=0, **kw):
+    return f_varint(2, refused) + f_msg(5, health(**kw))
 
 
 def hit(k=b"a/1", length=7, etag=b'"abc"', lm=1_700_000_000_000):
@@ -327,6 +354,33 @@ CASES = [
      answer(with_page=False, indexes=index_list(), counts=version_counts())),
     ("answer-counts-and-refused", "answer", "reject", "counts and refused",
      answer(with_page=False, refused=ERR_CONCEALED_NOT_FOUND, counts=version_counts())),
+    # OQ-D0-17 (B) slice 1: meta_health (request tag 13, decoded as a call) and its health answer (answer tag 5)
+    ("call-meta-health", "call", "ok", "meta_health with no trace: the empty operation only", meta_health()),
+    ("call-meta-health-traced", "call", "ok", "meta_health with a 32-byte trace", meta_health(trace=TRACE)),
+    ("call-meta-health-principal", "call", "reject", "meta_health with a principal", meta_health(principal=PRINCIPAL)),
+    ("call-meta-health-scope", "call", "reject", "meta_health with a tenant and a namespace",
+     meta_health(tenant=TENANT, namespace=NAMESPACE)),
+    ("call-meta-health-and-count", "call", "reject", "meta_health and count_versions both present",
+     meta_health(cv=count_versions())),
+    ("answer-health", "answer", "ok", "1 PD member healthy, 1 store Up, max_replicas 1, no degraded region",
+     health_answer()),
+    ("answer-health-three", "answer", "ok",
+     "3 members (pd-3 unhealthy), 3 stores (store 3 not Up), max_replicas 3, 2 down-peer and 1 miss-peer regions",
+     health_answer(members=[pd_member(b"pd-1", (b"https://10.0.0.1:2379",)),
+                            pd_member(b"pd-2", (b"https://10.0.0.2:2379", b"https://pd-2.meta:2379")),
+                            pd_member(b"pd-3", (b"https://10.0.0.3:2379",), healthy=False)],
+                   stores=[tikv_store(1, b"10.0.0.1:20160"), tikv_store(2, b"10.0.0.2:20160"),
+                           tikv_store(3, b"10.0.0.3:20160", up=False)],
+                   max_replicas=3, down=2, miss=1)),
+    ("answer-health-no-member", "answer", "reject", "no PD member", health_answer(members=[])),
+    ("answer-health-member-no-url", "answer", "reject", "a member with no client URL",
+     health_answer(members=[pd_member(urls=())])),
+    ("answer-health-member-twice", "answer", "reject", "pd-1 listed twice",
+     health_answer(members=[pd_member(), pd_member()])),
+    ("answer-health-store-zero", "answer", "reject", "a store with id 0", health_answer(stores=[tikv_store(sid=0)])),
+    ("answer-health-max-zero", "answer", "reject", "max_replicas 0", health_answer(max_replicas=0)),
+    ("answer-health-and-refused", "answer", "reject", "health and refused",
+     health_answer(refused=ERR_CONCEALED_NOT_FOUND)),
 ]
 
 

@@ -506,10 +506,12 @@ fn ask_write(
 /// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
 /// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
 /// (`CONCEALED`): no binding; the system-home root with no binding of its own (S4.2-D: its closed implicit set holds
-/// neither the read nor the write); a `system.super-admin`, a namespace-admin and an unknown
+/// neither the read nor the write; the same root through an Active binding writes); a namespace-admin and an unknown
 /// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
+/// (S5.8 slice 3; SEAM-14 standing rule (a), super-admin ⊇ infra-admin, XO ruling 19 Nov) ALLOW: an Active System
+/// `system.super-admin` binding seals an allow naming that binding.
 #[test]
-fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
+fn s58w_an_infrastructure_or_super_admin_binding_seals_a_write_allow() {
     use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
     let d = system_deps();
     d.system_bind(
@@ -549,8 +551,27 @@ fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
         Ok(SystemAnswer::Concealed),
         "the root with no binding of its own never writes"
     );
+    // ALLOW beside it: the same root through an Active infra-admin binding writes
+    d.system_bind(
+        0x47,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap().binding(),
+        RoleBindingId::from_bytes([0x47; 16]).unwrap()
+    );
+    let d = system_deps();
+    d.system_bind(0x42, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+    let a = ask_write(&d, &r, None).unwrap();
+    assert_eq!(a.action().as_str(), WRITE);
+    assert_eq!(
+        (a.binding(), a.binding_revision()),
+        (RoleBindingId::from_bytes([0x42; 16]).unwrap(), 1)
+    );
     let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
-    for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_NAMESPACE_ADMIN, read_only] {
+    for role in [ROLE_NAMESPACE_ADMIN, read_only] {
         let d = system_deps();
         d.system_bind(0x42, PID, role, RoleBindingState::Active);
         assert_eq!(
@@ -666,3 +687,7 @@ fn s58w_a_time_limited_binding_seals_only_on_qualified_time_inside_its_window() 
         Ok(SystemAnswer::Concealed)
     );
 }
+
+// (S3.6 slice 2) The tenant user create end to end, over this store and these System bindings
+#[path = "tenant_user_tests.rs"]
+mod tenant_user;
