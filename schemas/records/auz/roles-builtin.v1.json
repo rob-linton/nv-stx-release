@@ -51,6 +51,7 @@
       "actions": [
         "mgmt:tenants.limits.update",
         "mgmt:system.role_bindings.create",
+        "mgmt:tenants.users.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",

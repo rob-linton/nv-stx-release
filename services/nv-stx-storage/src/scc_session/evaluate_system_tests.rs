@@ -1187,3 +1187,7 @@ mod ttp {
         assert_eq!(cp.counts(), (0, 0));
     }
 }
+
+// (S3.6 slice 2) The tenant user create end to end, over this store and these System bindings
+#[path = "tenant_user_tests.rs"]
+mod tenant_user;

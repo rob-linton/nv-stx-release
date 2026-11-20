@@ -10,6 +10,7 @@ project(nvstx_nvidia_shim VERSION 1.0.0 LANGUAGES C CXX)
 
 include(CTest)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/HeaderDigest.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ProcessPins.cmake)
 
 option(NVSTX_NULL_BACKEND "Build the null backend (part A builds only the null backend)" ON)
 set(NVSTX_SANITIZER "" CACHE STRING "Sanitizer build: empty, asan-ubsan or tsan")
@@ -55,6 +56,28 @@ if(NVSTX_CUOBJ_BACKEND)
   if(NOT EXISTS "${NVSTX_VENDOR_SYSROOT}/usr/include/cuobjserver.h")
     message(FATAL_ERROR "nvstx: NVSTX_CUOBJ_BACKEND needs the pinned cuobj headers in NVSTX_VENDOR_SYSROOT/usr/include")
   endif()
+endif()
+
+# S0.9 task 4: a library that links NIXL 1.5.2 and UCX 1.22.0 (make-sysroot.sh --with-ucx --with-nixl, aarch64
+# builder). OPT-IN and OFF by default: it adds libnixl.so, libucp.so.0 and libucs.so.0 to DT_NEEDED (--no-as-needed,
+# so loading the shim loads UCX and runs its constructors) and compiles in the UCX process-pin verifier
+# (src/process_pins*.cpp, NVSTX_UCX_PROCESS_PINS=1; the pins come from vendor-pins.toml process_env). It is the only
+# configuration with the verifier: the null, DOCA and cuObject libraries without this option compile none of it. No
+# NIXL engine exists yet (NVSTX_ENGINE_NIXL stays "not implemented in this build"). Null backend only for now: no
+# artifact rule exists for a DOCA library that also links NIXL (tests/check_artifact.sh kind null-nixl).
+option(NVSTX_UCX_NIXL "Link NIXL and UCX from the sysroot and enable the UCX process-pin verifier (aarch64)" OFF)
+if(NVSTX_UCX_NIXL)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    message(FATAL_ERROR "nvstx: NVSTX_UCX_NIXL links the arm64 NIXL/UCX build; configure it on the aarch64 builder")
+  endif()
+  if(NOT NVSTX_NULL_BACKEND)
+    message(FATAL_ERROR "nvstx: NVSTX_UCX_NIXL is built with the null backend only (no DOCA+NIXL artifact rule yet)")
+  endif()
+  foreach(f opt/nixl/lib/libnixl.so opt/ucx/lib/libucp.so.0 opt/ucx/lib/libucs.so.0)
+    if(NVSTX_VENDOR_SYSROOT STREQUAL "" OR NOT EXISTS "${NVSTX_VENDOR_SYSROOT}/${f}")
+      message(FATAL_ERROR "nvstx: NVSTX_UCX_NIXL needs ${f} in NVSTX_VENDOR_SYSROOT (make-sysroot.sh --with-ucx --with-nixl)")
+    endif()
+  endforeach()
 endif()
 
 set(CMAKE_C_STANDARD 11)
@@ -204,6 +227,23 @@ if(NVSTX_DOCA_BACKEND)
   endif()
 endif()
 
+set(nvstx_pins_env "")
+if(NVSTX_UCX_NIXL)
+  # S0.9 task 4: the verifier and its pin table (generated from vendor-pins.toml, never written by hand), and NIXL/UCX
+  # by soname from the pinned sysroot. The verifier is compiled into this library only: the unit-test archives and the
+  # fuzz library keep the plain sources, so their suites run without UCX pins.
+  set(sr "${NVSTX_VENDOR_SYSROOT}")
+  nvstx_process_pins("${CMAKE_CURRENT_SOURCE_DIR}/vendor-pins.toml" "${NVSTX_VENDOR_PROFILE}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/gen/process_pins.inc" nvstx_pins_env)
+  target_sources(nvstx_nvidia_shim PRIVATE src/process_pins.cpp src/process_pins_table.cpp)
+  target_compile_definitions(nvstx_nvidia_shim PRIVATE NVSTX_UCX_PROCESS_PINS=1)
+  target_include_directories(nvstx_nvidia_shim PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
+  target_link_libraries(nvstx_nvidia_shim PRIVATE "-Wl,--push-state,--no-as-needed" "${sr}/opt/nixl/lib/libnixl.so"
+                        "${sr}/opt/ucx/lib/libucp.so.0" "${sr}/opt/ucx/lib/libucs.so.0" "-Wl,--pop-state")
+  target_link_options(nvstx_nvidia_shim PRIVATE "-Wl,-rpath-link,${sr}/opt/nixl/lib" "-Wl,-rpath-link,${sr}/opt/ucx/lib"
+                      "-Wl,-rpath-link,${sr}/usr/lib/aarch64-linux-gnu" "-Wl,-rpath-link,${sr}/lib/aarch64-linux-gnu")
+endif()
+
 # Task 2a (plan D6): the capability probe (C11, public header only), built with every backend.
 add_executable(nvstx_capability_probe tools/capability_probe.c)
 target_include_directories(nvstx_capability_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -228,6 +268,15 @@ if(BUILD_TESTING)
   target_compile_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
   target_link_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_san_ldflags})
   add_test(NAME doca_ec_plan_tests COMMAND nvstx_doca_ec_plan_tests)
+
+  # S0.9 task 4: the UCX process-pin verifier's checks (pure, injected inputs, and this process's own state), in every
+  # configuration; the library compiles the verifier in only with NVSTX_UCX_NIXL (tests/pins_ctx_test.c below).
+  add_executable(nvstx_process_pins_tests tests/process_pins_tests.cpp src/process_pins.cpp)
+  target_include_directories(nvstx_process_pins_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(nvstx_process_pins_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_process_pins_tests PRIVATE ${nvstx_san_ldflags})
+  target_link_libraries(nvstx_process_pins_tests PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME process_pins_tests COMMAND nvstx_process_pins_tests)
 endif()
 
 # Task 2b-ii (plan E7, V2): the DOCA EC engine glue (src/backend_doca.cpp) against the test-only fake DOCA. It needs
@@ -363,9 +412,63 @@ if(BUILD_TESTING AND NVSTX_NULL_BACKEND)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(max_glibc "none")  # the glibc ceiling is meaningful only on the 22.04 aarch64 builder
   endif()
+  set(nvstx_null_kind null)
+  if(NVSTX_UCX_NIXL)
+    set(nvstx_null_kind null-nixl)  # S0.9 task 4: NEEDED also holds libnixl.so, libucp.so.0, libucs.so.0
+  endif()
   add_test(NAME artifact_check
            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_artifact.sh $<TARGET_FILE:nvstx_nvidia_shim>
-                   ${max_glibc} "${NVSTX_SANITIZER}")
+                   ${max_glibc} "${NVSTX_SANITIZER}" ${nvstx_null_kind})
+endif()
+
+# S0.9 task 4: the UCX process-pin verifier through the real library (NVSTX_UCX_NIXL). Each case is one process that
+# loads the shim (so UCX's constructors run under that case's environment) and calls ctx_create. The pins are the
+# vendor-pins.toml table CMake read (nvstx_pins_env), the same one compiled into the library; HOME and the working
+# directory are build-tree directories this file creates, one of them holding a stray ucx.conf that would switch
+# UCX's error handling to backtraces (the XO's requirement of 20 Nov 2026).
+if(BUILD_TESTING AND NVSTX_UCX_NIXL)
+  add_executable(nvstx_pins_ctx_test tests/pins_ctx_test.c)
+  target_include_directories(nvstx_pins_ctx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(nvstx_pins_ctx_test PRIVATE -Wall -Wextra -Werror ${nvstx_san_cflags})
+  target_link_options(nvstx_pins_ctx_test PRIVATE ${nvstx_san_ldflags})
+  target_link_libraries(nvstx_pins_ctx_test PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(nvstx_pins_ctx_test nvstx_nvidia_shim)
+  set(pins_clean "${CMAKE_CURRENT_BINARY_DIR}/pins-clean")
+  set(pins_conf "${CMAKE_CURRENT_BINARY_DIR}/pins-confdir")
+  file(MAKE_DIRECTORY "${pins_clean}" "${pins_conf}")
+  file(WRITE "${pins_conf}/ucx.conf" "UCX_HANDLE_ERRORS=bt\n")
+  set(pins_ld "LD_LIBRARY_PATH=${sr}/opt/nixl/lib:${sr}/opt/ucx/lib:${sr}/usr/lib/aarch64-linux-gnu:${sr}/lib/aarch64-linux-gnu")
+  set(pins_base "${pins_ld};HOME=${pins_clean}")
+  set(pins_bt ${nvstx_pins_env})
+  list(FILTER pins_bt EXCLUDE REGEX "^UCX_HANDLE_ERRORS=")
+  list(APPEND pins_bt "UCX_HANDLE_ERRORS=bt")
+  set(pins_late ${nvstx_pins_env})
+  list(TRANSFORM pins_late PREPEND "NVSTX_TEST_LATE_")
+  # nvstx_pins_case(<name> <working dir> <expectation> <extra argument or ""> <environment entries...>)
+  function(nvstx_pins_case name wd expect extra)
+    add_test(NAME pins_ctx_${name} COMMAND nvstx_pins_ctx_test $<TARGET_FILE:nvstx_nvidia_shim> "${expect}" ${extra}
+             WORKING_DIRECTORY "${wd}")
+    set_tests_properties(pins_ctx_${name} PROPERTIES ENVIRONMENT "${ARGN}")
+  endfunction()
+  # ALLOW: pinned before load, clean HOME and working directory
+  nvstx_pins_case(pinned "${pins_clean}" "ok" "" ${pins_base} ${nvstx_pins_env})
+  # DENY: no pins; one pin with another value
+  nvstx_pins_case(unpinned "${pins_clean}" "refused:UCX pin unset: UCX_HANDLE_ERRORS" "" ${pins_base})
+  nvstx_pins_case(one_pin_differs "${pins_clean}" "refused:UCX pin differs: UCX_HANDLE_ERRORS" "" ${pins_base} ${pins_bt})
+  # DENY: a stray ucx.conf (UCX_HANDLE_ERRORS=bt) where UCX 1.22.0 would read it, and a UCX_CONFIG_DIR, all pinned
+  nvstx_pins_case(stray_conf_in_cwd "${pins_conf}" "refused:ucx.conf in the working directory" "" ${pins_base}
+                  ${nvstx_pins_env})
+  nvstx_pins_case(stray_conf_in_home "${pins_clean}" "refused:ucx.conf in $HOME" "" ${pins_ld} "HOME=${pins_conf}"
+                  ${nvstx_pins_env})
+  nvstx_pins_case(config_dir_set "${pins_clean}" "refused:UCX_CONFIG_DIR is set" "" ${pins_base}
+                  "UCX_CONFIG_DIR=${pins_clean}" ${nvstx_pins_env})
+  # DENY: unpinned while UCX loaded, pinned (by the harness) just before ctx_create: UCX's load-time signal handlers
+  # (SIGHUP at least, probe A) and libc hooks are already in place, which the environment check alone cannot see
+  nvstx_pins_case(pinned_after_load "${pins_clean}" "refused:UCX owns the handler of " "late-pins" ${pins_base}
+                  ${pins_late})
+  # The null suites that load the library call ctx_create: they run under the pins, as the role units do.
+  set_tests_properties(dlopen_test capability_probe_null capability_probe_process PROPERTIES
+                       ENVIRONMENT "${pins_base};${nvstx_pins_env}")
 endif()
 
 # ---- vendor compile-and-link qualification probe (plan A8): linked, never executed ----

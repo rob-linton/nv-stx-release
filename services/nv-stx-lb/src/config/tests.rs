@@ -2455,10 +2455,14 @@ fn s117_authz_is_refused_without_cp018_linked() {
     assert!(parse_mapped(&file(values("no-authz-ok"), ROLE)).is_ok());
 }
 
-/// S5.8 slice 4: `[readiness]` with `[net.management]` (and an optional `net.listeners.lb_readiness.port`).
+/// S5.8 slice 6: the ingress group [`with_readiness`] configures.
+const READINESS_IG: &str = "ig_0123456789abcdefghjkmnpqrs";
+
+/// S5.8 slice 4: `[readiness]` with `[net.management]` (and an optional `net.listeners.lb_readiness.port`); slice 6:
+/// with its `ingress_group`.
 fn with_readiness(mut v: Value) -> Value {
     v["net"]["management"] = json!({ "interface": "oob_net0", "address": "192.0.2.10" });
-    v["readiness"] = json!({ "pool": "p_5be0c1", "member": "m_a1" });
+    v["readiness"] = json!({ "pool": "p_5be0c1", "member": "m_a1", "ingress_group": READINESS_IG });
     v
 }
 
@@ -2477,6 +2481,7 @@ fn a_production_build_takes_readiness_with_its_management_binding() {
     assert_eq!(r.listener.listener, LB_READINESS);
     assert_eq!(r.listener.port, Some(LB_READINESS_DEFAULT_PORT));
     assert_eq!((r.pool.as_str(), r.member.as_str()), ("p_5be0c1", "m_a1"));
+    assert_eq!(r.ingress_group.to_text(), READINESS_IG);
     let mut v = with_readiness(values("rdy-port"));
     v["net"]["listeners"]["lb_readiness"] = json!({ "port": 17444 });
     let c = parse_mapped(&file(v, ROLE)).expect("valid");
@@ -2519,6 +2524,53 @@ fn a_production_build_takes_readiness_with_its_management_binding() {
         LbConfigError::Field { key, .. } => assert_eq!(key, "net.listeners.lb_readiness.port"),
         other => panic!("{other:?}"),
     }
+}
+
+/// S5.8 slice 6, DENY (SEAM-13 INV-ID-48, nv-stx7's ruling (a)): `[readiness]` without `ingress_group` refuses the
+/// start (exit 78): the probe verifier is never built unbound. PRESERVE: the same values with it load.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_without_an_ingress_group_refuses_the_start() {
+    let mut v = with_readiness(values("rdy-ig-missing"));
+    v["readiness"]
+        .as_object_mut()
+        .expect("readiness")
+        .remove("ingress_group");
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    match e {
+        LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.ingress_group"),
+        other => panic!("{other:?}"),
+    }
+    assert!(parse_mapped(&file(with_readiness(values("rdy-ig-ok")), ROLE)).is_ok());
+}
+
+/// S5.8 slice 6, DENY (nv-stx7's ruling (a), (b)): an `ingress_group` that is not a canonical `IngressGroupId` refuses
+/// the start (exit 78): uppercase (no case folding), another kind's prefix, free text, a wrong length, the all-zero
+/// ID, an empty string and a non-string.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_with_a_malformed_ingress_group_refuses_the_start() {
+    for bad in [
+        json!("IG_0123456789ABCDEFGHJKMNPQRS"),
+        json!("ig_0123456789ABCDEFGHJKMNPQRS"),
+        json!("fr_0123456789abcdefghjkmnpqrs"),
+        json!("ig_test"),
+        json!("ig_0123456789abcdefghjkmnpqrs0"),
+        json!("ig_00000000000000000000000000"),
+        json!(""),
+    ] {
+        let mut v = with_readiness(values("rdy-ig-bad"));
+        v["readiness"]["ingress_group"] = bad.clone();
+        match refused(v) {
+            LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.ingress_group", "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    // a non-string is refused by the parser (exit 78 as well)
+    let mut v = with_readiness(values("rdy-ig-int"));
+    v["readiness"]["ingress_group"] = json!(7);
+    assert!(matches!(refused(v), LbConfigError::Effective(_)));
 }
 
 /// S5.8 slice 4: a bed build refuses `[readiness]` (no frontend plane to verify a probe under).
