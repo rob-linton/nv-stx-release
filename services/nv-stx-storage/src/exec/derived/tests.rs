@@ -94,6 +94,7 @@ fn proposal(bucket: BucketId, key: &[u8], body: usize) -> DerivedOutputProposal 
             fence: FENCE,
         },
         invoker: None,
+        grant: OutputGrant::Host,
     }
 }
 
@@ -373,6 +374,55 @@ fn the_job_principal_binds_its_tenant_and_namespace() {
         ..ext()
     };
     assert_ne!(job_principal(&scope(), &bound).unwrap(), p);
+}
+
+/// S4.23 t5 slice 2 (nv-stx7's SEAM-14 ruling of 19 November 2026, condition 1). ALLOW: a job under a binding is
+/// published as (its binding, the release it pins, uid 0), whatever the sink's own extension; a job under none as the
+/// sink's own, unchanged. DENY (`EXT_CAPABILITY_DENIED`, before any read or write): a bound job whose binding ID is all
+/// zero, and a job under no binding from a uid 0 extension, so a bound principal never equals a bed one.
+#[test]
+fn s423s2_a_bound_job_is_its_bindings_extension_and_neither_path_takes_the_others_shape() {
+    let bound = |binding: [u8; 16]| DerivedOutputProposal {
+        grant: OutputGrant::Binding {
+            grant: Some(grant_id()),
+            binding,
+            release_digest: [0xE2; 32],
+        },
+        ..proposal(bucket(), OUT_KEY, 4)
+    };
+    // ALLOW
+    let want = ExtensionRef {
+        release_digest: [0xE2; 32],
+        provider_uid: 0,
+        binding: [0x0B; 16],
+    };
+    assert_eq!(job_extension(&ext(), &bound([0x0B; 16])), Ok(want));
+    let host = proposal(bucket(), OUT_KEY, 4);
+    assert_eq!(
+        job_extension(&ext(), &host),
+        Ok(ext()),
+        "the bed is unchanged"
+    );
+    assert_ne!(
+        job_principal(&scope(), &want),
+        job_principal(&scope(), &ext())
+    );
+    // DENY
+    let denied = Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED));
+    assert_eq!(
+        job_extension(&ext(), &bound([0; 16])),
+        denied,
+        "an all-zero binding"
+    );
+    let root = ExtensionRef {
+        provider_uid: 0,
+        ..ext()
+    };
+    assert_eq!(
+        job_extension(&root, &host),
+        denied,
+        "a uid 0 extension under no binding"
+    );
 }
 
 /// The XO's encryption gate. DENY: an output into a bucket whose profile selects encryption is refused
