@@ -77,6 +77,8 @@ fn member(node: [u8; 16], state: MemberState) -> Member {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 

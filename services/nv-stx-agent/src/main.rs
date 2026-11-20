@@ -103,6 +103,8 @@ mod release;
 mod mgmt;
 // S4.13 task 5 (WP-D3-13): the node's RDMA ownership records (development seeding) and the claims storage gets
 mod rdma_ownership;
+// S5.8 slice 9: the HAProxy reconciler on a frontend host (SEAM-12 §3.10.4)
+mod frontend;
 // WP-D1-18 slice 1a: the recovery policy (SEAM-17 §3.19)
 mod recovery;
 

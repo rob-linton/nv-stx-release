@@ -46,6 +46,9 @@ use nv_stx_types::platform::{PlatformResourceKind, ResourceOwnerRef};
 pub use nv_stx_nvidia::NodeMode;
 /// The admitted artifact's signature state, re-exported for the same reason (a storage test reads it).
 pub use nv_stx_nvidia::SignatureState;
+/// S0.9 task 5: the context's fail-stop policy and the dedicated exit status, re-exported for the same reason: the
+/// service that hosts CP-015 chooses what a native fail-stop does to its process.
+pub use nv_stx_nvidia::{FAIL_STOP_EXIT_STATUS, FailStopPolicy};
 
 /// The device allowlist of an admitted shim source: the BF3's four ports, as `examples/capability-probe.rs` defaults.
 // Interim (S4.13 slice 2): no configuration key names devices yet (SEAM-10 INV-FFI-14 needs an allowlist, and these
@@ -281,9 +284,16 @@ impl std::fmt::Debug for Discovery {
 }
 
 /// Discovery at provider activation (module docs): `None` is [`Discovery::Absent`] without touching any library or
-/// device; a source is loaded, discovered and reported once, as `node_id` in `mode`.
+/// device; a source is loaded, discovered and reported once, as `node_id` in `mode`. The context is created with
+/// `on_fail_stop`, the hosting service's choice (S0.9 task 5: storage passes
+/// `FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS)`).
 #[must_use]
-pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) -> Discovery {
+pub fn activate(
+    source: Option<&ShimSource>,
+    node_id: NodeId,
+    mode: NodeMode,
+    on_fail_stop: FailStopPolicy,
+) -> Discovery {
     let Some(src) = source else {
         return Discovery::Absent;
     };
@@ -293,6 +303,9 @@ pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) ->
     };
     let cfg = ContextConfig {
         development_mode: mode == NodeMode::Development,
+        // SEAM-10 INV-FFI-08: a product fail-stop ends the process for a supervised restart (SEAM-19), never a latch
+        // that waits for an operator; such a context takes no data-path work until a quarantine budget exists.
+        on_fail_stop,
         ..ContextConfig::default()
     };
     let ctx = match NativeContext::create(lib.clone(), cfg) {
@@ -463,6 +476,8 @@ fn native_kind(e: &NativeError) -> &'static str {
         NativeError::InvalidOp(_) => "invalid_op",
         NativeError::LimitExceeded(_) => "limit_exceeded",
         NativeError::ProtocolViolation(_) => "protocol_violation",
+        NativeError::FailStopped => "fail_stopped",
+        NativeError::DataPathUnbudgeted => "data_path_unbudgeted",
     }
 }
 
@@ -579,7 +594,12 @@ mod tests {
     #[test]
     fn s413_no_source_is_absent() {
         assert_eq!(
-            activate(None, node(), NodeMode::Production),
+            activate(
+                None,
+                node(),
+                NodeMode::Production,
+                FailStopPolicy::default()
+            ),
             Discovery::Absent
         );
     }
@@ -600,7 +620,12 @@ mod tests {
             claims: Vec::new(),
         };
         assert_eq!(
-            activate(Some(&src), node(), NodeMode::Production),
+            activate(
+                Some(&src),
+                node(),
+                NodeMode::Production,
+                FailStopPolicy::default()
+            ),
             Discovery::Unavailable { stage: "load" }
         );
     }

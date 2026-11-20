@@ -82,6 +82,19 @@ message DispatchRequest {
   // cluster session; an inner hop carries the open dispatch's value unchanged (the agent compares, 0 = 0 included).
   // CP-019's profile route refuses 0.
   uint64 principal_state_generation = 14;
+  // S4.14 keys-list e2e (nv-stx's SEAM-17 ruling R1, nv-stx6's SEAM-16 ruling R1b, 16 November 2026): the KMS hop of a
+  // cluster key route. Set only by the agent, only from storage's internal.auz.evaluate ALLOW for the same request and
+  // route (the assertion storage minted), never from the HTTP body; a handler never sets it and an inner hop carries
+  // none (the agent refuses one). CP-023 refuses it on any other route, refuses a key route without it, and refuses a
+  // kms_op that is not the route's. Opaque and byte-capped (op_body <= 4096, assertion <= 8192 bytes); never logged.
+  KmsAdminHop kms_admin = 15;
+}
+
+// S4.14: what CP-023 needs to build one SEAM-22 KmsAdminRequest (it cannot evaluate; providers never call evaluate).
+message KmsAdminHop {
+  uint32 kms_op = 1;                    // op code per SEAM-22 §3.19
+  bytes op_body = 2;                    // exactly the bytes the assertion's op_digest binds
+  bytes authorization_assertion = 3;    // KmsAdminAssertion per SEAM-14 §3.20.1, untagged COSE_Sign1
 }
 
 // One path parameter outside the target chain (S4.18 B3a).

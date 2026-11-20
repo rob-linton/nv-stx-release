@@ -16,9 +16,18 @@
 //!   it.
 //! - SEAM-20 INV-ERR-13 (nv-stx's ruling (c)): a failed `fdatasync` of the plugin create's batch is the
 //!   outcome-unknown problem with the key's fingerprint as its reconcile reference; the same key replays the `201`.
+//! - The SEAM-19 ruling of 20 November 2026 (`s16_withdraw_*`): removing the last live plugin installation of a release
+//!   queues the helper's `WithdrawRelease` bound to the `removed` record's seq and settles the removal's operation by
+//!   its answer (succeeded, failed with the helper's code, or awaiting reconciliation and asked again at the next
+//!   start); a removal that leaves another live installation queues nothing and journals no operation.
+//! - S0.15 (`s015_plugin_form_*`): the plugin form is refused without an unrestricted node admin on the node
+//!   listener, for a development-only release outside its epoch, and while another installation is in flight, each
+//!   with nothing queued or journalled; the legitimate create is still `201` `installed`.
 
 use nv_stx_config::installation_record::{DesiredState, Instance, PAYLOAD_VERSION_PLUGIN};
-use nv_stx_mgmt_api::installation::{STATE_INSTALLED, STATE_REASON_INSTALL_PENDING};
+use nv_stx_mgmt_api::installation::{
+    InstallationRemoved, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING,
+};
 
 use super::*;
 
@@ -503,4 +512,599 @@ fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconcil
     assert_eq!(installs(&h).len(), 1);
     let audits: Vec<_> = change_audits(&h).into_iter().map(|a| a.kind).collect();
     assert_eq!(audits, [kinds::EXT_INSTALLATION_INSTALLED]);
+}
+
+/// Creates a settled plugin installation of the staged plugin release under `key`; returns its ID text.
+fn settled_plugin(h: &Arc<ClaimHost>, admin: &str, key: &str) -> String {
+    let (s, _, r) = create(h, admin, key, &plugin_body(&plugin(), "0"));
+    assert_eq!(s, 201, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(h, &op).state, OperationState::Succeeded);
+    json(&r)["installation_id"].as_str().unwrap().to_owned()
+}
+
+/// The 200 `InstallationRemoved` of removing installation `id` under `key`.
+fn removed(h: &Arc<ClaimHost>, admin: &str, key: &str, id: &str) -> InstallationRemoved {
+    let (s, _, r) = super::removal::delete(h, Some(admin), Some(key), id);
+    assert_eq!(s, 200, "{r}");
+    serde_json::from_str(&r).unwrap()
+}
+
+/// The journal seq of the last `0x8032` frame.
+fn last_record_seq(h: &Arc<ClaimHost>) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap()
+        .seq
+}
+
+/// The last live removal queues `WithdrawRelease` bound to the removed record's seq; its answer settles the removal's op.
+#[test]
+fn s16_withdraw_the_last_live_removal_queues_withdraw_release_and_settles_its_operation() {
+    let d = tmp("withdraw-last");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        (op.kind, op.state),
+        (OperationKind::PluginInstallation, OperationState::Running)
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let frames = journal_frames(&h);
+    assert_eq!(frames.len(), before + 4);
+    super::removal::one_withdrawing_removal_batch(&frames[before..]);
+    let asked: Vec<_> = helper
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.action.clone(), r.journal_seq))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(
+        asked[1],
+        (
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )
+    );
+    // no new record type: the removed record is the installation's last 0x8032 record
+    assert_eq!(last_record_seq(&h), removed_seq);
+    assert_eq!(
+        installs(&h).last().map(|r| r.state),
+        Some(InstallationState::Removed)
+    );
+}
+
+/// A non-last removal (another live installation of the digest) queues nothing and journals no operation; the last does.
+#[test]
+fn s16_withdraw_a_non_last_removal_queues_nothing_and_the_last_withdraws() {
+    let d = tmp("withdraw-non-last");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let first = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let second = settled_plugin(&h, &admin, "ik_install_plugin_0002");
+    // ALLOW: the first removal leaves the second live: journal-only, no operation, no helper request
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &first);
+    assert!(answer.operation.is_none(), "{answer:?}");
+    assert_eq!(journal_frames(&h).len(), before + 2);
+    assert_eq!(
+        verbs_settled(&helper, 2, Duration::from_millis(300)),
+        ["install_release", "install_release"]
+    );
+    // the second removal ends the last live installation: WithdrawRelease, bound to its removed record
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0002", &second);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        (seen[2].action.clone(), seen[2].journal_seq),
+        (
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )
+    );
+}
+
+fn refuses_withdraw(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::WithdrawRelease { .. } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// A refused `WithdrawRelease` fails the removal's operation with the helper's code; the removal itself stands.
+#[test]
+fn s16_withdraw_a_refused_withdrawal_fails_the_removal_operation() {
+    let d = tmp("withdraw-refused");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let _helper = FakeHelper::start(&d.0, refuses_withdraw);
+    let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+    let op = settled_op(&h, &answer.operation.unwrap().id.to_text());
+    assert_eq!(
+        (op.state, op.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("DEP_HELPER_REFUSED"))
+    );
+    assert_eq!(
+        installs(&h).last().map(|r| r.state),
+        Some(InstallationState::Removed)
+    );
+}
+
+/// A withdrawal with no helper answer is `awaiting_reconciliation`; the next start asks it again, bound to the same seq.
+#[test]
+fn s16_withdraw_an_unsettled_withdrawal_is_asked_again_at_restart() {
+    use crate::mgmt::installations::reconcile::reconcile_pending;
+    let d = tmp("withdraw-restart");
+    stage(&d.0);
+    let (op, removed_seq) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let helper = FakeHelper::start(&d.0, executes);
+        let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+        drop(helper);
+        let before = journal_frames(&h).len();
+        let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+        let op = answer.operation.unwrap().id.to_text();
+        assert_eq!(
+            settled_op(&h, &op).state,
+            OperationState::AwaitingReconciliation
+        );
+        (op, journal_frames(&h)[before].seq)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter()
+            .map(|r| (r.action.clone(), r.journal_seq))
+            .collect::<Vec<_>>(),
+        [(
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )]
+    );
+    // settled: a second start asks nothing
+    drop(helper);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
+}
+
+/// Removes `id` under `key` and expects the (β) refusal with nothing journalled.
+fn refused_while_pending(h: &Arc<ClaimHost>, admin: &str, key: &str, id: &str) {
+    let journalled = journal_frames(h).len();
+    let (s, _, r) = super::removal::delete(h, Some(admin), Some(key), id);
+    assert_eq!(
+        (s, detail(&r)),
+        (501, "ERR_FAILED_PREREQUISITE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(h).len(),
+        journalled,
+        "the refusal journals nothing"
+    );
+}
+
+/// The SEAM-19 ruling of 21 Nov 2026, (β): DENY, a plugin removal is refused while another installation of the same
+/// release is install-pending (its InstallRelease unanswered), nothing journalled and nothing queued; ALLOW, once it
+/// settles succeeded the same request is accepted unaided, and the settled installation is live, so no withdrawal.
+#[test]
+fn s16_withdraw_beta_a_removal_waits_for_a_pending_install_and_then_keeps_it_served() {
+    let d = tmp("withdraw-beta-ok");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+    drop(helper);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_plugin_0002",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // DENY: the sibling's InstallRelease is unanswered
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    // ALLOW: it executes, then the same removal is accepted and withdraws nothing
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Succeeded);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    assert!(answer.operation.is_none(), "{answer:?}");
+    assert_eq!(
+        verbs_settled(&helper, 1, Duration::from_millis(300)),
+        ["install_release"],
+        "no WithdrawRelease: the settled installation keeps the release served"
+    );
+}
+
+/// (β), the failed side: the pending sibling's InstallRelease is refused (its `failed` record), so the removal that
+/// follows ends the last live installation and queues WithdrawRelease bound to its removed record.
+#[test]
+fn s16_withdraw_beta_a_failed_pending_install_leaves_the_removal_withdrawing() {
+    let d = tmp("withdraw-beta-failed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+    drop(helper);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_plugin_0002",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Failed);
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.last().map(|r| (r.action.clone(), r.journal_seq)),
+        Some((
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        ))
+    );
+}
+
+/// (β) across a restart: a sibling whose InstallRelease got no answer is `awaiting_reconciliation`, which is pending,
+/// so the removal stays refused after the restart until the start-time reconcile settles it; then it is accepted.
+#[test]
+fn s16_withdraw_beta_awaiting_reconciliation_is_pending_until_the_restart_reconcile() {
+    use crate::mgmt::installations::reconcile::reconcile_pending;
+    let d = tmp("withdraw-beta-restart");
+    stage(&d.0);
+    let (x, p_op) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let helper = FakeHelper::start(&d.0, executes);
+        let x = settled_plugin(&h, &admin, PLUGIN_KEY);
+        drop(helper);
+        let (s, _, r) = create(
+            &h,
+            &admin,
+            "ik_install_plugin_0002",
+            &plugin_body(&plugin(), "0"),
+        );
+        assert_eq!(s, 201, "{r}");
+        let p_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            settled_op(&h, &p_op).state,
+            OperationState::AwaitingReconciliation
+        );
+        (x, p_op)
+    };
+    // the restart: the node is already claimed, so the administrator logs in again (no second claim)
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
+    let _helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    assert_eq!(settled_op(&h, &p_op).state, OperationState::Succeeded);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &x);
+    assert!(answer.operation.is_none(), "{answer:?}");
+}
+
+/// A development-verified `plugin` release's manifest (its digest is the SHA-256 of these bytes).
+const DEV_PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p-dev"}"#;
+
+/// Journals one development-verified `plugin` release at development epoch 7 and its staged tree under `d` (the node
+/// stays in production at its own epoch, so the record is not eligible: S1.8 ruling R2); returns its digest.
+fn stage_dev_plugin(d: &Path) -> ArtifactDigest {
+    let h = host(d, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let rec = StagedArtifactRecord {
+        artifact: sha256(DEV_PLUGIN_MANIFEST),
+        kind: ArtifactKind::Plugin,
+        name: "p-dev".to_owned(),
+        version: "0.3.0".to_owned(),
+        mode: Mode::Development,
+        development_epoch: Some(7),
+        signature_status: SignatureCode::NotRequiredDevelopment,
+        provenance_status: ProvenanceCode::Unverified,
+        signers: Vec::new(),
+        builder: None,
+        trust_generation: 1,
+        trust_timestamp_sequence: None,
+        platform_match: vec![PlatformFact::Triple],
+        verified_at_journal_seq: 1,
+        verifier_version: VERIFIER_VERSION.to_owned(),
+        staged_state: StagedState::Staged,
+        upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+        owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+        release_id: "dev-0.3.0".to_owned(),
+        removal: None,
+    };
+    p.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            staged_rec::RECORD_TYPE,
+            staged_rec::PAYLOAD_VERSION,
+            staged_rec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    let digest = ArtifactDigest(sha256(DEV_PLUGIN_MANIFEST));
+    let staged_dir = d.join("packages/staged");
+    fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
+    staged_manifest::write(&staged_dir, &digest, DEV_PLUGIN_MANIFEST, "t").unwrap();
+    digest
+}
+
+/// The journal's installations as `(instance, state)`, in order.
+fn install_states(h: &Arc<ClaimHost>) -> Vec<(Instance, InstallationState)> {
+    installs(h).iter().map(|r| (r.instance, r.state)).collect()
+}
+
+/// SEAM-14 INV-AUZ-13 on the plugin form: DENY no session (401), the restricted session (403) and the cluster listener
+/// (503), each queueing and journalling nothing; ALLOW the node admin's plugin create is 201 `installed`.
+#[test]
+fn s015_plugin_form_needs_an_unrestricted_node_admin_on_the_node_listener() {
+    let d = tmp("s015-plugin-authz");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (restricted, admin) = tokens(&h);
+    let b = plugin_body(&plugin(), "0");
+    let journalled = journal_frames(&h).len();
+    // DENY: no session
+    let (s, _, r) = ask(
+        &h,
+        request(
+            "POST",
+            INSTALLATIONS_PATH,
+            None,
+            &format!("idempotency-key: {PLUGIN_KEY}\r\n"),
+            &b,
+        ),
+    );
+    assert_eq!((s, detail(&r)), (401, "AUZ_TOKEN_INVALID".to_owned()));
+    // DENY: the claim's restricted session is not an unrestricted node.admin
+    let (s, _, r) = create(&h, &restricted, PLUGIN_KEY, &b);
+    assert_eq!((s, detail(&r)), (403, "AUZ_DENIED".to_owned()));
+    // DENY: the cluster listener, even with the administrator's token
+    let (s, r) = ask_cluster(
+        &h,
+        request(
+            "POST",
+            INSTALLATIONS_PATH,
+            Some(&admin),
+            &format!("idempotency-key: {PLUGIN_KEY}\r\n"),
+            &b,
+        ),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    assert!(installs(&h).is_empty());
+    assert!(change_audits(&h).is_empty());
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the refusals journal nothing"
+    );
+    assert_eq!(queued(&d.0), 0);
+    // ALLOW: the administrator's session on the node listener
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, PLUGIN_KEY, &b);
+    assert_eq!(s, 201, "{r}");
+    assert_eq!(json(&r)["state"], STATE_INSTALLED, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        verbs_settled(&helper, 1, Duration::from_millis(300)),
+        ["install_release"]
+    );
+    drop(helper);
+    assert_eq!(
+        install_states(&h),
+        [(Instance::Plugin, InstallationState::Installed)]
+    );
+}
+
+/// SEAM-19 INV-DEP-14 on the plugin form: DENY a development-verified plugin outside its epoch is 403
+/// `DEP_DEV_ONLY_ARTIFACT`, nothing queued or journalled; ALLOW the production plugin is then 201 `installed`.
+#[test]
+fn s015_plugin_form_refuses_a_development_only_plugin_outside_its_epoch() {
+    let d = tmp("s015-plugin-dev");
+    stage(&d.0);
+    let dev = stage_dev_plugin(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let journalled = journal_frames(&h).len();
+    // DENY
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_s015_plugin_form_dev_01",
+        &plugin_body(&dev, "0"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (403, "DEP_DEV_ONLY_ARTIFACT".to_owned()),
+        "{r}"
+    );
+    assert!(installs(&h).is_empty());
+    assert!(change_audits(&h).is_empty());
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the refusal journals nothing"
+    );
+    assert_eq!(queued(&d.0), 0);
+    // ALLOW: the production-verified plugin release
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_s015_plugin_form_dev_02",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    assert_eq!(json(&r)["state"], STATE_INSTALLED, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        verbs_settled(&helper, 1, Duration::from_millis(300)),
+        ["install_release"]
+    );
+    let asked: Vec<_> = helper
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.action.clone())
+        .collect();
+    assert_eq!(asked, [HelperAction::InstallRelease { artifact: plugin() }]);
+    drop(helper);
+    assert_eq!(
+        install_states(&h),
+        [(Instance::Plugin, InstallationState::Installed)]
+    );
+}
+
+/// `accept_plugin` step 2 (one installation at a time on the node): DENY a plugin create while a provider is
+/// `activating`, or while another plugin create's `InstallRelease` is pending, is 501 `ERR_FAILED_PREREQUISITE`,
+/// nothing queued or journalled; ALLOW once the provider settles, the plugin create is 201 `installed`.
+#[test]
+fn s015_plugin_form_is_refused_while_another_installation_is_in_flight() {
+    let cp023 = Instance::Hosted("cp-023".parse().unwrap());
+    // a provider activating: no helper yet, so its InstallRelease waits (up to 10 s) and its record stays activating
+    let d = tmp("s015-plugin-inflight-provider");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let provider_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(install_states(&h), [(cp023, InstallationState::Activating)]);
+    let journalled = journal_frames(&h).len();
+    // DENY
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_s015_plugin_form_busy_01",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (501, "ERR_FAILED_PREREQUISITE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the refusal journals nothing"
+    );
+    // ALLOW: the provider settles, then the plugin form is accepted
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(
+        settled_op(&h, &provider_op).state,
+        OperationState::Succeeded
+    );
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_s015_plugin_form_busy_02",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(s, 201, "{r}");
+    assert_eq!(json(&r)["state"], STATE_INSTALLED, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    // the refused create queued nothing: the helper took the provider's InstallRelease and ActivateGeneration and the
+    // accepted plugin's InstallRelease only (the provider's UnitControl start is queued after its operation settles,
+    // so its place in the order may vary; a request the refusal queued would have been waiting before the helper ran)
+    let verbs = helper.verbs_after(4);
+    let count = |verb: &str| verbs.iter().filter(|v| **v == verb).count();
+    assert_eq!(
+        (count("install_release"), count("activate_generation")),
+        (2, 1),
+        "{verbs:?}"
+    );
+    drop(helper);
+    assert_eq!(
+        install_states(&h),
+        [
+            (cp023, InstallationState::Activating),
+            (cp023, InstallationState::Active),
+            (Instance::Plugin, InstallationState::Installed),
+        ]
+    );
+
+    // another plugin create unsettled: no helper yet, so its InstallRelease waits and its operation stays running
+    let d = tmp("s015-plugin-inflight-plugin");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let (s, _, r) = create(&h, &admin, PLUGIN_KEY, &plugin_body(&plugin(), "0"));
+    assert_eq!(s, 201, "{r}");
+    let first_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    let journalled = journal_frames(&h).len();
+    // DENY
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_s015_plugin_form_busy_03",
+        &plugin_body(&plugin(), "0"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (501, "ERR_FAILED_PREREQUISITE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the refusal journals nothing"
+    );
+    // the first create settles; the refused one queued nothing, so the helper took one InstallRelease
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(settled_op(&h, &first_op).state, OperationState::Succeeded);
+    assert_eq!(
+        verbs_settled(&helper, 1, Duration::from_millis(300)),
+        ["install_release"]
+    );
+    drop(helper);
+    assert_eq!(
+        install_states(&h),
+        [(Instance::Plugin, InstallationState::Installed)]
+    );
 }

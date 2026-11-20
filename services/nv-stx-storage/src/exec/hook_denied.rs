@@ -15,6 +15,8 @@ use nv_stx_types::context::RequestContext;
 
 /// The `put.admit` hook's catalogue name.
 pub(crate) const PUT_ADMIT: &str = "put.admit";
+/// The `put.inspect` hook's catalogue name (S3.8).
+pub(crate) const PUT_INSPECT: &str = "put.inspect";
 /// The `object.pre-publish` hook's catalogue name.
 pub(crate) const PRE_PUBLISH: &str = "object.pre-publish";
 

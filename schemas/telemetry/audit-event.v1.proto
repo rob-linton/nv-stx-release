@@ -287,6 +287,7 @@ message AuditDetails {
     // 458753 (0x00070001) mgt.session.bootstrap_consumed: slot held for SEAM-14's MgtBootstrapConsumed, to be imported
     // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
+    AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -305,11 +306,14 @@ message AuditDetails {
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
+    MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
+    MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
     IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
+    LkTimePolicyUpdated lk_time_policy_updated = 196615;              // 0x00030007, SEAM-06 (§3.15.5)
     TopMembershipChanged top_membership_changed = 393217;             // 0x00060001, SEAM-11 (S6.23 M6b-1)
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
@@ -323,6 +327,7 @@ message AuditDetails {
     ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
     ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
     ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
+    ExtBindingConfigUpdated ext_binding_config_updated = 524306;      // 0x00080012, SEAM-16 (S2.7 task 3 slice 4)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
@@ -488,6 +493,16 @@ message MgtNamespaceLimitsUpdated {
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
 }
 
+// auz.principal.created (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
+// its first S3 credential created by CP-019 in the create's own transaction (T1, the namespace the user joins). The
+// IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzPrincipalCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the new principal, never all zero
+  bytes credential_id = 3;                      // 16 B: its first credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
+}
+
 // mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
 // committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID and
 // its record revisions only: never an address, hostname, alias or SNI of the body.
@@ -544,6 +559,24 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// mgt.devmode.test_clock_frontier_discarded (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4):
+// a production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own
+// transaction (T2). The generation and the node only.
+message MgtDevmodeTestClockFrontierDiscarded {
+  uint64 generation = 1;                        // the discarded frontier's generation, at least 1
+  bytes node = 2;                               // 16 B: the node whose storage discarded it, never all zero
+}
+
+// mgt.devmode.test_clock_script_set (test-clock slice (c); owner ruling "(C)" of 19 November 2026): a development
+// session's test-clock script, accepted by the card's storage, written by the agent on its J1 node stream after
+// storage's answer and before the route's. Only what storage confirmed: never the steps themselves.
+message MgtDevmodeTestClockScriptSet {
+  bytes node = 1;                               // 16 B: the node whose storage holds the script, never all zero
+  uint64 epoch = 2;                             // the development epoch storage holds it for, at least 1
+  uint32 step_count = 3;                        // the held script's steps, at most 16
+  int64 offset_ms = 4;                          // the held script's offset from the real clock, ms (0 is a real value)
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -836,6 +869,16 @@ message ConDevSessionFault {
 message LkWriterLockBroken {
   string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
   uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
+}
+
+// lk.time_policy.updated: a super administrator replaced the cluster's trusted-time policy (SEAM-06 §3.15.5; nv-stx3's
+// ruling of 20 November 2026), committed by CP-019 in the policy's own compare-and-swap transaction (T2). The actor is
+// the envelope's; never a source's id, endpoint, trust anchor or operator name.
+message LkTimePolicyUpdated {
+  uint64 old_generation = 1;                    // the stored generation before; 0: no policy was stored
+  uint64 new_generation = 2;                    // old_generation + 1, at least 1
+  uint32 source_count = 3;                      // 1-16, the stored policy's sources
+  uint32 operator_count = 4;                    // 2..=source_count, its distinct operators
 }
 
 // --- SEAM-18 members ---
@@ -1212,6 +1255,19 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019
+// transaction that wrote them (or found unchanged, when the generations are unchanged and changed_count is 0). The bucket
+// is the envelope's target, never a details field. IDs, digest, generations and a count only (ruling R27): never a
+// value, a JSON Pointer or schema text.
+message ExtBindingConfigUpdated {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint64 binding_generation = 4;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 5;            // the bucket's BindingSetGeneration after, >= 1
+  uint32 changed_count = 6;                     // the request's changes that changed a value, 0..=256 (0: none)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

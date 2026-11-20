@@ -53,6 +53,10 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-topology = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
+# SEAM-06 test-clock slice (c) (code first; the SEAM-01 §3.6 row follows in the docs PR): the card checks a development
+# test-clock script's bounds through the one constructor, `nv_stx_locks::time::test_clock::Script::new`, before storage
+# is asked. Pure L2 code (no I/O); its deps (nv-stx-types, nv-stx-errors, aws-lc-rs, zeroize) are already in the graph
+nv-stx-locks = { workspace = true }
 # `mint-ids` (layers.toml [mint] grant, [mint.kinds] row): WP-D0-05 S1.5 PR-2's local claim mints the node realm
 # RealmId 0x00D0, the EnrollmentClaimId 0x001B, the first administrator's PrincipalId 0x000F and the CredentialId 0x0018
 # of its password credential and its session

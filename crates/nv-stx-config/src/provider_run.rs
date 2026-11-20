@@ -349,6 +349,50 @@ impl Fold {
         }
         set
     }
+
+    /// [`plugin_live_after`] over this journal's records, with no installation excepted: the helper's
+    /// `WithdrawRelease` check (SEAM-19 ruling of 20 November 2026, amendment B).
+    #[must_use]
+    pub fn plugin_live_after(&self, artifact: &[u8; 32], after: u64) -> bool {
+        plugin_live_after(
+            self.records.iter().map(|(s, r)| (*s, r)),
+            artifact,
+            after,
+            None,
+        )
+    }
+}
+
+/// Whether a live plugin installation of `artifact` stands in `records` (`(seq, record)` in journal order) whose latest
+/// record's seq is above `after`, other than installation `except`. Live: the installation's latest record is a
+/// plugin record that is neither `removed` nor `failed` (an `installed` one, its `InstallRelease` settled or pending).
+///
+/// Rule (SEAM-19 ruling of 20 November 2026, nv-stx3, (i) and amendment B), one rule for both sides: the agent asks,
+/// with `after` 0 and the installation it removes excepted, whether the removal ends the last live installation of the
+/// release (then it queues `WithdrawRelease`); the helper asks, with `after` the bound `removed` record's seq, whether
+/// a later installation of the release superseded the withdrawal (then it writes nothing).
+#[must_use]
+pub fn plugin_live_after<'r>(
+    records: impl IntoIterator<Item = (u64, &'r InstallationRecord)>,
+    artifact: &[u8; 32],
+    after: u64,
+    except: Option<InstallationId>,
+) -> bool {
+    let mut latest: Vec<(u64, &InstallationRecord)> = Vec::new();
+    for (seq, r) in records {
+        latest.retain(|(_, l)| l.installation_id != r.installation_id);
+        latest.push((seq, r));
+    }
+    latest.iter().any(|(seq, r)| {
+        *seq > after
+            && Some(r.installation_id) != except
+            && r.instance.is_plugin()
+            && r.artifact == *artifact
+            && !matches!(
+                r.state,
+                InstallationState::Removed | InstallationState::Failed
+            )
+    })
 }
 
 /// What the journal says of one instance ([`Fold::deciding`]).
