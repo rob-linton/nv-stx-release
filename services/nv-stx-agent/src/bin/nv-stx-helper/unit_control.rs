@@ -10,7 +10,8 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service`, `nv-stx-storage.service` and, since S4.22, `nv-stx-lb.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, `nv-stx-storage.service`, since S4.22 `nv-stx-lb.service`, and since OQ-D0-17 (B) slice 2
+//!    the third-party-runtime `nv-stx-tikv.service` and `nv-stx-pd.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
@@ -243,6 +244,35 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
         account: "nvstx-lb",
         activation: Activation::Required,
         adopts_link: true,
+    },
+    // The TiKV store and the PD member (OQ-D0-17 (B) slice 2): third-party-runtime releases of the pinned v8.5.8
+    // binaries (`cargo xtask package-runtime`), one unit each (packaging/meta/systemd/nv-stx-{tikv,pd}.service:
+    // `User=nvstx-tikv`, shared, SEAM-19 §3.4; `ExecStart=` below `roles/<role>/active/bin/<entrypoint>`). The role is
+    // the SEAM-18 `svc` spelling, as every row's. `Required`: activated one member at a time through
+    // `ActivateGeneration` (slice 3 drives the roll); never an adopted link, since no card has a hand-laid one.
+    RoleUnit {
+        unit: "nv-stx-tikv.service",
+        role: "metadata-tikv",
+        entrypoint: "tikv-server",
+        env_file: "nv-stx-tikv.service.env",
+        service_role: ServiceRole::MetadataTikv,
+        kind: ArtifactKind::ThirdPartyRuntime,
+        class: ExecutionClass::ThirdPartyRuntime,
+        account: "nvstx-tikv",
+        activation: Activation::Required,
+        adopts_link: false,
+    },
+    RoleUnit {
+        unit: "nv-stx-pd.service",
+        role: "metadata-pd",
+        entrypoint: "pd-server",
+        env_file: "nv-stx-pd.service.env",
+        service_role: ServiceRole::MetadataPd,
+        kind: ArtifactKind::ThirdPartyRuntime,
+        class: ExecutionClass::ThirdPartyRuntime,
+        account: "nvstx-tikv",
+        activation: Activation::Required,
+        adopts_link: false,
     },
 ];
 
@@ -1469,14 +1499,15 @@ fn current_activation(
 }
 
 /// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift and the XO's q134:
-/// kms and storage; S4.22: lb; the parser already refused every other role, checked again here) whose compiled row is
+/// kms and storage; S4.22: lb; OQ-D0-17 (B): metadata-tikv and metadata-pd; the parser already refused every other
+/// role, checked again here) whose compiled row is
 /// [`Activation::Required`]. Reads no journal, so any other role is refused before any journal read or write.
 fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
     role_row(role)
         .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "role {role:?} is reserved: only kms, storage and lb are activated"
+                "role {role:?} is reserved: only kms, storage, lb, metadata-tikv and metadata-pd are activated"
             ))
         })
 }
