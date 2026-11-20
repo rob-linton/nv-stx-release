@@ -5589,3 +5589,250 @@ fn dev_dump_fetch_relays_one_chunk_of_the_pinned_cards_core() {
         s.still_up().await;
     });
 }
+
+/// WP-D1-13 task 3 (safety), `POST D/stop` disarms the session's faults on the card:
+/// - ALLOW: a fault the card armed (over its live session) is disarmed by the owner's stop: the card receives
+///   `dev.faults.disarm` for that seq, at the pinned epoch, under the remove's operation key, and once it answers the
+///   stop is 200 and `faults list` shows the fault `removed` (the card's hits and disarm state), none `armed`; the
+///   stop wrote the remove's `con.dev_session.fault` record (action 92, op 2).
+/// - An unreachable card (its channel gone) never leaves a record reading `armed`: the stop completes (200) and the
+///   record reads `unknown` with `CON_CHANNEL_DISCONNECTED`.
+/// - DENY: another administrator's session is the concealed 404 to this caller's stop and nothing is sent for it (the
+///   card's next request is this session's own disarm); this session's stop disarms only its own faults, and the
+///   other session's armed fault on the same card stays `armed`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_session_stop_disarms_its_armed_faults_on_the_card() {
+    use crate::store::{DevFault, DevSession, FaultState, Rec};
+    use nv_stx_console_proto::envelope::{
+        DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed,
+        FaultArmState, FaultDisarmState,
+    };
+    use nv_stx_types::id::{DevSessionId, PrincipalId};
+    rt().block_on(async {
+        let b = bed("chan-dev-stop-faults").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x5d, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let mine = bundle_session(&b, &card.node, &["faults"]).await;
+        let down = bundle_session(&b, &card.node, &["faults"]).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        for ds in [&mine, &down] {
+            let (st, body) = start_session(&b, ds).await;
+            assert_eq!(st, 200, "{body}");
+        }
+        let send = |method: &'static str, path: String, body: String| {
+            let (http, addr, req) = (
+                b.http.clone(),
+                b.addr,
+                admin_req(method, &path, &b.token, &body),
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let fault = serde_json::json!({
+            "failpoint": "mgt.journal.after_persist_before_reply",
+            "target": {"node_id": node, "service": "nv-stx-agent"},
+            "action": "crash",
+            "trigger": "always",
+            "lifetime": {"max_hits": 3, "expires_ms": 60000},
+        })
+        .to_string();
+        // each session arms one fault through the card
+        for ds in [&mine, &down] {
+            let p = send(
+                "POST",
+                format!("/dev/v1/sessions/{ds}/faults"),
+                fault.clone(),
+            );
+            let (stream, req) = s.dev_request_of(DEV_FAULTS_ARM_OP).await;
+            let armed = DevFaultArmed {
+                armed_id: NonZeroU64::new(11).unwrap(),
+                expires_in_ms: 60_000,
+                state: FaultArmState::Armed,
+                critical_keys: Vec::new(),
+            };
+            s.respond(stream, &inline_ok(&req, armed.encode().unwrap()));
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 201, "{body}");
+        }
+        // another administrator's session on the same card, with a fault the card armed
+        let theirs = DevSessionId::from_bytes([0x5e; 16]).unwrap().to_text();
+        let (x, f) = b
+            .console
+            .store()
+            .read(|e| {
+                (
+                    e.session(&mine).cloned().unwrap(),
+                    e.faults
+                        .iter()
+                        .find(|f| f.session == mine)
+                        .cloned()
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(f.state, FaultState::Armed);
+        b.console
+            .store()
+            .transact(|_| {
+                Ok::<_, ()>((
+                    vec![
+                        Rec::Session(DevSession {
+                            id: theirs.clone(),
+                            created_by: PrincipalId::from_bytes([0x5f; 16]).unwrap().to_text(),
+                            ..x
+                        }),
+                        Rec::Fault(DevFault {
+                            session: theirs.clone(),
+                            ..f
+                        }),
+                    ],
+                    (),
+                ))
+            })
+            .unwrap();
+        let list = |ds: &str| {
+            let (bed, ds) = (&b, ds.to_owned());
+            async move {
+                let (st, v) = admin_get(bed, &format!("/dev/v1/sessions/{ds}/faults")).await;
+                assert_eq!(st, 200, "{v}");
+                v["items"].as_array().unwrap().clone()
+            }
+        };
+        let fault_state = |ds: &str| {
+            b.console
+                .store()
+                .read(|e| {
+                    e.faults
+                        .iter()
+                        .find(|f| f.session == ds)
+                        .map(|f| f.state)
+                        .unwrap()
+                })
+                .unwrap()
+        };
+
+        // DENY: this caller's stop of the other administrator's session is the concealed 404, and sends nothing
+        let (st, body) = send(
+            "POST",
+            format!("/dev/v1/sessions/{theirs}/stop"),
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+
+        // ALLOW: the owner's stop sends the card the disarm of seq 1 (the card's next request: nothing went for theirs)
+        let audits_before = dev_session_faults(&b, &mine);
+        let p = send(
+            "POST",
+            format!("/dev/v1/sessions/{mine}/stop"),
+            String::new(),
+        );
+        let (stream, req) = s.dev_request_of(DEV_FAULTS_DISARM_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                d.dev_session_id.to_text(),
+                d.development_epoch.get(),
+                req.operation_key.clone()
+            ),
+            (
+                mine.clone(),
+                5,
+                Some(format!("con-dev-fault-{mine}-1-disarm"))
+            )
+        );
+        let BodyDescriptor::Inline(sent) = &req.body else {
+            panic!("{req:?}")
+        };
+        assert_eq!(DevFaultDisarm::decode(sent).unwrap().seq.get(), 1);
+        let answer = DevFaultDisarmed {
+            state: FaultDisarmState::Disarmed,
+            hits: 2,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, answer.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"],
+            "stopped"
+        );
+        let items = list(&mine).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            (
+                items[0]["state"].clone(),
+                items[0]["hits"].clone(),
+                items[0]["card_disarm"].clone()
+            ),
+            ("removed".into(), 2.into(), "disarmed".into()),
+            "{items:?}"
+        );
+        assert!(items.iter().all(|i| i["state"] != "armed"), "{items:?}");
+        let audits = dev_session_faults(&b, &mine);
+        assert_eq!(audits.len(), audits_before.len() + 1, "{audits:?}");
+        assert_eq!(
+            audits.last().map(|a| (a.0, a.1)),
+            Some((92, 2)),
+            "{audits:?}"
+        );
+        // DENY: the other administrator's armed fault on the same card is untouched
+        assert_eq!(fault_state(&theirs), FaultState::Armed);
+
+        // an unreachable card: the stop completes and the record reads unknown, never armed
+        drop(s);
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+        let (st, body) = send(
+            "POST",
+            format!("/dev/v1/sessions/{down}/stop"),
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = list(&down).await;
+        assert_eq!(
+            (items[0]["state"].clone(), items[0]["detail_code"].clone()),
+            ("unknown".into(), "CON_CHANNEL_DISCONNECTED".into()),
+            "{items:?}"
+        );
+        assert_eq!(fault_state(&theirs), FaultState::Armed);
+    });
+}
+
+/// The `con.dev_session.fault` C1 records of session `ds`: (action, op, seq).
+fn dev_session_faults(b: &Bed, ds: &str) -> Vec<(u32, u32, u64)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let id = nv_stx_types::id::DevSessionId::parse_text(ds).unwrap();
+    b.console
+        .store()
+        .read(|e| {
+            let views = crate::store::tests::c1_view(e);
+            e.c1.iter()
+                .zip(views)
+                .filter_map(|(r, v)| {
+                    let d = nv_stx_telemetry::audit::decode(&r.event).unwrap();
+                    let ev = d.event();
+                    match ev.details.as_ref().and_then(|x| x.details.clone()) {
+                        Some(Details::ConDevSessionFault(x))
+                            if x.session_id == id.as_bytes().to_vec() =>
+                        {
+                            Some((v.action, x.op, x.seq))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap()
+}
