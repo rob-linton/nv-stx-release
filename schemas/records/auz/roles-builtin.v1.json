@@ -11,7 +11,8 @@
       "system_only": false,
       "actions": [
         "mgmt:namespaces.security_profile.update",
-        "mgmt:namespaces.keys.list"
+        "mgmt:namespaces.keys.list",
+        "mgmt:namespaces.keys.get"
       ],
       "never_combined_with": [
         "namespace.admin"

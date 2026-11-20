@@ -308,6 +308,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.keys.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.14 added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.observability.racks.sessions.create",
         ApiCallOnly,
         Some("a later slice"),
