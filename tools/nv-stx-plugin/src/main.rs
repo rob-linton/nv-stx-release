@@ -507,7 +507,8 @@ fn main() -> ExitCode {
         },
         // a run command: before a suite starts the nv-stxctl table, after it a run outcome (SEAM-20 §3.26, 0.6)
         // WP-D1-06 tasks 5-6 (SEAM-23 §3.19): the core bootstrap over pinned SSH and the core update over the channel
-        Some((verb, rest)) if verb == "core" => {
+        // `core recover` has its own arm below: this guard must leave it out, or recover is never reached
+        Some((verb, rest)) if verb == "core" && !rest.first().is_some_and(|w| w == "recover") => {
             let verb = format!("core {}", rest.first().map_or("", String::as_str));
             match core_cmd::parse_core(rest)
                 .map_err(Failure::usage)
