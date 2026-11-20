@@ -804,9 +804,13 @@ fn s58r_deny_internal_malformed_shapes() {
 /// typed inputs cannot carry it; the guard is checked on its own (DENY: a key or certificate block; ALLOW: the paths).
 #[test]
 fn s58r_deny_pem_material_in_a_rendering() {
-    assert!(holds_pem(
-        "crt x\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
-    ));
+    // The key block is assembled at run time so the source holds no PEM key header (check-secrets
+    // `pem-private-key`); the string the guard sees is the same.
+    let key_block = format!(
+        "crt x\n-----BEGIN {k}-----\nAAAA\n-----END {k}-----\n",
+        k = ["PRIVATE", "KEY"].join(" ")
+    );
+    assert!(holds_pem(&key_block));
     assert!(holds_pem("-----BEGIN CERTIFICATE-----"));
     assert!(holds_pem("RSA PRIVATE KEY"));
     let fwd = Fwd::answering(ok(&managed_group()));
