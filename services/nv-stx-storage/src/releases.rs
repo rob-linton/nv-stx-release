@@ -295,15 +295,6 @@ impl ReleaseTree {
         if sha256(&descriptor) != ddigest {
             return Err(bad("the descriptor is not its files[] entry"));
         }
-        let capabilities = match &m["extension"]["capabilities"] {
-            Value::Null => Vec::new(),
-            Value::Array(cs) => cs
-                .iter()
-                .map(|c| c["name"].as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| bad("an extension.capabilities[] entry has no string name"))?,
-            _ => return Err(bad("extension.capabilities is not an array")),
-        };
         let mut exe_path = self.root();
         exe_path.push(hex);
         exe_path.push(path);

@@ -140,6 +140,7 @@ impl LiveWorker for TestWorker {
     ) -> Result<GateOutcome, ExtError> {
         match self.answer {
             Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(GateOutcome::Continue),
             Answer::Policy if input.bytes.windows(10).any(|w| w == b"dataset-id") => {
                 Ok(GateOutcome::Continue)
             }
