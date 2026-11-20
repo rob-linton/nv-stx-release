@@ -35,6 +35,11 @@
 //!   `POST /dev/v1/sessions/{ds}/cards/{nd}/dumps` `{installation_id}`. The console relays `dev.dumps.capture` and the card writes a core dump of that installation's
 //!   provider process while it keeps running; the capture's ID, size, SHA-256 and truncated bytes are printed. Each
 //!   call is a new capture; a lost answer is `outcome_unknown` (12): the card may have written the dump.
+//! - `console dev sessions dumps fetch <ds> <nd> <cp_…> --out <file>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/dumps/
+//!   {cp}/core?offset=&length=61440`, repeated until the card's whole core file is read (S2.11 slice 2b). The file is
+//!   created new, mode 0600 (an existing path is refused before any connection); the first chunk names the core's size
+//!   and its SHA-256 from the card's `tel.capture.created` record, and the whole file must match both, else it is
+//!   removed and the exit is 14 (integrity). The core may hold the provider's secrets: keep the file private.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -58,10 +63,13 @@ use std::io::Write;
 use std::ops::RangeInclusive;
 
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::{DevSessionId, InstallationId, NodeId};
+use nv_stx_types::id::{CaptureId, DevSessionId, InstallationId, NodeId};
 
 use super::{ConsoleRemote, USER_AGENT, answer, failed, head_for, send};
-use crate::remote::EXIT_USAGE;
+use crate::remote::{EXIT_INTERNAL, EXIT_USAGE};
+
+/// SEAM-20 CLI exit 14, integrity failure: the fetched core does not match the card's record.
+const EXIT_INTEGRITY: u8 = 14;
 
 /// The session collection (`D/sessions`, per SEAM-17 §3.18.5).
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
@@ -83,6 +91,12 @@ const PROCESSES_SUFFIX: &str = "/processes";
 const DUMPS_SUFFIX: &str = "/dumps";
 /// The option of `dumps capture`.
 const INSTALLATION_FLAG: &str = "--installation";
+/// The option of `dumps fetch`.
+const OUT_FLAG: &str = "--out";
+/// The bytes `dumps fetch` asks for per request (`nv_stx_console_proto::envelope::MAX_DEV_DUMP_CHUNK`).
+const FETCH_CHUNK: u64 = 61_440;
+/// The longest core `dumps fetch` accepts (`nv_stx_config::dev_dump::MAX_CORE_FILE_BYTES`: 512 MiB + 4 MiB).
+const MAX_CORE_FILE: u64 = (512 << 20) + (4 << 20);
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -110,8 +124,8 @@ pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_�
                      --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
                      [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
                      `capabilities <ds> <nd>`, `state <ds> <nd>`, `dumps list <ds> <nd>`, `dumps capture <ds> <nd> \
-                     --installation <in_…>`, `processes <ds> <nd>` (providers only in this build), `start <ds>`, \
-                     `stop <ds>`, `reset <ds>` and `reseed <ds>`";
+                     --installation <in_…>`, `dumps fetch <ds> <nd> <cp_…> --out <file>`, `processes <ds> <nd>` \
+                     (providers only in this build), `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +156,8 @@ pub(crate) enum DevSessionsCommand {
     DumpsList(String, String),
     /// `dumps capture <ds> <nd> --installation <in_…>`: the session, the card, then the installation.
     DumpsCapture(String, String, String),
+    /// `dumps fetch <ds> <nd> <cp_…> --out <file>`: the session, the card, the capture, then the new file.
+    DumpsFetch(String, String, String, std::path::PathBuf),
 }
 
 /// A checked `create` request.
@@ -367,9 +383,14 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
     if let ["dumps", "capture", ds, nd] = words {
         return dumps_capture(ds, nd, flags);
     }
+    if let ["dumps", "fetch", ds, nd, cp] = words {
+        return dumps_fetch(ds, nd, cp, flags);
+    }
     if let (Some((f, _)), false) = (flags.first(), words == ["create"]) {
         return Err(if *f == INSTALLATION_FLAG {
             format!("{f} belongs to `console dev sessions dumps capture` only")
+        } else if *f == OUT_FLAG {
+            format!("{f} belongs to `console dev sessions dumps fetch` only")
         } else {
             format!("{f} belongs to `console dev sessions create` only")
         });
@@ -411,6 +432,204 @@ fn dumps_capture(ds: &str, nd: &str, flags: &[(&str, &str)]) -> Result<DevSessio
     Ok(DevSessionsCommand::DumpsCapture(ds, nd, id.to_text()))
 }
 
+/// `dumps fetch <ds> <nd> <cp_…>` with its one option, `--out <file>`, given exactly once, naming no existing path.
+fn dumps_fetch(
+    ds: &str,
+    nd: &str,
+    cp: &str,
+    flags: &[(&str, &str)],
+) -> Result<DevSessionsCommand, String> {
+    let (ds, nd) = (session_id(ds)?, card_id(nd)?);
+    let cp = CaptureId::parse_text(cp)
+        .map_err(|_| format!("{cp} is not a capture ID (cp_…)"))?
+        .to_text();
+    let mut file = None;
+    for &(f, v) in flags {
+        if f != OUT_FLAG {
+            return Err(format!(
+                "{f} does not apply to `console dev sessions dumps fetch`"
+            ));
+        }
+        if file.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
+        }
+    }
+    let v = file.ok_or("dumps fetch needs --out <file>")?;
+    if v.is_empty() {
+        return Err("--out is empty".to_owned());
+    }
+    let path = std::path::PathBuf::from(v);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err(format!("--out {v} exists; name a new file"));
+    }
+    Ok(DevSessionsCommand::DumpsFetch(ds, nd, cp, path))
+}
+
+/// One parsed chunk of `dumps fetch`.
+struct Chunk {
+    offset: u64,
+    total: u64,
+    data: Vec<u8>,
+    sha256: Option<[u8; 32]>,
+}
+
+/// The console's `DumpChunkView` JSON, checked: decimal u64s, even lowercase hex, a 64-digit digest or `null`.
+fn chunk_of(b: &[u8]) -> Option<Chunk> {
+    let v: serde_json::Value = serde_json::from_slice(b).ok()?;
+    let num = |k: &str| v.get(k)?.as_str()?.parse::<u64>().ok();
+    let hex = |s: &str| -> Option<Vec<u8>> {
+        if !s.len().is_multiple_of(2) {
+            return None;
+        }
+        let nib = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        s.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| Some(nib(hi)? << 4 | nib(lo)?))
+            .collect()
+    };
+    let sha256 = match v.get("sha256")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(<[u8; 32]>::try_from(hex(s)?).ok()?),
+        _ => return None,
+    };
+    Some(Chunk {
+        offset: num("offset")?,
+        total: num("total")?,
+        data: hex(v.get("data_hex")?.as_str()?)?,
+        sha256,
+    })
+}
+
+/// `dumps fetch`: chunk by chunk into a new 0600 file, then the whole file checked against the first chunk's size and
+/// recorded SHA-256; any failure removes the file.
+#[allow(clippy::too_many_arguments)]
+fn fetch_core(
+    c: &ConsoleRemote,
+    (ds, nd, cp): (&str, &str, &str),
+    file: &std::path::Path,
+    host: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: --out {}: {e}", file.display());
+            return EXIT_USAGE;
+        }
+    };
+    let code = fetch_into(c, (ds, nd, cp), &mut f, host, token, out, err);
+    if code != 0 {
+        drop(f);
+        let _ = std::fs::remove_file(file);
+    }
+    code
+}
+
+fn fetch_into(
+    c: &ConsoleRemote,
+    (ds, nd, cp): (&str, &str, &str),
+    f: &mut std::fs::File,
+    host: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut offset: u64 = 0;
+    let mut want: Option<(u64, [u8; 32])> = None;
+    loop {
+        let path = format!(
+            "{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{DUMPS_SUFFIX}/{cp}/core?offset={offset}&length={FETCH_CHUNK}"
+        );
+        let Ok(head) = get_request(&path, host, token, USER_AGENT) else {
+            let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+            return EXIT_USAGE;
+        };
+        let b = match send(c, &[head.as_bytes()]) {
+            Ok((200, b)) => b,
+            Ok((status, b)) => return answer(c, host, status, &b, out, err),
+            Err(e) => return failed(host, &e, false, err),
+        };
+        let Some(chunk) = chunk_of(&b) else {
+            let _ = writeln!(err, "nv-stxctl: {host}: the console's chunk does not parse");
+            return EXIT_INTERNAL;
+        };
+        if chunk.offset != offset {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: the console answered offset {} for {offset}",
+                chunk.offset
+            );
+            return EXIT_INTEGRITY;
+        }
+        let (total, sha) = match (want, chunk.sha256) {
+            (None, Some(h)) if chunk.total <= MAX_CORE_FILE => (chunk.total, h),
+            (Some((t, h)), None) if t == chunk.total => (t, h),
+            _ => {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: the core's size or recorded digest changed or is out of bounds at offset {offset}"
+                );
+                return EXIT_INTEGRITY;
+            }
+        };
+        want = Some((total, sha));
+        if chunk.data.is_empty() && offset < total {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: the core ended at {offset} of {total} bytes"
+            );
+            return EXIT_INTEGRITY;
+        }
+        if let Err(e) = f.write_all(&chunk.data) {
+            let _ = writeln!(err, "nv-stxctl: writing the core: {e}");
+            return EXIT_INTERNAL;
+        }
+        hasher.update(&chunk.data);
+        offset = offset.saturating_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX));
+        if offset >= total {
+            break;
+        }
+    }
+    let (total, sha) = want.unwrap_or((0, [0; 32]));
+    if offset != total || hasher.finish().as_ref() != sha.as_slice() {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: the fetched core ({offset} bytes) does not match the card's record ({total} bytes, sha256 {})",
+            hex_of(&sha)
+        );
+        return EXIT_INTEGRITY;
+    }
+    if let Err(e) = f.sync_all() {
+        let _ = writeln!(err, "nv-stxctl: writing the core: {e}");
+        return EXIT_INTERNAL;
+    }
+    let _ = writeln!(
+        out,
+        "{{\"capture_id\":\"{cp}\",\"size\":\"{total}\",\"sha256\":\"{}\"}}",
+        hex_of(&sha)
+    );
+    0
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// Runs `d` against the console of `c` (`host` its `host:port`).
 pub(crate) fn run(
     c: &ConsoleRemote,
@@ -420,7 +639,12 @@ pub(crate) fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    if let DevSessionsCommand::DumpsFetch(ds, nd, cp, file) = d {
+        return fetch_core(c, (ds, nd, cp), file, host, token, out, err);
+    }
     let (path, body, lost) = match d {
+        // run above
+        DevSessionsCommand::DumpsFetch(..) => return EXIT_INTERNAL,
         DevSessionsCommand::List => (DEV_SESSIONS_PATH.to_owned(), None, None),
         DevSessionsCommand::Show(ds) => (format!("{DEV_SESSIONS_PATH}/{ds}"), None, None),
         DevSessionsCommand::Readiness(ds) => (

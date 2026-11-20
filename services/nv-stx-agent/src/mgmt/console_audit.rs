@@ -635,6 +635,107 @@ pub(crate) fn storage_fault_decoded(
     decode(&bytes).map_err(CoreAuditError::Codec)
 }
 
+/// `action` of `tel.capture.created`: the card op `dev.dumps.capture` (nv-stx3 as SEAM-18 owner, 18 November 2026).
+pub(crate) const ACTION_DEV_DUMPS_CAPTURE: u32 = 121;
+
+/// What the card's J1 `tel.capture.created` record (0x000C0004; S2.11 slice 2b) of one development core dump records:
+/// ids, digests, sizes and counts only, never memory bytes, a path, a symbol or an environment.
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureCreated {
+    /// The binding's console delegate (the actor).
+    pub(crate) principal: [u8; 16],
+    pub(crate) capture_id: [u8; 16],
+    pub(crate) installation_id: [u8; 16],
+    pub(crate) instance: String,
+    /// The development session (the target).
+    pub(crate) dev_session: [u8; 16],
+    pub(crate) development_epoch: std::num::NonZeroU64,
+    pub(crate) journal_seq: u64,
+    pub(crate) release: [u8; 32],
+    pub(crate) core_size: u64,
+    pub(crate) core_sha256: [u8; 32],
+    pub(crate) truncated_bytes: u64,
+    pub(crate) unreadable_segments: u64,
+}
+
+/// The `tel.capture.created` event of `c`, unencoded: the card's J1 node stream, actor the delegate, target the
+/// development session, action 121, mode stamp `Development` at the capture's epoch.
+pub(crate) fn capture_created_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    c: &CaptureCreated,
+) -> AuditEvent {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        nv_stx_telemetry::audit::kinds::TEL_CAPTURE_CREATED,
+        c.dev_session,
+        Some(Details::TelCaptureCreated(proto::TelCaptureCreated {
+            common: Some(proto::MgtCommon {
+                origin: proto::MgtOrigin::ConsoleChannel as i32,
+                operation_name: "dev.dumps.capture".into(),
+                route_registry_version: 1,
+                accepted_async: false,
+            }),
+            capture_id: c.capture_id.to_vec(),
+            installation_id: c.installation_id.to_vec(),
+            instance: c.instance.clone(),
+            dev_session_id: c.dev_session.to_vec(),
+            development_epoch: c.development_epoch.get(),
+            journal_seq: c.journal_seq,
+            release_sha256: hex(&c.release),
+            core_size: c.core_size,
+            core_sha256: hex(&c.core_sha256),
+            truncated_bytes: c.truncated_bytes,
+            unreadable_segments: c.unreadable_segments,
+            may_contain_secrets: true,
+            class: "dev-capture".into(),
+        })),
+    );
+    ev.action = ACTION_DEV_DUMPS_CAPTURE;
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::Principal(proto::PrincipalActor {
+            principal_id: c.principal.to_vec(),
+            realm: REALM.into(),
+            ..Default::default()
+        })),
+    });
+    if let Some(t) = ev.target.as_mut() {
+        t.resource_kind = "development_session".into();
+    }
+    ev.mode = Some(proto::ModeStamp {
+        mode: Some(Mode::Development(proto::Development {
+            epoch: c.development_epoch.get(),
+            signature_policy: proto::SignaturePolicy::Bypassed as i32,
+        })),
+    });
+    ev
+}
+
+/// [`capture_created_event`] under a fresh event ID, encoded and decoded (validated) for the journal's audit-only door.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn capture_created_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    c: &CaptureCreated,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes = encode(&capture_created_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        c,
+    ))
+    .map_err(CoreAuditError::Codec)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
 /// The `con.binding.reauth_requested` event (0x000B0023, the XO's number of 15 November 2026) of a local
 /// re-authorization of `binding_id` (S5.5 slice 2, `console renew`; SEAM-23 §3.6.3): action 104, the node-root `peer`
 /// as the actor, `request_id` as field 12, no idempotency digest (the route takes no key) and no details. A

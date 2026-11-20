@@ -3,11 +3,11 @@
 //!
 //! - **Who dumps what.** `nv-stx-helper drain-queue` takes a `dev_dump` request ([`crate::helper::HelperAction::DevDump`])
 //!   in development mode only, resolves the provider unit's `MainPID` and writes a [`DevDumpRequest`] to
-//!   [`DEV_DUMP_REQUEST_DIR`]`/<capture>.json` (root 0600), then starts [`writer_unit`] (`nvstx-dev-dump@<capture>.service`,
+//!   [`DEV_DUMP_REQUEST_DIR`]`/<capture>.json` (root, the target account's group, 0640), then starts [`writer_unit`] (`nvstx-dev-dump@<capture>.service`,
 //!   in `nvstx-dev.slice`, the only holder of `CAP_SYS_PTRACE`). That unit runs `nv-stx-helper dev-dump <capture>`,
 //!   which reads only that file, re-checks the process's cgroup, and writes `<capture>.core` (a minimal ELF core from
 //!   `/proc/<pid>/{maps,mem}`; the process keeps running: no signal, no ptrace stop, no kernel or `core_pattern`
-//!   change) and `<capture>.label.json` ([`CaptureLabel`]) in [`DEV_DUMPS_DIR`]. The helper then reports
+//!   change) and `<capture>.label.json` ([`CaptureLabel`]) in [`DEV_DUMPS_DIR`]`/<capture>/`. The helper then reports
 //!   [`DumpReport`] as its result's detail.
 //! - **What is dumpable** ([`dumpable_unit`]): an allowlist of exactly one form, the service of a hosted provider
 //!   instance, `nv-stx-provider@<instance>.service` with `<instance>` in the closed hostable list AND marked
@@ -29,14 +29,14 @@ use serde_json::Value;
 
 use crate::helper::HostedInstance;
 
-/// The helper's dump request directory (root 0700), which only the writer unit reads (`ReadOnlyPaths=`).
+/// The helper's dump request directory (root 0711): the writer's account opens its own request file, never lists.
 pub const DEV_DUMP_REQUEST_DIR: &str = "/run/nv-stx/helper/dev-dump";
 
 /// The development directory (SEAM-19 §3.9: exists only in development mode).
 pub const DEV_DIR: &str = "/var/lib/nv-stx/dev";
 
-/// The dumps directory: root `nvstx-agent` 2750, so a file the writer creates there is in the agent's group (the agent
-/// reads the labels for `dev.dumps.list`; a core file is root 0600).
+/// The dumps directory: root `nvstx-agent` 0751. Each capture is a directory in it the helper seals root `nvstx-agent`
+/// 0750, its core and label root `nvstx-agent` 0440 (the agent reads them for `dev.dumps.list` and `dev.dumps.fetch`).
 pub const DEV_DUMPS_DIR: &str = "/var/lib/nv-stx/dev/dumps";
 
 /// The writer unit template's prefix: `nvstx-dev-dump@<capture>.service`.
@@ -44,6 +44,13 @@ pub const WRITER_UNIT_PREFIX: &str = "nvstx-dev-dump@";
 
 /// The hard cap on the bytes of memory a core carries; readable bytes past it are left out and counted.
 pub const MAX_CORE_BYTES: u64 = 512 << 20;
+
+/// The most bytes of a core's headers (ELF header, program headers, note), page-aligned: the writer's at most 65,001
+/// program headers take 3,641,344.
+pub const MAX_CORE_HEADER_BYTES: u64 = 4 << 20;
+
+/// The longest core file the writer can write; a longer one grew after it (a handle its account still held).
+pub const MAX_CORE_FILE_BYTES: u64 = MAX_CORE_BYTES + MAX_CORE_HEADER_BYTES;
 
 /// The largest request file and label file.
 pub const MAX_FILE_BYTES: u64 = 64 << 10;

@@ -1415,7 +1415,12 @@ impl Session {
                                     },
                                     // S2.11 slice 2: the dump ops wait on the helper, off this task
                                     Ok(ConsoleOp::Dev(op))
-                                        if matches!(op.handler, dev::Handler::DumpsCapture | dev::Handler::DumpsList) =>
+                                        if matches!(
+                                            op.handler,
+                                            dev::Handler::DumpsCapture
+                                                | dev::Handler::DumpsList
+                                                | dev::Handler::DumpsFetch
+                                        ) =>
                                     {
                                         dev::dumps(op, &req, tt.binding_id, self.packages.as_ref()).await
                                     }

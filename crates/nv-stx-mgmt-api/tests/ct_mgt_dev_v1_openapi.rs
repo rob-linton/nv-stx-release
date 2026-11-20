@@ -107,7 +107,7 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 6] = [
+const CODE_ONLY: [(&str, &str); 7] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
@@ -119,6 +119,8 @@ const CODE_ONLY: [(&str, &str); 6] = [
     // (§3.18.5 has no route for them yet)
     ("GET", "/cards/{node_id}/dumps"),
     ("POST", "/cards/{node_id}/dumps"),
+    // S2.11 slice 2b: one chunk of a capture's core file, relaying `dev.dumps.fetch`
+    ("GET", "/cards/{node_id}/dumps/{capture_id}/core"),
 ];
 
 fn is_planned(op: &Value) -> bool {
