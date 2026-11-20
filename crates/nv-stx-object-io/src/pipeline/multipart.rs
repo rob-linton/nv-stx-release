@@ -229,25 +229,32 @@ enum UploadRead {
 /// other difference (absent against present, another fencing counter) is `LK_FENCED`: a lock was held on the key since
 /// Create, so a part may have been staged under it. An upload with an empty `writer_fence` (created before step 2a) is
 /// not pinned and keeps only the guard. Called after the parts are read locked, so every part this Complete publishes
-/// committed before this read: a lock it committed under has already moved the record.
+/// committed before this read: a lock it committed under has already moved the record. With `lock` false (q150 P1: the
+/// one-sync Complete's read-only [`plan_complete`], before its answer) the record is read at the plan's snapshot: a
+/// Complete whose key was locked since Create is refused before it is answered, and its background publication
+/// (`complete_upload_ordered`) checks again, locked.
 async fn pinned_fence_holds<T: GuardedTxn>(
     txn: &mut T,
     ctx: &RequestContext,
     upload: &MultipartUpload,
     bucket: BucketId,
     key: &ObjectKey,
+    lock: bool,
 ) -> Result<(), NvStxError> {
     let Some(pin) = WriterFencePin::from_bytes(&upload.writer_fence)
         .map_err(|_| integrity(ctx, "an upload's writer_fence does not decode"))?
     else {
         return Ok(());
     };
-    let lock = txn
-        .get_for_update::<WriterLock>(&WriterLockKey {
-            bucket,
-            key: key.clone(),
-        })
-        .await?;
+    let lock_key = WriterLockKey {
+        bucket,
+        key: key.clone(),
+    };
+    let lock = if lock {
+        txn.get_for_update::<WriterLock>(&lock_key).await?
+    } else {
+        txn.get::<WriterLock>(&lock_key).await?
+    };
     let lock = lock.as_ref().map(|l| &l.record);
     if let Some(code) = lock.and_then(WriterLock::publish_refusal) {
         return Err(NvStxError::builder(code).build());
@@ -1992,7 +1999,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
         // SEAM-06 INV-LK-05: §3.9, the pinned writer fence equals the current record (S5.12 step 2a), read locked after
         // the parts (C3) and in the head's lock order (C7, as the guard's commit lock was), before any write
-        pinned_fence_holds(txn, ctx, &upload.record, req.bucket, req.key).await?;
+        pinned_fence_holds(txn, ctx, &upload.record, req.bucket, req.key, true).await?;
         // SEAM-05 INV-IO-07: (S3 If-None-Match) G3 on the head read for update, after the replay check (R3 before G3, as
         // a PUT: an own committed attempt reconciles, never fails its own precondition); a miss is never retried
         if req.if_none_match_any
@@ -2312,6 +2319,9 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         if !children.is_empty() {
             return Ok(CompletePlan::TooManyParts);
         }
+        // SEAM-06 INV-LK-05: §3.9 before the one-sync answer (q150 P1, XO): a key locked since Create is LK_FENCED here,
+        // never a 200 its background publication would then refuse
+        pinned_fence_holds(&mut txn, ctx, &upload.record, req.bucket, req.key, false).await?;
         Ok(CompletePlan::Assembled {
             root_page: page_bytes,
             logical_length: a.total,
@@ -2484,7 +2494,7 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         // SEAM-06 INV-LK-05: §3.9, the pinned writer fence equals the current record (S5.12 step 2a), read locked in the
         // head's lock order, before any write; an acked Complete meeting a changed record is refused, as it is under a
         // held lock (`Guard::NoWriterLock` above)
-        pinned_fence_holds(txn, ctx, &upload.record, req.bucket, req.key).await?;
+        pinned_fence_holds(txn, ctx, &upload.record, req.bucket, req.key, true).await?;
         // last writer wins by order (S6.23 A2): a head of unknown or later age is never replaced
         let newer = current.as_ref().is_some_and(|h| {
             !h.record.current.is_empty()

@@ -1560,6 +1560,45 @@ fn a_lock_held_since_create_fences_a_tokenless_complete_after_its_break() {
     );
 }
 
+/// SEAM-06 INV-LK-05, q150 P1 (XO, 20 Nov): the one-sync Complete answers from its read-only plan, before its
+/// background publication's locked check, so the plan checks the pin first.
+/// - DENY: a lock acquired and broken on the key after Create (a fenced writer's token-less Complete): the plan is
+///   `LK_FENCED`, which storage's `complete_early` answers as is, never a 200; nothing is written.
+/// - ALLOW: the record unchanged since Create: the plan assembles (the one-sync answer's path).
+#[test]
+fn a_one_sync_complete_plan_refuses_a_key_locked_since_create_before_its_answer() {
+    use crate::pipeline::multipart::CompletePlan;
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, create, part_with, plan};
+
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1, no lock seen");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2, no lock seen");
+    assert!(
+        matches!(
+            plan(&md, &ctx, &[(1, E1), (2, E2)]),
+            Ok(CompletePlan::Assembled { .. })
+        ),
+        "ALLOW: unchanged since Create, the plan assembles"
+    );
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    let before = written_rows(&md);
+    assert_eq!(
+        plan(&md, &ctx, &[(1, E1), (2, E2)]).map(|_| ()).unwrap_err().code(),
+        lk::LK_FENCED,
+        "DENY: a key locked since Create is fenced before the one-sync answer"
+    );
+    assert_eq!(written_rows(&md), before, "a fenced plan writes nothing");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+}
+
 /// SEAM-06 INV-LK-05, S5.12 step 2a, the legitimate cases the pin keeps:
 /// - ALLOW: Create with no lock ever taken on the key, the parts, then Complete (and, on a second upload, an ordered
 ///   Complete) publish.
