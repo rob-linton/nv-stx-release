@@ -871,8 +871,8 @@ async fn request_service_admission(
             software: Vec::new(),
             scope: ServiceScope {
                 pools: Vec::new(),
-                // SEAM-13 §3.10 key 36 (card row 47 run 2): `Pool`, as provision-identity issues. The verifier names no
-                // namespace (no requester-supplied scope, OD-ID-17); the peer expands `Pool` to the assignments of
+                // SEAM-13 OD-ID-17: key 36 is `Pool`, as provision-identity issues (card row 47 run 2). The verifier
+                // names no namespace (no requester-supplied scope); the peer expands `Pool` to the assignments of
                 // this decision's own node only (storage `authorized_peer`). `Explicit([])` authorized nothing, so a
                 // verifier-admitted lb's every request was refused `DM_OWNERSHIP`.
                 namespaces: NamespaceScope::Pool,
