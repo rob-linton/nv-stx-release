@@ -5,7 +5,7 @@
 // tools/card-ffi/ucx_probe.py, never part of the workspace or the train). Rust is the point: the claim under test is
 // about the handler Rust's std installs for SIGSEGV/SIGBUS at start-up, with an alternate signal stack for `main`.
 //
-//   f45_canary run   [--no-ucx] [--global] [--setenv K=V,...] [--modify K=V,...]
+//   f45_canary run   [--no-ucx] [--global] [--setenv K=V,...] [--modify K=V,...] [--preload LIB]
 //   f45_canary child (same flags; spawned by `run`)
 //
 // `run` loads the UCX built from the vendored 1.22.0 tarball (dlopen of $NVSTX_UCP_LIB, RTLD_NOW|RTLD_LOCAL unless
@@ -18,7 +18,9 @@
 // both processes. --setenv applies settings with setenv() before the dlopen (the in-process apply point; the child
 // applies them itself, they are not inherited); --modify applies them with ucp_config_modify() after the load (the
 // path NIXL uses for its own UCX settings); environment variables set before exec need no flag. --no-ucx loads
-// nothing: the positive control that the canary sees Rust's message at all.
+// nothing: the positive control that the canary sees Rust's message at all. --preload LIB dlopens LIB first (after
+// --setenv), as a provider loads the shim: with the shim built NVSTX_UCX_NIXL=ON, its DT_NEEDED NIXL and UCX load
+// then, and the later dlopen of $NVSTX_UCP_LIB finds the same libucp (S0.9 task 4, probe B).
 //
 // SEAM-10 INV-FFI-12: runs only against the UCX built from the pinned, vendored 1.22.0 tarball; the process-global
 // settings it qualifies are the ones proposed for vendor-pins.toml (task 4, F45).
@@ -108,6 +110,7 @@ struct Opts {
     global: bool,
     setenv: Vec<(String, String)>,
     modify: Vec<(String, String)>,
+    preload: Option<String>,
     raw: Vec<String>,
 }
 
@@ -129,6 +132,7 @@ fn parse_opts() -> Opts {
         global: false,
         setenv: vec![],
         modify: vec![],
+        preload: None,
         raw: raw.iter().skip(1).cloned().collect(),
     };
     let mut it = raw.iter().skip(1);
@@ -138,6 +142,7 @@ fn parse_opts() -> Opts {
             "--global" => o.global = true,
             "--setenv" => o.setenv = parse_kv(it.next().map_or("", String::as_str)),
             "--modify" => o.modify = parse_kv(it.next().map_or("", String::as_str)),
+            "--preload" => o.preload = it.next().cloned(),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -379,6 +384,15 @@ fn init_ucx(
             ),
             true,
         );
+    }
+    if let Some(pre) = &o.preload {
+        let c = CString::new(pre.as_str()).expect("no NUL");
+        // SAFETY: ownership: the handle is kept for the process lifetime (never dlclose, INV-FFI-33); bounds:
+        // NUL-terminated path; aliasing: none; lifetime: process.
+        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+        assert!(!h.is_null(), "dlopen {pre}: {}", cstr(unsafe_dlerror()));
+        let (j, s) = stage("after_preload", base);
+        emit(j, s);
     }
     if o.no_ucx {
         return None;

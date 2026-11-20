@@ -30,6 +30,16 @@ ExecStartPre=+/usr/bin/chmod 2750 /run/nv-stx/supervisor/storage
 # q121 (SEAM-19 §3.6 "pool-readahead"): before each start, the helper as root sets the configured pool disks'
 # read_ahead_kb (x86_64) from the storage config only, no argument; "-": a refusal or failure never blocks the start
 ExecStartPre=-+/usr/lib/nv-stx/core/bin/nv-stx-helper pool-readahead
+# UCX process-global pins for the NVIDIA shim (CP-015): native/nvidia-shim/vendor-pins.toml [profile.*.process_env]
+Environment=UCX_HANDLE_ERRORS=none
+Environment=UCX_ERROR_SIGNALS=
+Environment=UCX_DEBUG_SIGNO=0
+Environment=UCX_MEM_EVENTS=n
+Environment=UCX_MEM_MMAP_HOOK_MODE=none
+Environment=UCX_MEM_MALLOC_HOOKS=n
+Environment=UCX_MEM_MALLOC_RELOC=n
+Environment=UCX_RCACHE_ENABLE=n
+Environment=UCX_VFS_ENABLE=n
 ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
 Restart=on-failure
 RestartSec=5s

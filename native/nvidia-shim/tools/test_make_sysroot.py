@@ -38,7 +38,8 @@ OLD = [
 
 def functions(text: str) -> str:
     out = []
-    for name in ("die", "check_index", "index_sha_for", "ucx_has_transports", "check_index_row"):
+    for name in ("die", "check_index", "index_sha_for", "ucx_has_transports", "check_index_row",
+                 "index_sha_upstream", "check_upstream_row"):
         # a one-line definition first (`die() { …; }`), else the body up to the first `}` at column 0
         m = (re.search(r"^" + name + r"\(\) \{[^\n]*\}$", text, re.M)
              or re.search(r"^" + name + r"\(\) \{.*?^\}$", text, re.S | re.M))
@@ -100,6 +101,30 @@ class MakeSysrootChecks(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no INDEX.md row for upstream/github.com/a/b/v1.tar.gz", r.stderr)
         self.assertEqual(r.stdout, "")  # it died before the echo
+
+    # --- S0.9 task 4: check_upstream_row (any host under vendor/nvidia/upstream) ---
+    def test_check_upstream_row_allow_and_deny(self):
+        repo = self.td / "repo"
+        rel = "files.pythonhosted.org/packages/aa/bb/tool-1.0-py3-none-any.whl"
+        f = repo / "vendor/nvidia/upstream" / rel
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"wheel bytes")
+        sha = hashlib.sha256(b"wheel bytes").hexdigest()
+        row = "| `upstream/{rel}` | src | t | `{sha}` | 11 | LFS |\n"
+        idx = repo / "vendor/nvidia/INDEX.md"
+        # the right row first, then > 1 MiB of rows for the same path with another digest (#635 race shape)
+        idx.write_text("# index\n" + row.format(rel=rel, sha=sha) + row.format(rel=rel, sha="f" * 64) * ROWS)
+        r = self.bash(SCRIPT.read_text(), f'REPO="{repo}"; check_upstream_row "{rel}"; echo verified')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("verified", r.stdout)
+        # DENY: changed bytes, and a file with no row
+        f.write_bytes(b"tampered")
+        r = self.bash(SCRIPT.read_text(), f'REPO="{repo}"; check_upstream_row "{rel}"; echo verified')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"upstream/{rel} does not match its INDEX.md row", r.stderr)
+        r = self.bash(SCRIPT.read_text(), f'REPO="{repo}"; check_upstream_row "x/none.whl"; echo verified')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no INDEX.md row for upstream/x/none.whl", r.stderr)
 
     # --- S8: check_index ---
     def packages(self, f: str, sha: str, repeat: bool) -> Path:

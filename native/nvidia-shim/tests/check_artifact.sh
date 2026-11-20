@@ -9,7 +9,9 @@
 #   (pinned in vendor-pins.toml [profile.dev-bf3-b3220-doca-3_5_0098.libs]): each present, nothing else added.
 #   S0.9 task 3: BACKEND=doca-cuobj is the DOCA library with the cuObject server engine: the five DOCA sonames plus
 #   libcuobjserver.so.2, each present, nothing else added. The null build links neither.
-# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND: null (default) | doca | doca-cuobj]
+#   S0.9 task 4: BACKEND=null-nixl is the null library built with NVSTX_UCX_NIXL=ON: DT_NEEDED also holds exactly
+#   libnixl.so, libucp.so.0 and libucs.so.0 (linked --no-as-needed, so loading the shim loads UCX), each present.
+# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND: null (default) | doca | doca-cuobj | null-nixl]
 set -euo pipefail
 
 so=${1:?usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND]}
@@ -18,7 +20,9 @@ sanitizer=${3:-}
 backend=${4:-null}
 doca_sonames='libdoca_common.so.2 libdoca_erasure_coding.so.2 libdoca_compress.so.2 libdoca_aes_gcm.so.2 libdoca_dma.so.2'
 vendor_what="the five DOCA sonames"
+nixl_sonames=""
 case "$backend" in null|doca) ;;
+  null-nixl) nixl_sonames='libnixl.so libucp.so.0 libucs.so.0' ;;
   doca-cuobj) doca_sonames="$doca_sonames libcuobjserver.so.2"; vendor_what="$vendor_what and libcuobjserver.so.2"
               backend=doca ;;
   *) echo "NO DATA: unknown BACKEND '$backend'"; exit 2;; esac
@@ -45,6 +49,9 @@ fi
 if [ "$backend" = doca ]; then
   allowed="${allowed%)\$}|$(echo "$doca_sonames" | sed 's/\./\\./g; s/ /|/g'))\$"
 fi
+if [ -n "$nixl_sonames" ]; then
+  allowed="${allowed%)\$}|$(echo "$nixl_sonames" | sed 's/\./\\./g; s/ /|/g'))\$"
+fi
 needed=$(readelf -dW "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 extra=$(echo "$needed" | grep -vE "$allowed" || true)
 if [ -z "$extra" ] && [ -n "$needed" ]; then
@@ -61,6 +68,11 @@ if [ "$backend" = doca ]; then
 else
   # libcuobjserver in a null build fails the allowed-set check above (it is outside the null set).
   if grep -q '^libdoca_' <<<"$needed"; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
+fi
+if [ -n "$nixl_sonames" ]; then
+  missing=""
+  for s in $nixl_sonames; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
+  if [ -z "$missing" ]; then ok "NEEDED has $nixl_sonames"; else bad "NEEDED lacks the UCX/NIXL sonames:$missing"; fi
 fi
 
 # 3. glibc ceiling
