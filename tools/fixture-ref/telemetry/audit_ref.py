@@ -880,6 +880,16 @@ def validate_member(name, m):
         need(m.get("to_state", 0) in to, "details.to_state")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
+    elif name == "ext_binding_config_updated":
+        # S2.7 task 3 slice 4 (nv-stx3's ruling R27): the binding, its installation, the pinned release (not all-zero),
+        # both generations (>= 1) and changed_count, how many of the request's changes changed a value (0..=256): a
+        # count only, never a value, a JSON Pointer or schema text
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
+        need(m.get("changed_count", 0) <= 256, "details.changed_count")
     elif name == "ext_tenant_installation_created":
         # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
         # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
@@ -1224,6 +1234,9 @@ PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 # S2.7 task 3 slice 3: a bucket owner's plugin binding enable (action 108) and disable (109), T1 namespace stream
 K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE = 0x0008000E, 108
 K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
+# S2.7 task 3 slice 4 (ruling R27): a bucket owner's plugin binding config PATCH (action 117, the XO's allocation of
+# 16 November 2026), T1 namespace stream
+K_BINDING_CONFIG_UPDATED, BUCKET_PLUGIN_BINDINGS_CONFIG_UPDATE = 0x00080012, 117
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -2111,6 +2124,19 @@ def goldens():
             "from_state": states[0], "to_state": states[1], "binding_generation": states[2],
             "binding_set_generation": states[2]}}
         g[gname] = ev
+    # S2.7 task 3 slice 4 (ruling R27): CP-019 changes that binding's settings (two of the request's changes changed a
+    # value; generation 5, the bucket's binding set at 5) for PATCH .../plugin-bindings/{binding_id}/config, its T1
+    # record in outbox partition 0; actor the bucket owner, target the bucket; IDs, generations and the count only
+    ev = base(89, K_BINDING_CONFIG_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_PLUGIN_BINDINGS_CONFIG_UPDATE, request_id=REQ)
+    ev["details"] = {"ext_binding_config_updated": {
+        "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT,
+        "binding_generation": 5, "binding_set_generation": 5, "changed_count": 2}}
+    g["kind-ext-binding-config-updated"] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
     # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
@@ -2921,6 +2947,16 @@ def refusals(g):
     # (R26) a disabled to_state still undefined (7) stays refused next to the admitted 5
     mutate("refuse-binding-disabled-to-state-7", "kind-ext-binding-disabled", "Invalid(details.to_state)",
            lambda e: e["details"]["ext_binding_disabled"].update(to_state=7))
+    # S2.7 task 3 slice 4 (R27): ExtBindingConfigUpdated's IDs, digest, generations and changed_count (at most 256)
+    bxv, bxw = "kind-ext-binding-config-updated", "ext_binding_config_updated"
+    mutate("refuse-binding-config-updated-id-zero", bxv, "Invalid(details.binding_id)",
+           lambda e: e["details"][bxw].update(binding_id=bytes(16)))
+    mutate("refuse-binding-config-updated-release-zero", bxv, "Invalid(details.release_digest)",
+           lambda e: e["details"][bxw].update(release_digest=bytes(32)))
+    mutate("refuse-binding-config-updated-generation-zero", bxv, "Invalid(details.binding_generation)",
+           lambda e: e["details"][bxw].update(binding_generation=0))
+    mutate("refuse-binding-config-updated-changed-count-257", bxv, "Invalid(details.changed_count)",
+           lambda e: e["details"][bxw].update(changed_count=257))
     tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
     mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
            lambda e: e["details"][tcw].update(installation_id=bytes(16)))

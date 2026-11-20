@@ -21,8 +21,15 @@
 //   `facets` holds 0..=4 distinct field names of 1..=64 bytes each (v1 serves `content_type` only; any other name is
 //   refused ERR_FEATURE_DISABLED from the request alone, before any read); a `size_range` names at least one bound,
 //   and `min` <= `max` when it names both.
-// - A request carries exactly one operation: `search`, `list_indexes` or `count_versions` (S4.2 C1).
-// - An answer is exactly one of `page` (a search's), `indexes` (a list_indexes'), `counts` (a count_versions') and
+// - A request carries exactly one operation: `search`, `list_indexes`, `count_versions` (S4.2 C1) or `meta_health`
+//   (OQ-D0-17 (B) slice 1). A `meta_health` request carries no `principal`, `tenant` or `namespace` (any of them set is
+//   refused) and reads no record: CP-019 answers it from PD with its own meta-plane credential.
+// - A `health` answer lists 1..=64 PD `members`, each `name` 1..=256 bytes and named once, with 1..=8 `client_urls`
+//   of 1..=256 bytes; 0..=1,024 `stores`, each `id` >= 1 and listed once, each `address` 1..=256 bytes; `up` is PD's
+//   store state `Up`; `max_replicas` >= 1. It answers only a `meta_health` request, and a `meta_health` request is
+//   answered only by `health` or `refused`.
+// - An answer is exactly one of `page` (a search's), `indexes` (a list_indexes'), `counts` (a count_versions'),
+//   `health` (a meta_health's) and
 //   `refused` (a registered SEAM-20 code, the others unset); an answer of another operation's kind, or counts of
 //   another bucket, is refused by its caller. `counts.snapshot_ts` is >= 1 and `counts.bucket_id` a valid ID.
 //   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
@@ -52,6 +59,33 @@ message BrokerRequest {
   SearchKeyPrefix search = 10;
   ListIndexes list_indexes = 11;
   CountVersions count_versions = 12;
+  MetaHealth meta_health = 13;
+}
+
+// OQ-D0-17 (B) slice 1: PD's view of the metadata cluster, for the agent's TiKV/PD member roll gate (SEAM-19 §3.19
+// step (2)). No field: the request names no scope, key or namespace.
+message MetaHealth {}
+
+message MetaHealthAnswer {
+  repeated PdMember members = 1;
+  repeated TikvStore stores = 2;
+  // PD's replication max-replicas; never 0.
+  uint64 max_replicas = 3;
+  // The regions PD reports with a down peer, and missing a peer.
+  uint64 down_peer_regions = 4;
+  uint64 miss_peer_regions = 5;
+}
+
+message PdMember {
+  string name = 1;
+  repeated string client_urls = 2;
+  bool healthy = 3;
+}
+
+message TikvStore {
+  uint64 id = 1;
+  string address = 2;
+  bool up = 3;
 }
 
 // The typed indexes of one bucket, by its 16-byte BucketId, resolved under the admitted namespace; admitted as a search
@@ -107,6 +141,7 @@ message BrokerAnswer {
   uint32 refused = 2;
   IndexList indexes = 3;
   VersionCounts counts = 4;
+  MetaHealthAnswer health = 5;
 }
 
 message IndexList {

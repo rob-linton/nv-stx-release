@@ -1043,7 +1043,7 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     // delegates `dev`, which this test cannot enroll without a card (the double tests pin the 403's exit, 4)
     let ds = "ds_00000000000000000000000007";
     let fault_body = format!(
-        r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{nd}","service":"nv-stx-storage","instance":"w1"}},"action":{{"error":{{"code":"ERR_INJECTED"}}}},"trigger":{{"probability":{{"p":"0.5","seed":"7"}}}},"lifetime":{{"max_hits":3,"expires_ms":60000}},"cleanup":"on_session_stop"}}"#
+        r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{nd}","service":"nv-stx-storage","instance":"w1"}},"action":{{"error":{{"code":"ERR_INJECTED"}}}},"trigger":{{"probability":{{"p":"0.5","seed":"7"}}}},"lifetime":{{"max_hits":3,"expires_ms":60000}},"cleanup":"on_session_stop","selector":{{"namespace_id":"ns_00000000000000000000000001","bucket_id":"bk_00000000000000000000000001","key_prefix":"fp-"}}}}"#
     );
     let faults_create = [
         "console",
@@ -1069,6 +1069,12 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "60000",
         "--fault-cleanup",
         "on_session_stop",
+        "--fault-selector-namespace",
+        "ns_00000000000000000000000001",
+        "--fault-selector-bucket",
+        "bk_00000000000000000000000001",
+        "--fault-selector-key-prefix",
+        "fp-",
     ];
     let faults_list = ["console", "dev", "faults", "list", ds];
     let faults_show = ["console", "dev", "faults", "show", ds, "1"];

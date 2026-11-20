@@ -303,6 +303,8 @@ pub(crate) async fn build(
         })?;
         store.with_read_leases(Arc::new(leases))
     };
+    // OQ-D0-17 (B) slice 1: the broker's meta-health read, over CP-019's own PD endpoints and link
+    let meta_health = store.meta_health_reader();
     // one PD client: the adapter and the GET engine share it
     let meta = SharedAuthority(Arc::new(store));
     tracing::info!(
@@ -329,6 +331,10 @@ pub(crate) async fn build(
         // S4.21 5b-2: the bed keeps its seeded producers, so it serves no OwnMeterProducer (ERR_FEATURE_DISABLED)
         producers: None,
     });
+    let adapter = match meta_health {
+        Some(r) => adapter.with_meta_health(Arc::new(r)),
+        None => adapter,
+    };
     let host = MetaHost::from_adapter(adapter, tokio::runtime::Handle::current());
     // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
     // (S1.17: the product start's step is the same, `product_meta::serve`)

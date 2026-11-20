@@ -32,8 +32,8 @@ fn id(n: u8) -> NodeId {
 /// B) (c): with the members' lease rows and TiKV time (ms), it answers `activity` and commits a `release` under CP-019's
 /// `release_apply` rule (a product keeps no window rows).
 #[derive(Default)]
-struct Map {
-    record: Mutex<Option<(ClusterMembership, u64)>>,
+pub(super) struct Map {
+    pub(super) record: Mutex<Option<(ClusterMembership, u64)>>,
     puts: AtomicU64,
     rows: Mutex<std::collections::BTreeMap<[u8; 16], MemberLease>>,
     now_ms: AtomicU64,
@@ -189,7 +189,7 @@ fn s623_m9_1_a_product_join_needs_its_own_entry_and_never_creates_the_record() {
 /// The lease row as a counting port: acquire writes generation 1, each renewal the next revision; `fence` turns every
 /// later write into `Fenced` (the thread then ends).
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     acquires: AtomicU64,
     renewals: AtomicU64,
     fence: AtomicBool,
@@ -459,26 +459,41 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     );
     let replay = at("let(scopes,upto,reconcile)=super::bench_ack::replay_until_done(");
     let lease = at(
-        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b);}",
+        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b,product_release_list(product_window.as_ref()));}",
     );
     assert!(
         fence < replay && replay < lease,
         "fence, replay, lease in that order"
     );
     // S6.23 (XO design B): the second pass runs after the lease start and ends before the write gate opens
-    // (`replay_write_gate` refuses every local write until `replayed`), so no local writer races a held publication
-    let second = at(
-        "ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
-         self.second_pass(&drives,&pools,upto,reconcile);}\
+    // (`replay_write_gate` refuses every local write until `replayed`), so no local writer races a held publication.
+    // S6.23 MAJOR-B (XO): past the rejoin wait's cap the gate opens with the second pass still pending, and every held
+    // key stays closed to local writes (`held_keys::held_write_gate`, right after `replay_write_gate` in the dispatch)
+    // until its carrier resolves in the background pass, spawned only after `replayed` is set
+    let second = at("letmutheld_pass=None;\
+         ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
+         held_pass=Some(self.second_pass(&drives,&pools,upto,reconcile.clone()));}\
          ifletSome(b)=self.bench.as_ref(){b.mark_replayed();}\
-         self.replayed.store(true,std::sync::atomic::Ordering::Release);",
-    );
+         self.replayed.store(true,std::sync::atomic::Ordering::Release);");
     assert!(lease < second, "the second pass after the lease start");
+    let background = at(
+        "ifheld_pass==Some(SecondPass::Background){self.spawn_held(&drives,&pools,upto,reconcile.clone());}",
+    );
+    assert!(
+        second < background,
+        "the background pass only after the gate opened"
+    );
+    let gate = at("super::bench_ack::replay_write_gate(");
+    let held_gate = at("super::held_keys::held_write_gate(&b.held,target)");
+    assert!(
+        gate < held_gate && held_gate - gate < 600,
+        "the per-key gate right after the replay gate"
+    );
     let start = at("fnstart_product_lease(");
     let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
     assert!(!body.contains("start_window"), "{body}");
     assert!(
-        body.contains("self.start_lease(bench,node.ok(),&[],"),
+        body.contains("self.start_lease(bench,node.ok(),&[],release,"),
         "{body}"
     );
     assert!(body.contains("true,);}"), "required: {body}");
@@ -780,7 +795,7 @@ fn resolve_read(bucket: nv_stx_types::id::BucketId, key: &[u8]) -> Vec<u8> {
 
 /// A product node's `BenchAck` with its windowless gate (as `serve.rs` sets them): `one_sync` false is the reader-only
 /// form (`bench_ack::product_reader_only`, the flag never set).
-fn product_node(
+pub(super) fn product_node(
     map: &Arc<Map>,
     me: NodeId,
     inst: u8,
@@ -981,7 +996,11 @@ fn mode_lines<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 }
 
 /// The mode this pass's record gives `lease` ([`super::membership::one_sync_mode`]).
-fn mode_of(map: &Map, lease: &WriterLease, join: &Join) -> (bool, Option<usize>, &'static str) {
+pub(super) fn mode_of(
+    map: &Map,
+    lease: &WriterLease,
+    join: &Join,
+) -> (bool, Option<usize>, &'static str) {
     let rec = map.record.lock().unwrap().clone().map(|(r, _)| r);
     super::membership::one_sync_mode(lease, join.windowless.as_ref().unwrap(), rec.as_ref())
 }
