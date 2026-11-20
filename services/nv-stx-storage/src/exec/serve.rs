@@ -9412,6 +9412,7 @@ mod tests {
             gate: PeerGate::unread(),
             flaggable: true,
             settled: Arc::new(|| true),
+            list: super::super::membership::PendingList::default(),
         });
         product.set_windowless(Arc::clone(&w));
         for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {
