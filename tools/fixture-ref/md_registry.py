@@ -105,7 +105,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
                 tuple=["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"], alt=[],
                 shape="level-carry", optional=False),
            dict(domain="administrative", tag=0x1A, name="GapRecord",
-                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False),
+           # S4.2-D (the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, SEAM-03 approval): the cluster's one
+           # system-home root record (tuple none); tag cleared against main and every origin branch (18 November
+           # 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2D, name="SystemRoot",
+                tuple=[], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -216,11 +221,12 @@ def rows(exact=True):
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
-    # metering-on follow-up); 150 with the pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage
-    # 0x16 and GapRecord 0x1A (S4.20 P1b-1); 152 with the pending administrative IntervalStatus 0x17 and LevelCarry
-    # 0x18 (S4.20 P2-2). --check-lead lets the document lead: more rows there than in the code is not an error.
+    # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 151 with the pending
+    # administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1); 153 with
+    # the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20 P2-2). --check-lead lets the document
+    # lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 152, f"expected 152 families, found {len(out)}"
+        assert len(out) == 153, f"expected 153 families, found {len(out)}"
     return out
 
 
