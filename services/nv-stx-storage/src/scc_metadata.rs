@@ -89,6 +89,23 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CREATE,
         ),
+        // S2.7 task 3 slice 3: the bucket owner's binding enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_DISABLE,
+        ),
+        // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_GET,
+        ),
         // S2.7 task 3 slice 1: the tenant root's installation create
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -174,6 +191,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             ingress_groups::OP_INGRESS_GROUP_GET,
+        ),
+        // S5.8 slice 2 part E: one ingress group's write (nv-stx5's SEAM-03 rulings (A)-(D); the kernel mints its
+        // evaluate read grant and its write grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            ingress_groups::put::OP_INGRESS_GROUP_PUT,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -856,6 +880,9 @@ pub(crate) struct ProductHandler {
     /// (S4.14) The `KmsAdminAssertion` minter of `internal.auz.evaluate` (storage's `svc` leaf and data-KMS client);
     /// `None`: no assertion is minted, and an evaluate asking for one answers `UNAVAILABLE`.
     kms_minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
+    /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
+    /// only; `SessionResolveDeps::system_root`).
+    system_root: crate::first_tenant::SystemRootCache,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -987,7 +1014,36 @@ struct UpdateInput {
     scope: nv_stx_types::NamespaceScope,
     caller: Caller,
     if_match: u64,
-    body: nv_stx_metadata::records::namespace_security_profile::EncryptionDefaultBody,
+    body: nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+}
+
+/// (S4.8 task 3; owner rulings R1 of nv-stx, SEAM-02, and nv-stx6, SEAM-16, 19 November 2026) Whether this build may
+/// write `body`'s compression default: none named, or `none`, always; a selected codec only when this build links
+/// CP-010 (`linked`, feature `provider-cp-010`, an rlib until OD-EXT-03) and the selection is the built-in one
+/// (CP-019's `admit_compression`, which its writer runs again). A refusal comes before the grant, so nothing is read or
+/// written.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for a selected codec in a build without CP-010 or of another provider release;
+/// `ERR_UNSUPPORTED` for another codec of the built-in release; `ERR_MALFORMED_MESSAGE` for a default its rules refuse.
+pub(crate) fn admit_compression(
+    body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+    linked: bool,
+) -> Result<(), ErrorCode> {
+    let Some(c) = &body.compression else {
+        return Ok(());
+    };
+    let selection = c.selection().map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    if matches!(selection, nv_stx_types::profile::Selection::None) {
+        return Ok(());
+    }
+    // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
+    if !linked {
+        tracing::info!("profile update refused: this build does not link the compression provider");
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    }
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_compression(&selection)
+        .map_err(|e| e.code())
 }
 
 /// `request`'s [`UpdateInput`].
@@ -995,7 +1051,7 @@ struct UpdateInput {
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
 /// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
-/// without `If-Match`.
+/// without `If-Match`; [`admit_compression`]'s refusals.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
@@ -1004,10 +1060,10 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
     // SEAM-03 INV-MD-38: the metadata crate's own codec (wire, canonical form, the record's rules), never a parse of
     // storage's own (nv-stx5's ask)
-    let body = nv_stx_metadata::records::namespace_security_profile::decode_encryption_default(
-        &request.body,
-    )
-    .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let body =
+        nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(&request.body)
+            .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    admit_compression(&body, cfg!(feature = "provider-cp-010"))?;
     Ok(UpdateInput {
         scope,
         caller,
@@ -1131,7 +1187,7 @@ impl ProfileEvent {
             actor: *input.caller.principal.as_bytes(),
             request_id,
             occurred_unix_ns,
-            encryption_kind: input.body.kind,
+            encryption_kind: input.body.encryption.kind,
             key_fingerprint: input.caller.fingerprint,
             idempotency_digest: input.caller.actor_key_digest,
         }
@@ -1288,6 +1344,7 @@ impl ProductHandler {
             authz: None,
             statement_digest: None,
             kms_minter: None,
+            system_root: crate::first_tenant::SystemRootCache::default(),
         }
     }
 
@@ -1602,6 +1659,26 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         // pilot shortcut 7b.3 (1): storage's own node state, never a request field
         crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development
     }
+    fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
+        // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names
+        // the root; no statement, no record, another statement's or a failed read is None (fail closed), and only a
+        // positive answer is cached (the record is insert-only and never deleted)
+        self.system_root
+            .get_or_read(self.statement_digest, |digest| {
+                let live = session_live(&self.own, self.local);
+                let deadline = nv_stx_errors::Deadline::after(
+                    std::time::Instant::now(),
+                    crate::first_tenant::SYSTEM_ROOT_READ_BUDGET,
+                );
+                self.rt.block_on(crate::first_tenant::read_system_root_now(
+                    self.authority.authority(),
+                    &live,
+                    &self.local,
+                    digest,
+                    deadline,
+                ))
+            })
+    }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
         // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
@@ -1675,6 +1752,13 @@ impl MetadataHandler for ProductHandler {
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
             plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
+            plugin_binding::OP_BINDING_ENABLE => {
+                self.change_binding(&id, request, plugin_binding::Change::Enable)
+            }
+            plugin_binding::OP_BINDING_DISABLE => {
+                self.change_binding(&id, request, plugin_binding::Change::Disable)
+            }
+            plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
@@ -1698,6 +1782,15 @@ impl MetadataHandler for ProductHandler {
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
             }
+            // S5.8 slice 2 part E: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            ingress_groups::put::OP_INGRESS_GROUP_PUT => ingress_groups::put::answer(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+            ),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -1885,7 +1978,7 @@ mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.2-C: the System super-admin grant
-mod system_role_binding;
+pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

@@ -7,6 +7,8 @@
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
 //! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
+//! The one exception is `dev_bundles_create` in an active session: the console then reads each bundle card's
+//! `dev.bundles.capture` (a read; nothing on the card changes) to capture the bundle.
 //! Four reach a card. `dev_faults_create` and `dev_faults_remove`: the console relays them to the card's
 //! `dev.faults.arm` and `dev.faults.disarm` (SEAM-17 §3.18.5 `D/faults`), arming or disarming a failpoint fault there.
 //! `dev_sessions_reset` and `dev_sessions_reseed`: the console records the session's next workspace generation and,
@@ -409,8 +411,12 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         description: "WRITES. Runs `nv-stxctl console dev bundles create <session_id> --bundle-label <label> \
                       [--bundle-card <nd_…>]… [--bundle-artifact <sha256:…>]… --output json` (POST \
                       /dev/v1/sessions/{session_id}/bundles on the PDK console): RECORDS a reproduction-bundle \
-                      request in one of the caller's development sessions. The bundle stays requested: nothing \
-                      captures it, and the tool touches no card. Without cards it names every card of the session. \
+                      request in one of the caller's development sessions. In a session not yet started the bundle \
+                      stays requested and the tool touches no card. In an active session the console then READS each \
+                      bundle card over its channel (dev.bundles.capture; nothing on the card changes) and answers the \
+                      captured bundle with its nv-stx.repro-bundle.v1 document and bundle_digest; a card that does \
+                      not contribute leaves the bundle failed and its code is the error (a card refusal unchanged, \
+                      CON_CHANNEL_DISCONNECTED or CON_REQUEST_EXPIRED). Without cards it names every card of the session. \
                       Each call records another bundle. Needs a console-authority profile. A card the session did not \
                       pin, or a session not permitted bundles, is permission_denied (exit 4); a session that is not \
                       the caller's, stopped or expired, or an artifact digest the session has not recorded, is \

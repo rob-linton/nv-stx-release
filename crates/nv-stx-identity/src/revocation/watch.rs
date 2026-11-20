@@ -42,6 +42,13 @@ pub const FEED_AGE_METRIC: &str = "nvstx_id_revocation_feed_age_seconds";
 /// How often a stale feed's WARN is repeated while it stays stale.
 pub const REMINDER_EVERY: Duration = Duration::from_secs(60);
 /// How often the client's watch thread looks at the feed.
+///
+/// Also the budget SEAM-13 CT-ID-12 holds a live lb⇄storage session to: once an applied entry revokes the session's
+/// peer decision, the session is closed (GOAWAY `REVOKED`, then SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED`) within
+/// this long. SEAM-13 §3.16 rule 2 closes such a session "after the drain budget", and SEAM-08 §3.6 rule 11 (0.15) makes
+/// `REVOKED`'s drain budget 0; neither seam names how soon the entry must be noticed, so the feed watch's own tick is that
+/// bound. Each consumer's session loop looks at least this often (nv-stx-lb's session tick, nv-stx-storage's receive
+/// slice), checked at compile time where the loop is.
 pub const WATCH_TICK: Duration = Duration::from_secs(1);
 
 /// What the client records on every apply, read without the view's lock.
@@ -162,6 +169,12 @@ impl RevocationCheck {
             clear_at: AtomicU64::new(u64::MAX),
             revoked: AtomicBool::new(false),
         }
+    }
+
+    /// The decision this check holds (the one verified at HELLO): for a log line naming the revoked peer (its node,
+    /// admission and generation; never its bytes).
+    pub fn decision(&self) -> &AdmissionDecision {
+        &self.decision
     }
 
     /// Whether an entry `feed` applied revokes the decision: one atomic load while the applied set has not grown since
