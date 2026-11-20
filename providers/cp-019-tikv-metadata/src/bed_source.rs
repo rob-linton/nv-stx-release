@@ -822,6 +822,8 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         security_domain: seed.security_domain,
         // the bed seed writes explicit-`none` buckets only (OD-S3-28 (a): the namespace default it seeds is `none`)
         encryption: nv_stx_types::profile::EncryptionMode::None,
+        // and uncompressed ones (S4.8 task 3: compression is chosen by a namespace default the seed never writes)
+        compression: nv_stx_types::Selection::None,
         created_at_ns: seed.created_at_ns,
     })?;
     let k02 = BucketNameKey {
@@ -1001,6 +1003,9 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        output: None,
+        // a bed seed is written by the operator's tool, not by a verified session: no creator
+        created_by: None,
         settings: seed.settings.clone(),
     };
     let head = BindingSetHead {
