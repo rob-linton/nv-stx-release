@@ -1041,6 +1041,13 @@ pub(crate) async fn product_prestart(
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
+                // S3.6 slice 2: the SCC tenant user create seals with the same delivery, and only while it holds an
+                // Active member (none: every create is refused before anything is minted)
+                let scc_sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>> =
+                    rings.seal.has_active().then(|| {
+                        Arc::new(crate::product_rings::SharedRings(Arc::clone(&rings)))
+                            as Arc<dyn nv_stx_auth::s3cred::SecretSealer>
+                    });
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -1197,6 +1204,8 @@ pub(crate) async fn product_prestart(
                 let resolver = crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
                     crate::exec::resolver::SystemdSlots::new(reach),
+                    // S3.8: under the operator's grant (`[plugins] capabilities`)
+                    cfg.plugin_capabilities.clone(),
                 )
                 .with_meters(plugin_meters.clone());
                 // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
@@ -1310,6 +1319,7 @@ pub(crate) async fn product_prestart(
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
                         let h = h.with_kms_minter(kms_minter);
+                        let h = h.with_sealer(scc_sealer);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
@@ -1870,6 +1880,13 @@ async fn start_and_serve(
                         // every GET's resolved version, a required gate before any byte (INV-EXT-23)
                         let host = if w.get_admit {
                             host.with_get_admit(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
+                        // S3.8 slice 8 (`[dev_worker] put_inspect`): the same supervised worker answers put.inspect on a
+                        // whole PutObject's first window, a required gate at W2 before it is staged
+                        let host = if w.put_inspect {
+                            host.with_put_inspect(s.gate.clone(), w.release_digest)
                         } else {
                             host
                         };

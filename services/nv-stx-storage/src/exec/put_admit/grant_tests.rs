@@ -74,6 +74,7 @@ fn config(dir: &Path, capabilities: &[&str], key_mode: u32, pem: &[u8]) -> DevWo
         }),
         pre_publish: false,
         get_admit: false,
+        put_inspect: false,
     }
 }
 
