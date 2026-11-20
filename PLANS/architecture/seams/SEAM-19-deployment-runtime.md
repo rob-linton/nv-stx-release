@@ -2102,8 +2102,8 @@ Plugin release withdraw [PROPOSED] (ruling of 20 November 2026, (i)-(iv) with am
 
 - **The request.** When the agent removes the last live plugin installation of an artifact, it journals a
   `WithdrawRelease` bound to the `removed` `0x8032` record, as `InstallRelease` is bound to an installed one
-  (`services/nv-stx-agent/src/mgmt/installations.rs:2039`, `:2190`). The helper accepts it only for a `removed`
-  plugin record whose artifact equals the request's (i) (`services/nv-stx-agent/src/bin/nv-stx-helper/withdraw.rs:69`).
+  (`services/nv-stx-agent/src/mgmt/installations.rs:2060`, `:2211`). The helper accepts it only for a `removed`
+  plugin record whose artifact equals the request's (i) (`services/nv-stx-agent/src/bin/nv-stx-helper/withdraw.rs:76`).
 - **(A) The marker.** The helper writes the empty marker `releases-withdrawn/<hex>` beside `releases/`, under the
   same state directory, and leaves `releases/<hex>/` in place (`withdraw.rs:46`, `:93`). Storage refuses a release
   with a marker at tenant-installation create and binding (`installations.rs:135`).
@@ -2111,6 +2111,19 @@ Plugin release withdraw [PROPOSED] (ruling of 20 November 2026, (i)-(iv) with am
   journal seq above the removed record's (`withdraw.rs:87`). The helper drains its requests in journal order.
 - **(C) A reinstall.** A later `InstallRelease` of the artifact unlinks the marker once it has verified the release
   tree (`services/nv-stx-agent/src/bin/nv-stx-helper/install.rs:61`; `withdraw.rs:141`).
+- **(β) No removal while a same-release install is pending** [PROPOSED] (ruling (β) of 21 November 2026, nv-stx3; as
+  built by #3452). The agent refuses the `DELETE` of a plugin installation with `ERR_FAILED_PREREQUISITE` (retry
+  `after_change`, once it settles) while any other installation of the same artifact digest is install-pending: its
+  record is `installed` and its create operation is still `running` or `awaiting_reconciliation`. After an agent
+  restart, `awaiting_reconciliation` stays pending until the start-time reconcile settles it. A refused `DELETE`
+  journals nothing and queues nothing for the helper (`installations.rs:2539`, `pending_sibling` at `:869`). So at
+  removal time a **live** installation is one that is installed with a settled `succeeded` create, and the agent's count
+  of live installations decides whether `WithdrawRelease` is queued; (B) and (C) are unchanged. Why: a successful plugin
+  `InstallRelease` journals only its operation's `succeeded` rev, and the record keeps the create's seq, while (B)
+  reads only the journal fold; a pending installation's `InstallRelease` drains before a later withdraw, so without (β)
+  a settled, installed installation would have its release withdrawn. The alternative (α), journalling a fresh
+  installed record when `InstallRelease` succeeds, was rejected: it keeps a race between the helper's drain and the
+  agent's journal write.
 
 ### 3.18 Core upgrade
 
@@ -2576,8 +2589,14 @@ job, SEAM-23 §3.18.1):
   The agent's refusals before the roll runs do not: no single member or a journal phase that is not this upgrade's
   (`ERR_FAILED_PREREQUISITE`), and no broker, no readable addresses or no single local member after the bounded wait
   (`DEP_ROLL_QUORUM_UNSAFE`) return without a resume (`services/nv-stx-agent/src/mgmt/package/meta_roll.rs:297-356`),
-  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start,
-  so nothing on main removes it yet (the agent's reconcile that does is #3430, in the queue). The
+  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start.
+  The agent's reconcile removes it with no operator step (#3430; q134): every 60 s for the agent's life
+  (`meta_roll.rs:160`, `:216`, started at `lifecycle/serve.rs:794`), while no roll of this agent runs (it only
+  try-locks the per-host roll guard every roll holds, `meta_roll.rs:175`) and no `third-party-runtime` upgrade is
+  unsettled, it takes the newest TiKV roll that ended `failed` (`service_upgrades.rs:1384`). It reads this node's store
+  through the broker and, when PD still lists it under the scheduler, resumes it as that roll, which also releases the
+  roll's lease (`meta_roll.rs:171`). A broker or PD failure leaves it for the next look, and a roll found clear is not
+  read again. The
   operation's final rev is one of these, with no outcome audit record, as for every service upgrade
   (`meta_roll.rs:370`; `service_upgrades.rs:1316`):
   - `succeeded`, shown `activated`, only after readiness and the resume (`service_upgrades.rs:512`);
@@ -2587,7 +2606,7 @@ job, SEAM-23 §3.18.1):
   - `awaiting_reconciliation` when the outcome of `InstallRelease` or the activation is unknown, or when the member is
     ready but the resume failed.
 - **After an agent restart.** Once the broker client is attached, every `third-party-runtime` upgrade left `running` or
-  `awaiting_reconciliation` resumes (`service_upgrades.rs:1377`, called from `lifecycle/serve.rs:794`). Its phase comes
+  `awaiting_reconciliation` resumes (`service_upgrades.rs:1377`, called from `lifecycle/serve.rs:792`). Its phase comes
   from the role's `RoleActivation` records journalled after the first `running` rev (`meta_roll.rs:85`, `phase_of`):
   - none: start again from step 1;
   - `activating`: `ActivateGeneration` is asked again under the same record;
