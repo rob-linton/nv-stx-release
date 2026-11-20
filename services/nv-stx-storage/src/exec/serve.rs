@@ -7394,12 +7394,21 @@ impl<S: ExecSource> SessionExec<S> {
             )
         };
         if !admitted {
+            super::complete_sync::note_two_sync(
+                "admitted",
+                &format!(
+                    "window={window} windowless={} lease={}",
+                    ack.windowless().is_some(),
+                    ack.lease().is_some()
+                ),
+            );
             ack.fell_back();
             return two_sync();
         }
         // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
         // one-sync Complete names no version); decided before anything is written
         if ack.puts_only(bucket) {
+            super::complete_sync::note_two_sync("puts_only", "");
             ack.fell_back();
             return two_sync();
         }
@@ -7467,6 +7476,7 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.22 slice A: the place is taken before the order stamp, so every later answered write of the key stamps
         // above `T_c` and publishes after this Complete
         let Some(slot) = bench.start(a.ctx.scope(), bucket, key, lease) else {
+            super::complete_sync::note_two_sync("bench_start", "");
             ack.fell_back();
             return two_sync();
         };
@@ -7561,6 +7571,7 @@ impl<S: ExecSource> SessionExec<S> {
                 // admission: the job was still handed to its publication above (the place stays held), and the answer
                 // is outcome unknown, never a definite failure and never Ok
                 if !ack.lease_held() {
+                    super::complete_sync::note_two_sync("ack_lapse", "");
                     ack.note_ack_lapse();
                     // SEAM-05 INV-IO-01: no one-sync ack without a held lease; SEAM-20 INV-ERR-13: unknown, reconciled
                     // by the Complete's commit ID
@@ -7568,6 +7579,7 @@ impl<S: ExecSource> SessionExec<S> {
                         commit_id,
                     ))));
                 }
+                super::complete_sync::note_one_sync();
                 Some(complete_answer(Ok(outcome)))
             }
         }

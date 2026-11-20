@@ -83,6 +83,20 @@ pub(crate) fn may_try_one_sync(
 /// nothing else, logged per `reason` on its first occurrence and every 100th after, with `detail` (the step's inputs).
 /// Diagnostic only: decides nothing.
 pub(crate) fn note_two_sync(reason: &'static str, detail: &str) {
+    if let Some(n) = note_n(reason) {
+        tracing::info!(reason, detail, n, "q150 P1: a Complete takes two-sync");
+    }
+}
+
+/// q150 P1 diagnostic (20 Nov, second pass): a Complete answered one-sync, logged as `note_two_sync` is.
+pub(crate) fn note_one_sync() {
+    if let Some(n) = note_n("acked") {
+        tracing::info!(n, "q150 P1: a Complete answered one-sync");
+    }
+}
+
+/// The per-reason count `n`, `Some` when it is logged: each of the first 200, then every 100th.
+fn note_n(reason: &'static str) -> Option<u64> {
     static SEEN: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
     let n = {
         let mut seen = SEEN
@@ -96,9 +110,7 @@ pub(crate) fn note_two_sync(reason: &'static str, detail: &str) {
             1
         }
     };
-    if n == 1 || n.is_multiple_of(100) {
-        tracing::info!(reason, detail, n, "q150 P1: a Complete takes two-sync");
-    }
+    (n <= 200 || n.is_multiple_of(100)).then_some(n)
 }
 
 /// q150 P1: whether a Complete on a start that keeps no NodeWindow rows (a product start; the bed's gate is
