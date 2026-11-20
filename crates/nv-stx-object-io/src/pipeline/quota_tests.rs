@@ -1971,9 +1971,10 @@ fn counted() -> (Mem, std::sync::Arc<RequestContext>, BucketId) {
 
 /// M32 test 1 (red on main, green on the fix). ALLOW: a metered DELETE of a counted 60-byte object in a counted
 /// unlimited bucket, while other transactions hold ALL 8 shard keys locked (the c32 contention), commits on its first
-/// attempt and writes exactly ONE UsageDelta row of -60 keyed by its own CommitId and no UsageCounterShard row. Both
-/// pre-check passes: the shards alone cover it (after a fold), and the shards plus a COMPLETE delta read cover it
-/// (unfolded). On main the DELETE read the 8 shards locked, met the held locks and ended `IO_PUBLISH_CONFLICT`.
+/// attempt and writes exactly ONE UsageDelta row of -60 keyed by its own CommitId and no UsageCounterShard row. Two
+/// pre-check passes: (i) the shards alone cover it (after a fold); (iii) its version's own +60 row covers it (unfolded;
+/// rule (ii), a complete read, is exercised by the overwrite test below, which has no rule (iii)). On main the DELETE
+/// read the 8 shards locked, met the held locks and ended `IO_PUBLISH_CONFLICT`.
 #[test]
 fn m32_a_a_covered_metered_delete_locks_no_shard_and_writes_one_negative_row() {
     for folded in [true, false] {
@@ -2194,35 +2195,151 @@ fn m32_d_a_delete_of_bytes_never_counted_takes_the_slow_path_and_drops_coverage(
     );
 }
 
-/// M32 point (i) (XO and the SEAM-21 owner): an INCOMPLETE delta read never takes the fast path. A counted bucket with
-/// more unfolded rows than one read takes (4,097 rows of +1 sorting before the object's own +10,000 row): a metered
-/// DELETE of the 10,000-byte object, which the shards (0) alone do not cover, reads 4,096 rows (incomplete) and takes
-/// the slow path: no 0x64 row written, the shard clamp instead (over-counts, never under).
-#[test]
-fn m32_i_an_incomplete_delta_read_never_takes_the_fast_path() {
-    let (md, ctx, b) = counted();
-    let rows_over =
-        usage_deltas::DELTA_READ_PAGES * usize::try_from(usage_deltas::DELTA_PAGE).unwrap() + 1;
-    for i in 0..rows_over {
+/// Plants `rows` UsageDelta rows of +1 in `bucket`, their commits `[0x01; 14] ‖ i` (sorting before every case's own).
+fn plant_backlog(md: &Mem, ctx: &RequestContext, bucket: BucketId, rows: usize) {
+    for i in 0..rows {
         let mut id = [0x01; 16];
         id[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
-        let (k, body) = delta_row(&ctx, b, CommitId::from_bytes(id).unwrap(), 1);
+        let (k, body) = delta_row(ctx, bucket, CommitId::from_bytes(id).unwrap(), 1);
         md.0.lock().unwrap().rows.insert(k, (body, 1));
     }
+}
+
+/// Rows past one read's bound: `DELTA_READ_PAGES` × `DELTA_PAGE` + 1 (4,097).
+fn rows_over() -> usize {
+    usage_deltas::DELTA_READ_PAGES * usize::try_from(usage_deltas::DELTA_PAGE).unwrap() + 1
+}
+
+/// M32 point (i) (XO and the SEAM-21 owner) and the slow-path fix (B): an INCOMPLETE delta read never takes the fast
+/// path and frees nothing. A counted bucket with more unfolded rows than one read takes (4,097 rows of +1) and a
+/// 10,000-byte object published while metering was off (no PUT row, so rule (iii) cannot pass): its metered DELETE,
+/// which the shards (0) alone do not cover, reads 4,096 rows (incomplete) and takes the slow path, whose locked read is
+/// incomplete too: no 0x64 row written, NOTHING freed (Σ unchanged: an over-count, never an under-count) and coverage
+/// dropped.
+#[test]
+fn m32_i_an_incomplete_delta_read_never_takes_the_fast_path_and_frees_nothing() {
+    let (md, ctx, b) = counted();
+    plant_backlog(&md, &ctx, b, rows_over());
     let c = case_at(0x20, b"big", 10_000);
-    put_on(&md, &ctx, &c, [0x30; 16]);
+    put(&md, &ctx, &c, [0x30; 16]);
     let before = sum_of(&md, &ctx, b);
-    assert_eq!(before, 10_000 + i64::try_from(rows_over).unwrap());
+    assert_eq!(before, i64::try_from(rows_over()).unwrap());
     delete_of(&md, &ctx, &c, 0xD3, true).unwrap();
     assert_slow(&md);
     assert!(
         deltas_of(&md, &ctx, b).iter().all(|(_, d)| *d > 0),
         "no negative row"
     );
-    assert!(
-        sum_of(&md, &ctx, b) >= before - 10_000,
-        "never an under-count"
+    assert_eq!(sum_of(&md, &ctx, b), before, "an incomplete read frees 0");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
     );
+}
+
+/// M32 rule (iii) (a), warp's prepare before the first fold: a counted bucket with shards at 0 and more than 4,096
+/// unfolded positive rows (so a complete read (ii) is impossible). The metered DELETE of a 500-byte version whose own
+/// PUT row (+500) is present passes rule (iii) by one point read: it takes the fast path with ALL 8 shard keys held by
+/// other transactions (no 0x61 lock), on its first attempt, writes exactly one -500 row of its own commit, and Σ stays
+/// exact.
+#[test]
+fn m32_iii_a_a_delete_whose_version_row_covers_it_passes_past_a_backlog() {
+    let (md, ctx, b) = counted();
+    plant_backlog(&md, &ctx, b, rows_over());
+    let c = case_at(0x20, b"obj", 500);
+    put_on(&md, &ctx, &c, [0x30; 16]);
+    assert_eq!(deltas_of(&md, &ctx, b).last(), Some(&(c.commit, 500)));
+    hold_shards(&md, &ctx, b);
+    let before = md.0.lock().unwrap().commits;
+    delete_of(&md, &ctx, &c, 0xD3, true).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, before + 1, "first attempt");
+    assert_fast(
+        &md,
+        &ctx,
+        b,
+        CommitId::from_bytes([0xD3; 16]).unwrap(),
+        -500,
+    );
+    assert_eq!(sum_of(&md, &ctx, b), i64::try_from(rows_over()).unwrap());
+}
+
+/// M32 rule (iii) (b) DENY (contrived): the version's PUT row is already folded and the shards hold 0 (shard 0 forced
+/// back to 0 after the fold), so neither (i), (iii) (no row) nor (ii) (Σ = 0) covers the 60-byte DELETE: the slow path
+/// runs, frees only Σ (0) and drops coverage. No 0x64 row is written.
+#[test]
+fn m32_iii_b_a_folded_version_row_never_passes_rule_iii() {
+    let (md, ctx, b) = counted();
+    let c = case_at(0x20, b"a", 60);
+    put_on(&md, &ctx, &c, [0x30; 16]);
+    assert_eq!(fold(&md, &ctx, 0xF1).folded, 1);
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_slow(&md);
+    assert_eq!(deltas_of(&md, &ctx, b), vec![]);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(shards_of(&md, &ctx, b)[0].2, COVERAGE_UNKNOWN);
+}
+
+/// M32 rule (iii) (c) DENY: a version whose own PUT row holds a net change below its length (an unversioned overwrite
+/// of 30 bytes by 100 writes +70) never passes rule (iii) for the 100-byte DELETE, although the row is present. With
+/// Σ held below 100 by another row (-1, so (ii) fails too) the DELETE takes the slow path: no 0x64 row written by it,
+/// and Σ never below zero.
+#[test]
+fn m32_iii_c_a_version_row_smaller_than_its_length_never_passes_rule_iii() {
+    let (md, ctx, b) = counted();
+    put_on(&md, &ctx, &case_at(0x20, b"k", 30), [0x30; 16]);
+    let c2 = case_at(0x21, b"k", 100);
+    put_on(&md, &ctx, &c2, [0x31; 16]);
+    assert!(
+        deltas_of(&md, &ctx, b).contains(&(c2.commit, 70)),
+        "the net change"
+    );
+    plant_delta(&md, &ctx, b, 0xF0, -1);
+    assert_eq!(sum_of(&md, &ctx, b), 99);
+    delete_of(&md, &ctx, &c2, 0xD4, true).unwrap();
+    assert_slow(&md);
+    assert_eq!(
+        deltas_of(&md, &ctx, b)
+            .iter()
+            .filter(|(_, d)| *d < 0)
+            .count(),
+        1,
+        "only the planted -1 row; the DELETE wrote none"
+    );
+    assert_eq!(
+        sum_of(&md, &ctx, b),
+        0,
+        "frees the 99 counted, never below zero"
+    );
+}
+
+/// M32 slow-path fix (B): the condition (8) fixture (a first delta page of 256 rows of +1 that alone covers a 50-byte
+/// DELETE, a later -250 row, Σ = 6) driven into the slow path, in an uncounted bucket (coverage UNKNOWN: no fast path at
+/// all) and a counted one (the pre-check fails). The slow path's locked read is no longer stopped early on the covering
+/// prefix: it reads every row, frees only Σ (6), never 50, so Σ lands on 0, never below (before the fix: -44), and
+/// coverage drops.
+#[test]
+fn m32_b_the_slow_path_never_over_frees_on_a_covering_prefix() {
+    for coverage in [COVERAGE_UNKNOWN, COVERAGE_SINCE_CREATE] {
+        let (md, ctx, b) = unlimited();
+        plant_shard(&md, &ctx, b, 0, 0, coverage);
+        for i in 0..usage_deltas::DELTA_PAGE {
+            let mut id = [0x01; 16];
+            id[12..].copy_from_slice(&i.to_be_bytes());
+            let (k, body) = delta_row(&ctx, b, CommitId::from_bytes(id).unwrap(), 1);
+            md.0.lock().unwrap().rows.insert(k, (body, 1));
+        }
+        plant_delta(&md, &ctx, b, 0xF0, -250);
+        let u = case_at(0x21, b"u", 50);
+        put(&md, &ctx, &u, [0x31; 16]);
+        assert_eq!(sum_of(&md, &ctx, b), 6);
+        delete_of(&md, &ctx, &u, 0xD4, true).unwrap();
+        assert_slow(&md);
+        assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero ({coverage})");
+        assert_eq!(shards_of(&md, &ctx, b)[0].2, COVERAGE_UNKNOWN);
+    }
 }
 
 /// M32 owner condition (8): only a COMPLETE signed delta read may pass the pre-check, never an early-stopped one. A
@@ -2252,6 +2369,8 @@ fn m32_8_a_covering_prefix_with_later_negative_rows_never_passes_the_pre_check()
         1,
         "only the planted negative row; the DELETE wrote none"
     );
+    // (B) the slow path read every row: it freed Σ (6), never the 50 the prefix alone would have allowed
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
 }
 
 /// M32 owner condition (3) and the XO's seal test: the limits write that makes the bucket limited (`Max(100)`: its
@@ -2344,4 +2463,204 @@ fn m32_3_a_limit_set_between_a_deletes_snapshot_and_its_commit_counts_its_negati
     assert_eq!(deltas_of(&md, &ctx, b), vec![]);
     assert_eq!(shards_of(&md, &ctx, b)[0].1, 100);
     assert_eq!(sum_of(&md, &ctx, b), 100);
+}
+
+/// M32 rule (iii) DENY pair: a version's row folded before the snapshot falls through to (ii). Its 60 bytes moved to
+/// shard 0 by a fold, shard 0 then forced to 0 (contrived) and another unfolded +60 row present: (i) fails, (iii) finds
+/// no row, and (ii), a complete read of 60, covers the DELETE: the fast path's one -60 row, Σ exact at 0.
+#[test]
+fn m32_iii_b2_a_folded_version_row_falls_through_to_a_complete_read() {
+    let (md, ctx, b) = counted();
+    let c = case_at(0x20, b"a", 60);
+    put_on(&md, &ctx, &c, [0x30; 16]);
+    assert_eq!(fold(&md, &ctx, 0xF1).folded, 1);
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    plant_delta(&md, &ctx, b, 0xA1, 60);
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_fast(&md, &ctx, b, CommitId::from_bytes([0xD4; 16]).unwrap(), -60);
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+}
+
+/// M32 rule (iii) race: a DELETE whose (iii) read found its version's +40 row, and a fold that moves that row (and the
+/// other one) into shard 0 landing between the DELETE's reads and its commit. The DELETE locked nothing, so it commits
+/// its -40 row on its first attempt beside the folded shard: Σ = 25 (never below 0, the bytes neither lost nor freed
+/// twice), and after the next fold Σ is still exactly 25, all on shard 0.
+#[test]
+fn m32_iii_race_a_fold_between_the_rule_iii_read_and_the_commit() {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = counted();
+    let a = case_at(0x20, b"a", 40);
+    put_on(&md, &ctx, &a, [0x30; 16]);
+    put_on(&md, &ctx, &case_at(0x21, b"b", 25), [0x31; 16]);
+    let twin = Mem::default();
+    twin.0.lock().unwrap().rows = md.0.lock().unwrap().rows.clone();
+    assert_eq!(fold(&twin, &ctx, 0xF1).folded, 2);
+    let folded: Rows = twin.0.lock().unwrap().rows.clone();
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some(folded);
+        s.before_commit = Some(Box::new(move |n: usize, r: &mut Rows| {
+            if n == first
+                && let Some(f) = pending.take()
+            {
+                *r = f;
+            }
+        }));
+        first
+    };
+    delete_of(&md, &ctx, &a, 0xD3, true).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, first, "first attempt");
+    let d3 = CommitId::from_bytes([0xD3; 16]).unwrap();
+    assert_eq!(deltas_of(&md, &ctx, b), vec![(d3, -40)]);
+    assert_eq!(shards_of(&md, &ctx, b)[0].1, 65, "the fold's shard 0");
+    assert_eq!(sum_of(&md, &ctx, b), 25);
+    assert_eq!(fold(&md, &ctx, 0xF2).folded, 1);
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(0, 25, COVERAGE_SINCE_CREATE, false)]
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 25);
+}
+
+/// M32 rule (iii): two DELETEs of the same version (X on a twin, Y here, both reading the version's +60 row) never free
+/// it twice. X commits first (its rows land between Y's reads and Y's commit); Y read the head locked, so its commit
+/// conflicts and its retry finds no current version: `IO_NOT_FOUND`, nothing written. One -60 row (X's), Σ = 5.
+#[test]
+fn m32_iii_two_deletes_of_one_version_free_it_once() {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = counted();
+    let a = case_at(0x20, b"a", 60);
+    put_on(&md, &ctx, &a, [0x30; 16]);
+    put_on(&md, &ctx, &case_at(0x21, b"b", 5), [0x31; 16]);
+    let twin = Mem::default();
+    twin.0.lock().unwrap().rows = md.0.lock().unwrap().rows.clone();
+    delete_of(&twin, &ctx, &a, 0xD1, true).unwrap();
+    let x: Rows = twin.0.lock().unwrap().rows.clone();
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some(x);
+        s.before_commit = Some(Box::new(move |n: usize, r: &mut Rows| {
+            if n == first
+                && let Some(f) = pending.take()
+            {
+                *r = f;
+            }
+        }));
+        first
+    };
+    let e = delete_of(&md, &ctx, &a, 0xD2, true).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_NOT_FOUND);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        first,
+        "Y reached its commit once, which conflicted; its retry found no version and committed nothing"
+    );
+    let d2 = CommitId::from_bytes([0xD2; 16]).unwrap();
+    assert!(
+        deltas_of(&md, &ctx, b).iter().all(|(c, _)| *c != d2),
+        "Y wrote no row"
+    );
+    let d1 = CommitId::from_bytes([0xD1; 16]).unwrap();
+    assert!(deltas_of(&md, &ctx, b).contains(&(d1, -60)));
+    assert_eq!(
+        deltas_of(&md, &ctx, b)
+            .iter()
+            .filter(|(_, d)| *d < 0)
+            .count(),
+        1,
+        "freed once"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 5);
+}
+
+/// The current version of `KEY` in `md` as a [`Case`] a DELETE can name (its generation as the head holds it).
+fn current_of(md: &Mem, ctx: &RequestContext, len: u64) -> Case {
+    use crate::pipeline::publication::tests::KEY;
+    let mut c = Case::new(0x7E, 0x7E, &[len]);
+    let head = read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: c.put.bucket,
+            key: key(KEY),
+        },
+    )
+    .unwrap();
+    c.put.generation = nv_stx_types::id::InternalGenerationId::from_bytes(
+        head.record.current.as_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    c
+}
+
+/// M32 rule (iii) and multipart: a metered Complete writes ONE row keyed by the Complete's own CommitId holding its NET
+/// change, and the completed version's `commit_id` is that same CommitId. ALLOW: a Complete of a fresh key (net change
+/// = its whole length) is then DELETEd behind a backlog past one read (so (ii) cannot pass) with all 8 shard keys held:
+/// rule (iii) passes, one -len row, Σ exact. DENY: a Complete over an existing 30-byte object holds len - 30, so (iii)
+/// falls through, (ii) is incomplete, and the slow path frees nothing (no 0x64 row written by the DELETE).
+#[test]
+fn m32_iii_a_completed_multipart_object_passes_rule_iii_only_for_its_whole_length() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete_metered, two_parts};
+    use crate::pipeline::publication::tests::KEY;
+    let len = MIN_PART_SIZE + 7;
+    let lens = i64::try_from(len).unwrap();
+    let ctx = context();
+    let b = bucket_ctx().bucket;
+    let complete_commit = CommitId::from_bytes([0xC5; 16]).unwrap();
+    for overwrite in [false, true] {
+        let md = Mem::default();
+        if overwrite {
+            // the existing object is published before the upload is created (a Complete never replaces a later head)
+            seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+            put_on(&md, &ctx, &Case::new(0x13, 0x63, &[30]), [0x52; 16]);
+        }
+        two_parts(&md, &ctx);
+        plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+        plant_backlog(&md, &ctx, b, rows_over());
+        complete_metered(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+        let net = if overwrite { lens - 30 } else { lens };
+        assert!(
+            deltas_of(&md, &ctx, b).contains(&(complete_commit, net)),
+            "the Complete's row holds its net change ({overwrite})"
+        );
+        let c = current_of(&md, &ctx, len);
+        let v = read::<nv_stx_metadata::records::publication::ObjectVersion>(
+            &md,
+            &ctx,
+            &nv_stx_metadata::authority::ObjectVersionKey {
+                bucket: b,
+                key: key(KEY),
+                generation: c.put.generation,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v.record.commit_id,
+            complete_commit.as_bytes().to_vec(),
+            "the version's commit_id is the Complete's"
+        );
+        assert_eq!(v.record.logical_length, len);
+        let before = sum_of(&md, &ctx, b);
+        if !overwrite {
+            hold_shards(&md, &ctx, b);
+        }
+        delete_of(&md, &ctx, &c, 0xD7, true).unwrap();
+        let d7 = CommitId::from_bytes([0xD7; 16]).unwrap();
+        if overwrite {
+            assert_slow(&md);
+            assert_eq!(
+                sum_of(&md, &ctx, b),
+                before,
+                "an incomplete slow read frees 0"
+            );
+        } else {
+            assert_fast(&md, &ctx, b, d7, -lens);
+            assert_eq!(sum_of(&md, &ctx, b), before - lens);
+        }
+    }
 }
