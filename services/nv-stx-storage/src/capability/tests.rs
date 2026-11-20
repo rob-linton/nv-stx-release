@@ -385,3 +385,85 @@ fn s413_the_agent_uid_is_the_nvstx_agent_account_or_none() {
     assert_eq!(agent_account_uid("nvstx-agent:x:0:0::/:/x\n", 992), None);
     assert_eq!(agent_account_uid("not a passwd line\n", 992), None);
 }
+
+/// S0.9 task 5 (CT-FFI-10; SEAM-19 §3.5): storage creates CP-015's context with the exit policy, and its exit status is
+/// one the shipped unit restarts. Oracle: the unit text, a source independent of the constant. DENY: the status is
+/// none of the runtime's statuses and not in `RestartPreventExitStatus=`; ALLOW: `Restart=on-failure` restarts it, the
+/// unit carries the status's own comment, and `[Unit]` caps a restart storm (`StartLimitIntervalSec`/`StartLimitBurst`).
+#[test]
+fn ct_ffi_10_storage_exits_on_fail_stop_with_a_status_its_unit_restarts() {
+    use nv_stx_cp_015_nvidia_transport::discovery::{FAIL_STOP_EXIT_STATUS, FailStopPolicy};
+    use nv_stx_runtime::exit;
+    assert_eq!(
+        super::ON_FAIL_STOP,
+        FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS)
+    );
+    let status = FAIL_STOP_EXIT_STATUS;
+    assert!(
+        ![
+            exit::OK,
+            exit::USAGE,
+            exit::UNAVAILABLE,
+            exit::INTERNAL,
+            exit::TEMPORARY,
+            exit::CONFIG
+        ]
+        .contains(&status)
+    );
+    assert!(!exit::NEVER_RESTARTED.contains(&status));
+
+    let unit = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/storage/systemd/nv-stx-storage.service"),
+    )
+    .expect("harness: the storage unit is not readable (NO DATA)");
+    let mut section = "";
+    let mut kv: Vec<(&str, &str, &str)> = Vec::new();
+    for l in unit.lines().map(str::trim) {
+        if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = s;
+        } else if let Some((k, v)) = l.split_once('=').filter(|_| !l.starts_with('#')) {
+            kv.push((section, k, v));
+        }
+    }
+    let get = |s: &str, k: &str| -> Vec<&str> {
+        kv.iter()
+            .filter(|(ss, kk, _)| *ss == s && *kk == k)
+            .map(|(_, _, v)| *v)
+            .collect()
+    };
+    assert_eq!(get("Service", "Restart"), ["on-failure"]);
+    let prevented: Vec<u8> = get("Service", "RestartPreventExitStatus")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(
+        !prevented.is_empty(),
+        "harness: no RestartPreventExitStatus="
+    );
+    assert!(!prevented.contains(&status), "{prevented:?}");
+    assert!(get("Service", "SuccessExitStatus").is_empty());
+    assert!(
+        unit.lines()
+            .filter(|l| l.trim_start().starts_with('#'))
+            .any(|l| l.contains(&status.to_string()) && l.contains("fail-stop")),
+        "the unit's one-line comment on the fail-stop status"
+    );
+    let interval: u32 = get("Unit", "StartLimitIntervalSec")
+        .first()
+        .expect("StartLimitIntervalSec")
+        .parse()
+        .unwrap();
+    let burst: u32 = get("Unit", "StartLimitBurst")
+        .first()
+        .expect("StartLimitBurst")
+        .parse()
+        .unwrap();
+    // a storm of restarts RestartSec=5s apart reaches the burst inside the interval, so the unit is left failed
+    assert_eq!(get("Service", "RestartSec"), ["5s"]);
+    assert!(
+        burst >= 2 && u64::from(burst) * 5 < u64::from(interval),
+        "{burst} in {interval}s"
+    );
+}
