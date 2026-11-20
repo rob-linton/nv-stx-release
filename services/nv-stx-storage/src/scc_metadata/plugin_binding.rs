@@ -33,6 +33,20 @@
 //! `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or `ext.binding.disabled` (109)
 //! T1 row. A commit, a change that changed nothing and a replay answer 200 `{"binding_id","generation"}` with the
 //! generation as the ETag and the T1 row's `AuditRef`.
+//!
+//! S2.7 task 3 slice 4: `metadata.plugin_bindings.config.get` and `.config.update`, the owner's `GET` and `PATCH
+//! …/plugin-bindings/{plugin_binding_id}/config` (SEAM-17 §3.16.5/§3.16.6, the minimal subset), over the same chain,
+//! field 6 and admission ([`config_get_input`], [`config_update_input`]):
+//! - **GET**: no If-Match, no body, fields 4 and 14 (no key: a read); CP-019's `read_binding_config` in a transaction
+//!   rolled back. 200 `{"values","revision","schema_digest"}` with the generation as the ETag, no audit (a T0 read).
+//! - **PATCH**: If-Match required (`ERR_PRECONDITION_REQUIRED` without), fields 4, 9 and 14, the body
+//!   `{"schema_digest","changes"}` (`MGT_FIELD_INVALID` otherwise). CP-019's `update_binding_config` runs the replay and
+//!   the If-Match, then this module's apply step on the stored row: the body's `schema_digest` must be the one the
+//!   binding pins (`MGT_FIELD_INVALID`, field `schema_digest`), then [`super::descriptor::binding_patch`] merges and
+//!   validates under the pinned release's descriptor. The commit writes the next generation (or nothing, for unchanged
+//!   values) with its `ext.binding.config_updated` T1 row ([`CONFIG_UPDATE_ACTION`]) and record. 200 with the GET's body,
+//!   the generation as the ETag and the T1 row's `AuditRef`; a replay whose revision was since superseded omits
+//!   `values`.
 
 use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
 use nv_stx_errors::{ErrorCode, err};
@@ -452,17 +466,7 @@ fn ok_answer(
     audit: nv_stx_metadata::authority::OutboxPosition,
     audit_event_id: [u8; 16],
 ) -> DispatchResponse {
-    use nv_stx_telemetry::audit::proto::{AuditRef, OutboxPosition, audit_ref::Position};
-    use prost::Message as _;
-    let audit_ref = AuditRef {
-        stream: Some(super::profile_stream(scope)),
-        event_id: audit_event_id.to_vec(),
-        position: Some(Position::Outbox(OutboxPosition {
-            partition: u32::from(audit.partition),
-            commit_order: audit.commit_order,
-        })),
-    }
-    .encode_to_vec();
+    let audit_ref = encoded_audit_ref(scope, audit, audit_event_id);
     DispatchResponse {
         status,
         body: format!(
@@ -474,6 +478,25 @@ fn ok_answer(
         etag_revision: Some(generation),
         audit_ref,
     }
+}
+
+/// The encoded T1 `AuditRef` of a commit's audit row at `audit` in `scope`'s namespace.
+fn encoded_audit_ref(
+    scope: nv_stx_types::NamespaceScope,
+    audit: nv_stx_metadata::authority::OutboxPosition,
+    audit_event_id: [u8; 16],
+) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{AuditRef, OutboxPosition, audit_ref::Position};
+    use prost::Message as _;
+    AuditRef {
+        stream: Some(super::profile_stream(scope)),
+        event_id: audit_event_id.to_vec(),
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: u32::from(audit.partition),
+            commit_order: audit.commit_order,
+        })),
+    }
+    .encode_to_vec()
 }
 
 /// CP-019's refusal as its problem document; `MD_AMBIGUOUS_COMMIT` carries `commit` to reconcile by.
@@ -1279,5 +1302,432 @@ pub(super) fn change_answer(
             )
         }
         Err(e) => refusal_answer(e, id, commit),
+    }
+}
+
+/// (S2.7 task 3 slice 4) The operation CP-023 names through `metadata.dispatch` for `GET …/config`.
+pub(crate) const OP_BINDING_CONFIG_GET: &str = "metadata.plugin_bindings.config.get";
+/// (S2.7 task 3 slice 4) The operation CP-023 names through `metadata.dispatch` for `PATCH …/config`.
+pub(crate) const OP_BINDING_CONFIG_UPDATE: &str = "metadata.plugin_bindings.config.update";
+
+/// The PATCH route's registry operation (SEAM-17), recorded in the idempotency record.
+pub(crate) const CONFIG_UPDATE_OPERATION: &str = "namespaces.buckets.plugin_bindings.config.update";
+
+/// The PATCH route's registry `audit_code`, the `ext.binding.config_updated` event's `action` (proposed; the SEAM-17/18
+/// owner nv-stx3's confirmation pending: one constant to swap, held to the registry row by a test).
+pub(crate) const CONFIG_UPDATE_ACTION: u32 = 117;
+
+/// A checked `GET …/config`: nothing granted or read yet.
+#[derive(Debug, PartialEq)]
+pub(super) struct ConfigGetInput {
+    pub(super) scope: nv_stx_types::NamespaceScope,
+    pub(super) bucket: BucketId,
+    pub(super) binding: BindingId,
+    pub(super) actor: nv_stx_types::id::PrincipalId,
+}
+
+/// `request`'s [`ConfigGetInput`].
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, no field 4 or 14, a body),
+/// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding), `ERR_REVISION_CONFLICT` (an If-Match: the route
+/// takes none).
+pub(super) fn config_get_input(request: &DispatchRequest) -> Result<ConfigGetInput, ErrorCode> {
+    let (scope, bucket) = chain_bucket(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // fields 4 and 14: the actor CP-019's owner check reads, at the session's generation (a read has no key)
+    let actor = request
+        .principal
+        .as_ref()
+        .and_then(dispatch::PrincipalContext::to_domain)
+        .map(|p| p.principal)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    if request.principal_state_generation == 0 || !request.body.is_empty() {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket (CP-019)
+    let binding = binding_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    if request.if_match.is_some() {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    Ok(ConfigGetInput {
+        scope,
+        bucket,
+        binding,
+        actor,
+    })
+}
+
+/// The PATCH route's JSON body (`components.v1.json` `PluginBindingConfigPatch`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigPatchBody {
+    schema_digest: String,
+    changes: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// One change of the body as the PCFG engine takes it: `{"op":"set","path","value"}` or `{"op":"unset","path"}`,
+/// nothing else; `None` otherwise.
+fn change_of(
+    mut c: serde_json::Map<String, serde_json::Value>,
+) -> Option<nv_stx_mgmt_api::pcfg::settings::Change> {
+    use nv_stx_mgmt_api::pcfg::settings::Change as PcfgChange;
+    let op = c.remove("op")?;
+    let path = c.remove("path")?.as_str()?.to_owned();
+    let value = c.remove("value");
+    if !c.is_empty() {
+        return None;
+    }
+    match (op.as_str()?, value) {
+        ("set", Some(value)) => Some(PcfgChange::Set { path, value }),
+        ("unset", None) => Some(PcfgChange::Unset { path }),
+        _ => None,
+    }
+}
+
+/// A checked `PATCH …/config`: nothing granted, read or written yet.
+#[derive(Debug, PartialEq)]
+pub(super) struct ConfigUpdateInput {
+    pub(super) scope: nv_stx_types::NamespaceScope,
+    pub(super) bucket: BucketId,
+    pub(super) binding: BindingId,
+    pub(super) caller: super::Caller,
+    pub(super) if_match: u64,
+    pub(super) schema_digest: [u8; 32],
+    pub(super) changes: Vec<nv_stx_mgmt_api::pcfg::settings::Change>,
+}
+
+/// `request`'s [`ConfigUpdateInput`].
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, fields 4/9/14),
+/// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding), `ERR_PRECONDITION_REQUIRED` (no If-Match),
+/// `MGT_FIELD_INVALID` (a body other than `{"schema_digest","changes"}` with each change well formed).
+pub(super) fn config_update_input(
+    request: &DispatchRequest,
+) -> Result<ConfigUpdateInput, ErrorCode> {
+    let (scope, bucket) = chain_bucket(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let caller = super::caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket (CP-019)
+    let binding = binding_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    // SEAM-17 INV-MGT-11: a configuration change is never applied blind (the agent's IfMatchRequired refuses it first)
+    let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let body: ConfigPatchBody = serde_json::from_slice(&request.body).map_err(|_| invalid)?;
+    let schema_digest = sha256_text(&body.schema_digest).ok_or(invalid)?;
+    let changes = body
+        .changes
+        .into_iter()
+        .map(change_of)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(invalid)?;
+    Ok(ConfigUpdateInput {
+        scope,
+        bucket,
+        binding,
+        caller,
+        if_match,
+        schema_digest,
+        changes,
+    })
+}
+
+/// `sha256:` and the lowercase hex of `digest`.
+fn digest_text(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(7 + 2 * digest.len());
+    s.push_str("sha256:");
+    for b in digest {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// The configuration's answer body (`components.v1.json` `PluginBindingConfig`): `values` (omitted when `values` is
+/// `None`: a replay whose revision was since superseded), the generation as `revision` and the pinned `schema_digest`.
+pub(super) fn config_body(
+    values: Option<serde_json::Value>,
+    generation: u64,
+    schema_digest: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut body = serde_json::Map::new();
+    if let Some(v) = values {
+        body.insert("values".into(), v);
+    }
+    body.insert("revision".into(), generation.to_string().into());
+    body.insert("schema_digest".into(), digest_text(schema_digest).into());
+    serde_json::to_vec(&body).map_err(|_| err::ERR_INTERNAL)
+}
+
+/// A configuration change's `ext.binding.config_updated` event, all but its details.
+pub(super) struct ConfigEvent {
+    pub(super) common: BindingEvent,
+}
+
+impl ConfigEvent {
+    /// The unencoded event of `a` (SEAM-18 ruling R27: IDs, digest, generations and the changed count; never a value,
+    /// a JSON Pointer or schema text).
+    pub(super) fn event(
+        &self,
+        a: &nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigAudit<'_>,
+    ) -> nv_stx_telemetry::audit::proto::AuditEvent {
+        use nv_stx_telemetry::audit::proto::{self, audit_details::Details};
+        let b = a.binding;
+        let mut ev = self.common.envelope(
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_CONFIG_UPDATED,
+            CONFIG_UPDATE_ACTION,
+        );
+        ev.details = Some(proto::AuditDetails {
+            details: Some(Details::ExtBindingConfigUpdated(
+                proto::ExtBindingConfigUpdated {
+                    binding_id: b.binding_id.clone(),
+                    installation_id: b.installation_id.clone(),
+                    release_digest: b.release_digest.clone(),
+                    binding_generation: b.generation,
+                    binding_set_generation: a.binding_set_generation,
+                    changed_count: a.changed_count,
+                },
+            )),
+        });
+        ev
+    }
+
+    /// The `audit.required` outbox draft (partition 0) carrying the encoded event of `a`, and the event's ID.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event: nothing commits without its audit row.
+    pub(super) fn draft(
+        self,
+        a: &nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigAudit<'_>,
+    ) -> Result<(nv_stx_metadata::authority::OutboxEventDraft, [u8; 16]), nv_stx_errors::NvStxError>
+    {
+        let ev = self.event(a);
+        self.common.draft_of(&ev)
+    }
+}
+
+/// The apply step `update_binding_config` runs on the stored row: the request's `schema_digest` against the binding's
+/// pin, then [`super::descriptor::binding_patch`].
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` for another `schema_digest` (SEAM-17 §3.16.6 step 2), else `binding_patch`'s refusal.
+pub(super) fn apply_patch(
+    descriptor: Option<&super::descriptor::StagedDescriptor>,
+    schema_digest: &[u8; 32],
+    changes: &[nv_stx_mgmt_api::pcfg::settings::Change],
+    row: &PluginBinding,
+) -> Result<nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings, ErrorCode> {
+    if row.schema_digest.as_slice() != schema_digest {
+        tracing::info!(
+            field = "schema_digest",
+            "binding config update refused: the schema digest is not the one the binding pins"
+        );
+        return Err(nv_stx_errors::mgt::MGT_FIELD_INVALID);
+    }
+    let (settings, changed_count) = super::descriptor::binding_patch(
+        descriptor,
+        &row.schema_digest,
+        row.settings.as_deref(),
+        changes,
+    )?;
+    Ok(nv_stx_cp_019_tikv_metadata::plugin_binding::NextSettings {
+        settings,
+        changed_count,
+    })
+}
+
+impl super::ProductHandler {
+    /// S2.7 task 3 slice 4: the bucket owner's `GET …/plugin-bindings/{plugin_binding_id}/config` (module docs).
+    pub(super) fn config_get(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
+        let input = match config_get_input(request) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let Admitted {
+            deadline, grant, ..
+        } = match self.admit(input.scope, input.bucket, request.deadline_unix_ms) {
+            Ok(a) => a,
+            Err(code) => return refuse(code, id),
+        };
+        // the BindingAdmin scope carries a CommitId; a read commits nothing under it
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let Ok(commit) = nv_stx_kernel::ids::mint::<
+            nv_stx_kernel::ids::Storage,
+            nv_stx_types::id::CommitKind,
+        >(&mut entropy) else {
+            tracing::error!("SCC binding config read: no CommitId drawn");
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_binding_admin(
+            grant,
+            input.actor,
+            commit,
+            deadline,
+        );
+        let read = self.rt.block_on(
+            nv_stx_cp_019_tikv_metadata::plugin_binding::read_binding_config(
+                self.authority.authority(),
+                &md_scope,
+                &input.actor,
+                input.binding,
+            ),
+        );
+        let config = match read {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "SCC binding config read refused by CP-019");
+                return refuse(e.code(), id);
+            }
+        };
+        let body = super::descriptor::config_values(config.settings.as_deref())
+            .and_then(|v| config_body(Some(v), config.generation, &config.schema_digest));
+        match body {
+            Ok(body) => DispatchResponse {
+                status: 200,
+                body,
+                etag_revision: Some(config.generation),
+                audit_ref: Vec::new(),
+            },
+            Err(code) => refuse(code, id),
+        }
+    }
+
+    /// S2.7 task 3 slice 4: the bucket owner's `PATCH …/plugin-bindings/{plugin_binding_id}/config` (module docs).
+    pub(super) fn config_update(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        let input = match config_update_input(request) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let Admitted {
+            boot_epoch,
+            deadline,
+            policy_generation,
+            grant,
+        } = match self.admit(input.scope, input.bucket, request.deadline_unix_ms) {
+            Ok(a) => a,
+            Err(code) => return refuse(code, id),
+        };
+        // CommitId, AuditEventId and OutboxEventId are the storage kernel's to mint (SEAM-02)
+        use nv_stx_kernel::ids::Storage;
+        use nv_stx_types::id::{AuditEventKind, CommitKind, OutboxEventKind};
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let ids = (
+            nv_stx_kernel::ids::mint::<Storage, CommitKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, AuditEventKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+        );
+        let (Ok(commit), Ok(audit_event), Ok(audit_outbox), Ok(changed_id)) = ids else {
+            tracing::error!(
+                "SCC binding config update: no CommitId, AuditEventId or OutboxEventId drawn"
+            );
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let now = crate::exec::audit_s1::wall_ns();
+        let event = ConfigEvent {
+            common: BindingEvent {
+                event_id: *audit_event.as_bytes(),
+                outbox_event_id: audit_outbox,
+                commit,
+                policy_generation,
+                node: *self.local.issuer.node.as_bytes(),
+                boot_epoch,
+                scope: input.scope,
+                bucket: input.bucket,
+                actor: *input.caller.principal.as_bytes(),
+                request_id: *id,
+                occurred_unix_ns: now,
+                idempotency_digest: input.caller.actor_key_digest,
+            },
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_binding_admin(
+            grant,
+            input.caller.principal,
+            commit,
+            deadline,
+        );
+        let idem = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateIdempotency {
+            actor: input.caller.principal,
+            key_fingerprint: input.caller.fingerprint,
+            binding_digest: input.caller.digest,
+            operation: CONFIG_UPDATE_OPERATION.into(),
+            committed_unix_ms: now.div_euclid(1_000_000).max(1),
+        };
+        let events = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateEvents {
+            changed_id,
+            time_ns: now,
+            policy_generation,
+            audit: move |a: &nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigAudit<'_>| {
+                event.draft(a)
+            },
+        };
+        let descriptor = self.staged_descriptor.clone();
+        let (schema_digest, changes) = (input.schema_digest, input.changes);
+        let apply = move |row: &PluginBinding| {
+            apply_patch(descriptor.as_deref(), &schema_digest, &changes, row)
+                .map_err(|code| nv_stx_errors::NvStxError::builder(code).build())
+        };
+        let req = nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigChange {
+            binding: input.binding,
+            if_match: input.if_match,
+        };
+        let result = self.rt.block_on(
+            nv_stx_cp_019_tikv_metadata::plugin_binding::update_binding_config(
+                self.authority.authority(),
+                &md_scope,
+                req,
+                &idem,
+                apply,
+                events,
+            ),
+        );
+        config_answer(result, input.scope, id, commit)
+    }
+}
+
+/// The dispatch answer to CP-019's result of a configuration change: a commit (a change or none) or a replay is 200 with
+/// the configuration (without `values` on a replay whose revision was since superseded), the generation as the ETag and
+/// the encoded T1 `AuditRef` of the first commit's row; `MD_AMBIGUOUS_COMMIT` carries `commit` to reconcile by; any
+/// other refusal is its registered problem document.
+pub(super) fn config_answer(
+    result: Result<
+        nv_stx_cp_019_tikv_metadata::plugin_binding::BindingConfigDone,
+        nv_stx_errors::NvStxError,
+    >,
+    scope: nv_stx_types::NamespaceScope,
+    id: &[u8; 16],
+    commit: nv_stx_types::id::CommitId,
+) -> DispatchResponse {
+    let c = match result {
+        Ok(c) => c,
+        Err(e) => return refusal_answer(e, id, commit),
+    };
+    tracing::info!(
+        replayed = c.replayed,
+        changed = c.changed,
+        generation = c.config.generation,
+        audit.partition = c.audit.partition,
+        audit.commit_order = c.audit.commit_order,
+        "SCC binding config update: committed with its T1 audit row and idempotency record"
+    );
+    let values = if c.values_known {
+        match super::descriptor::config_values(c.config.settings.as_deref()) {
+            Ok(v) => Some(v),
+            Err(code) => return refuse(code, id),
+        }
+    } else {
+        None
+    };
+    match config_body(values, c.config.generation, &c.config.schema_digest) {
+        Ok(body) => DispatchResponse {
+            status: 200,
+            body,
+            etag_revision: Some(c.config.generation),
+            audit_ref: encoded_audit_ref(scope, c.audit, c.audit_event_id),
+        },
+        Err(code) => refuse(code, id),
     }
 }

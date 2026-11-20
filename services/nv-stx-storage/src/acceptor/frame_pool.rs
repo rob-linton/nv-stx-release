@@ -38,14 +38,17 @@ pub(super) fn give_back(buf: Vec<u8>) {
 }
 
 fn keep(buf: Vec<u8>) {
-    if buf.len() != FRAME_LEN {
-        return;
-    }
-    if let Ok(mut f) = FREE.lock()
+    if buf.len() == FRAME_LEN
+        && let Ok(mut f) = FREE.lock()
         && f.len() < KEEP
     {
         f.push(buf);
+        return;
     }
+    // the free path: a buffer of another length, or one beyond KEEP, is freed here (wiped first by `Frame::drop`)
+    #[cfg(test)]
+    tests::note_freed(&buf);
+    drop(buf);
 }
 
 /// One received packet: its buffer and the packet's length.
@@ -72,12 +75,14 @@ impl Drop for Frame {
 
 /// Zeroes `b`, the INV-TR-05 wipe, at memset speed (s627q C2, XO ruling of 20 Nov 2026). `zeroize`'s per-byte volatile
 /// stores cost 0.37 CPU s/GiB on the drive threads of a 4-drive x86 PUT. `fill(0)` lowers to the vectorised memset.
-/// `black_box` hands the zeroed slice to an opaque use the optimiser must assume reads it, so the stores are never
-/// removed as dead, not even on the path where [`keep`] frees the buffer. The fence keeps them before the hand-off.
-/// Safe code: the crate forbids `unsafe`.
+/// `zeroize::optimization_barrier` (zeroize's own "plain fill, then barrier" primitive: an `asm!` that takes the
+/// slice's address and may read it, on x86_64 and aarch64) makes the optimiser keep every store, also on the path where
+/// [`keep`] frees the buffer, where a wipe before the free would otherwise be a dead store (`std::hint::black_box` is
+/// only best-effort, so it is not used: XO, #3361 M1 MAJOR, tenancy). The fence keeps the stores before the hand-off.
+/// Safe code here: the crate forbids `unsafe`.
 fn wipe(b: &mut [u8]) {
     b.fill(0);
-    std::hint::black_box(&mut *b);
+    zeroize::optimization_barrier(&*b);
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -101,6 +106,38 @@ pub(super) mod tests {
 
     pub(super) fn note(buf: &[u8], len: usize) {
         LAST.with(|l| l.set(Some((buf.as_ptr() as usize, len))));
+    }
+
+    thread_local! {
+        /// The (address, all zero) of the last buffer this thread freed instead of keeping: the free path's test seam.
+        static FREED: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+    }
+
+    /// Called by [`super::keep`] just before it frees a buffer: whether every byte of it is zero at that moment.
+    pub(super) fn note_freed(buf: &[u8]) {
+        let zero = buf.iter().all(|&x| x == 0);
+        FREED.with(|f| f.set(Some((buf.as_ptr() as usize, zero))));
+    }
+
+    /// DENY (SEAM-09 INV-TR-05, #3361 M1/L1): on the free path (a buffer [`super::keep`] does not keep: here one whose
+    /// length is not `FRAME_LEN`), the packet's bytes are zero when the buffer is freed, so no tenant's payload is left
+    /// in freed heap memory. The bytes are read at the free itself (`note_freed`), in debug and release builds.
+    #[test]
+    fn s627q_c2_the_free_path_wipes_before_the_buffer_is_freed() {
+        for len in [1usize, 31, 4097, super::FRAME_LEN + 1] {
+            let mut buf = vec![0u8; len];
+            buf.fill(0xC3);
+            let at = buf.as_ptr() as usize;
+            let frame = super::freeze(buf, len);
+            assert!(frame.iter().all(|&x| x == 0xC3));
+            FREED.with(|f| f.set(None));
+            drop(frame);
+            assert_eq!(
+                FREED.with(Cell::get),
+                Some((at, true)),
+                "len {len}: the freed buffer still held packet bytes, or was not freed"
+            );
+        }
     }
 
     /// The (address, length) of the last packet this thread received into a pooled buffer.
