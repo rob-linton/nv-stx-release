@@ -212,6 +212,26 @@ impl MembershipPort for Record {
             audit_seq: u64::try_from(audit.len()).unwrap(),
         })
     }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        let mut rec = self.rec.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        Ok(out)
+    }
 }
 
 impl Record {

@@ -10,11 +10,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, METHOD_METADATA_DISPATCH, METHOD_ROUTE};
+use nv_stx_mgmt_api::dispatch::{
+    self, DispatchRequest, METHOD_FRONTEND_CONFIG_INTERNAL, METHOD_METADATA_DISPATCH, METHOD_ROUTE,
+    OPERATION_FRONTEND_CONFIG_INTERNAL,
+};
 use nv_stx_provider_sdk::nvpv::{
     self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd,
 };
 
+use crate::ingress_groups::FrontendBinding;
 use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
 
 /// The one family CP-023 offers in slice 1: `(id, major, minor)` (nv-stx6's ruling 1; SEAM-16 §3.19.5, CT-EXT-80).
@@ -28,6 +32,13 @@ pub const ENV_RELEASE_DIGEST: &str = "NVSTX_PROVIDER_RELEASE_DIGEST";
 
 /// The agent's uid, decimal: the only account whose sessions are served (`SO_PEERCRED`).
 pub const ENV_HOST_UID: &str = "NVSTX_PROVIDER_HOST_UID";
+
+/// (S5.8 slice 9) This node's `[frontend] ingress_group`, which the helper writes from the root-owned node.toml
+/// (`nv_stx_config::bootstrap::CP023_ENV_FRONTEND_INGRESS_GROUP`; the literal is pinned to it by a test).
+pub const ENV_FRONTEND_INGRESS_GROUP: &str = "NVSTX_CP023_FRONTEND_INGRESS_GROUP";
+
+/// (S5.8 slice 9) This node's `[frontend] frontend`, as [`ENV_FRONTEND_INGRESS_GROUP`].
+pub const ENV_FRONTEND_ID: &str = "NVSTX_CP023_FRONTEND_ID";
 
 /// The `FileDescriptorName=` of the provider's `nvpv/1` socket.
 pub const FD_NAME: &str = "nvpv";
@@ -74,14 +85,21 @@ pub struct ProviderConfig {
     pub release_digest: [u8; 32],
     /// The agent's uid; a session from any other account is refused.
     pub host_uid: u32,
+    /// (S5.8 slice 9) This node's frontend binding, the only scope the closed internal frontend-config op renders;
+    /// `None` when the drop-in carries none (the op then refuses, fail closed).
+    pub frontend: Option<FrontendBinding>,
 }
 
 impl ProviderConfig {
     /// Reads [`ENV_RELEASE_DIGEST`] and [`ENV_HOST_UID`] through `get` (the process environment in `main`).
     ///
+    /// (S5.8 slice 9) Also [`ENV_FRONTEND_INGRESS_GROUP`] and [`ENV_FRONTEND_ID`]: both absent is no binding; both set
+    /// is the binding.
+    ///
     /// # Errors
     /// [`EnvError`] naming the variable: absent, a digest that is not 64 lowercase hex characters or is all zero, or
-    /// a uid that is not a decimal `u32`.
+    /// a uid that is not a decimal `u32`; one frontend variable without the other, a group that is not a canonical
+    /// `ig_` ID or a frontend that is not a SEAM-12 token.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, EnvError> {
         let digest =
             get(ENV_RELEASE_DIGEST).ok_or_else(|| env_err(ENV_RELEASE_DIGEST, "is not set"))?;
@@ -91,9 +109,11 @@ impl ProviderConfig {
         let host_uid = parse_decimal(&uid)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| env_err(ENV_HOST_UID, "must be a decimal u32"))?;
+        let frontend = frontend_binding(get(ENV_FRONTEND_INGRESS_GROUP), get(ENV_FRONTEND_ID))?;
         Ok(Self {
             release_digest,
             host_uid,
+            frontend,
         })
     }
 
@@ -107,6 +127,28 @@ impl ProviderConfig {
             service_identity_ref: String::new(),
         }
     }
+}
+
+/// (S5.8 slice 9) The binding from the two variables' values: none when both are absent.
+fn frontend_binding(
+    group: Option<String>,
+    frontend: Option<String>,
+) -> Result<Option<FrontendBinding>, EnvError> {
+    use nv_stx_net::haproxy::Token;
+    use nv_stx_types::id::IngressGroupId;
+    let (group, frontend) = match (group, frontend) {
+        (None, None) => return Ok(None),
+        (Some(g), Some(f)) => (g, f),
+        (None, Some(_)) => return Err(env_err(ENV_FRONTEND_INGRESS_GROUP, "is not set")),
+        (Some(_), None) => return Err(env_err(ENV_FRONTEND_ID, "is not set")),
+    };
+    let group = IngressGroupId::parse_text(&group)
+        .ok()
+        .filter(|g| g.to_text() == group)
+        .ok_or_else(|| env_err(ENV_FRONTEND_INGRESS_GROUP, "must be a canonical ig_ ID"))?;
+    let frontend =
+        Token::new(&frontend).ok_or_else(|| env_err(ENV_FRONTEND_ID, "must be a SEAM-12 token"))?;
+    Ok(Some(FrontendBinding { group, frontend }))
 }
 
 /// 64 lowercase hex characters, not all zero.
@@ -168,6 +210,66 @@ pub fn route(
     body: &[u8],
     forward: &dyn MetadataForward,
 ) -> HandlerResult {
+    route_full(family, method, body, forward, None, &NoKmsRelay)
+}
+
+/// (S4.14) A relay client that posts nothing: every key route answers 503 (a process with no KMS endpoint or leaf).
+#[derive(Debug)]
+pub struct NoKmsRelay;
+
+impl crate::kms_admin::KmsRelay for NoKmsRelay {
+    fn post(&self, _: &[u8], _: Duration) -> Result<Vec<u8>, crate::kms_admin::PostFailure> {
+        Err(crate::kms_admin::PostFailure::NoEndpoint)
+    }
+}
+
+/// [`route`], with (S4.14) the cluster key routes posted through `relay` (`crate::kms_admin`). The field gate runs on
+/// every routed request first: a `kms_admin` hop on any other route, or a key route without its own hop, is refused
+/// before any handler runs.
+///
+/// # Errors
+/// As [`route`].
+pub fn route_with(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    relay: &dyn crate::kms_admin::KmsRelay,
+) -> HandlerResult {
+    route_full(family, method, body, forward, None, relay)
+}
+
+/// [`route`] on a session whose process holds `binding` (S5.8 slice 9): also the closed internal op on
+/// [`METHOD_FRONTEND_CONFIG_INTERNAL`] ([`internal`]).
+///
+/// # Errors
+/// As [`route`]; and [`internal`]'s.
+pub fn route_bound(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    binding: Option<&FrontendBinding>,
+) -> HandlerResult {
+    route_full(family, method, body, forward, binding, &NoKmsRelay)
+}
+
+/// [`route_bound`] and [`route_with`] in one: the closed internal op for `binding` (S5.8 slice 9), and the cluster key
+/// routes posted through `relay` (S4.14) behind the KMS hop's field gate.
+///
+/// # Errors
+/// As [`route`]; and [`internal`]'s.
+pub fn route_full(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    binding: Option<&FrontendBinding>,
+    relay: &dyn crate::kms_admin::KmsRelay,
+) -> HandlerResult {
+    if method == METHOD_FRONTEND_CONFIG_INTERNAL {
+        return internal(body, forward, binding);
+    }
     if method != METHOD_ROUTE {
         return handle(family, method, body);
     }
@@ -189,6 +291,32 @@ pub fn route(
             return Err("ERR_MALFORMED_MESSAGE");
         }
     };
+    // Rule (SEAM-16 provider egress, CP-023 KMS hop): the field gate, before any handler (R1b (3), (4))
+    match crate::kms_admin::gate(&request) {
+        Err(code) => {
+            tracing::warn!(
+                provider = "cp-023",
+                code = code.name().unwrap_or("unregistered"),
+                "routed request refused by the KMS hop gate"
+            );
+            let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
+            return dispatch::problem_response(code, &id)
+                .map(|r| prost::Message::encode_to_vec(&r))
+                .ok_or("ERR_INTERNAL");
+        }
+        Ok(Some(_)) => {
+            return Ok(prost::Message::encode_to_vec(&crate::kms_admin::route(
+                request, relay,
+            )));
+        }
+        Ok(None) => {}
+    }
+    // SEAM-14 INV-AUZ-15: the internal op is never routed (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+    // option b)): on the routed path it is any unserved operation
+    if request.operation == OPERATION_FRONTEND_CONFIG_INTERNAL {
+        tracing::warn!("cp-023: the internal frontend-config op on the routed path; refused");
+        return handle(family, method, body);
+    }
     // S6.23 M9-2: the cluster-membership routes (system principals only)
     if crate::membership::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::membership::route(
@@ -198,6 +326,18 @@ pub fn route(
     // WP-D3-19 task 2: the tenant and namespace /limits routes
     if crate::limits::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::limits::route(
+            &request, forward,
+        )));
+    }
+    // q143 PR 3: one bucket's integrity setting; the owner decision is CP-019's, behind the same pre-check
+    if crate::bucket_integrity::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::bucket_integrity::route(&request, &TenantHomePrecheck, forward),
+        ));
+    }
+    // (SEAM-06 §3.15.5) the S/time-policy read and change
+    if crate::time_policy::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(&crate::time_policy::route(
             &request, forward,
         )));
     }
@@ -223,6 +363,8 @@ pub fn route(
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)
         }
+        // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
+        crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
         // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)
@@ -232,6 +374,15 @@ pub fn route(
         crate::plugin_binding::DISABLE_OPERATION => {
             crate::plugin_binding::change(&request, forward, crate::plugin_binding::Verb::Disable)
         }
+        // S2.7 task 3 slice 4: the bucket owner's binding config read and change (decided by CP-019, the same docs)
+        crate::plugin_binding::CONFIG_GET_OPERATION => {
+            crate::plugin_binding::config_get(&request, forward)
+        }
+        crate::plugin_binding::CONFIG_UPDATE_OPERATION => crate::plugin_binding::change(
+            &request,
+            forward,
+            crate::plugin_binding::Verb::ConfigUpdate,
+        ),
         // the bucket owner's read of one binding (decided by CP-019, the same docs)
         crate::plugin_binding::GET_OPERATION => crate::plugin_binding::get(&request, forward),
         // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)
@@ -241,6 +392,31 @@ pub fn route(
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))
+}
+
+/// The closed internal path ([`METHOD_FRONTEND_CONFIG_INTERNAL`], S5.8 slice 9): exactly one operation,
+/// [`OPERATION_FRONTEND_CONFIG_INTERNAL`], answered by [`crate::ingress_groups::frontend_config_internal`] for
+/// `binding`. The session's peer is the agent (`SO_PEERCRED`, checked before `HELLO` by
+/// [`nvpv::serve_session`]); no principal arrives here, so every other operation is refused.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` for a body that does not decode; `ERR_UNSUPPORTED` for any other operation.
+fn internal(
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    binding: Option<&FrontendBinding>,
+) -> HandlerResult {
+    let Ok(request) = dispatch::decode_request(body) else {
+        return Err("ERR_MALFORMED_MESSAGE");
+    };
+    // SEAM-14 INV-AUZ-15: one closed, read-only operation on this path; nothing else without a principal
+    if request.operation != OPERATION_FRONTEND_CONFIG_INTERNAL {
+        tracing::warn!("cp-023: another operation on the internal path; refused");
+        return Err("ERR_UNSUPPORTED");
+    }
+    Ok(prost::Message::encode_to_vec(
+        &crate::ingress_groups::frontend_config_internal(&request, binding, forward),
+    ))
 }
 
 /// The forward of the inner request over this session: the agent's host method `0x0101` `metadata.dispatch`, nested
@@ -282,16 +458,48 @@ const NOT_SENT: [&str; 3] = [
 ];
 
 /// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`].
-#[derive(Debug)]
 pub struct RouteSession {
     requester: Requester,
+    /// (S4.14) The KMS card's relay client for the cluster key routes.
+    relay: std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+    /// (S5.8 slice 9) The process's frontend binding, for the closed internal op.
+    frontend: Option<FrontendBinding>,
+}
+
+impl fmt::Debug for RouteSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteSession")
+            .field("requester", &self.requester)
+            .field("frontend", &self.frontend)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RouteSession {
-    /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves).
+    /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves), posting no KMS hop.
     #[must_use]
-    pub const fn new(requester: Requester) -> Self {
-        Self { requester }
+    pub fn new(requester: Requester) -> Self {
+        Self::with_relay(requester, std::sync::Arc::new(NoKmsRelay))
+    }
+
+    /// (S4.14) [`RouteSession::new`], posting the cluster key routes through `relay`.
+    #[must_use]
+    pub fn with_relay(
+        requester: Requester,
+        relay: std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+    ) -> Self {
+        Self {
+            requester,
+            relay,
+            frontend: None,
+        }
+    }
+
+    /// The same session, holding `frontend` for the closed internal op (S5.8 slice 9).
+    #[must_use]
+    pub fn with_frontend(mut self, frontend: Option<FrontendBinding>) -> Self {
+        self.frontend = frontend;
+        self
     }
 }
 
@@ -301,7 +509,14 @@ impl nvpv::Session for RouteSession {
             requester: &self.requester,
             family,
         };
-        route(family, method, body, &forward)
+        route_full(
+            family,
+            method,
+            body,
+            &forward,
+            self.frontend.as_ref(),
+            &*self.relay,
+        )
     }
 
     fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
@@ -319,6 +534,22 @@ impl nvpv::Session for RouteSession {
 /// on. `stop` is checked before and after every accept, so a caller sets it and then connects once to wake the loop.
 /// Returns the number of sessions it ran.
 pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &AtomicBool) -> u64 {
+    serve_listener_with(
+        listener,
+        cfg,
+        stop,
+        &(std::sync::Arc::new(NoKmsRelay) as std::sync::Arc<dyn crate::kms_admin::KmsRelay>),
+    )
+}
+
+/// (S4.14) [`serve_listener`], posting the cluster key routes through `relay` (`main` builds
+/// [`crate::kms_admin::MtlsRelay::from_env`]).
+pub fn serve_listener_with(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    stop: &AtomicBool,
+    relay: &std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+) -> u64 {
     let mut sessions = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let mut stream = match listener.accept() {
@@ -334,7 +565,7 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
             break;
         }
         sessions = sessions.saturating_add(1);
-        serve_one(&mut stream, cfg);
+        serve_one_with(&mut stream, cfg, relay);
     }
     sessions
 }
@@ -342,11 +573,25 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
 /// Serves one `nvpv/1` session on an accepted `stream` (the body of [`serve_listener`]'s loop): this
 /// configuration's `HELLO`, the agent's uid and [`handle`]. The end, or the refusal, is logged.
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
+    serve_one_with(
+        stream,
+        cfg,
+        &(std::sync::Arc::new(NoKmsRelay) as std::sync::Arc<dyn crate::kms_admin::KmsRelay>),
+    );
+}
+
+/// (S4.14) [`serve_one`], posting the cluster key routes through `relay`.
+pub fn serve_one_with(
+    stream: &mut UnixStream,
+    cfg: &ProviderConfig,
+    relay: &std::sync::Arc<dyn crate::kms_admin::KmsRelay>,
+) {
     // SEAM-16 INV-EXT-85: serve reads SO_PEERCRED only in the initial pid namespace (no PrivatePIDs, nv-stx6's
     // ruling 5) and refuses another account before sending anything
     // KMS 2e (ii-a2): routed requests, with the host method the security-profile route forwards through
     let requester = Requester::new();
-    let mut session = RouteSession::new(requester.clone());
+    let mut session = RouteSession::with_relay(requester.clone(), std::sync::Arc::clone(relay))
+        .with_frontend(cfg.frontend.clone());
     match nvpv::serve_session(
         stream,
         &cfg.hello(),

@@ -14,11 +14,12 @@
 //!   file's emitted bytes, and trims the log records oldest-first to [`MAX_BUNDLE_BYTES`].
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use aws_lc_rs::digest;
 use nv_stx_mgmt_api::inventory::{
-    self as wire, ClaimView, DpuView, HostClassView, HostView, NicView, NodeInventoryView,
-    ObservedAtView,
+    self as wire, ClaimView, DebugQualificationView, DpuView, HostClassView, HostView, NicView,
+    NodeInventoryView, ObservedAtView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::support_bundle::{
@@ -56,6 +57,79 @@ pub(crate) struct InventoryFacts {
     pub(crate) agent_build: String,
     /// When the facts were observed.
     pub(crate) at: ObservedAt,
+    /// The debug qualification read at startup ([`debug_qualification`]); all null until one is attached.
+    pub(crate) debug: DebugQualificationView,
+}
+
+/// The files the debug qualification reads (S2.11, WP-D1-11 task 1), relative to the filesystem root, in
+/// [`DebugQualificationView`]'s member order: kernel settings under `/proc` and `/sys` and the agent's own limits,
+/// nothing else. Each is opened read-only ([`std::fs::File::open`]) and read to at most [`MAX_QUALIFICATION_BYTES`];
+/// nothing here writes, and a change to any setting needs the operator's go.
+pub(crate) const DEBUG_QUALIFICATION_FILES: [&str; 5] = [
+    "sys/kernel/security/lockdown",
+    "proc/sys/kernel/yama/ptrace_scope",
+    "proc/sys/kernel/core_pattern",
+    "proc/sys/kernel/perf_event_paranoid",
+    "proc/self/limits",
+];
+/// The most bytes read from one qualification file.
+const MAX_QUALIFICATION_BYTES: u64 = 8 * 1024;
+/// The longest `core_pattern` reported.
+const MAX_CORE_PATTERN: usize = 128;
+
+/// One qualification file's text, read-only and bounded; `None` when it is absent or unreadable.
+fn read_qualification_file(root: &Path, rel: &str) -> Option<String> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(root.join(rel)).ok()?;
+    let mut text = String::new();
+    f.take(MAX_QUALIFICATION_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The selected lockdown mode: the bracketed word of `none [integrity] confidentiality`.
+fn lockdown_mode(text: &str) -> Option<String> {
+    let w = text
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('[')?.strip_suffix(']'))?;
+    matches!(w, "none" | "integrity" | "confidentiality").then(|| w.to_owned())
+}
+
+/// A sysctl integer, in its canonical decimal form.
+fn sysctl_integer(text: &str) -> Option<String> {
+    text.trim().parse::<i64>().ok().map(|n| n.to_string())
+}
+
+/// `core_pattern` as written, without its newline: 1-128 printable ASCII bytes, else `None` (never other bytes).
+fn core_pattern(text: &str) -> Option<String> {
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    (!t.is_empty() && t.len() <= MAX_CORE_PATTERN && t.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        .then(|| t.to_owned())
+}
+
+/// `<soft>/<hard>` of the `Max locked memory` row of a `/proc/<pid>/limits` text.
+fn memlock(text: &str) -> Option<String> {
+    const ROW: &str = "Max locked memory";
+    let row = text.lines().find_map(|l| l.strip_prefix(ROW))?;
+    let mut w = row.split_whitespace();
+    let (soft, hard) = (w.next()?, w.next()?);
+    let ok = |v: &str| v == "unlimited" || v.parse::<u64>().is_ok();
+    (ok(soft) && ok(hard)).then(|| format!("{soft}/{hard}"))
+}
+
+/// The debug qualification under `root` (`/` on a node; a fixture tree in tests): each value from its file in
+/// [`DEBUG_QUALIFICATION_FILES`], or null when the file is absent, unreadable or not of its form.
+pub(crate) fn debug_qualification(root: &Path) -> DebugQualificationView {
+    let [lockdown, ptrace, core, paranoid, limits] =
+        DEBUG_QUALIFICATION_FILES.map(|rel| read_qualification_file(root, rel));
+    DebugQualificationView {
+        lockdown: lockdown.as_deref().and_then(lockdown_mode),
+        ptrace_scope: ptrace.as_deref().and_then(sysctl_integer),
+        core_pattern: core.as_deref().and_then(core_pattern),
+        perf_event_paranoid: paranoid.as_deref().and_then(sysctl_integer),
+        memlock: limits.as_deref().and_then(memlock),
+    }
 }
 
 /// This agent's build identity: `<version>+<source revision>`.
@@ -102,7 +176,15 @@ impl InventoryFacts {
             report_seq,
             agent_build: agent_build(),
             at,
+            debug: DebugQualificationView::default(),
         }
+    }
+
+    /// These facts with the startup debug qualification `debug` ([`debug_qualification`]).
+    #[must_use]
+    pub(crate) fn with_debug(mut self, debug: DebugQualificationView) -> Self {
+        self.debug = debug;
+        self
     }
 
     /// The report for node `node_id`, built by the topology crate's builder for the profile, or `None` when a generic
@@ -212,8 +294,13 @@ fn nic_kind(k: NicKind) -> Option<&'static str> {
     }
 }
 
-/// The view v1 of report `r` for node `node_id` (its ID text); `None` when a value has no wire word in this build.
-pub(crate) fn view(r: &NodeInventoryReport, node_id: String) -> Option<NodeInventoryView> {
+/// The view v1 of report `r` for node `node_id` (its ID text) with the startup debug qualification `debug`; `None`
+/// when a value has no wire word in this build.
+pub(crate) fn view(
+    r: &NodeInventoryReport,
+    node_id: String,
+    debug: &DebugQualificationView,
+) -> Option<NodeInventoryView> {
     let dpu = match &r.dpu {
         Some(d) => {
             let v = d.value();
@@ -262,6 +349,7 @@ pub(crate) fn view(r: &NodeInventoryReport, node_id: String) -> Option<NodeInven
         dpu,
         host_class,
         nics,
+        debug_qualification: Some(debug.clone()),
         content_digest: format!(
             "{}{}",
             wire::DIGEST_PREFIX,
@@ -277,7 +365,8 @@ pub(crate) fn inventory_view(
     node: [u8; 16],
     node_text: String,
 ) -> Option<NodeInventoryView> {
-    view(&facts?.report(node)?, node_text)
+    let facts = facts?;
+    view(&facts.report(node)?, node_text, &facts.debug)
 }
 
 /// `logs.json`: the records as a JSON array of their stored bytes, oldest first.
@@ -365,6 +454,148 @@ pub(crate) fn bundle(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// A fresh fixture root holding `files` (relative path, text).
+    fn fixture(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nvstx-dq-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// The fsp01 card's form of the five files.
+    const CARD: [(&str, &str); 5] = [
+        (
+            "sys/kernel/security/lockdown",
+            "none [integrity] confidentiality\n",
+        ),
+        ("proc/sys/kernel/yama/ptrace_scope", "1\n"),
+        (
+            "proc/sys/kernel/core_pattern",
+            "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E\n",
+        ),
+        ("proc/sys/kernel/perf_event_paranoid", "-1\n"),
+        (
+            "proc/self/limits",
+            "Limit                     Soft Limit           Hard Limit           Units     \n\
+             Max open files            1024                 524288               files     \n\
+             Max locked memory         8388608              unlimited            bytes     \n",
+        ),
+    ];
+
+    /// S2.11 task 1, ALLOW: each value is its file's, in the view's form.
+    #[test]
+    fn the_debug_qualification_reads_each_value_from_its_file() {
+        let root = fixture("allow", &CARD);
+        assert_eq!(
+            debug_qualification(&root),
+            DebugQualificationView {
+                lockdown: Some("integrity".to_owned()),
+                ptrace_scope: Some("1".to_owned()),
+                core_pattern: Some(
+                    "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E".to_owned()
+                ),
+                perf_event_paranoid: Some("-1".to_owned()),
+                memlock: Some("8388608/unlimited".to_owned()),
+            }
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An absent or malformed file is null, never a guessed value or other bytes.
+    #[test]
+    fn a_missing_or_malformed_qualification_file_is_null() {
+        let root = fixture("absent", &[]);
+        assert_eq!(
+            debug_qualification(&root),
+            DebugQualificationView::default()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        let long = "a".repeat(MAX_CORE_PATTERN + 1);
+        let root = fixture(
+            "malformed",
+            &[
+                ("sys/kernel/security/lockdown", "none integrity\n"),
+                ("proc/sys/kernel/yama/ptrace_scope", "one\n"),
+                ("proc/sys/kernel/core_pattern", "core\u{1}%p\n"),
+                ("proc/sys/kernel/perf_event_paranoid", "\n"),
+                ("proc/self/limits", "Max open files 1024 4096 files\n"),
+            ],
+        );
+        assert_eq!(
+            debug_qualification(&root),
+            DebugQualificationView::default()
+        );
+        std::fs::write(root.join("proc/sys/kernel/core_pattern"), &long).unwrap();
+        assert_eq!(debug_qualification(&root).core_pattern, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S2.11 task 1, DENY: the qualification has no write path. It names only files under `proc/` and `sys/` (no
+    /// `..`), and reading a tree made read-only succeeds and leaves every entry's bytes, mode and mtime, and the set of
+    /// entries, exactly as they were.
+    #[test]
+    fn the_debug_qualification_reads_only_proc_and_sys_and_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for rel in DEBUG_QUALIFICATION_FILES {
+            assert!(
+                (rel.starts_with("proc/") || rel.starts_with("sys/")) && !rel.contains(".."),
+                "{rel}"
+            );
+        }
+        let root = fixture("readonly", &CARD);
+        let entries = |root: &Path| {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    let m = std::fs::symlink_metadata(&p).unwrap();
+                    let bytes = if m.is_dir() {
+                        stack.push(p.clone());
+                        Vec::new()
+                    } else {
+                        std::fs::read(&p).unwrap()
+                    };
+                    out.push((p, bytes, m.permissions().mode(), m.modified().unwrap()));
+                }
+            }
+            out.sort();
+            out
+        };
+        let set_mode = |root: &Path, file: u32, dir: u32| {
+            let mut all: Vec<_> = entries(root).into_iter().map(|(p, ..)| p).collect();
+            all.push(root.to_path_buf());
+            // files first, then directories deepest first, so no directory is closed before its children
+            all.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for p in all {
+                let m = if p.is_dir() { dir } else { file };
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            }
+        };
+        set_mode(&root, 0o444, 0o555);
+        let before = entries(&root);
+        let read = debug_qualification(&root);
+        assert_eq!(
+            read.lockdown.as_deref(),
+            Some("integrity"),
+            "the read-only tree still reads"
+        );
+        assert_eq!(debug_qualification(&root), read);
+        assert_eq!(entries(&root), before, "the qualification wrote nothing");
+        set_mode(&root, 0o644, 0o755);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn at() -> Rfc3339Millis {
         Rfc3339Millis::from_unix_millis(1_762_400_000_000).unwrap()

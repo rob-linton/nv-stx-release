@@ -42,8 +42,8 @@ pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d ruling, condition 3), S6.23 M3: whether a Complete may
 /// take the one-sync path, with `window` whether this start keeps NodeWindow rows (S6.23 M1: every bed node does, a lone
-/// one too) and `cross_node` whether CP-017's cross-node barrier is installed (`LiveLeases::has_remote`, C8d: every bed
-/// start installs it, whatever its node count) AND every ack-capable member of the membership record advertises it
+/// one too; [`complete_window`]) and `cross_node` whether CP-017's cross-node barrier is installed
+/// (`LiveLeases::has_remote`, C8d: every start installs it, a product's too since S6.29-P4c, whatever its node count) AND every ack-capable member of the membership record advertises it
 /// (`bench_ack::holders_advertise_barrier`). A one-sync Complete's pinned ASSEMBLY lives only in its carrier until its
 /// background publication: this node sees it through its own pending-Complete hold (C8a); another node's CP-017,
 /// present now or joining later, sees it only through that barrier, which waits on the NodeWindow rows. On a bed every
@@ -61,6 +61,19 @@ pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
         "q79 C10: a Complete whose storage membership does not admit one-sync takes two-sync"
     );
     false
+}
+
+/// S6.29-P4c: the `window` input of [`one_sync_membership`]: a bed start's window (`bed_window`, its source's
+/// `window_source`), or a product start's kept window (`product_window`, set only on a multi-holder catalog) once
+/// product multi-node one-sync is on (`ready`: `bench_ack::product_cluster_one_sync_ready`, the one product
+/// predicate). With `ready` false a product Complete never counts its window, so it takes two-sync (counted) even with
+/// CP-017's cross-node barrier installed and advertised.
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(dead_code, reason = "the one-sync Complete arm is bed-only")
+)]
+pub(crate) fn complete_window(bed_window: bool, product_window: bool, ready: bool) -> bool {
+    bed_window || (ready && product_window)
 }
 
 /// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): whether the bed's Complete arm may try the

@@ -110,6 +110,7 @@ fn seed_bucket(mem: &Mem, job: &Job, versioning: Versioning) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&scope_of(job))
@@ -750,7 +751,7 @@ fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
 /// behaviour of each publisher under that value is the tests above (an independent oracle: the double's committed
 /// rows). A reading check, not a run: it is green only while each site names the host's field in these spellings.
 ///
-/// Sites: `ExecHost::bench_replay`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
+/// Sites: `ExecHost::replay_scanned`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
 /// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
 /// `MdPublisher` (route_put.rs). A new site fails the count until it is added here. PRESERVE: `ExecHost::build` (behind
 /// `new` and `product`) stores `Disabled`, the only `Metering::` constant in the host, so a host built without
@@ -767,7 +768,7 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
         [
             ("exec/derived.rs", "publish", "MdPublisher"),
             ("exec/route_put.rs", "port", "MdPublisher"),
-            ("exec/serve.rs", "bench_replay", "MdBackground"),
+            ("exec/serve.rs", "replay_scanned", "MdBackground"),
             ("exec/serve.rs", "put", "MdPublisher"),
             ("exec/serve.rs", "put", "MdBackground"),
             ("exec/serve.rs", "complete_one_sync", "MdBackground"),

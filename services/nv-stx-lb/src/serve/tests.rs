@@ -1488,7 +1488,8 @@ fn the_configured_per_source_cap_reaches_the_listeners_gate() {
             let addr = l.local_addr().expect("addr");
             let server = tokio::spawn(async move {
                 let mut tasks = tokio::task::JoinSet::new();
-                let _never = run(l, acc, limits, None, &mut tasks).await;
+                let open = std::sync::Arc::default();
+                let _never = run(l, acc, limits, None, &mut tasks, &open).await;
             });
             // the listen queue is FIFO, so these 16 are admitted before the 17th
             let mut held = Vec::new();
@@ -1662,6 +1663,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             disabled: false,
         },
         lb_s3_per_source: None,
+        readiness: None,
         runtime_dir: PathBuf::from("/run/nvstx-bed"),
         placement: None,
         storage_rpc_rel: crate::config::storage_socket(crate::config::STORAGE_RPC)

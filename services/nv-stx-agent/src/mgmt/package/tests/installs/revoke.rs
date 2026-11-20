@@ -485,6 +485,107 @@ fn the_floor_counts_by_instance_once_the_revoked_release_is_no_longer_staged() {
     drop(helper);
 }
 
+/// Field row 43r3: a newer core's record revoking release `artifact` with `floor` on `nvi-99`, a provider this core
+/// does not host: the version-4 `revoked` record, or (`removed`) the version-3 removal of that revoked installation,
+/// its key 7 kept.
+fn unknown_revoked(
+    artifact: &ArtifactDigest,
+    floor: u64,
+    removed: bool,
+) -> irec::InstallationRecord {
+    let base = cp023_record(0x74, InstallationState::Active, 1, artifact);
+    if removed {
+        irec::InstallationRecord {
+            state: InstallationState::Removed,
+            floor: Some(floor),
+            removal: Some(irec::Removal {
+                by: nv_stx_types::id::PrincipalId::from_bytes([7; 16]).unwrap(),
+                key: "ik_unknown_remove_0001".to_owned(),
+                teardown: irec::Teardown::Drain,
+                prior: InstallationState::Revoked,
+            }),
+            ..base
+        }
+    } else {
+        irec::InstallationRecord {
+            state: InstallationState::Revoked,
+            floor: Some(floor),
+            reason: Some(REASON.to_owned()),
+            ..base
+        }
+    }
+}
+
+/// Field row 43r3 under the SEAM-16 owner ruling (a revoked release never installs again, on any instance): a newer
+/// core revoked release A (`security_version` 5, floor 6) on `nvi-99`, a provider this core does not host; the record
+/// is kept unread, yet its floor still binds. In both forms (the `revoked` record, and its removal) DENY, each 403 with
+/// nothing journalled: A on cp-023 and on cp-020 (`DEP_ARTIFACT_REVOKED`, the answer a known instance's revoke gives);
+/// another release of A's package at 5 on either instance (`DEP_ROLLBACK_REFUSED`, the package-name floor). ALLOW: a
+/// different package on cp-020, and A's package at 6 (the floor) on cp-023.
+#[test]
+fn s19_a_release_revoked_on_a_provider_this_core_does_not_host_never_installs() {
+    for removed in [false, true] {
+        let d = tmp(&format!("install-revoke-unknown-{removed}"));
+        let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+        let same = stage_provider(&d.0, &manifest("same", 5), "nv-stx-fixture", "0.5.1");
+        let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+        let other = stage_provider(
+            &d.0,
+            br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+            "nv-stx-other",
+            "1.0.0",
+        );
+        let h = install_host(&d.0, Duration::from_secs(10));
+        let (_, admin) = tokens(&h);
+        journal_unknown_records(&h, &[unknown_revoked(&a, 6, removed)]);
+        let helper = FakeHelper::start(&d.0, executes);
+        for (n, b, code) in [
+            (1, body(&a, "cp-023", "0"), "DEP_ARTIFACT_REVOKED"),
+            (2, body(&a, "cp-020", "0"), "DEP_ARTIFACT_REVOKED"),
+            (3, body(&same, "cp-020", "0"), "DEP_ROLLBACK_REFUSED"),
+            (4, body(&same, "cp-023", "0"), "DEP_ROLLBACK_REFUSED"),
+        ] {
+            refused(&h, &admin, &format!("ik_install_unknown_000{n}"), &b, code);
+        }
+        install(&h, &admin, "ik_install_unknown_0005", &other, "cp-020", "0");
+        install(&h, &admin, "ik_install_unknown_0006", &next, "cp-023", "0");
+        drop(helper);
+        let last = installs(&h).last().cloned().unwrap();
+        assert_eq!(
+            (last.state, last.artifact, last.generation),
+            (InstallationState::Active, next.0, 1),
+            "removed: {removed}"
+        );
+    }
+}
+
+/// Field row 43r3: the floor a newer core recorded on `nvi-99` (A, floor 6) is in the package-name scope of a revoke on
+/// this core. ALLOW: B (same package, `security_version` 3, own floor 4) on cp-020 is revoked, and its floor is 6:
+/// never lowered below the unknown provider's.
+#[test]
+fn s19_a_revoke_never_lowers_the_floor_below_an_unknown_providers() {
+    let d = tmp("install-revoke-unknown-max");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let b = stage_provider(&d.0, &manifest("b", 3), "nv-stx-fixture", "0.3.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let ib = install(&h, &admin, "ik_install_b_0001", &b, "cp-020", "0");
+    drop(helper);
+    journal_unknown_records(&h, &[unknown_revoked(&a, 6, false)]);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &ib);
+    assert_eq!(
+        (s, json(&r)["revocation_floor"].as_str()),
+        (202, Some("6")),
+        "{r}"
+    );
+    let last = installs(&h).last().cloned().unwrap();
+    assert_eq!(
+        (last.state, last.floor, last.artifact),
+        (InstallationState::Revoked, Some(6), b.0)
+    );
+}
+
 /// The prior-state rules. DENY, each journalling nothing: an installation still activating (no helper answer, its
 /// operation not terminal) and a failed one are 409 `EXT_INSTALLATION_ACTIVE`; a removed one is the concealed 404.
 /// ALLOW: an active installation whose desired state is `disabled` is revoked, its desired state kept.

@@ -2282,6 +2282,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     payload: bytes,
                     earlier: Vec::new(),
                     chain: None,
+                    io: self.write_io,
                 }),
             ));
         }
@@ -2318,6 +2319,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 payload,
                 earlier: Vec::new(),
                 chain: None,
+                io: self.write_io,
             }),
         ))
     }
@@ -2566,6 +2568,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 payload,
                 earlier,
                 chain,
+                io: self.write_io,
             }),
         ))
     }
@@ -2581,6 +2584,10 @@ pub struct DeferredRecord<'s, St: EncodedStore> {
     earlier: Vec<MetaEarlierRecord>,
     /// q79 C2: a chained body's tail, for the carrier's OBJECT_META v6 chain section (`None` for v5 and single records).
     chain: Option<HeldChain>,
+    /// S6.29 q121 (i), XO 20 Nov 2026: the PUT's data-record write path ([`PutSession::write_io`]), so the held record
+    /// is written the way its earlier records were (it was always [`WriteIo::Pool`]: one direct record per gated
+    /// object, s627w3).
+    io: WriteIo,
 }
 
 /// q79 C2: what a chained body's carrier names besides its final chunk's earlier records (OBJECT_META v6's chain
@@ -2701,7 +2708,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
-                    io: WriteIo::Pool,
+                    io: self.io,
                 },
             )
             .await

@@ -21,6 +21,9 @@
 #include "messages.hpp"
 #include "nvstx_nvidia_shim.h"
 #include "objects.hpp"
+#if defined(NVSTX_UCX_PROCESS_PINS) && NVSTX_UCX_PROCESS_PINS
+#include "process_pins.hpp"
+#endif
 
 #ifndef NVSTX_BUILD_FLAGS
 #error "NVSTX_BUILD_FLAGS must be defined by the build (CMakeLists.txt)"
@@ -190,6 +193,15 @@ static nvstx_status_t api_ctx_create(const nvstx_ctx_config_t *cfg, nvstx_handle
     // Design §2.4 option (a): the fault plan is read here, in FAULT_INJECTION builds only; an invalid plan fails closed.
     if (!fault::load_plan_from_environment())
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInjectedFault, "invalid NVSTX_FAULT_PLAN");
+#if defined(NVSTX_UCX_PROCESS_PINS) && NVSTX_UCX_PROCESS_PINS
+    // SEAM-10 INV-FFI-12: a build that links UCX/NIXL runs only under the vendor-pins.toml process_env pins (S0.9
+    // task 4, XO rulings (a), (b)): the environment, no ucx.conf UCX would read, and no UCX signal handler or libc
+    // hook already in place. Read-only: the shim never sets an environment variable or a handler itself.
+    {
+      const pins::Verdict pv = pins::verify_at_ctx_create();
+      if (!pv.ok) return fail(d, NVSTX_E_NOT_QUALIFIED, msg::kProcessPins, pv.text);
+    }
+#endif
     auto ctx = std::make_shared<Context>(*cfg);
     const HandleResult r = context_table().create(ctx, out_ctx);
     if (r.status == NVSTX_E_RESOURCE_EXHAUSTED && r.message_id == msg::kHandleTableFull)
@@ -553,6 +565,26 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
       return detail_fill(d, bs, eng->open_why != nullptr ? eng->open_component : NVSTX_VC_SHIM, msg::kBackendOpenFailed,
                          eng->open_why != nullptr ? eng->open_why : "backend engine setup failed");
     }
+    // NIXL (S0.9 task 4 notes for the NIXL backend, not built yet: no backend implements NVSTX_ENGINE_NIXL, so
+    // engine_implemented() refused above and this block is unreachable today):
+    // - SEAM-10 INV-FFI-22: NIXL v1.5.2's UCX plugin passes its "engine_config" backend parameter unfiltered to
+    //   ucp_config_modify (src/plugins/ucx/ucx_utils.cpp:512-522, config.cpp:64): any UCX key, the pinned process_env
+    //   ones included. The backend must never take engine_config (or any NIXL backend parameter) from outside the
+    //   shim; it sets only the explicit, pinned backend.
+    // - SEAM-10 OD-FFI-16: the plugin forces UCX_RC_FENCE=none (ucx_utils.cpp:485-489: AMs need only be visible after
+    //   earlier PUTs, which RC gives), so no UCX fence backs a NIXL STOP: fence_proof stays qualify-in-M0 (vendor-pins.toml).
+#if defined(NVSTX_UCX_PROCESS_PINS) && NVSTX_UCX_PROCESS_PINS
+    // SEAM-10 INV-FFI-12: UCP initialises inside the NIXL engine; the pins and libc's code must still be as at
+    // ctx_create (signal handlers are checked at ctx_create only, XO ruling of 20 Nov 2026 (c)).
+    if (engine_kind == NVSTX_ENGINE_NIXL) {
+      const pins::Verdict pv = pins::verify_after_nixl_open();
+      if (!pv.ok) {
+        backend().engine_close(*eng);
+        ::close(eng->efd);
+        return fail(d, NVSTX_E_NOT_QUALIFIED, msg::kProcessPins, pv.text);
+      }
+    }
+#endif
     const HandleResult c = ctx->engines.create(eng, out_engine);
     if (c.status != NVSTX_OK) {
       backend().engine_close(*eng);

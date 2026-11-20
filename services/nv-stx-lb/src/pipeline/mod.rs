@@ -91,6 +91,8 @@ pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
 mod writer_lock;
+// q143 PR 3: a PutObject's permit digest under its bucket's "requires whole SHA-256" setting
+mod whole_sha;
 
 #[cfg(test)]
 pub(crate) mod double;

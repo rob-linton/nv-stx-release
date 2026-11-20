@@ -30,6 +30,7 @@ use nv_stx_metadata::records::multipart::{
 use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, MetadataEntry, decode_body, encode_body,
 };
+use nv_stx_metadata::records::writer_lock::WriterFencePin;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, TenantId, UploadId};
 use prost::Message;
@@ -402,6 +403,22 @@ fn multipart_upload_round_trip() {
     };
     let bytes = encode_body(&full).unwrap();
     assert_eq!(decode_body::<MultipartUpload>(&bytes).unwrap(), full);
+    // S5.12 step 2a: an upload pinning either writer-fence form round-trips
+    for pin in [
+        WriterFencePin::Absent,
+        WriterFencePin::Released { fencing_counter: 7 },
+    ] {
+        let pinned = MultipartUpload {
+            writer_fence: pin.to_bytes(),
+            ..upload()
+        };
+        let back = decode_body::<MultipartUpload>(&encode_body(&pinned).unwrap()).unwrap();
+        assert_eq!(back, pinned);
+        assert_eq!(
+            WriterFencePin::from_bytes(&back.writer_fence).unwrap(),
+            Some(pin)
+        );
+    }
     // a newer schema_version is never read as v1
     assert_eq!(
         <MultipartUpload as Record>::decode_body(&bytes, 2)
@@ -500,8 +517,22 @@ fn multipart_decode_rejects_bad_ids_and_codes() {
             policy_generation: 0,
             ..upload()
         },
+        // S5.12 step 2a: `[0x01]` is now the Absent pin; an unknown or reserved form, or a form of another length,
+        // is refused
         MultipartUpload {
-            writer_fence: vec![1],
+            writer_fence: vec![0x09],
+            ..upload()
+        },
+        MultipartUpload {
+            writer_fence: vec![0x03],
+            ..upload()
+        },
+        MultipartUpload {
+            writer_fence: vec![0x01, 0x00],
+            ..upload()
+        },
+        MultipartUpload {
+            writer_fence: vec![0x02, 0, 0, 0, 0, 0, 0, 0, 0],
             ..upload()
         },
     ];

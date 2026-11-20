@@ -33,6 +33,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -418,6 +419,7 @@ fn s625_2b_another_nodes_listing_refuses_the_lock_change_and_writes_nothing() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -448,6 +450,7 @@ fn s625_2b_a_listing_row_refuses_even_when_settled_past_the_start_timestamp() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -477,6 +480,7 @@ fn s625_2b_a_listing_written_during_the_lock_transaction_conflicts_it() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -506,6 +510,7 @@ fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row()
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
     assert_eq!(a.record.state, WriterLockState::Active);
@@ -575,6 +580,7 @@ fn s623_m3_a_joiners_listing_outside_the_callers_set_refuses_the_lock_change() {
         own: node(1),
         others: &others,
         fresh: Some(&fresh),
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -606,6 +612,7 @@ fn s623_m3_the_bucket_record_is_locked_before_the_fresh_scan() {
         own: node(1),
         others: &[],
         fresh: Some(&fresh),
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
@@ -615,6 +622,192 @@ fn s623_m3_the_bucket_record_is_locked_before_the_fresh_scan() {
         "no scan before the lock"
     );
     nothing_written(&md, &ctx);
+}
+
+// ---- S6.29-P4b: the multi-holder product's lock-change fence with liveness ----
+
+/// A [`FreshWindows`] double that also notes how many membership reads the store had answered when it scanned.
+struct OrderFresh {
+    inner: Fresh,
+    membership_reads_at_scan: std::sync::Mutex<Vec<usize>>,
+}
+
+impl core::fmt::Debug for OrderFresh {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OrderFresh").finish_non_exhaustive()
+    }
+}
+
+impl FreshWindows for OrderFresh {
+    fn rows(
+        &self,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<NodeWindow>, NvStxError>> + Send + '_>,
+    > {
+        let n = self.inner.md.0.lock().unwrap().membership_reads.len();
+        self.membership_reads_at_scan.lock().unwrap().push(n);
+        self.inner.rows()
+    }
+}
+
+fn order_fresh(md: &Mem, ctx: &RequestContext) -> OrderFresh {
+    OrderFresh {
+        inner: Fresh {
+            md: md.clone(),
+            scope: MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap(),
+            calls: Default::default(),
+        },
+        membership_reads_at_scan: Default::default(),
+    }
+}
+
+/// A ClusterMembership record naming node 1 Active and node `n` in state `s` (a valid entry for its state).
+fn membership_with(
+    n: u8,
+    s: nv_stx_metadata::records::cluster_membership::MemberState,
+) -> nv_stx_metadata::records::cluster_membership::ClusterMembership {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    let entry = |n: u8, s: MemberState| {
+        let running = !s.declared();
+        Member {
+            node: node(n).as_bytes().to_vec(),
+            state: s as i32,
+            instance_generation: u64::from(running),
+            protocol: u32::from(running),
+            fenced_at_generation: 0,
+            windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
+        }
+    };
+    ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![entry(1, MemberState::Active), entry(n, s)],
+    }
+}
+
+/// S6.29-P4b DENY/ALLOW (ruling 1, membership off): with `membership` on and no ClusterMembership record, node 2's row
+/// listing the bucket (in `others` and in the fresh scan) counts as a live node's: the acquire is refused
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable 503) with nothing written. ALLOW: once node 2's row settles, it commits.
+#[test]
+fn p4b_product_lock_change_refuses_while_a_live_nodes_row_lists_the_bucket() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    let fresh = order_fresh(&md, &ctx);
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+        fresh: Some(&fresh),
+        membership: true,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    nothing_written(&md, &ctx);
+    seed_window(&md, &ctx, 2, &[], 200, 200);
+    let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    assert_eq!(a.record.state, WriterLockState::Active);
+}
+
+/// S6.29-P4b ruling 2: node 2's row lists the bucket. With node 2 Fenced, Removed, Drained or Declared-api in the
+/// record, the product fence skips the row (ALLOW: the acquire commits); with it Joining, Active, Draining or
+/// Declared-seeded (a may-hold-ack member, whatever its lease) it refuses `MD_AUTHORITY_UNAVAILABLE`, nothing written.
+/// PRESERVE: the bed fence (`membership` off) counts the row of a Fenced member too, and reads no record.
+#[test]
+fn p4b_only_rows_of_members_that_hold_no_ack_are_skipped_by_the_lock_change() {
+    use nv_stx_metadata::records::cluster_membership::MemberState;
+    let b = bucket_ctx().bucket;
+    for (s, allowed) in [
+        (MemberState::Fenced, true),
+        (MemberState::Removed, true),
+        (MemberState::Drained, true),
+        (MemberState::DeclaredApi, true),
+        (MemberState::Joining, false),
+        (MemberState::Active, false),
+        (MemberState::Draining, false),
+        (MemberState::DeclaredSeeded, false),
+    ] {
+        let (md, ctx) = setup(0);
+        seed_window(&md, &ctx, 2, &[b], 100, 90);
+        md.0.lock().unwrap().membership = Some(membership_with(2, s));
+        let fresh = order_fresh(&md, &ctx);
+        let others = [node(2)];
+        let guard = Some(WindowGuard {
+            own: node(1),
+            others: &others,
+            fresh: Some(&fresh),
+            membership: true,
+        });
+        let out = run_guarded(&md, &ctx, 8, &acquire_op(1), guard);
+        if allowed {
+            assert_eq!(
+                out.unwrap_or_else(|e| panic!("{s:?}: {}", e.code()))
+                    .record
+                    .state,
+                WriterLockState::Active,
+                "{s:?}"
+            );
+        } else {
+            assert_eq!(
+                out.unwrap_err().code(),
+                md::MD_AUTHORITY_UNAVAILABLE,
+                "{s:?}"
+            );
+            nothing_written(&md, &ctx);
+        }
+    }
+    let (md, ctx) = setup(0);
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    md.0.lock().unwrap().membership = Some(membership_with(2, MemberState::Fenced));
+    let fresh = order_fresh(&md, &ctx);
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+        fresh: Some(&fresh),
+        membership: false,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert!(
+        md.0.lock().unwrap().membership_reads.is_empty(),
+        "the bed reads no record"
+    );
+}
+
+/// S6.29-P4b ruling 2 (the 0x22 read is in the lock transaction): with `membership` on, the record is read once per
+/// attempt, through the lock transaction, while it already holds the bucket record locked, and before the fresh scan.
+#[test]
+fn p4b_the_membership_read_sits_inside_the_lock_transaction_after_the_bucket_lock() {
+    let (md, ctx) = setup(0);
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let bk = BucketRecordKey {
+        bucket: bucket_ctx().bucket,
+    }
+    .encode(&scope)
+    .unwrap();
+    let fresh = order_fresh(&md, &ctx);
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &[],
+        fresh: Some(&fresh),
+        membership: true,
+    });
+    run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    let reads = md.0.lock().unwrap().membership_reads.clone();
+    assert_eq!(reads.len(), 1, "one membership read, in the one attempt");
+    assert!(
+        reads.first().unwrap().contains(&bk),
+        "the bucket record is locked before the 0x22 read"
+    );
+    assert_eq!(
+        *fresh.membership_reads_at_scan.lock().unwrap(),
+        vec![1],
+        "the fresh scan after the 0x22 read"
+    );
 }
 
 // ---- slice 3: use-site orphaning, owner reconcile and administrative break (SEAM-06 §3.7, §3.11) ----
@@ -1189,4 +1382,274 @@ fn an_acquire_denial_writes_one_denied_record_only() {
         }
         other => panic!("actor {other:?}"),
     }
+}
+
+/// SEAM-06 INV-LK-05, §3.9 "Multipart on a held object": the stale-writer publish of 20 November (an upload created and
+/// filled with no token while another session held the key's lock completed once that lock was broken). No multipart
+/// step carries a token yet, so while principal 8 holds the lock:
+/// - DENY: a Create is `LK_LOCK_HELD` with nothing written; a part (plain path) is `LK_LOCK_HELD` with nothing written;
+///   an order-ruled part, answered before its publication, is `Orphaned`, never stored; Complete stays `LK_LOCK_HELD`.
+/// - ALLOW: Create with no lock; once principal 9's break releases the lock, Create and the parts go through.
+/// - S5.12 step 2a: the Complete of the upload created before that lock is `LK_FENCED` (its pinned writer fence is the
+///   absent record, the record is now released at the break's counter), as
+///   [`a_lock_held_since_create_fences_a_tokenless_complete_after_its_break`] proves for the race itself.
+#[test]
+fn a_held_lock_refuses_tokenless_multipart_create_and_parts_and_a_released_one_admits_them() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, part_at, part_with};
+    fn written(md: &Mem) -> (usize, usize) {
+        let s = md.0.lock().unwrap();
+        (s.rows.len(), s.commits)
+    }
+    let code = |r: Result<(), NvStxError>| r.unwrap_err().code();
+
+    // Create under a held lock
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(code(create(&md, &ctx, KEY)), lk::LK_LOCK_HELD);
+    assert_eq!(written(&md), before, "a refused Create writes nothing");
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    create(&md, &ctx, KEY).expect("a released lock admits Create");
+
+    // parts and Complete of an upload created with no lock, under a lock acquired after it
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md), before, "a refused part writes nothing");
+    assert_eq!(part_at(&md, &ctx, 3, 0x23, 0x33, 7).1, PartFate::Orphaned);
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1 after the release");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2 after the release");
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_FENCED,
+        "S5.12 step 2a: a lock was held on the key since Create"
+    );
+}
+
+use crate::pipeline::multipart::CompleteOutcome;
+use nv_stx_metadata::authority::MultipartUploadKey;
+use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
+
+/// S5.12 step 2a: the upload row of [`crate::pipeline::multipart::tests::create`]'s upload.
+fn upload_row(md: &Mem, ctx: &RequestContext) -> MultipartUpload {
+    read::<MultipartUpload>(
+        md,
+        ctx,
+        &MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: crate::pipeline::multipart::tests::upload_id(),
+        },
+    )
+    .unwrap()
+    .record
+}
+
+/// S5.12 step 2a: KEY's object head, if any.
+fn head_row(md: &Mem, ctx: &RequestContext) -> Option<ObjectHead> {
+    read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: bucket_ctx().bucket,
+            key: key(),
+        },
+    )
+    .map(|v| v.record)
+}
+
+/// The rows and commits of `md`, unchanged by a refusal that writes nothing.
+fn written_rows(md: &Mem) -> (usize, usize) {
+    let s = md.0.lock().unwrap();
+    (s.rows.len(), s.commits)
+}
+
+/// SEAM-06 INV-LK-05, §3.9 "the upload record pins WriterFenceRef; completion requires the pinned fence to equal the
+/// current record" (S5.12 step 2a): the residual race of #3474. A part's snapshot read sees no lock, a lock is then
+/// acquired and the part commits under it; after a break releases that lock, a token-less Complete passed
+/// `Guard::NoWriterLock` (released admits) and published bytes staged under the lock. The double runs one transaction at
+/// a time, so the parts commit before the acquire here: at the record level the same history (Create, parts with no
+/// lock seen, acquire, break), which is all the pin and Complete see.
+/// - DENY: Create pins the absent record; both parts commit; principal 8 acquires; principal 9 breaks (released,
+///   counter + 1); the token-less Complete is `LK_FENCED` with nothing written, no head, the upload still `Initiated`;
+///   an ordered (acked) Complete of the same parts is `LK_FENCED` too.
+/// - DENY: the same after the lock was broken, re-acquired by principal 9 and released by it (counter + 2).
+#[test]
+fn a_lock_held_since_create_fences_a_tokenless_complete_after_its_break() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, ordered, part_with, plan};
+    use nv_stx_metadata::records::writer_lock::WriterFencePin;
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    assert_eq!(
+        upload_row(&md, &ctx).writer_fence,
+        WriterFencePin::Absent.to_bytes(),
+        "Create pins the absent record"
+    );
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1, no lock seen");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2, no lock seen");
+    let acked = plan(&md, &ctx, &[(1, E1), (2, E2)]).expect("the acked Complete's plan");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    let before = written_rows(&md);
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        ordered(&md, &ctx, &acked, 0xC7, 1).unwrap_err().code(),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a fenced Complete writes nothing"
+    );
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+
+    // broken, then re-acquired and released by principal 9: the record is released again, at another counter
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    let r = acquire_by(&md, &ctx, 9, 2).unwrap();
+    let p = payload(&r.record);
+    let released = run(&md, &ctx, 9, &LockOp::Release { presented: &p }).unwrap();
+    assert_eq!(released.record.state, WriterLockState::Released);
+    let before = written_rows(&md);
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a fenced Complete writes nothing"
+    );
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+}
+
+/// SEAM-06 INV-LK-05, S5.12 step 2a, the legitimate cases the pin keeps:
+/// - ALLOW: Create with no lock ever taken on the key, the parts, then Complete (and, on a second upload, an ordered
+///   Complete) publish.
+/// - ALLOW: Create after a lock was acquired and broken pins the record released at the break's counter; with the
+///   record unchanged since, the parts and Complete publish.
+#[test]
+fn an_unchanged_writer_lock_record_since_create_admits_complete() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, ordered, part_with, plan};
+    use nv_stx_metadata::records::writer_lock::WriterFencePin;
+
+    // no lock ever: two-sync Complete
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).expect("Complete with no lock ever");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+
+    // no lock ever: the ordered (acked) Complete
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let acked = plan(&md, &ctx, &[(1, E1), (2, E2)]).expect("plan");
+    ordered(&md, &ctx, &acked, 0xC7, 1).expect("ordered Complete with no lock ever");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+
+    // Create after a broken lock: the pin is the released record, unchanged at Complete
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    create(&md, &ctx, KEY).expect("a released lock admits Create");
+    assert_eq!(
+        upload_row(&md, &ctx).writer_fence,
+        WriterFencePin::Released {
+            fencing_counter: b.record.fencing_counter.get()
+        }
+        .to_bytes(),
+        "Create pins the released record at its counter"
+    );
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).expect("Complete, record unchanged");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+}
+
+/// S5.12 step 2a: an upload created before the pin (an empty `writer_fence`, as every upload before this change) is
+/// not pinned: its Complete keeps only `Guard::NoWriterLock`, today's behaviour (released admits).
+#[test]
+fn an_upload_created_before_the_pin_keeps_the_guard_only() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, part_with};
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    // rewrite the row as a pre-pin binary wrote it
+    {
+        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+        let k = MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: crate::pipeline::multipart::tests::upload_id(),
+        }
+        .encode(&scope)
+        .unwrap();
+        let mut u = upload_row(&md, &ctx);
+        u.writer_fence = Vec::new();
+        let mut body = Vec::new();
+        u.encode_body(&mut body).unwrap();
+        let mut s = md.0.lock().unwrap();
+        let rev = s.rows.get(&k).map_or(1, |r| r.1);
+        s.rows.insert(k, (body, rev));
+    }
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)
+        .expect("not pinned: the released lock admits, as before step 2a");
 }

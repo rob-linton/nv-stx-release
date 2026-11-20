@@ -2624,6 +2624,7 @@ mod bed_rerun {
                     pre_publish,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
                 },
@@ -2687,6 +2688,7 @@ mod bed_rerun {
                     pre_publish: None,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
                 },
@@ -3763,6 +3765,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -4031,6 +4034,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -7551,6 +7555,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -8779,6 +8784,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -13884,8 +13890,7 @@ mod bed_rerun {
 
             /// S6.25 slice 2b: node `n`'s NodeWindow `0x1B` row listing `buckets`, committed to `mem` under `ctx`'s
             /// scope (as that node's writer commits it; the store keeps its record type, so [`S625Rows`] reads it).
-            // the q90 window is a bed's only (`exec::node_window`)
-            #[cfg(feature = "bed-config-source")]
+            // the q90 window: a bed's, and (S6.29-P4a) a multi-holder product node's (`exec::node_window`)
             fn s625_put_window(
                 mem: &crate::exec::audit_sealer::run_tests::Mem,
                 ctx: &RequestContext,
@@ -13934,13 +13939,11 @@ mod bed_rerun {
 
             /// S6.25 slice 2b: the q90 window port over the SAME store the lock transaction reads: the barrier and the
             /// in-transaction check see one world. Each `rows` read takes a TSO counting up by 10 from 1000.
-            #[cfg(feature = "bed-config-source")]
             struct S625Rows {
                 md: Arc<Outbox>,
                 tso: std::sync::atomic::AtomicU64,
             }
 
-            #[cfg(feature = "bed-config-source")]
             impl crate::exec::node_window::WindowPort for S625Rows {
                 fn tso(&self) -> Result<u64, NvStxError> {
                     Ok(self.tso.fetch_add(10, AtomicOrdering::SeqCst) + 1_010)
@@ -13979,7 +13982,6 @@ mod bed_rerun {
 
             /// S6.25 slice 2b: a one-sync `BenchAck` of node 1 with its q90 window over `md` (more than one storage
             /// node on the bed).
-            #[cfg(feature = "bed-config-source")]
             fn s625_windowed_ack(md: &Arc<Outbox>) -> Arc<BenchAck> {
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 ack.set_window(Arc::new(crate::exec::node_window::NodeWindows::new(
@@ -13994,17 +13996,14 @@ mod bed_rerun {
 
             /// S6.23 M3: the bed's fresh row source over the SAME store the lock transaction reads (CP-019's
             /// `bed_node_windows` on a bed): every NodeWindow row committed to `mem`.
-            #[cfg(feature = "bed-config-source")]
             struct S625Fresh<'a>(&'a crate::exec::audit_sealer::run_tests::Mem);
 
-            #[cfg(feature = "bed-config-source")]
             impl core::fmt::Debug for S625Fresh<'_> {
                 fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                     f.debug_struct("S625Fresh").finish_non_exhaustive()
                 }
             }
 
-            #[cfg(feature = "bed-config-source")]
             impl nv_stx_object_io::pipeline::writer_lock::FreshWindows for S625Fresh<'_> {
                 fn rows(
                     &self,
@@ -14049,6 +14048,7 @@ mod bed_rerun {
                     key,
                     ack,
                     windows,
+                    false,
                     Some(s625_node(1)),
                     within,
                     op,
@@ -14056,7 +14056,8 @@ mod bed_rerun {
                 )
             }
 
-            /// [`s625_change`] as the node `own` (`None`: a node that cannot name itself).
+            /// [`s625_change`] as the node `own` (`None`: a node that cannot name itself); `membership`: a multi-holder
+            /// product node's fence (S6.29-P4b), `false` a bed's.
             #[allow(clippy::too_many_arguments)]
             fn s625_change_as(
                 mem: &crate::exec::audit_sealer::run_tests::Mem,
@@ -14064,6 +14065,7 @@ mod bed_rerun {
                 key: &nv_stx_types::name::ObjectKey,
                 ack: Option<&Arc<BenchAck>>,
                 windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows>,
+                membership: bool,
                 own: Option<nv_stx_types::id::NodeId>,
                 within: Duration,
                 op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
@@ -14098,6 +14100,7 @@ mod bed_rerun {
                     rt.handle(),
                     ack,
                     windows,
+                    membership,
                     own,
                     nv_stx_errors::Deadline::after(began, within),
                     req,
@@ -14209,6 +14212,249 @@ mod bed_rerun {
                 gate.release();
                 assert_eq!(out.expect("acquired").record.base_generation, None);
                 assert!(took < Duration::from_millis(150), "waited {took:?}");
+            }
+
+            /// S6.29-P4b DENY/ALLOW (ruling 1, membership off): a multi-holder product node's lock change, through
+            /// `lock_change` with its rows and `membership` on, while node 2's row lists the bucket and no ClusterMembership
+            /// record exists (node 2 counts as live): refused `MD_AUTHORITY_UNAVAILABLE` (retryable 503) within its bound,
+            /// nothing written, its transaction having point-read the `0x22` record; with this node's own window kept or
+            /// without. ALLOW: once node 2's row settles, the acquire commits at once.
+            #[test]
+            fn p4b_product_lock_change_refuses_while_a_live_nodes_row_lists_the_bucket() {
+                for windowed in [false, true] {
+                    let rt = timed_runtime();
+                    let md = Arc::new(Outbox::default());
+                    let ack = if windowed {
+                        s625_windowed_ack(&md)
+                    } else {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    };
+                    let ctx = s625_ctx();
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let fresh = S625Fresh(&md.mem);
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                    let (out, took) = s625_change_as(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        Some(&fresh),
+                        true,
+                        Some(s625_node(1)),
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    let e = out.expect_err("refused while node 2 lists the bucket");
+                    assert_eq!(
+                        e.code(),
+                        md::MD_AUTHORITY_UNAVAILABLE,
+                        "windowed {windowed}"
+                    );
+                    assert!(
+                        took < Duration::from_secs(2),
+                        "windowed {windowed}: {took:?}"
+                    );
+                    assert!(
+                        s625_lock_record(&md.mem, &ctx, &key).is_none(),
+                        "windowed {windowed}: nothing written"
+                    );
+                    if !windowed {
+                        assert!(
+                            md.mem.membership_reads.load(AtomicOrdering::SeqCst) > 0,
+                            "the lock transaction read the 0x22 record"
+                        );
+                    }
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[], 6);
+                    let (out, took) = s625_change_as(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        Some(&fresh),
+                        true,
+                        Some(s625_node(1)),
+                        Duration::from_secs(30),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    assert!(out.is_ok(), "windowed {windowed}: {out:?}");
+                    assert!(
+                        took < Duration::from_millis(150),
+                        "windowed {windowed}: {took:?}"
+                    );
+                }
+            }
+
+            /// S6.29-P4b ruling 2: node 2's row lists the bucket and the ClusterMembership record names node 2 Fenced:
+            /// the product lock change skips the row and commits (ALLOW). Named Active instead (a may-hold-ack member,
+            /// whatever its lease: the test runs no lease, so its lease is as stale as can be): refused
+            /// `MD_AUTHORITY_UNAVAILABLE`, nothing written (DENY, fail closed). PRESERVE: the bed's fence (`membership`
+            /// off) counts the Fenced member's row and reads no record.
+            #[test]
+            fn p4b_product_lock_change_skips_only_rows_of_members_that_hold_no_ack() {
+                use nv_stx_metadata::records::cluster_membership::{
+                    ClusterMembership, Member, MemberState,
+                };
+                let record = |s: MemberState| ClusterMembership {
+                    cluster_epoch: 1,
+                    protocol_floor: 1,
+                    created_on_empty: false,
+                    members: [(1u8, MemberState::Active), (2, s)]
+                        .into_iter()
+                        .map(|(n, s)| Member {
+                            node: vec![n; 16],
+                            state: s as i32,
+                            instance_generation: 1,
+                            protocol: 1,
+                            fenced_at_generation: 0,
+                            windowless_acks: false,
+                            pending_buckets: Vec::new(),
+                            pending_all: false,
+                        })
+                        .collect(),
+                };
+                for (s, membership, allowed) in [
+                    (MemberState::Fenced, true, true),
+                    (MemberState::Active, true, false),
+                    (MemberState::Fenced, false, false),
+                ] {
+                    let rt = timed_runtime();
+                    let md = Arc::new(Outbox::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let ctx = s625_ctx();
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let fresh = S625Fresh(&md.mem);
+                    *md.mem.membership.lock().unwrap() = Some(record(s));
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                    let (out, _) = s625_change_as(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        Some(&fresh),
+                        membership,
+                        Some(s625_node(1)),
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    let what = format!("{s:?}, membership {membership}");
+                    if allowed {
+                        assert!(out.is_ok(), "{what}: {out:?}");
+                    } else {
+                        assert_eq!(
+                            out.expect_err(&what).code(),
+                            md::MD_AUTHORITY_UNAVAILABLE,
+                            "{what}"
+                        );
+                        assert!(s625_lock_record(&md.mem, &ctx, &key).is_none(), "{what}");
+                    }
+                    if !membership {
+                        assert_eq!(
+                            md.mem.membership_reads.load(AtomicOrdering::SeqCst),
+                            0,
+                            "{what}"
+                        );
+                    }
+                }
+            }
+
+            /// S6.29-P4b ALLOW (ruling 4, no single-node change): a lone product node passes no rows source and
+            /// `membership` off (`bench_ack::product_fences` is false on a single-holder catalog), so its lock change is the
+            /// transaction alone: it commits, and makes no NodeWindow read and no `0x22` read, even with another node's
+            /// row listing the bucket in the store.
+            #[test]
+            fn p4b_a_lone_product_nodes_lock_change_reads_no_window_or_membership() {
+                let rt = timed_runtime();
+                let md = Arc::new(Outbox::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                assert!(!crate::exec::bench_ack::product_fences(
+                    crate::exec::node_window::product_multi_holder(Some(1), ack.lease().as_deref()),
+                    false
+                ));
+                let ctx = s625_ctx();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let (out, _) = s625_change_as(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    Some(&ack),
+                    None,
+                    false,
+                    Some(s625_node(1)),
+                    Duration::from_secs(30),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                assert!(out.is_ok(), "{out:?}");
+                assert_eq!(md.mem.window_reads.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(md.mem.membership_reads.load(AtomicOrdering::SeqCst), 0);
+            }
+
+            /// S6.29-P4c (P4b review M3) DENY: a product node on a two-holder catalog that keeps NO window of its own
+            /// (one-sync off: no `BenchAck` at all) still takes the product fence, decided from the catalog
+            /// (`node_window::product_multi_holder`), never from its window: while node 2's row lists the bucket its
+            /// lock change is refused `MD_AUTHORITY_UNAVAILABLE` (retryable), nothing written, its transaction having
+            /// read the rows and the `0x22` record; with no node identity it is refused as well (fail closed). ALLOW
+            /// (no single-node change): the same node on a one-holder catalog takes no fence, commits, and makes no
+            /// NodeWindow or `0x22` read. Red with `product_fences` back on the node's own window (the windowless
+            /// multi-holder acquire commits over node 2's listing).
+            #[test]
+            fn p4c_a_windowless_multi_holder_product_node_still_fences_its_lock_change() {
+                use crate::exec::bench_ack::product_fences;
+                use crate::exec::node_window::product_multi_holder;
+                for (catalog, own) in [
+                    (2usize, Some(s625_node(1))),
+                    (2, None),
+                    (1, Some(s625_node(1))),
+                ] {
+                    let what = format!("catalog {catalog}, identity {}", own.is_some());
+                    let rt = timed_runtime();
+                    let md = Arc::new(Outbox::default());
+                    let ctx = s625_ctx();
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    let fresh = S625Fresh(&md.mem);
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                    // as the handler decides it: no BenchAck, so no lease and no window of its own
+                    let product = product_fences(product_multi_holder(Some(catalog), None), false);
+                    assert_eq!(product, catalog > 1, "{what}");
+                    let windows: Option<
+                        &dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows,
+                    > = if product { Some(&fresh) } else { None };
+                    let (out, took) = s625_change_as(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        None,
+                        windows,
+                        product,
+                        own,
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    if product {
+                        assert_eq!(
+                            out.expect_err(&what).code(),
+                            md::MD_AUTHORITY_UNAVAILABLE,
+                            "{what}"
+                        );
+                        assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+                        assert!(s625_lock_record(&md.mem, &ctx, &key).is_none(), "{what}");
+                        if own.is_some() {
+                            assert!(
+                                md.mem.membership_reads.load(AtomicOrdering::SeqCst) > 0,
+                                "{what}: the lock transaction read the 0x22 record"
+                            );
+                        }
+                    } else {
+                        assert!(out.is_ok(), "{what}: {out:?}");
+                        assert_eq!(md.mem.window_reads.load(AtomicOrdering::SeqCst), 0);
+                        assert_eq!(md.mem.membership_reads.load(AtomicOrdering::SeqCst), 0);
+                    }
+                }
             }
 
             /// S6.23 M3 DENY (supersedes slice 2b's one-node PRESERVE, which skipped every row on a one-holder bed): the
@@ -14426,6 +14672,7 @@ mod bed_rerun {
                     &key,
                     None,
                     Some(&fresh),
+                    false,
                     None,
                     Duration::from_secs(30),
                     &s625_acquire_op(),
@@ -16603,6 +16850,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: false,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -16646,6 +16894,113 @@ mod cp007_pre_publish {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
+    /// S3.8 correlated state (WP-D2-08; SEAM-16 §3.11, the request context shared by one request's ordered hooks): the
+    /// real CP-007 worker on storage's own `[dev_worker]` route, granted `state.private`. Its `put.admit` records what
+    /// it admitted under the request's correlation key (the request's ID), and the same request's `object.pre-publish`
+    /// checks the candidate against it.
+    /// - ALLOW: a PUT through `PutExec`, its `put.admit` first under the admitted context, publishes with
+    ///   `schema-version`; a candidate whose request recorded nothing (no `put.admit` ran) is judged on its own.
+    /// - DENY: a candidate whose user metadata is not what the request's `put.admit` admitted, though valid on its
+    ///   own, is Indeterminate (a required gate fails closed): it is not the admitted object.
+    /// - Without the grant, CP-007 runs as before it had correlated state: the same mismatch publishes.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_pre_publish_checks_the_candidate_against_the_requests_admission() {
+        use nv_stx_extension_api::dispatch::{CandidateView, MetadataView, PrePublishOutcome};
+        use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let gate_with = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir().join(format!(
+                "nvstx-storage-s3-8-cs-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: false,
+                capabilities,
+                webhooks: None,
+                pre_publish: true,
+                get_admit: false,
+                put_inspect: false,
+                output_grant: None,
+            })
+            .unwrap_or_else(|e| {
+                panic!("harness: the launcher thread did not start (NO DATA): {e}")
+            });
+            (
+                PrePublishGate {
+                    gate: worker,
+                    package: digest,
+                    optional: false,
+                    receipts: None,
+                },
+                scratch,
+            )
+        };
+        let admit = HookId::from_name("put.admit").unwrap();
+        let pre = HookId::from_name("object.pre-publish").unwrap();
+        const ADMITTED: &[(&[u8], &[u8])] =
+            &[(b"classification", b"internal"), (b"dataset-id", b"ds-7")];
+        const OTHER: &[(&[u8], &[u8])] =
+            &[(b"classification", b"public"), (b"dataset-id", b"ds-7")];
+        let candidate = |md: &'static [(&'static [u8], &'static [u8])]| CandidateView {
+            bucket: b"b",
+            key: b"k",
+            size: 3,
+            content_type: b"text/csv",
+            user_metadata: md,
+        };
+        let d = std::time::Duration::from_secs(5);
+        let (gate, scratch) = gate_with("granted", vec!["state.private".to_owned()]);
+        // ALLOW: the whole PUT, put.admit first under the admitted context, then W5
+        let valid = [("classification", "internal"), ("dataset-id", "ds-7")];
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put_through(Some(&gate), &valid, Some(&|| {})), Ok(want));
+        // DENY: the request admitted one candidate; another, valid on its own, is not the admitted object
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let view = MetadataView {
+            content_type: b"text/csv",
+            user_metadata: ADMITTED,
+        };
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        match gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d) {
+            Ok(PrePublishOutcome::Indeterminate { reason }) => assert!(
+                reason.as_str().contains("not what put.admit admitted"),
+                "{reason:?}"
+            ),
+            other => panic!("the mismatched candidate was answered {other:?}"),
+        }
+        // ALLOW: pre-publish took the request's context, so a candidate whose request recorded nothing is judged alone
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+        // without the grant: no correlated state, so the same mismatch publishes (as before S3.8)
+        let (gate, scratch) = gate_with("ungranted", Vec::new());
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// WP-D2-08 slice 4 (S3.8): CP-007's optional `deny-read` feature, its `get.admit` gate, on storage's own
     /// `[dev_worker]` route with `pre_publish = true` and `get_admit = true`: one supervised worker answers both hooks,
     /// each a required gate, as serve.rs installs them (`with_pre_publish`, `with_get_admit`). A GET runs
@@ -16678,6 +17033,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: true,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -16955,6 +17311,109 @@ mod put_inspect_w2 {
             assert_eq!(state, PutState::Abandoned, "{answer:?}");
             assert_eq!(seen.len(), 1, "{answer:?}");
         }
+    }
+
+    /// S3.8 slice 8 (WP-D2-08 inspect-body): the real CP-007 worker on storage's own `[dev_worker]` route with
+    /// `put_inspect = true`, the supervised gate serve.rs installs as the PUT's put.inspect gate, asked at W2 on a
+    /// whole PutObject's first window before it is staged.
+    /// - ALLOW: a body of records (one flat JSON object per line) that match CP-007's schema stages its window.
+    /// - DENY: a record missing a required field, or of a wrong type, is CP-007's veto (`EXT_HOOK_DENIED`), and the PUT
+    ///   is abandoned before a byte is staged.
+    /// - S3.8 limits, under the binding's default settings: ALLOW a record of exactly 16 KiB (`max_record_bytes`'s
+    ///   default); DENY one byte more, CP-007's `record.length` veto.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21). It needs `dev-worker` too (the module is
+    /// `bed-config-source` only): the bed-features build has no `[dev_worker]` route.
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_inspect_body_checks_the_records_on_the_first_window() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-ib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
+            put_inspect: true,
+            output_grant: None,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        let gate = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        let window = |body: &[u8]| {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            // the d93 reference's [0, 1 MiB) token: the standard one binds [0, 1024), short of a 16 KiB record
+            let mut put = open_crc32c_with(
+                &mut fx,
+                &store,
+                (pv("token-put-a-range-1m"), 1 << 20),
+                body.len() as u64,
+                &RECORD_PATH,
+            );
+            put.set_put_inspect(Some(gate.clone()));
+            let w = px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: u32::try_from(body.len()).unwrap(),
+                ..px::WindowPosted::default()
+            };
+            let r = block_on(put.window(&fx.s, &w, body, fx.at(2)));
+            (r, put.state())
+        };
+        // ALLOW
+        let good: &[u8] = b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"internal\",\"dataset-id\":\"ds-8\",\"record-count\":2}\n";
+        let (r, state) = window(good);
+        assert!(
+            r.is_ok(),
+            "a body of valid records was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
+        // a record of `len` bytes (its newline not counted)
+        let record = |len: usize| {
+            let head = b"{\"classification\":\"public\",\"dataset-id\":\"";
+            let pad = len - head.len() - 2;
+            [&head[..], &vec![b'a'; pad], b"\"}\n"].concat()
+        };
+        let (r, state) = window(&record(16 * 1024));
+        assert!(
+            r.is_ok(),
+            "a 16 KiB record was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
+        // DENY
+        let too_long = record(16 * 1024 + 1);
+        for bad in [
+            &b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"public\"}\n"[..],
+            b"{\"classification\":\"public\",\"dataset-id\":7}\n",
+            &too_long,
+        ] {
+            let (r, state) = window(bad);
+            let Err(r) = r else {
+                panic!("CP-007 let an invalid record through")
+            };
+            assert_eq!(
+                (r.check, r.status, r.error.code()),
+                (PutCheck::PutInspect, RpcStatus::Failed, ext::EXT_HOOK_DENIED)
+            );
+            assert_eq!(state, PutState::Abandoned);
+        }
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     /// DENY (nv-stx6's condition 1): a dispatcher that does not implement put.inspect (any provider but the dev-gate
@@ -17471,6 +17930,14 @@ fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
     let mut fx = Fx::std();
     fx.s.set_bindings(None);
     let env = put_env(&mut fx);
+    admitted(fx.admit(&env, fx.at(1)));
+    // S3.3 task 6 (XO MAJOR on #2912 review M1): a pin above the configured generation (the bucket's head row after a
+    // binding disable/enable) admits here; the gate step compares it with the head row
+    // (`s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation`)
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(1));
+    let mut env = put_env(&mut fx);
+    dmut(&mut env).pins.as_mut().unwrap().binding = 2;
     admitted(fx.admit(&env, fx.at(1)));
 }
 
