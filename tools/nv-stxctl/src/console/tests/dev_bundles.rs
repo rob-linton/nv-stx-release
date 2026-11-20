@@ -250,6 +250,46 @@ fn dev_bundles_list_and_show_get_the_records() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+/// S2.13 EX-D1-15. ALLOW: export sends `POST /dev/v1/sessions/{ds}/bundles/{seq}/export` with the bearer and an empty
+/// body, and prints the 200's document bytes unchanged under `--output json` (so their SHA-256 is the bundle digest).
+/// DENY: the console's canary-scan refusal (`MGT_FIELD_INVALID`, 422) exits 2 and prints only the problem; a seq
+/// outside the console's form is 2 with no connection.
+#[test]
+fn dev_bundles_export_posts_no_body_and_prints_the_document_bytes() {
+    let f = Fixture::new("bun-export");
+    let doc = r#"{"bundle_id":1,"schema":"nv-stx.repro-bundle.v1"}"#;
+    let export = ["console", "dev", "bundles", "export", DS, "1"];
+    let got = serve_script(&f.l, &f.cfg, vec![(200, doc)]);
+    let (code, out, err) = f.call(&f.pin, &export);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(doc), "{out}");
+    let (head, body) = sent(&got.recv().unwrap());
+    assert!(
+        head.starts_with(&format!("POST {PATH}/1/export HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nContent-Length: 0\r\n"), "{head}");
+    assert_eq!(body, "");
+    // the console's canary-scan refusal
+    let refused = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\
+\"status\":422,\"code\":\"validation_failed\",\"detail_code\":\"MGT_FIELD_INVALID\",\
+\"detail\":\"One or more fields failed validation.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let got = serve_script(&f.l, &f.cfg, vec![(422, refused)]);
+    let (code, out, _) = f.call(&f.pin, &export);
+    assert_eq!(code, 2, "{out}");
+    assert!(
+        out.contains("MGT_FIELD_INVALID") && !out.contains("schema"),
+        "{out}"
+    );
+    let _ = got.recv().unwrap();
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
 /// One scripted refusal: why, the verb, the status and problem the console answers, the exit and a needle on stdout.
 type Refusal<'a> = (&'a str, Vec<&'a str>, u16, &'static str, u8, &'a str);
 
