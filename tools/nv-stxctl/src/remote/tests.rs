@@ -2307,7 +2307,8 @@ fn console_register_sends_the_checked_body_under_its_key() {
         ]),
         Ok(register(Some("ik_register_key_000001")))
     );
-    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x"}"#;
+    // the card's 202 reaches stdout as the card wrote it, its request nonce digest included (SEAM-23 §3.4.3)
+    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x","request_nonce_sha256":"ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"}"#;
     let forbidden =
         r#"{"type":"about:blank","title":"t","status":403,"detail_code":"MGT_FORBIDDEN"}"#;
     for (key, answer, tag) in [
