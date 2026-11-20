@@ -297,8 +297,9 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
-    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134) and lb (S4.22)
-    for role in ["kms", "storage", "lb"] {
+    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134), lb (S4.22), and the TiKV and
+    // PD members (OQ-D0-17 (B) slice 2)
+    for role in ["kms", "storage", "lb", "metadata-tikv", "metadata-pd"] {
         let mut v = activate_fixture();
         v["action"]["target"] = json!({ "role": role });
         assert_eq!(both(&v), (Ok(()), true), "{role}");
