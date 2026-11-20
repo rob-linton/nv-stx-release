@@ -501,7 +501,7 @@ void test_error_completion() {
   nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, err.blk, 4, err.blk + 4, 2, 4, 2);
   CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
   std::vector<nvstx_completion_t> c = poll_all(eng);
-  // fence_proof is qualify-in-M0: an error completion is no proof the device is done (INV-FFI-08).
+  // fence_proof is none: an error completion is no proof the device is done (INV-FFI-08).
   CHECK(c.size() == 1 && c[0].status == NVSTX_E_DEVICE_ERROR && !is_quiesced(c[0]) && c[0].bytes_out == 0);
   CHECK(T.region_deregister(err.r, nullptr) == NVSTX_E_BUSY);  // pinned
   // Paired positive on the same engine: the next task completes and its region deregisters.

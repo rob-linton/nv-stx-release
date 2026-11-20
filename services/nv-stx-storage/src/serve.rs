@@ -1017,8 +1017,8 @@ pub(crate) async fn product_prestart(
                 first_tenant_step(adapter.ports().store.authority(), &own, checked).await?;
             }
             // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
-            // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator
-            // (R-GC)
+            // META host's keeper alone (`product_meta::serve`), which also runs the GC coordinator (S6.29-P2); the
+            // exec server starts neither
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
@@ -1335,7 +1335,7 @@ pub(crate) async fn product_prestart(
                 tracing::info!(
                     instance = %instance.id,
                     "storage: product exec server built over the META host's authority and rings (writes held until \
-                     the crash replay ends; no MVCC GC coordinator, R-GC)"
+                     the crash replay ends; the META host runs the MVCC GC coordinator)"
                 );
                 exec = Some(ProductExec {
                     host: Arc::new(e),
@@ -2031,7 +2031,7 @@ async fn start_and_serve(
     let base = match &product {
         Some(p) if p.serves_exec() => {
             "product nvrpc/1 acceptor; C2 META and EXEC served from the signed catalog (writes refused until the \
-             start's crash replay ends, once the pool is open); no MVCC GC coordinator yet (R-GC)"
+             start's crash replay ends, once the pool is open); MVCC GC coordinator on"
         }
         Some(p) if p.serves_meta() => {
             "product nvrpc/1 acceptor; C2 META served from the signed catalog; no exec server in this build"
