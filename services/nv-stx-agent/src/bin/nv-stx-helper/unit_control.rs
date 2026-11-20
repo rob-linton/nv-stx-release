@@ -42,6 +42,11 @@
 //!      `expected_release`, the persisted epoch and its service account;
 //!    - when the journal cannot be read whole, `Stop` still passes on the unit rule alone (a provider can always be
 //!      stopped; logged at warn), while `Start` fails closed (whether a record exists is unknown);
+//!
+//!    (S5.8 slice 9) `nv-stx-frontend.service` (HAProxy) has its own rule ([`authorize_frontend`]): `Reload` only, no
+//!    instance token, an all-zero `expected_release` and the persisted epoch; `systemctl reload` of it is the whole
+//!    action, and start, stop, restart and reload_dropins of it are refused. CP-023's service drop-in also carries
+//!    node.toml's `[frontend]` binding (`node_environment`);
 //! 5. acts: `Start` writes the socket and service drop-ins, both rendered by the row
 //!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
 //!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment; for a row
@@ -96,14 +101,15 @@ use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
     INTERIM_PROVIDER_UNITS, INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit,
-    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account,
-    interim_provider_unit,
+    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, frontend_environment,
+    interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
-    ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
+    ActivationTarget, FRONTEND_UNIT, HelperAction, HelperRequest, HelperResult, LaunchToken,
+    Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
@@ -277,6 +283,8 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// (S5.8 slice 9) `systemctl reload nv-stx-frontend.service`: HAProxy re-reads its configuration.
+    ReloadFrontend,
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
     /// `systemd-sysusers --inline <line>`: a compiled row's own account line
@@ -300,6 +308,7 @@ impl Call {
             Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
             Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
             Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::ReloadFrontend => v(&[SYSTEMCTL, "reload", FRONTEND_UNIT]),
             Self::Sysusers(d) => vec![
                 SYSTEMD_SYSUSERS.to_owned(),
                 format!(
@@ -900,6 +909,8 @@ pub(crate) enum Plan {
     },
     /// Stop a role unit and remove its instance token.
     RoleStop(&'static RoleUnit),
+    /// (S5.8 slice 9) `systemctl reload` of [`FRONTEND_UNIT`].
+    FrontendReload,
 }
 
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
@@ -911,13 +922,31 @@ fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
 /// The service drop-in lines of `row`'s node.toml settings (S4.28 R2b; `InterimProviderUnit::node_environment`):
 /// empty, and node.toml not read, for a row with none; otherwise read from the root-owned `/etc/nv-stx/node.toml` and
 /// checked again by the writer. A missing or refused value refuses the Start before anything is written.
+///
+/// (S5.8 slice 9) CP-023's row also carries this node's `[frontend]` binding
+/// (`nv_stx_config::bootstrap::frontend_environment`), the only scope its closed internal frontend-config op renders
+/// (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b); interim (D3), replaced by the assignment
+/// record (SEAM-11/12)). It never refuses the Start: node.toml missing, untrusted or without `[frontend]` writes no
+/// such line, and CP-023 then holds no binding (its internal op refuses, fail closed).
 fn node_environment(h: &Host, row: &InterimProviderUnit) -> Result<String, Refusal> {
-    if row.node_environment.is_empty() {
-        return Ok(String::new());
+    let mut text = if row.node_environment.is_empty() {
+        String::new()
+    } else {
+        let node = read_node(h)?;
+        row.node_environment(&node.bmc)
+            .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))?
+    };
+    if row.instance == "cp-023" {
+        // SEAM-14 INV-AUZ-15: the binding comes from the root-owned node.toml only, never from the request
+        match read_node(h) {
+            Ok(node) => text.push_str(&frontend_environment(row.instance, node.frontend.as_ref())),
+            Err(r) => {
+                tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = row.service,
+                    f.detail = %r.detail, "drain-queue: no frontend binding in CP-023's drop-in (node.toml unread)");
+            }
+        }
     }
-    let node = read_node(h)?;
-    row.node_environment(&node.bmc)
-        .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))
+    Ok(text)
 }
 
 /// The root-owned `/etc/nv-stx/node.toml`, parsed: a regular file of root's, neither group- nor other-writable and at
@@ -1021,6 +1050,10 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
+    // S5.8 slice 9: the HAProxy frontend unit has its own rule, Reload only ([`authorize_frontend`])
+    if unit.as_str() == FRONTEND_UNIT {
+        return authorize_frontend(req, journal);
+    }
     // a role unit of the compiled set has its own rule (module doc, step 4)
     if let Some(role) = role_unit(unit.as_str()) {
         return authorize_role(h, agent, req, role, journal);
@@ -1315,6 +1348,47 @@ pub(crate) fn authorize_role(
         release,
         token: token.clone(),
     })
+}
+
+/// The authority of a `UnitControl` naming [`FRONTEND_UNIT`] (S5.8 slice 9; SEAM-19 §3.5 `ExecReload=`, §3.6
+/// `UnitOp::Reload`; SEAM-12 §3.10.4): `Reload` only, with no instance token, an all-zero `expected_release` (HAProxy
+/// is a third-party runtime with no admitted nv-stx release) and the persisted epoch. `Start`, `Stop`, `Restart` and
+/// `ReloadDropins` are refused: the agent's frontend reconciler only ever asks a running HAProxy to re-read its
+/// configuration, and what runs is the unit's own business.
+fn authorize_frontend(
+    req: &HelperRequest,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        instance_token,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
+    // SEAM-19 INV-DEP-34: one verb on one compiled unit, never a start, stop or restart of it
+    if *op != UnitOp::Reload {
+        return Err(Refusal::refused(format!(
+            "op {} is not reload: {FRONTEND_UNIT} accepts reload only",
+            op.as_str()
+        )));
+    }
+    if instance_token.is_some() {
+        return Err(Refusal::refused(format!(
+            "an instance_token is not accepted for {FRONTEND_UNIT}"
+        )));
+    }
+    if expected_release.0 != [0; 32] {
+        return Err(Refusal::refused(format!(
+            "expected_release must be all zero for {FRONTEND_UNIT}: it has no admitted nv-stx release"
+        )));
+    }
+    persisted_epoch(req, journal)?;
+    Ok(Plan::FrontendReload)
 }
 
 /// The request's `expected_development_epoch` must be the persisted one (§3.6 helper rules); an unreadable journal
@@ -1875,6 +1949,10 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 unit.unit
             ))
         }
+        Plan::FrontendReload => {
+            ran(sys.run(Call::ReloadFrontend), Call::ReloadFrontend)?;
+            Ok(format!("{FRONTEND_UNIT} reloaded"))
+        }
     }
 }
 
@@ -2083,3 +2161,8 @@ mod unrecorded_tests;
 #[cfg(test)]
 #[path = "unit_control_role_tests.rs"]
 mod role_tests;
+
+/// (S5.8 slice 9) The HAProxy frontend unit's `UnitControl`: `Reload` only.
+#[cfg(test)]
+#[path = "unit_control_frontend_tests.rs"]
+mod frontend_tests;
