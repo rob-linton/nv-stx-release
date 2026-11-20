@@ -13,7 +13,7 @@ use std::net::TcpListener;
 use super::*;
 
 const HEALTH_1: &str = r#"[{"name":"pd-m0","member_id":13464758127386427262,"client_urls":["https://127.0.0.1:2379"],"health":true}]"#;
-const STORES_1: &str = r#"{"count":1,"stores":[{"store":{"id":1,"address":"127.0.0.1:20160","version":"8.5.8","peer_address":"127.0.0.1:20160","status_address":"","state_name":"Up"},"status":{"capacity":"1TiB","leader_count":5,"region_count":5}}]}"#;
+const STORES_1: &str = r#"{"count":1,"stores":[{"store":{"id":1,"address":"127.0.0.1:20160","version":"8.5.8","peer_address":"127.0.0.1:20160","status_address":"","state_name":"Up"},"status":{"capacity":"1TiB","leader_count":5,"region_count":5,"start_ts":"2026-11-20T09:42:58Z","last_heartbeat_ts":"2026-11-20T09:43:18.582143449Z","uptime":"20.582143449s"}}]}"#;
 const REPLICATE_1: &str = r#"{"max-replicas":1,"location-labels":"","strictly-match-label":"false","enable-placement-rules":"true","isolation-level":""}"#;
 const NO_REGIONS: &str = r#"{"count":0,"regions":[]}"#;
 
@@ -56,6 +56,88 @@ fn parsers_read_pds_own_shapes() {
     assert_eq!(parse_stores(r#"{"count":0,"stores":null}"#).unwrap(), []);
     let v = read_view(|p| Ok(route_1(p).to_owned())).unwrap();
     assert_eq!((v.members.len(), v.stores.len(), v.max_replicas), (1, 1, 1));
+}
+
+/// A store row in PD's shape with state `Up` and the given status times (`None`: the field is absent).
+fn up_store(start: Option<&str>, heartbeat: Option<&str>) -> bool {
+    let mut status = serde_json::json!({"leader_count": 5});
+    if let Some(s) = start {
+        status["start_ts"] = s.into();
+    }
+    if let Some(h) = heartbeat {
+        status["last_heartbeat_ts"] = h.into();
+    }
+    let body = serde_json::json!({"count": 1, "stores": [{
+        "store": {"id": 1, "address": "127.0.0.1:20160", "state_name": "Up"},
+        "status": status,
+    }]});
+    parse_stores(&body.to_string()).unwrap()[0].up
+}
+
+/// DENY (OQ-D0-17 (B) slice 3, the XO's ruling (a) of 20 November 2026): a store PD shows `Up` whose last heartbeat is
+/// not after its start (restarted, not heard from since: oqd017b run 8's PD times) is not up, so a roll's readiness
+/// waits for it and the quorum gate counts it as not Up; times missing or not RFC 3339 are not up (fail closed).
+#[test]
+fn a_store_with_no_heartbeat_since_its_start_is_not_up() {
+    assert!(!up_store(
+        Some("2026-11-20T09:43:11Z"),
+        Some("2026-11-20T09:43:10.426712186Z")
+    ));
+    // the same second is not after it (start_ts has no fraction: the old process's last heartbeat can share it)
+    assert!(!up_store(
+        Some("2026-11-20T09:43:11Z"),
+        Some("2026-11-20T09:43:11.900000000Z")
+    ));
+    // an offset is honoured: 17:43:10+08:00 is 09:43:10Z, before the start
+    assert!(!up_store(
+        Some("2026-11-20T09:43:11Z"),
+        Some("2026-11-20T17:43:10.5+08:00")
+    ));
+    assert!(!up_store(None, Some("2026-11-20T09:43:21.363954706Z")));
+    assert!(!up_store(Some("2026-11-20T09:43:11Z"), None));
+    for bad in [
+        "",
+        "2026-11-20 09:43:21Z",
+        "2026-11-20T09:43:21",
+        "2026-13-20T09:43:21Z",
+        "2026-11-20T09:43:21.Z",
+        "2026-11-20T09:43:21+0800",
+        "1795165401",
+    ] {
+        assert!(!up_store(Some("2026-11-20T09:43:11Z"), Some(bad)), "{bad}");
+        assert!(!up_store(Some(bad), Some("2026-11-20T09:43:21Z")), "{bad}");
+    }
+    // a state other than Up stays not up whatever the heartbeat
+    assert!(!parse_stores(&STORES_1.replace("\"Up\"", "\"Disconnected\"")).unwrap()[0].up);
+}
+
+/// ALLOW: a store heartbeating since its start is up (run 8's first heartbeat after the restart, an offset form, and
+/// a long-running store), and the times convert exactly.
+#[test]
+fn a_store_heartbeating_since_its_start_is_up() {
+    assert!(up_store(
+        Some("2026-11-20T09:43:11Z"),
+        Some("2026-11-20T09:43:21.363954706Z")
+    ));
+    assert!(up_store(
+        Some("2026-11-20T09:43:11Z"),
+        Some("2026-11-20T17:43:12+08:00")
+    ));
+    assert!(up_store(
+        Some("2026-11-20T01:00:00-05:00"),
+        Some("2026-11-20T06:00:01Z")
+    ));
+    assert!(up_store(
+        Some("2024-02-29T23:59:59Z"),
+        Some("2026-11-20T09:43:18.582143449Z")
+    ));
+    assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(rfc3339_secs("2000-03-01T00:00:00Z"), Some(951_868_800));
+    assert_eq!(rfc3339_secs("2026-11-20T09:43:11Z"), Some(1_795_167_791));
+    assert_eq!(
+        rfc3339_secs("2026-11-20T17:43:11.123+08:00"),
+        Some(1_795_167_791)
+    );
 }
 
 /// DENY: every other shape is refused, a route without an answer is no view (naming the route), and a view out of

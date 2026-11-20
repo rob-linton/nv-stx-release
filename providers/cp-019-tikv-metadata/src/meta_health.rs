@@ -5,7 +5,8 @@
 //!
 //! - **What.** Five read-only PD HTTP routes, all on one PD endpoint so the view is one member's picture:
 //!   [`HEALTH`] (each member's name, client URLs and health), [`STORES`] (each store's id, address and state; `up` is
-//!   state `Up`), [`REPLICATE`] (`max-replicas`) and [`DOWN_PEER`] / [`MISS_PEER`] (their `count`). The vendored
+//!   state `Up` with a heartbeat since the store last started, [`heartbeat_since_start`]), [`REPLICATE`]
+//!   (`max-replicas`) and [`DOWN_PEER`] / [`MISS_PEER`] (their `count`). The vendored
 //!   client-rust exposes no public PD read (its `pd` module is crate-private), and `max-replicas` and the region
 //!   checks exist only on PD's HTTP API, so every value comes from there. The read sends only `GET`.
 //! - **Roll** (OQ-D0-17 (B) slice 3; SEAM-19 §3.19 steps (3) and (6); [`run_roll`]). The broker's member-roll call
@@ -436,8 +437,9 @@ pub fn parse_health(body: &str) -> Result<Vec<PdMember>, String> {
         .collect()
 }
 
-/// [`STORES`]: `{count, stores: [{store: {id, address, state_name, ...}, status: {...}}]}`; PD writes `"stores": null`
-/// when it lists none.
+/// [`STORES`]: `{count, stores: [{store: {id, address, state_name, ...}, status: {start_ts, last_heartbeat_ts, ...}}]}`;
+/// PD writes `"stores": null` when it lists none. A store is `up` when PD's state is `Up` and it heartbeated since it
+/// last started ([`heartbeat_since_start`]).
 ///
 /// # Errors
 /// Not JSON of that shape.
@@ -461,10 +463,84 @@ pub fn parse_stores(body: &str) -> Result<Vec<TikvStore>, String> {
                 up: text(
                     s.get("state_name").ok_or("a store has no state_name")?,
                     "state_name",
-                )? == "Up",
+                )? == "Up"
+                    && r.get("status").is_some_and(heartbeat_since_start),
             })
         })
         .collect()
+}
+
+/// Whether a store's PD `status` shows a heartbeat after the store last started: `last_heartbeat_ts` in a later second
+/// than `start_ts`. PD keeps a store `Up` until its last heartbeat is 20 s old, and a store started again registers its
+/// new `start_ts` before its first heartbeat (about 10 s later), so in between PD shows `Up` for a store it has not
+/// heard from since its restart (oqd017b run 8: `start_ts` 09:43:11Z, last heartbeat 09:43:10.43 until 09:43:21.36;
+/// run 5: such a store turned `Disconnected` 3 s after it read `Up`). Either time missing or not RFC 3339 is `false`
+/// (fail closed). Only PD's two times are compared, never this node's clock.
+#[must_use]
+pub fn heartbeat_since_start(status: &Value) -> bool {
+    let at = |k: &str| status.get(k).and_then(Value::as_str).and_then(rfc3339_secs);
+    matches!((at("last_heartbeat_ts"), at("start_ts")), (Some(hb), Some(start)) if hb > start)
+}
+
+/// The Unix seconds of an RFC 3339 time as PD writes it (`2026-11-20T09:43:11Z`, `...11.123456789Z` or
+/// `...11+08:00`); the fraction is dropped. `None` for anything else.
+fn rfc3339_secs(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    let num = |r: std::ops::Range<usize>| num_in(t, r);
+    if b.len() < 20
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't'))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // the fraction, then the offset
+    let mut rest = t.get(19..)?;
+    if let Some(f) = rest.strip_prefix('.') {
+        let n = f.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 {
+            return None;
+        }
+        rest = f.get(n..)?;
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && o.as_bytes().get(3) == Some(&b':') => {
+            let sign = match o.as_bytes().first() {
+                Some(b'+') => 1,
+                Some(b'-') => -1,
+                _ => return None,
+            };
+            let (oh, om) = (num_in(o, 1..3)?, num_in(o, 4..6)?);
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => return None,
+    };
+    // days from 1970-01-01 of the proleptic Gregorian date (H. Hinnant's days_from_civil)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + s - offset)
+}
+
+/// The decimal digits of `s[r]`, or `None`.
+fn num_in(s: &str, r: std::ops::Range<usize>) -> Option<i64> {
+    let v = s.get(r)?;
+    v.bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| v.parse().ok())
+        .flatten()
 }
 
 /// [`REPLICATE`]: `{"max-replicas": n, ...}`, `n` at least 1.

@@ -275,7 +275,8 @@ pub struct TikvStore {
     pub id: u64,
     /// The store's advertised address (1..=256 bytes, `host:port`).
     pub address: String,
-    /// Whether PD reports the store's state as `Up`.
+    /// Whether PD reports the store's state as `Up` and a heartbeat from it since it last started (CP-019's
+    /// `meta_health::heartbeat_since_start`).
     pub up: bool,
 }
 
