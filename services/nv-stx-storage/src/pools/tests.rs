@@ -36,6 +36,19 @@ impl crate::drives::PoolIdOf for TestPool {
     fn pool_id(&self) -> [u8; 16] {
         self.0
     }
+    // s627q C1: counters with a value in each field the drain line names, so the test reads each one back
+    #[cfg(feature = "provider-cp-014")]
+    fn data_io_stats(&self) -> Option<nv_stx_cp_014_xfs_store::data_io::DataIoStats> {
+        Some(nv_stx_cp_014_xfs_store::data_io::DataIoStats {
+            direct_write_opens: 2,
+            direct_writes: 7,
+            direct_write_unaligned: 3,
+            direct_write_refused: true,
+            direct_write_refusal_warns: 1,
+            write_dontneed_batches: 11,
+            ..Default::default()
+        })
+    }
 }
 
 impl EncodedStore for TestPool {
@@ -1716,6 +1729,64 @@ fn q121_the_data_io_info_line_names_the_read_advice() {
         "none"
     };
     assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
+}
+
+/// s627q C1 (XO ruling of 20 Nov 2026): when the hosting's keep drops (the drain), the drive set's pools each log one
+/// "storage data I/O counters at drain" line naming the pool and every direct-write counter it has. The oracle is the
+/// logged text, read back field by field, not the values passed in.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn s627q_c1_each_pool_logs_its_direct_write_counters_once_at_drain() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let set = crate::drives::DriveSet::new(
+        vec![TestPool([0xa1; 16]), TestPool([0xb2; 16])],
+        crate::drives::DriveConfig::GENERIC,
+    )
+    .expect("two pools, two IDs");
+    let guard = super::DataIoDrainLog(Arc::new(set));
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    tracing::subscriber::with_default(sub, || drop(guard));
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("storage data I/O counters at drain").count(),
+        2,
+        "{text}"
+    );
+    for pool in [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(pool))
+            .unwrap_or_else(|| panic!("no line for {pool}: {text}"));
+        for field in [
+            "direct_write_opens=2",
+            "direct_writes=7",
+            "direct_write_unaligned=3",
+            "direct_write_refused=true",
+            "direct_write_refusal_warns=1",
+            "write_dontneed_batches=11",
+        ] {
+            assert!(line.contains(field), "{field} missing: {line}");
+        }
+    }
 }
 
 /// q134 (S6.27 read depth): a pool drive whose `read_ahead_kb` is below the x86_64 product's 4096 is counted in the
