@@ -3439,7 +3439,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s17_one_phase_commit",
-            s17_one_phase_commit(auth, &a, bucket, p).await,
+            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((
@@ -3499,7 +3499,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s27_async_commit",
-            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
@@ -9190,6 +9190,7 @@ async fn s34_ask(
         BrokerAnswer::Refused(c) => Ok(Err(c)),
         BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
         BrokerAnswer::Counts(_) => Err("answer: version counts answering a search".to_owned()),
+        BrokerAnswer::Health(_) => Err("answer: a meta-health view answering a search".to_owned()),
     }
 }
 

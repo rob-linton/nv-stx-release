@@ -36,6 +36,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nv_stx_identity::evidence::IdCode;
 use nv_stx_rpc::features::FeatureSet;
 use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType, HEADER_LEN};
 use nv_stx_rpc::machine::{GoAwayReason, LocalError, Phase};
@@ -875,6 +876,15 @@ async fn run(
                 fed
             }
             Wake::Tick => {
+                // SEAM-13 INV-ID-11: (CT-ID-12) a storage the feed revoked is closed on its established session, open
+                // streams and all, within one tick of the entry's apply (never only refused at its next request)
+                if let Some(g) = r.gate.as_ref().filter(|g| g.check().is_err()).cloned() {
+                    let open = routes.len();
+                    let e = close_revoked(&mut r.conn, &g, open).await;
+                    hand_back(&mut r.conn, &mut routes);
+                    // every route is dropped with the task: each open stream's caller sees Ending::Lost
+                    return Held::Lost(e);
+                }
                 let now = r.conn.now();
                 // a packet received from storage since the last tick is a frame received for liveness, even
                 // if it still waits in the queue (this task was held in a send to a full socket, or the tick won the
@@ -909,6 +919,49 @@ async fn run(
             return Held::Stopped;
         }
     }
+}
+
+// SEAM-13 INV-ID-11: (CT-ID-12) the session tick is the revocation check's period, so it must not exceed the close budget
+const _: () = assert!(
+    TICK.as_millis() <= nv_stx_identity::revocation::watch::WATCH_TICK.as_millis(),
+    "the session tick bounds CT-ID-12's close: it must not exceed watch::WATCH_TICK"
+);
+
+/// SEAM-13 CT-ID-12 (INV-ID-10, INV-ID-11; §3.16 rule 2): an entry the revocation feed applied revokes storage's decision
+/// of this Ready session ([`super::PeerGate`]), so the session is closed, not only refused at its next request. The
+/// session task looks at the gate every [`TICK`] (250 ms), so the close follows the apply within one tick; the budget is
+/// `watch::WATCH_TICK` (1 s; SEAM-13 and SEAM-08 name no detection budget, see its documentation), and the drain budget is
+/// 0 (SEAM-08 §3.6 rule 11: `REVOKED` drains with none). The close is the existing wire: GOAWAY `REVOKED` (4), so storage
+/// knows the lb's streams above the mark were never processed, then the SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED` the
+/// lb sends a revoked storage at HELLO_ACK. The open streams end [`Ending::Lost`] with the task (a PUT reconciles, never
+/// replays); the supervisor re-establishes the session, which HELLO_ACK refuses while the entry stands, and every later
+/// open on this session's [`Client`] is `NotAdmitted` at the gate. Logged at warn with the side, storage's node and
+/// decision (its admission id and generation) and the open stream count; never a key or the decision's bytes.
+async fn close_revoked(conn: &mut Conn, gate: &super::PeerGate, open: usize) -> SessionError {
+    let d = &gate.check.decision().common;
+    tracing::warn!(
+        side = "lb",
+        peer = "storage",
+        // INV-ID-11: the lb's own decision revoked closes it too (the lb fences itself)
+        revoked = if gate.own_revoked() { "lb" } else { "storage" },
+        peer_node = %super::hex(&d.node_id),
+        peer_admission = %super::hex(&d.admission_id),
+        peer_admission_generation = d.generation,
+        open_streams = open,
+        code = IdCode::AdmissionRevoked.as_str(),
+        "storage's admission decision of this session is revoked by the feed: GOAWAY REVOKED and the session is closed \
+         (CT-ID-12)"
+    );
+    let now = conn.now();
+    let goaway = conn.session.start_drain(GoAwayReason::Revoked, now);
+    let _ = conn.run_actions(goaway).await;
+    conn.refuse_identity((
+        gate.check()
+            .err()
+            .unwrap_or("storage's admission decision is revoked"),
+        super::registered(IdCode::AdmissionRevoked),
+    ))
+    .await
 }
 
 /// Fails the callers of the streams the machine handed back.

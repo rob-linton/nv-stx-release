@@ -789,6 +789,16 @@ impl DevMode {
         self.faults.clear_session(dev_session)
     }
 
+    /// The live failpoints the development session `dev_session` armed, at `now`, ascending by seq
+    /// (`dev.bundles.capture`, which calls it holding [`Self::read`]); always empty without `dev-failpoints`.
+    pub(crate) fn session_faults(
+        &self,
+        dev_session: [u8; 16],
+        now: tokio::time::Instant,
+    ) -> Vec<nv_stx_console_proto::envelope::DevBundleFault> {
+        self.faults.session_armed(dev_session, now)
+    }
+
     /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
     /// transition's batch is durable.
     fn disarm_faults(&self, to: ModeState) {

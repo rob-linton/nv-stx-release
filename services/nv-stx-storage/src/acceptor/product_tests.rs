@@ -663,7 +663,7 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
     assert_eq!(
         mem.rows.lock().unwrap().len(),
         P6_CLAIM_ROWS,
-        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b) and the root account's two (root login)"
+        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b), the root account's two (root login) and T1s's four (S4.2-D)"
     );
     let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
@@ -706,9 +706,149 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
 
 /// What a fresh bed's claim writes: the 0x2B latch and T1's three tenant rows, 0x01 TenantRecord, 0x02
 /// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`), (P9 9b-3b) the
-/// first ProductRealm 0x03, and (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25.
+/// first ProductRealm 0x03, (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25, and
+/// (S4.2-D) T1s's four: the SystemRoot 0x2D and the system root's system-home 0x04, its 0x05 at the derived login and
+/// its own 0x25.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
-const P6_CLAIM_ROWS: usize = 7;
+const P6_CLAIM_ROWS: usize = 11;
+
+/// (S4.2-D) The rows T1s writes, by key: `01 20 00 2D`, the system-home `01 20 00 04 …` and `01 20 00 25 …`, and the
+/// `0x05` whose entry has an empty (System) home. The tenant root's rows are under `01 20 01 ‖ tenant` or have a
+/// tenant home.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn s42d_t1s_keys(mem: &crate::exec::audit_sealer::run_tests::Mem) -> Vec<Vec<u8>> {
+    use nv_stx_metadata::authority::Record as _;
+    use nv_stx_metadata::records::local_account::LoginNameEntry;
+    mem.rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, (_, b))| match k.as_slice() {
+            [0x01, 0x20, 0x00, 0x2D]
+            | [0x01, 0x20, 0x00, 0x04, ..]
+            | [0x01, 0x20, 0x00, 0x25, ..] => true,
+            [0x01, 0x20, 0x00, 0x05, ..] => LoginNameEntry::decode_body(b, 1)
+                .unwrap()
+                .home_tenant_id
+                .is_empty(),
+            _ => false,
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// (S4.2-D) ALLOW through the product start: the claim writes T1s after T1, and the system root CP-019's read answers
+/// under this statement's scope is the one the derived login's System `0x05` names. A restart after a crash between
+/// T1's commit and T1s (T1s's four rows gone, everything else in place) completes T1s; the rows then are a full
+/// claim's again, and a further restart writes nothing.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn s42d_the_start_writes_t1s_and_a_restart_after_a_crash_before_it_completes_it() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{read_system_root_now, start};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+    use nv_stx_metadata::authority::Record as _;
+    use nv_stx_metadata::records::local_account::LoginNameEntry;
+
+    let (_w, checked, ident, admission) = p6_bed("s42d-t1s");
+    let own = ident.own_admission();
+    let probe = || own.admitted_now().ok();
+    let mem = Mem::default();
+    let read = |mem: &Mem| {
+        let (local, live) = crate::first_tenant::as_admitted(admission);
+        block_on(read_system_root_now(
+            mem,
+            &live,
+            &local,
+            checked.digest(),
+            nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            ),
+        ))
+        .unwrap()
+    };
+    assert_eq!(read(&mem), None, "no system root before the start");
+    assert_eq!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+    let root = read(&mem).expect("T1s wrote the SystemRoot record");
+    assert_eq!(root.statement_digest, checked.digest());
+    let t1s = s42d_t1s_keys(&mem);
+    assert_eq!(
+        t1s.len(),
+        4,
+        "0x2D, the system-home 0x04 and 0x25, the System 0x05"
+    );
+    let login = t1s
+        .iter()
+        .find(|k| k.starts_with(&[0x01, 0x20, 0x00, 0x05]))
+        .unwrap();
+    let entry = LoginNameEntry::decode_body(&mem.rows.lock().unwrap()[login].1, 1).unwrap();
+    assert_eq!(entry.principal_id, root.principal.as_bytes().to_vec());
+    assert!(
+        login.windows(17).any(|w| w == b"acme-admin.system"),
+        "the derived login keys the System 0x05"
+    );
+
+    // the crash: T1 committed, T1s not
+    let full = mem.rows.lock().unwrap().clone();
+    mem.rows.lock().unwrap().retain(|k, _| !t1s.contains(k));
+    assert_eq!(read(&mem), None);
+    assert!(matches!(
+        block_on(start(&mem, &probe, &checked)).unwrap(),
+        StartOutcome::Resumed { .. }
+    ));
+    assert_eq!(mem.rows.lock().unwrap().len(), full.len());
+    let resumed = read(&mem).expect("the restart completed T1s");
+    assert_eq!(resumed.statement_digest, checked.digest());
+    let after = mem.rows.lock().unwrap().clone();
+    block_on(start(&mem, &probe, &checked)).unwrap();
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after,
+        "a further restart writes nothing"
+    );
+}
+
+/// (S4.2-D, the XO's ruling) DENY through the product start: a signed, verified statement whose root login is 58 bytes
+/// gives a 65-byte system login, outside the SEAM-14 §3.3 grammar: refused 78 (`Config`) before the latch, nothing
+/// written. ALLOW: a 57-byte root login (a 64-byte system login) claims and writes T1s. (A collision with the statement's
+/// one login cannot be signed into a v1 statement: the derived name is 7 bytes longer; `first_tenant`'s
+/// `system_root_tests` covers that refusal.)
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn s42d_a_statement_whose_system_login_breaks_the_grammar_latches_nothing() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+    use nv_stx_cp_019_tikv_metadata::first_tenant::StartOutcome;
+
+    let mut long = statement();
+    long.root_login = "a".repeat(58);
+    let (_w, checked, ident, _) = p6_bed_with("s42d-long-login", &long);
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    let r = block_on(start(&mem, &|| own.admitted_now().ok(), &checked));
+    assert!(
+        matches!(&r, Err(StartRefused::Config(m)) if m.contains("system root login")),
+        "{r:?}"
+    );
+    assert!(mem.rows.lock().unwrap().is_empty(), "no latch row");
+
+    let mut fits = statement();
+    fits.root_login = "a".repeat(57);
+    let (_w, checked, ident, _) = p6_bed_with("s42d-fit-login", &fits);
+    let own = ident.own_admission();
+    let mem = Mem::default();
+    assert_eq!(
+        block_on(start(&mem, &|| own.admitted_now().ok(), &checked)).unwrap(),
+        StartOutcome::Claimed
+    );
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+    assert_eq!(s42d_t1s_keys(&mem).len(), 4);
+}
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
 /// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
@@ -3267,4 +3407,505 @@ fn q122_stale_feed_the_scc_session_live_view_keeps_the_admission_and_the_feed_al
             .contains(&AdvisoryCode::RevocationFeedStale)
     );
     let _ = fs::remove_dir_all(&w.dir);
+}
+
+// ---- SEAM-13 CT-ID-12, storage's half (S5.4 P7): a revocation applied mid-session closes the live lb session --------
+
+/// One live Unix session for CT-ID-12: storage's product acceptor (its identity's feed STALE, never read, so only the
+/// entries a test applies count) with [`Ct12Exec`], on a thread through [`super::serve_admitted`] (storage's real Ready
+/// loop); the lb's half here, Ready after one Dispatch that the exec server answered OK.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+struct Ct12Live {
+    w: World,
+    lb_sock: SeqpacketSocket,
+    storage: std::thread::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+    feed: Arc<super::RunningFeed>,
+    seen: Arc<ExecSeen>,
+    /// Set by [`Ct12Exec`] once a later Dispatch waits on the lb, and once that wait ended with the session.
+    waiting: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
+    /// With [`Ct12Exec::local`]: set by the test to let the held Dispatch answer.
+    release: Arc<AtomicBool>,
+}
+
+/// CT-ID-12's exec server: every Dispatch is counted and answered OK; with `wait`, every Dispatch after the first one
+/// first waits on the lb for one of its stream's events (`StreamIo::recv_event`, the wait a PUT takes for its windows),
+/// noting that it waits and whether the wait ended with the session instead. With `local`, every Dispatch after the first
+/// one instead works locally, never reading from the lb (a long CompleteMultipartUpload), until `release` is set.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[derive(Clone)]
+struct Ct12Exec {
+    seen: Arc<ExecSeen>,
+    wait: bool,
+    local: bool,
+    waiting: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+impl super::ExecServe for Ct12Exec {
+    fn open(
+        self: Arc<Self>,
+        _lb: super::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        _instance: ([u8; 16], u64),
+        _own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
+    ) -> Option<Box<dyn super::ExecConn>> {
+        Some(Box::new((*self).clone()))
+    }
+}
+
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+impl super::ExecConn for Ct12Exec {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        panic!("no ReserveCredits is sent");
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        use std::sync::atomic::Ordering::SeqCst;
+        let later = self.seen.dispatched.fetch_add(1, SeqCst) > 0;
+        if later && self.wait {
+            self.waiting.store(true, SeqCst);
+            if io.recv_event().is_err() {
+                self.cut.store(true, SeqCst);
+            }
+        }
+        if later && self.local {
+            self.waiting.store(true, SeqCst);
+            // bounded: a test that never releases fails on its own wait, never hangs here
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.release.load(SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        proto::ResponseEnvelope {
+            status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// The Dispatch each CT-ID-12 request sends (the exec server answers it OK).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_dispatch() -> proto::Envelope {
+    crate::exec::tests::get(0x02, "token-get-a", 7)
+}
+
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_live(tag: &str, wait: bool) -> Ct12Live {
+    ct_id_12_live_with(tag, wait, false)
+}
+
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_live_with(tag: &str, wait: bool, local: bool) -> Ct12Live {
+    let w = World::new(tag);
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    let path = w.dir.join("rpc.sock");
+    let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
+    let seen = Arc::new(ExecSeen::default());
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let exec = Ct12Exec {
+        seen: Arc::clone(&seen),
+        wait,
+        local,
+        waiting: Arc::new(AtomicBool::new(false)),
+        cut: Arc::new(AtomicBool::new(false)),
+        release: Arc::new(AtomicBool::new(false)),
+    };
+    let (waiting, cut, release) = (
+        Arc::clone(&exec.waiting),
+        Arc::clone(&exec.cut),
+        Arc::clone(&exec.release),
+    );
+    let ctx = Arc::new(
+        crate::serve::product_process_ctx(
+            ident,
+            &path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((Arc::new(exec) as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let lb_sock = connect(&path).unwrap();
+    let server = listener.accept().unwrap();
+    let (c, st) = (Arc::clone(&ctx), Arc::clone(&stop));
+    let storage = std::thread::spawn(move || {
+        let cred = server.peer_cred().unwrap();
+        let pid = u32::try_from(cred.pid).unwrap();
+        super::serve_admitted(server, cred, pid, &c, &st);
+    });
+    let lb = w.product_lb(tag, &w.svc_ca, super::LB_ROLE);
+    // the live session: Ready, its first Dispatch (stream 1) served
+    assert_eq!(
+        lb_handshake(&w, &lb, &lb_sock, &path, &[ct_id_12_dispatch()]),
+        Saw::Ready {
+            statuses: vec![nv_stx_rpc::status::RpcStatus::Ok.to_wire()]
+        },
+        "harness: a live session"
+    );
+    assert_eq!(seen.dispatched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ct12Live {
+        w,
+        lb_sock,
+        storage,
+        stop,
+        feed,
+        seen,
+        waiting,
+        cut,
+        release,
+    }
+}
+
+/// The next frame storage sends the lb (its liveness PINGs answered and skipped); `None` once storage closed, or when
+/// none but PINGs came for about 10 s.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_next(sock: &SeqpacketSocket) -> Option<(FrameHeader, Vec<u8>)> {
+    // an overall bound: a live session that never closes (its PINGs answered) fails the wait instead of hanging it
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        let (h, body) = recv(sock)?;
+        if h.frame_type() == FrameType::Ping {
+            send(sock, FrameType::Pong, 0, 0, &body);
+            continue;
+        }
+        return Some((h, body));
+    }
+    None
+}
+
+/// Whether storage's session thread ends on its own within `d` (no stop signalled).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_ended_within(t: &std::thread::JoinHandle<()>, d: Duration) -> bool {
+    let until = std::time::Instant::now() + d;
+    while std::time::Instant::now() < until {
+        if t.is_finished() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.is_finished()
+}
+
+/// SEAM-13 CT-ID-12 (storage's half; INV-ID-10, INV-ID-11), DENY: a live, established lb session whose lb decision is
+/// revoked by a feed entry applied mid-session (the lb's node, the feed still stale) is closed by storage within the
+/// budget `watch::WATCH_TICK`, with no request of the lb to trigger it: GOAWAY `REVOKED` (4) naming stream 1 as the last
+/// accepted, then SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED`, then EOF, and storage's session thread ends on its own.
+/// The lb's next request on it is refused: it reaches no exec server (only the first Dispatch was ever served) and is
+/// never answered. The pair: `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover`.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_closes_a_live_session_whose_lb_decision_is_revoked() {
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let live = ct_id_12_live("ct-id-12-deny", false);
+    let applied = std::time::Instant::now();
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    // the close, unprompted: GOAWAY REVOKED, then the SESSION_ERROR a revoked lb gets
+    let (h, body) = ct_id_12_next(&live.lb_sock).expect("DENY: a GOAWAY");
+    assert_eq!(h.frame_type(), FrameType::GoAway, "DENY: GOAWAY first");
+    let g = proto::GoAway::decode(body.as_slice()).unwrap();
+    assert_eq!(g.reason, 4, "DENY: SEAM-08 GOAWAY reason 4 REVOKED");
+    assert_eq!(
+        g.last_accepted_stream, 1,
+        "DENY: stream 1 was the last accepted"
+    );
+    let (h, body) = ct_id_12_next(&live.lb_sock).expect("DENY: a SESSION_ERROR");
+    let took = applied.elapsed();
+    assert_eq!(h.frame_type(), FrameType::SessionError);
+    let e = proto::SessionError::decode(body.as_slice()).unwrap();
+    assert_eq!(e.status, nv_stx_rpc::status::RpcStatus::Failed.to_wire());
+    assert_eq!(
+        e.error.map_or(0, |s| s.code),
+        nv_stx_errors::id::ID_ADMISSION_REVOKED.get(),
+        "DENY: the revoked code"
+    );
+    assert!(
+        took <= WATCH_TICK,
+        "DENY: closed within the budget ({took:?} > {WATCH_TICK:?})"
+    );
+    assert!(
+        ct_id_12_next(&live.lb_sock).is_none(),
+        "DENY: EOF after the SESSION_ERROR"
+    );
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY: storage's session ended on its own"
+    );
+    // the next request on the closed session is refused: never served, never answered
+    let bytes = ct_id_12_dispatch().encode_to_vec();
+    let h = FrameHeader::new(
+        FrameType::Request,
+        END_STREAM,
+        3,
+        u32::try_from(bytes.len()).unwrap(),
+        DecodeLimits::PRE_HELLO,
+    )
+    .unwrap();
+    let _ = live.lb_sock.send(&[&h.encode()[..], &bytes[..]].concat());
+    assert!(
+        ct_id_12_next(&live.lb_sock).is_none(),
+        "DENY: no answer to a request after the close"
+    );
+    assert_eq!(
+        live.seen
+            .dispatched
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "DENY: nothing after the revocation reached the exec server"
+    );
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// SEAM-13 CT-ID-12 (storage's half), DENY with a Dispatch in flight: the lb's second Dispatch (stream 3) is accepted
+/// and waits on the lb for its stream's next event (as a PUT waits for its windows) when an entry revoking the lb's node
+/// is applied. Storage cuts it with the session within the budget `watch::WATCH_TICK`: GOAWAY `REVOKED` (4) naming
+/// stream 3 as the last accepted, SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED`, then EOF: the Dispatch's wait ends
+/// with the session, and its RESPONSE is never sent (a closed session answers nothing more). The ALLOW pair is
+/// `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover` (the same Dispatch answered OK).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_cuts_a_dispatch_in_flight_when_its_lb_is_revoked() {
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    use std::sync::atomic::Ordering::SeqCst;
+    let live = ct_id_12_live("ct-id-12-cut", true);
+    send(
+        &live.lb_sock,
+        FrameType::Request,
+        END_STREAM,
+        3,
+        &ct_id_12_dispatch().encode_to_vec(),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !live.waiting.load(SeqCst) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        live.waiting.load(SeqCst),
+        "harness: the Dispatch waits on the lb"
+    );
+    let applied = std::time::Instant::now();
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    let (h, body) = ct_id_12_next(&live.lb_sock).expect("DENY: a GOAWAY");
+    assert_eq!(h.frame_type(), FrameType::GoAway, "DENY: GOAWAY first");
+    let g = proto::GoAway::decode(body.as_slice()).unwrap();
+    assert_eq!(g.reason, 4, "DENY: SEAM-08 GOAWAY reason 4 REVOKED");
+    assert_eq!(
+        g.last_accepted_stream, 3,
+        "DENY: the Dispatch's stream was accepted"
+    );
+    let (h, body) = ct_id_12_next(&live.lb_sock).expect("DENY: a SESSION_ERROR");
+    let took = applied.elapsed();
+    assert_eq!(
+        h.frame_type(),
+        FrameType::SessionError,
+        "DENY: never the RESPONSE"
+    );
+    let e = proto::SessionError::decode(body.as_slice()).unwrap();
+    assert_eq!(e.status, nv_stx_rpc::status::RpcStatus::Failed.to_wire());
+    assert_eq!(
+        e.error.map_or(0, |s| s.code),
+        nv_stx_errors::id::ID_ADMISSION_REVOKED.get(),
+        "DENY: the revoked code"
+    );
+    assert!(
+        took <= WATCH_TICK,
+        "DENY: closed within the budget ({took:?} > {WATCH_TICK:?})"
+    );
+    assert!(
+        ct_id_12_next(&live.lb_sock).is_none(),
+        "DENY: no RESPONSE for the cut Dispatch, EOF"
+    );
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY: storage's session ended on its own"
+    );
+    assert!(
+        live.cut.load(SeqCst),
+        "DENY: the Dispatch's wait ended with the session"
+    );
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// Reads the revocation close CT-ID-12 expects on `sock`: GOAWAY `REVOKED` (4) naming `last` as the last accepted
+/// stream, SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED` (never a RESPONSE), then EOF.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_expect_close(sock: &SeqpacketSocket, last: u64, what: &str) {
+    let (h, body) = ct_id_12_next(sock).unwrap_or_else(|| panic!("{what}: a GOAWAY"));
+    assert_eq!(h.frame_type(), FrameType::GoAway, "{what}: GOAWAY first");
+    let g = proto::GoAway::decode(body.as_slice()).unwrap();
+    assert_eq!(g.reason, 4, "{what}: SEAM-08 GOAWAY reason 4 REVOKED");
+    assert_eq!(g.last_accepted_stream, last, "{what}: the last accepted");
+    let (h, body) = ct_id_12_next(sock).unwrap_or_else(|| panic!("{what}: a SESSION_ERROR"));
+    assert_eq!(
+        h.frame_type(),
+        FrameType::SessionError,
+        "{what}: never the RESPONSE"
+    );
+    let e = proto::SessionError::decode(body.as_slice()).unwrap();
+    assert_eq!(e.status, nv_stx_rpc::status::RpcStatus::Failed.to_wire());
+    assert_eq!(
+        e.error.map_or(0, |s| s.code),
+        nv_stx_errors::id::ID_ADMISSION_REVOKED.get(),
+        "{what}: the revoked code"
+    );
+    assert!(ct_id_12_next(sock).is_none(), "{what}: EOF");
+}
+
+/// SEAM-13 CT-ID-12 (storage's half; INV-ID-11, review MED 2), DENY: an entry revoking storage's OWN node, applied by
+/// storage's feed mid-session, closes the live lb session within the budget `watch::WATCH_TICK` with no request of the
+/// lb to trigger it (storage fences itself; the lb's feed never applied the entry), and nothing more reaches the exec
+/// server. The ALLOW pair is `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover` (another node's entry).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_closes_its_live_sessions_when_its_own_decision_is_revoked() {
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let live = ct_id_12_live("ct-id-12-own", false);
+    let applied = std::time::Instant::now();
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(STORAGE_NODE)])
+        .unwrap();
+    ct_id_12_expect_close(&live.lb_sock, 1, "DENY own");
+    // measured after the EOF too (the helper reads it), which follows the SESSION_ERROR at once
+    let took = applied.elapsed();
+    assert!(
+        took <= WATCH_TICK,
+        "DENY own: closed within the budget ({took:?} > {WATCH_TICK:?})"
+    );
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY own: storage's session ended on its own"
+    );
+    assert_eq!(
+        live.seen
+            .dispatched
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "DENY own: nothing after the revocation reached the exec server"
+    );
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// SEAM-13 CT-ID-12 (storage's half; review MED 1), DENY with a Dispatch that never waits on the lb: the lb's second
+/// Dispatch (stream 3) works locally (a long CompleteMultipartUpload) when an entry revoking the lb's node is applied;
+/// once its work ends, its OK answer is never sent: the session closes at the answer instead (GOAWAY `REVOKED` naming
+/// stream 3, SESSION_ERROR `ID_ADMISSION_REVOKED`, EOF). The ALLOW pair is
+/// `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover` (the same Dispatch answered OK).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_never_answers_a_local_dispatch_after_its_lb_is_revoked() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let live = ct_id_12_live_with("ct-id-12-local", false, true);
+    send(
+        &live.lb_sock,
+        FrameType::Request,
+        END_STREAM,
+        3,
+        &ct_id_12_dispatch().encode_to_vec(),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !live.waiting.load(SeqCst) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        live.waiting.load(SeqCst),
+        "harness: the Dispatch works locally"
+    );
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    live.release.store(true, SeqCst);
+    ct_id_12_expect_close(&live.lb_sock, 3, "DENY local");
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY local: storage's session ended on its own"
+    );
+    assert_eq!(live.seen.dispatched.load(SeqCst), 2);
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// SEAM-13 CT-ID-12 (storage's half), ALLOW, one input departing from the DENY (the entry's subject): an entry revoking
+/// another node, applied mid-session, leaves the live session open past the budget (no GOAWAY, no SESSION_ERROR, the
+/// thread still serving), and the lb's next request on it succeeds: the Dispatch reaches the exec server and is
+/// answered OK.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover() {
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let live = ct_id_12_live("ct-id-12-allow", false);
+    live.feed
+        .client
+        .test_enforce(&[revoke_node([0x77; 16])])
+        .unwrap();
+    std::thread::sleep(WATCH_TICK + Duration::from_millis(300));
+    assert!(
+        !live.storage.is_finished(),
+        "ALLOW: the session is still live past the budget"
+    );
+    send(
+        &live.lb_sock,
+        FrameType::Request,
+        END_STREAM,
+        3,
+        &ct_id_12_dispatch().encode_to_vec(),
+    );
+    let (h, body) = ct_id_12_next(&live.lb_sock).expect("ALLOW: an answer");
+    assert_eq!(
+        h.frame_type(),
+        FrameType::Response,
+        "ALLOW: answered, never closed"
+    );
+    assert_eq!(h.stream_id(), 3);
+    assert_eq!(
+        proto::ResponseEnvelope::decode(body.as_slice())
+            .unwrap()
+            .status,
+        nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+        "ALLOW: the next request succeeds"
+    );
+    assert_eq!(
+        live.seen
+            .dispatched
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "ALLOW: it reached the exec server"
+    );
+    live.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(live.lb_sock);
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
 }

@@ -3,7 +3,13 @@
 //!
 //! ```text
 //! sudo nv-stxctl development explain --request <rq_…> --mount <pool mount>
+//! sudo nv-stxctl development explain --job <jb_…> --mount <pool mount>
 //! ```
+//!
+//! - S3.7 (WP-D2-07 task 2, `dev.jobs.explain`'s offline form): `--job` prints `nv-stx.job-explanation.v1`, the job's
+//!   `object.committed` delivery attempts from the storage spool by start (each naming its lease fence and attempt),
+//!   the version it delivered, the origin request whose publication line names that version, and the latest outcome.
+//!   No attempt of the job in the spool is NO DATA (exit 5).
 //!
 //! - Reads `<mount>/nv-stx-spool/{lb,storage}/span.v1.jsonl`, each rotated file (`.1`) first, keeps the
 //!   `nv-stx.span.v1` lines naming the request (its `x-amz-request-id`, the canonical `rq_` text) and prints
@@ -23,26 +29,36 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nv_stx_telemetry::explain::{
-    HookRef, InlineChild, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss,
-    SpanService, explain_with_losses,
+    HookRef, InlineChild, JobExplanation, LeaseStep, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA,
+    SourceRead, SpanLine, SpanLoss, SpanService, explain_with_losses,
 };
+use nv_stx_types::id::JobId;
 use serde_json::Value;
 
 use crate::remote::EXIT_USAGE;
 
 /// The usage line.
-pub(crate) const USAGE: &str =
-    "usage: nv-stxctl development explain --request <rq_…> --mount <pool mount>";
+pub(crate) const USAGE: &str = "usage: nv-stxctl development explain (--request <rq_…> | --job <jb_…>) \
+                                 --mount <pool mount>";
 /// SEAM-20 §3.26 exit 5: not found.
 const EXIT_NOT_FOUND: u8 = 5;
 /// The span file in each service's spool directory.
 pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
 
+/// What `development explain` explains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A request (the canonical `rq_` text): its causal explanation.
+    Request(String),
+    /// A processing job (the canonical `jb_` text; S3.7, WP-D2-07 task 2): its attempts and origin.
+    Job(String),
+}
+
 /// A parsed `development explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Explain {
-    /// The request (the canonical `rq_` text).
-    pub(crate) request: String,
+    /// The request or job.
+    pub(crate) target: Target,
     /// The pool mount holding `nv-stx-spool/`.
     pub(crate) mount: PathBuf,
 }
@@ -69,11 +85,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Explain, String> {
     let ["development", "explain", rest @ ..] = argv else {
         return Err("expected `development explain`".to_owned());
     };
-    let (mut request, mut mount) = (None, None);
+    let (mut request, mut job, mut mount) = (None, None, None);
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let slot = match *flag {
             "--request" => &mut request,
+            "--job" => &mut job,
             "--mount" => &mut mount,
             f => return Err(format!("unexpected argument {f:?}")),
         };
@@ -85,14 +102,29 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Explain, String> {
             return Err(format!("{flag} given twice"));
         }
     }
-    let request = request.ok_or_else(|| "--request <rq_…> is required".to_owned())?;
-    if !request_text(&request) {
-        return Err(format!(
-            "--request {request:?} is not a request ID (rq_ and 26 characters)"
-        ));
-    }
+    let target = match (request, job) {
+        (Some(request), None) => {
+            if !request_text(&request) {
+                return Err(format!(
+                    "--request {request:?} is not a request ID (rq_ and 26 characters)"
+                ));
+            }
+            Target::Request(request)
+        }
+        (None, Some(job)) => {
+            // only the canonical text: the spool is searched by string equality
+            if !job.parse::<JobId>().is_ok_and(|id| id.to_text() == job) {
+                return Err(format!(
+                    "--job {job:?} is not a job ID (jb_ and 26 characters)"
+                ));
+            }
+            Target::Job(job)
+        }
+        (Some(_), Some(_)) => return Err("--request and --job are exclusive".to_owned()),
+        (None, None) => return Err("--request <rq_…> or --job <jb_…> is required".to_owned()),
+    };
     let mount = PathBuf::from(mount.ok_or_else(|| "--mount <pool mount> is required".to_owned())?);
-    Ok(Explain { request, mount })
+    Ok(Explain { target, mount })
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -117,8 +149,51 @@ fn hook_of(v: &Value) -> Result<Option<HookRef>, ()> {
             },
             mode: s(x, "mode").ok_or(())?,
             outcome: s(x, "outcome").ok_or(())?,
+            // S3.7 (WP-D2-07 task 1): object.pre-publish's receipt step and release decision; absent or null when the
+            // call took no such step (or an older spool), and a value outside the writer's names is malformed
+            receipt: opt_name(x, "receipt", &["minted", "reused"])?,
+            release: opt_name(
+                x,
+                "release",
+                &[
+                    "released",
+                    "pending",
+                    "denied",
+                    "indeterminate",
+                    "error",
+                    "expired",
+                ],
+            )?,
+            // S3.7 (WP-D2-07 task 4): a delivery's job and lease; absent or null on a synchronous hook or an older
+            // spool, and a job ID that is not a canonical `jb_` ID, or a non-u64 counter, is malformed
+            job_id: match x.get("job_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(j)) if j.parse::<JobId>().is_ok_and(|id| id.to_text() == *j) => {
+                    Some(j.clone())
+                }
+                Some(_) => return Err(()),
+            },
+            lease_fence: opt_count(x, "lease_fence")?,
+            attempt: opt_count(x, "attempt")?,
         }),
     })
+}
+
+/// The name at `k` if it is one of `names`, `None` when absent or null; `Err(())` for anything else.
+fn opt_name(x: &Value, k: &str, names: &[&str]) -> Result<Option<String>, ()> {
+    match x.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) if names.contains(&v.as_str()) => Ok(Some(v.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+/// The u64 at `k`, `None` when absent or null; `Err(())` for any other type.
+fn opt_count(x: &Value, k: &str) -> Result<Option<u64>, ()> {
+    match x.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(n) => n.as_u64().map(Some).ok_or(()),
+    }
 }
 
 /// The `version_generation` a line names (S3.7: 32 lowercase hex digits), if any; `Err(())` when it is malformed.
@@ -170,6 +245,7 @@ pub(crate) fn parse_delivery(line: &str) -> Option<SpanLine> {
         policy_generation: None,
         quota: None,
         version_generation: Some(version_of(&v).ok()??),
+        outbox_events: None,
         inline: Vec::new(),
     })
 }
@@ -221,6 +297,8 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         policy_generation: n(&v, "policy_generation"),
         quota: s(&v, "quota"),
         version_generation: version_of(&v)?,
+        // S3.7 (WP-D2-07 task 1): a committed publication's outbox count; absent or null is unknown
+        outbox_events: opt_count(&v, "outbox_events")?,
         inline,
     }))
 }
@@ -303,15 +381,148 @@ fn read_spool(
 
 /// Runs `e`.
 pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match &e.target {
+        Target::Request(r) => run_request(r, &e.mount, out, err),
+        Target::Job(j) => run_job(j, &e.mount, out, err),
+    }
+}
+
+/// The publication line `line` is, with the request it names, if it is a well-formed storage line of a publication
+/// class that names a version (S3.7: the origin of a job's version).
+fn parse_publication(line: &str) -> Option<(String, SpanLine)> {
+    // cheap test first: only publication lines name a version under a request
+    if !line.contains("\"version_generation\"") || !line.contains("\"request_id\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let rq = v.get("request_id")?.as_str()?.to_owned();
+    let l = parse_line(line, &rq).ok()??;
+    (l.svc == SpanService::Storage
+        && nv_stx_telemetry::explain::step_kind(&l.op)
+            == Some(nv_stx_telemetry::explain::StepKind::Publication))
+    .then_some((rq, l))
+}
+
+/// The lease step `line` is, if it is one of job `job`'s (S3.7, WP-D2-07 task 1): a storage `ext.job.<step>` line the
+/// committed feed wrote under no request, naming that job. Any other line, or a malformed one, is `None`.
+pub(crate) fn parse_lease_step(line: &str, job: &str) -> Option<LeaseStep> {
+    // cheap test first: a spool holds thousands of span lines and few name this job
+    if !line.contains("\"ext.job.") || !line.contains(job) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let step = v.get("op")?.as_str()?.strip_prefix("ext.job.")?;
+    if v.get("schema").and_then(Value::as_str) != Some(SPAN_SCHEMA)
+        || v.get("svc").and_then(Value::as_str) != Some(SpanService::Storage.name())
+        || v.get("request_id").is_some()
+        || !matches!(
+            step,
+            "lease" | "heartbeat" | "checkpoint" | "output" | "finish"
+        )
+    {
+        return None;
+    }
+    let j = v.get("job")?;
+    if j.get("job_id").and_then(Value::as_str) != Some(job) {
+        return None;
+    }
+    let by = s(j, "by")?;
+    let status = s(&v, "status")?;
+    if !matches!(by.as_str(), "feed" | "worker") || !matches!(status.as_str(), "OK" | "FAILED") {
+        return None;
+    }
+    Some(LeaseStep {
+        job_id: job.to_owned(),
+        step: step.to_owned(),
+        by,
+        start_unix_ns: n(&v, "start_unix_ns")?,
+        duration_ns: n(&v, "duration_ns")?,
+        status,
+        code: match v.get("code") {
+            None | Some(Value::Null) => None,
+            // a registered code name's shape (SEAM-20: `[A-Z][A-Z0-9_]{0,63}`), nothing else
+            Some(Value::String(c))
+                if c.len() <= 64
+                    && c.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                    && c.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                Some(c.clone())
+            }
+            Some(_) => return None,
+        },
+        lease_fence: n(j, "lease_fence")?,
+        attempt: n(j, "attempt")?,
+        version_generation: version_of(&v).ok()?,
+    })
+}
+
+/// `development explain --job`: job `job`'s attempts in the storage spool under `mount`, and its origin request.
+fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let base = mount
+        .join("nv-stx-spool")
+        .join(SpanService::Storage.name())
+        .join(SPAN_FILE);
+    let (mut deliveries, mut publications, mut found) = (Vec::new(), Vec::new(), false);
+    let mut lease_steps = Vec::new();
+    let mut source = SourceRead::Missing;
+    for p in [base.with_extension("jsonl.1"), base] {
+        let f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                source = SourceRead::Unreadable;
+                break;
+            }
+        };
+        found = true;
+        source = SourceRead::Read;
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else {
+                source = SourceRead::Unreadable;
+                break;
+            };
+            // only this job's delivery lines are kept (a spool holds many jobs), and every versioned publication
+            match parse_delivery(&line) {
+                Some(d) if d.hook.as_ref().and_then(|h| h.job_id.as_deref()) == Some(job) => {
+                    deliveries.push(d);
+                }
+                Some(_) => {}
+                None => match parse_lease_step(&line, job) {
+                    // S3.7 (WP-D2-07 task 1): the steps this job took under its leases
+                    Some(s) => lease_steps.push(s),
+                    None => publications.extend(parse_publication(&line)),
+                },
+            }
+        }
+    }
+    // a job with lease steps but no delivery line yet (its worker still running, or its first heartbeat refused) is
+    // explained from its steps: a stuck job is the one these lines are for
+    if deliveries.is_empty() && lease_steps.is_empty() {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: no attempt of {job} under {} (NO DATA){}",
+            mount.join("nv-stx-spool").display(),
+            if found { "" } else { ": no storage spool" }
+        );
+        return EXIT_NOT_FOUND;
+    }
+    let x = JobExplanation::new(job, &deliveries, &lease_steps, &publications, source);
+    let _ = writeln!(out, "{}", x.to_json());
+    0
+}
+
+/// `development explain --request`: the causal explanation of `request`.
+fn run_request(request: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut lines = Vec::new();
     let mut losses = Vec::new();
     let mut sources = Vec::new();
     let mut deliveries = Vec::new();
     for svc in SpanService::ALL {
         let (read, skipped) = read_spool(
-            &e.mount,
+            mount,
             svc,
-            &e.request,
+            request,
             &mut lines,
             &mut losses,
             &mut deliveries,
@@ -329,12 +540,12 @@ pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8
         let _ = writeln!(
             err,
             "nv-stxctl: no span of {} under {} (NO DATA)",
-            e.request,
-            e.mount.join("nv-stx-spool").display()
+            request,
+            mount.join("nv-stx-spool").display()
         );
         return EXIT_NOT_FOUND;
     }
-    let x = explain_with_losses(&e.request, &lines, &losses, &sources).with_deliveries(&deliveries);
+    let x = explain_with_losses(request, &lines, &losses, &sources).with_deliveries(&deliveries);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -406,6 +617,9 @@ mod tests {
         )
     }
 
+    /// A canonical JobId text (`jb_` and 26 Crockford digits).
+    const JOB: &str = "jb_00000000000000000000000001";
+
     /// S3.7 (WP-D2-07 task 4): a storage `ext.hook` line's `binding_generation` is read (a value, or null / absent from
     /// an older spool as unknown); any other type makes the line malformed.
     #[test]
@@ -427,6 +641,76 @@ mod tests {
         assert_eq!(generation(""), Ok(None));
         assert_eq!(generation(",\"binding_generation\":\"7\""), Err(()));
         assert_eq!(generation(",\"binding_generation\":-1"), Err(()));
+        // S3.7 task 4: a delivery's job and lease are read; a non-canonical job ID or a non-u64 counter is malformed
+        let job = |g: &str| {
+            parse_line(&line(g), RQ).map(|l| {
+                let h = l.unwrap().hook.unwrap();
+                (h.job_id, h.lease_fence, h.attempt)
+            })
+        };
+        assert_eq!(
+            job(&format!(
+                ",\"job_id\":\"{JOB}\",\"lease_fence\":4,\"attempt\":2"
+            )),
+            Ok((Some(JOB.to_owned()), Some(4), Some(2)))
+        );
+        assert_eq!(job(""), Ok((None, None, None)));
+        assert_eq!(job(",\"job_id\":\"jb_short\""), Err(()));
+        assert_eq!(job(",\"job_id\":7"), Err(()));
+        assert_eq!(job(",\"attempt\":\"2\""), Err(()));
+    }
+
+    /// S3.7 (WP-D2-07 task 1): an `object.pre-publish` line's receipt step and release decision are read, and a
+    /// publication line's outbox count. ALLOW: the writer's names and a count; PRESERVE: absent or null (an older
+    /// spool, or a call that took no such step) is unknown; DENY: any other value makes the line malformed.
+    #[test]
+    fn a_pre_publish_line_carries_its_receipt_release_and_a_publish_line_its_outbox() {
+        let hook = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"ext.hook\",\"start_unix_ns\":5,\"duration_ns\":1,\
+                 \"status\":\"OK\",\"ext\":{{\"hook\":\"object.pre-publish\",\"package_digest\":\"{d}\",\
+                 \"binding_generation\":null,\"mode\":\"sync\",\"outcome\":\"publish\"{g}}}}}",
+                t = "ab".repeat(16),
+                d = "cd".repeat(32)
+            )
+        };
+        let steps = |g: &str| {
+            parse_line(&hook(g), RQ).map(|l| {
+                let h = l.unwrap().hook.unwrap();
+                (h.receipt, h.release)
+            })
+        };
+        assert_eq!(
+            steps(",\"receipt\":\"minted\",\"release\":\"released\""),
+            Ok((Some("minted".to_owned()), Some("released".to_owned())))
+        );
+        assert_eq!(
+            steps(",\"receipt\":\"reused\",\"release\":\"denied\""),
+            Ok((Some("reused".to_owned()), Some("denied".to_owned())))
+        );
+        assert_eq!(steps(""), Ok((None, None)));
+        assert_eq!(
+            steps(",\"receipt\":null,\"release\":null"),
+            Ok((None, None))
+        );
+        assert_eq!(steps(",\"receipt\":\"forged\""), Err(()));
+        assert_eq!(steps(",\"release\":\"Released\""), Err(()));
+        assert_eq!(steps(",\"release\":1"), Err(()));
+        let publish = |g: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"request_id\":\"{RQ}\",\"trace_id\":\"{t}\",\
+                 \"parent_span_id\":\"bbbbbbbbbbbbbbbb\",\"op\":\"cp019.publish\",\"start_unix_ns\":5,\
+                 \"duration_ns\":1,\"calls\":1,\"failed\":0,\"status\":\"OK\",\"version_generation\":\"{v}\"{g}}}",
+                t = "ab".repeat(16),
+                v = "3c".repeat(16)
+            )
+        };
+        let outbox = |g: &str| parse_line(&publish(g), RQ).map(|l| l.unwrap().outbox_events);
+        assert_eq!(outbox(",\"outbox_events\":3"), Ok(Some(3)));
+        assert_eq!(outbox(""), Ok(None));
+        assert_eq!(outbox(",\"outbox_events\":\"3\""), Err(()));
+        assert_eq!(outbox(",\"outbox_events\":-1"), Err(()));
     }
 
     #[test]
@@ -460,7 +744,7 @@ mod tests {
         assert_eq!(
             parse_argv(&["development", "explain", "--request", RQ, "--mount", "/m"]).unwrap(),
             Explain {
-                request: RQ.into(),
+                target: Target::Request(RQ.into()),
                 mount: "/m".into()
             }
         );
@@ -818,7 +1102,8 @@ mod tests {
                  \"op\":\"ext.hook\",\"start_unix_ns\":{start},\"duration_ns\":3,\"calls\":1,\"failed\":0,\
                  \"status\":\"OK\",\"correlation\":\"{c}\",\"version_generation\":\"{version}\",\
                  \"ext\":{{\"hook\":\"object.committed\",\"package_digest\":\"{d}\",\"binding_generation\":null,\
-                 \"mode\":\"async\",\"outcome\":\"{outcome}\"}}}}",
+                 \"mode\":\"async\",\"outcome\":\"{outcome}\",\"job_id\":\"{JOB}\",\"lease_fence\":4,\
+                 \"attempt\":2}}}}",
                 c = "31".repeat(16),
                 d = "d7".repeat(32)
             )
@@ -867,11 +1152,222 @@ mod tests {
         assert_eq!(d[0]["hook"]["outcome"], "ack");
         assert_eq!(d[0]["version_generation"], "3c".repeat(16));
         assert_eq!(d[0]["parent_span_id"], ROOT_PARENT);
+        // S3.7 task 4: the job and the lease the delivery ran under
+        assert_eq!(
+            (
+                &d[0]["hook"]["job_id"],
+                &d[0]["hook"]["lease_fence"],
+                &d[0]["hook"]["attempt"]
+            ),
+            (&Value::from(JOB), &Value::from(4), &Value::from(2))
+        );
         assert_eq!(v["publication"], "confirmed", "{v}");
         // a request line with a malformed version is a malformed line
         let bad = storage_child("cp019.publish", 1, 0)
             .replace("\"status\"", "\"version_generation\":7,\"status\"");
         assert!(parse_line(&bad, RQ).is_err());
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S3.7 (WP-D2-07 task 2): `--job` parses to a job target; `--request` and `--job` are exclusive, one is required,
+    /// and a non-canonical job ID is refused.
+    #[test]
+    fn parse_takes_a_job_target() {
+        assert_eq!(
+            parse_argv(&["development", "explain", "--job", JOB, "--mount", "/m"]).unwrap(),
+            Explain {
+                target: Target::Job(JOB.into()),
+                mount: "/m".into()
+            }
+        );
+        for bad in [
+            vec![
+                "development",
+                "explain",
+                "--job",
+                JOB,
+                "--request",
+                RQ,
+                "--mount",
+                "/m",
+            ],
+            vec!["development", "explain", "--mount", "/m"],
+            vec![
+                "development",
+                "explain",
+                "--job",
+                "jb_short",
+                "--mount",
+                "/m",
+            ],
+            vec![
+                "development",
+                "explain",
+                "--job",
+                "dj_00000000000000000000000001",
+                "--mount",
+                "/m",
+            ],
+        ] {
+            assert!(parse_argv(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// S3.7 (WP-D2-07 task 2): `explain --job` lists the job's attempts by start (another job's line is not one),
+    /// names the version it delivered and the request whose publication committed it, and the latest outcome; a job
+    /// with no attempt in the spool is NO DATA (exit 5) with nothing on stdout.
+    #[test]
+    fn a_job_explanation_names_its_attempts_and_origin_request() {
+        use nv_stx_telemetry::explain::SpanAttr;
+        let attempt = |start: u64, job: &str, n: u32, outcome: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"span_id\":\"cccccccccccccccc\",\
+                 \"op\":\"ext.hook\",\"start_unix_ns\":{start},\"duration_ns\":3,\"calls\":1,\"failed\":0,\
+                 \"status\":\"OK\",\"correlation\":\"{c}\",\"version_generation\":\"{v}\",\
+                 \"ext\":{{\"hook\":\"object.committed\",\"package_digest\":\"{d}\",\"binding_generation\":3,\
+                 \"mode\":\"async\",\"outcome\":\"{outcome}\",\"job_id\":\"{job}\",\"lease_fence\":{n},\
+                 \"attempt\":{n}}}}}",
+                c = "31".repeat(16),
+                v = "3c".repeat(16),
+                d = "d7".repeat(32)
+            )
+        };
+        let mut publish = storage_child("cp019.publish", 230, 0);
+        publish.pop();
+        SpanAttr::VersionGeneration([0x3c; 16]).push_json(&mut publish);
+        publish.push('}');
+        let other = "jb_00000000000000000000000002";
+        const STUCK: &str = "jb_00000000000000000000000003";
+        // S3.7 (WP-D2-07 task 1): a lease step line (`code` "" for none)
+        let step = |start: u64, job: &str, step: &str, by: &str, n: u32, code: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"span_id\":\"dddddddddddddddd\",\
+                 \"op\":\"ext.job.{step}\",\"start_unix_ns\":{start},\"duration_ns\":2,\"calls\":1,\"failed\":0,\
+                 \"status\":\"{s}\"{code},\"correlation\":\"{c}\",\"version_generation\":\"{v}\",\
+                 \"job\":{{\"job_id\":\"{job}\",\"lease_fence\":{n},\"attempt\":{n},\"by\":\"{by}\"}}}}",
+                s = if code.is_empty() { "OK" } else { "FAILED" },
+                code = if code.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"code\":\"{code}\"")
+                },
+                c = "31".repeat(16),
+                v = "3c".repeat(16)
+            )
+        };
+        let m = mount("job");
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                storage_dispatch(),
+                publish,
+                // a stuck job: its lease was granted, and no delivery line has been written yet
+                step(970, STUCK, "lease", "feed", 1, ""),
+                step(951, JOB, "finish", "feed", 2, ""),
+                attempt(950, JOB, 2, "ack"),
+                step(901, JOB, "lease", "feed", 1, ""),
+                step(910, JOB, "checkpoint", "worker", 1, "EXT_LEASE_FENCED"),
+                attempt(900, JOB, 1, "EXT_PROVIDER_UNAVAILABLE"),
+                attempt(920, other, 1, "ack"),
+                // PRESERVE: another job's step is not this job's; DENY: a step naming no known asker is skipped
+                step(921, other, "lease", "feed", 1, ""),
+                step(930, JOB, "lease", "nobody", 1, ""),
+            ),
+        );
+        let run_job = |job: &str| {
+            let e = parse_argv(&[
+                "development",
+                "explain",
+                "--job",
+                job,
+                "--mount",
+                m.to_str().unwrap(),
+            ])
+            .unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let rc = run(&e, &mut out, &mut err);
+            (
+                rc,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let (rc, out, err) = run_job(JOB);
+        assert_eq!(rc, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["schema"], "nv-stx.job-explanation.v1");
+        assert_eq!(v["job_id"], JOB);
+        assert_eq!(v["version_generation"], "3c".repeat(16));
+        assert_eq!(v["origin"]["request_id"], RQ);
+        assert_eq!(v["origin"]["trace_id"], "ab".repeat(16));
+        assert_eq!(v["latest_outcome"], "ack");
+        let attempts: Vec<_> = v["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["start_unix_ns"].clone(),
+                    a["hook"]["attempt"].clone(),
+                    a["hook"]["binding_generation"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                (Value::from(900), Value::from(1), Value::from(3)),
+                (Value::from(950), Value::from(2), Value::from(3))
+            ]
+        );
+        assert_eq!(v["instrumentation"]["sources"][0]["state"], "read");
+        // S3.7 (WP-D2-07 task 1): this job's lease steps by start, each naming its lease, asker and refusal code
+        let steps: Vec<_> = v["lease_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["step"].as_str().unwrap().to_owned(),
+                    s["by"].as_str().unwrap().to_owned(),
+                    s["status"].as_str().unwrap().to_owned(),
+                    s["code"].clone(),
+                    s["attempt"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("lease".into(), "feed".into(), "OK".into(), Value::Null, 1),
+                (
+                    "checkpoint".into(),
+                    "worker".into(),
+                    "FAILED".into(),
+                    Value::from("EXT_LEASE_FENCED"),
+                    1
+                ),
+                ("finish".into(), "feed".into(), "OK".into(), Value::Null, 2),
+            ],
+            "{out}"
+        );
+        // S3.7 (review M1): a job with lease steps but no delivery line is explained from its steps: no attempt, no
+        // outcome yet, its version and origin request from the step line
+        let (rc, out, err) = run_job(STUCK);
+        assert_eq!(rc, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["attempts"], serde_json::json!([]));
+        assert!(v["latest_outcome"].is_null(), "{out}");
+        assert_eq!(v["lease_steps"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(v["version_generation"], "3c".repeat(16));
+        assert_eq!(v["origin"]["request_id"], RQ);
+        // DENY: a job with no attempt in the spool is NO DATA, never an empty success
+        let (rc, out, err) = run_job("jb_00000000000000000000000009");
+        assert_eq!((rc, out.as_str()), (EXIT_NOT_FOUND, ""));
+        assert!(err.contains("NO DATA"), "{err}");
         let _ = std::fs::remove_dir_all(&m);
     }
 }
