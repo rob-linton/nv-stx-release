@@ -1232,7 +1232,7 @@ fn expired_buckets_ok(m: &proto::TopMembershipChanged) -> bool {
         return b.is_empty();
     }
     !b.is_empty()
-        && b.len() % 16 == 0
+        && b.len().is_multiple_of(16)
         && b.len() <= 256 * 16
         && b.chunks(16).all(id16)
         && b.chunks(16).zip(b.chunks(16).skip(1)).all(|(x, y)| x < y)
