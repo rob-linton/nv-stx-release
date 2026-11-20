@@ -78,7 +78,8 @@ const CP_023: &str = "cp-023";
 
 /// CP-019's dispatch allowlist (the SEAM-17 owners' ruling, 13 November 2026): deny by default, keyed by origin, a
 /// provider by `(provider_code, provider)` and never by its release digest. Adding an entry is a row here in a reviewed
-/// PR. The agent's own (host) dispatches are served one operation, the test-clock frontier's (`test_clock_frontier`).
+/// PR. The agent's own (host) dispatches are served two operations, the test-clock frontier's (`test_clock_frontier`)
+/// and the test-clock script's (`test_clock_script`).
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const PROVIDER: &[(u32, &str, &str)] = &[
@@ -210,6 +211,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             ingress_groups::put::OP_INGRESS_GROUP_PUT,
         ),
+        // (SEAM-06 §3.15.5) the trusted-time policy's read and change (nv-stx5's SEAM-03 ruling of 20 November 2026; the
+        // kernel mints the change's evaluate read grant and its write grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_PUT,
+        ),
         // S3.6 slice 2 (EN-D2-07; nv-stx's SEAM-03 rulings Q1 (b) and Q3, nv-stx7's SEAM-14 rulings, 20 November 2026):
         // a tenant user's create with its first S3 key; the kernel mints its evaluate read grant and its create grant for
         // CP-023 only
@@ -250,7 +263,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     ];
     // test-clock slice (a) (nv-stx3's SCC-op ruling, 19 November 2026): the local agent's production re-entry inspects
     // and discards a development test clock's TimeFrontier; the only operation served to the agent's own dispatches
-    const HOST: &[&str] = &[test_clock_frontier::OP_TEST_CLOCK_FRONTIER];
+    // test-clock slice (c) (nv-stx3's ruling (ii), 20 November 2026): the agent's development test-clock script set,
+    // read and clear
+    const HOST: &[&str] = &[
+        test_clock_frontier::OP_TEST_CLOCK_FRONTIER,
+        test_clock_script::OP_TEST_CLOCK_SCRIPT,
+    ];
     match origin {
         Origin::Host => HOST.contains(&operation),
         Origin::Provider { code, provider, .. } => PROVIDER
@@ -908,6 +926,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.14) The `KmsAdminAssertion` minter of `internal.auz.evaluate` (storage's `svc` leaf and data-KMS client);
+    /// `None`: no assertion is minted, and an evaluate asking for one answers `UNAVAILABLE`.
+    kms_minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
     /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
     /// only; `SessionResolveDeps::system_root`).
     system_root: crate::first_tenant::SystemRootCache,
@@ -1375,9 +1396,20 @@ impl ProductHandler {
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
             sealer: None,
         }
+    }
+
+    /// (S4.14) This handler minting `KmsAdminAssertion`s with `minter`.
+    #[must_use]
+    pub(crate) fn with_kms_minter(
+        mut self,
+        minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
+    ) -> Self {
+        self.kms_minter = minter;
+        self
     }
 
     /// (S3.6 slice 2) This handler sealing new S3 secrets with `sealer` (`None`: no `Active` member is held, and every
@@ -1692,6 +1724,15 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn kms_minter(&self) -> Option<&dyn crate::scc_session::kms_assertion::KmsMinter> {
+        self.kms_minter
+            .as_deref()
+            .map(|m| m as &dyn crate::scc_session::kms_assertion::KmsMinter)
+    }
+    fn development(&self) -> bool {
+        // pilot shortcut 7b.3 (1): storage's own node state, never a request field
+        crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development
+    }
     fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
         // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names
         // the root; no statement, no record, another statement's or a failed read is None (fail closed), and only a
@@ -1826,6 +1867,19 @@ impl MetadataHandler for ProductHandler {
                 nv_stx_kernel_clock::read(),
                 self.boot_epoch,
             ),
+            // (SEAM-06 §3.15.5) admitted for CP-023 only (`allowed`, rechecked by the handler; the change's two kernel mints)
+            time_policy::OP_TIME_POLICY_GET => {
+                time_policy::answer_get(self, self, origin, &id, request)
+            }
+            time_policy::OP_TIME_POLICY_PUT => time_policy::answer_put(
+                self,
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+            ),
             // S3.6 slice 2: admitted for CP-023 only (`allowed`, then the kernel's two mints)
             tenant_user::OP_TENANT_USER_CREATE => tenant_user::answer(
                 self,
@@ -1885,6 +1939,10 @@ impl MetadataHandler for ProductHandler {
             // test-clock slice (a): admitted for the host origin only (`allowed`); the handler rechecks the caller
             test_clock_frontier::OP_TEST_CLOCK_FRONTIER => {
                 test_clock_frontier::answer(self, origin, &id, request)
+            }
+            // test-clock slice (c): admitted for the host origin only (`allowed`); the handler rechecks the caller
+            test_clock_script::OP_TEST_CLOCK_SCRIPT => {
+                test_clock_script::answer(self, origin, &id, request)
             }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
@@ -2055,6 +2113,10 @@ pub(crate) mod tenant_user_credential;
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
 mod test_clock_frontier;
+// (SEAM-06 §3.15.5) the trusted-time policy's read and change
+pub(crate) mod time_policy;
+// test-clock slice (c): the development test clock's script set, read and clear (the sampler's tests drive it too)
+pub(crate) mod test_clock_script;
 
 #[cfg(test)]
 mod tests;

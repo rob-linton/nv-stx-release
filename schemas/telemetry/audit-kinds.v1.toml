@@ -1035,6 +1035,25 @@ details_schema = "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1095 (security-relevant events audited); SEAM-06 §3.15.6 (development test clock never a production floor); SEAM-18 §3.7 T2"
 
+# Test-clock slice (c) (owner ruling "(C)", nv-stx3 as the SEAM-18 owner, and the XO, 19 November 2026): a development
+# session set this card's development test-clock script (`PUT /dev/v1/sessions/{ds}/cards/{nd}/test-clock`, relayed as
+# `dev.test_clock.set` over nvcc/1; MGT audit_code 143 `dev.sessions.cards.test_clock.set`). Writer: agent journal (C),
+# the card's J1 node stream through the audit-only door, written only AFTER storage's `system.time.test_clock_script`
+# accepted the set and BEFORE the route answers; the record carries only what storage confirmed (the script it holds).
+# If the write fails, the agent clears storage's script and answers ERR_DEPENDENCY_UNAVAILABLE: no unaudited script
+# stays installed. A refused set (production, a bad body, a foreign caller, storage's refusal) writes none. Actor the
+# development session's principal (request key 14.3, its session ID key 14.4), target the node, mode stamp Development
+# at the epoch. Details: the node, the development epoch, the script's step count and offset, nothing else (never the
+# steps themselves). Code 0x00070022 (the ruling's assignment).
+[[kind]]
+code           = 0x00070022
+name           = "mgt.devmode.test_clock_script_set"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtDevmodeTestClockScriptSet"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1095 (security-relevant events audited); SEAM-06 §3.15.6 (development test clock never a production floor); SEAM-18 §3.7 J1"
+
 # S5.8 slice 9 (WP-D4-08 task 1, delivery half; XO ruling R2 and nv-stx3's SEAM-18 ledger, 20 November 2026): the
 # frontend host's agent read its bound frontend's HAProxy rendering through CP-023's closed internal op
 # `ingress_group.frontend_config.internal` (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)) and
@@ -1384,6 +1403,21 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-06"
 arch_source    = "MVP §7 L560 (one owner); SEAM-06 §3.7 (acquire by anyone else), §3.19 (A1, denials included)"
+
+# SEAM-06 §3.15.5 `PATCH S/time-policy` (nv-stx3's SEAM-18 ruling of 20 November 2026: code 0x00030007, ledger row 144):
+# a super administrator replaced the cluster's trusted-time policy. Written by CP-019 on the infrastructure T2 stream
+# (partition 0) inside the policy's own compare-and-swap transaction, so the change and its record commit together or
+# not at all; an unchanged body, and every refused PATCH (403, 412, 422, 428), write none. Actor the request's principal,
+# target the system, `action` 144 (the route's `audit_code`). Details: the generation before and after, and how many
+# sources and distinct operators the stored policy names; never a source's id, endpoint, trust anchor or operator name.
+[[kind]]
+code           = 0x00030007
+name           = "lk.time_policy.updated"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#LkTimePolicyUpdated"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552 (trusted time is persisted, quorum-backed policy); ADMIN §9.4 L313 (time policy); SEAM-06 §3.15.5 (PATCH audited), §3.19; SEAM-18 §3.7 T2"
 
 # WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
 # an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in

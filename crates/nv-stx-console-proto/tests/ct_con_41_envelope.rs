@@ -2530,3 +2530,150 @@ mod bundles {
         );
     }
 }
+
+// ---- SEAM-06 test-clock slice (c): dev.test_clock.set and dev.test_clock.get
+
+mod test_clock {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::cbor::BodyError;
+    use nv_stx_console_proto::envelope::{
+        DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DevTestClock, DevTestClockStep,
+        console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    fn enc(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// ALLOW: both ops carry group `dev`; a body with a negative offset, a rollback and a forward jump encodes to the
+    /// reference map byte for byte (written from the section comment's key table: a negative int is major type 1,
+    /// `-1 - m`), round trips, and so do the i64 and u32 extremes.
+    #[test]
+    fn test_clock_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(DEV_TEST_CLOCK_SET_OP, "dev.test_clock.set");
+        assert_eq!(DEV_TEST_CLOCK_GET_OP, "dev.test_clock.get");
+        for op in [DEV_TEST_CLOCK_SET_OP, DEV_TEST_CLOCK_GET_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let body = DevTestClock {
+            offset_ms: -5,
+            uncertainty_ms: 250,
+            steps: vec![
+                DevTestClockStep {
+                    at_ms: 1_000,
+                    jump_ms: -2_000,
+                },
+                DevTestClockStep {
+                    at_ms: 3_000,
+                    jump_ms: 120_000,
+                },
+            ],
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, DValue::Nint(4)),
+            (2, u(250)),
+            (
+                3,
+                DValue::Array(vec![
+                    map(vec![(1, u(1_000)), (2, DValue::Nint(1_999))]),
+                    map(vec![(1, u(3_000)), (2, u(120_000))]),
+                ]),
+            ),
+        ]);
+        assert_eq!(body.encode().unwrap(), want);
+        assert_eq!(DevTestClock::decode(&want).unwrap(), body);
+        for (offset, unc, at, jump) in [
+            (i64::MIN, u32::MAX, u64::MAX, i64::MAX),
+            (i64::MAX, 0, 0, i64::MIN),
+            (0, 1, 1, -1),
+        ] {
+            let x = DevTestClock {
+                offset_ms: offset,
+                uncertainty_ms: unc,
+                steps: vec![DevTestClockStep {
+                    at_ms: at,
+                    jump_ms: jump,
+                }],
+                critical_keys: Vec::new(),
+            };
+            assert_eq!(DevTestClock::decode(&x.encode().unwrap()).unwrap(), x);
+        }
+        let empty = DevTestClock {
+            offset_ms: 0,
+            uncertainty_ms: 0,
+            steps: Vec::new(),
+            critical_keys: Vec::new(),
+        };
+        assert_eq!(
+            DevTestClock::decode(&empty.encode().unwrap()).unwrap(),
+            empty
+        );
+    }
+
+    /// DENY: a missing key, an integer outside i64 or u32, a wrong type, a step that is not a map or has key 0, and an
+    /// unknown critical key are refused at decode.
+    #[test]
+    fn test_clock_bodies_refuse_the_wrong_shapes() {
+        let steps = || DValue::Array(vec![map(vec![(1, u(1)), (2, u(1))])]);
+        let bad = [
+            enc(vec![(2, u(1)), (3, steps())]),
+            enc(vec![(1, u(0)), (3, steps())]),
+            enc(vec![(1, u(0)), (2, u(1))]),
+            enc(vec![(1, u(u64::MAX)), (2, u(1)), (3, steps())]),
+            enc(vec![(1, DValue::Nint(u64::MAX)), (2, u(1)), (3, steps())]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(u64::from(u32::MAX) + 1)),
+                (3, steps()),
+            ]),
+            enc(vec![(1, u(0)), (2, DValue::Nint(0)), (3, steps())]),
+            enc(vec![(1, DValue::Text("0".into())), (2, u(1)), (3, steps())]),
+            enc(vec![(1, u(0)), (2, u(1)), (3, map(vec![]))]),
+            enc(vec![(1, u(0)), (2, u(1)), (3, DValue::Array(vec![u(1)]))]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (3, DValue::Array(vec![map(vec![(1, u(1))])])),
+            ]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (
+                    3,
+                    DValue::Array(vec![map(vec![(1, DValue::Nint(0)), (2, u(1))])]),
+                ),
+            ]),
+            enc(vec![
+                (1, u(0)),
+                (2, u(1)),
+                (
+                    3,
+                    DValue::Array(vec![map(vec![(0, u(1)), (1, u(1)), (2, u(1))])]),
+                ),
+            ]),
+        ];
+        for (i, b) in bad.iter().enumerate() {
+            assert!(DevTestClock::decode(b).is_err(), "case {i}");
+        }
+        let crit = enc(vec![
+            (0, DValue::Array(vec![u(9)])),
+            (1, u(0)),
+            (2, u(1)),
+            (3, steps()),
+        ]);
+        assert_eq!(
+            DevTestClock::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+}
