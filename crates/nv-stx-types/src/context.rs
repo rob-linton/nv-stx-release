@@ -1590,6 +1590,9 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S3.9 slice 5) `metadata.namespace_job.create`: a job request's idempotency record, T1 audit row and one
+    /// `job.requested` outbox event (ScopePurpose 43).
+    JobRequest,
 }
 
 impl NamespaceProfileGrant {

@@ -86,6 +86,11 @@ pub mod folder_admin;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
+/// S3.9 slice 5b B2: one `job.requested` job's source-context mint transaction (purpose 45): its pinned reads, its
+/// T1 audit row and its dedupe marker.
+pub mod job_mint;
+/// S3.9 slice 5: one job request's idempotency record, T1 audit row and `job.requested` event (purpose 43).
+pub mod jobs_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

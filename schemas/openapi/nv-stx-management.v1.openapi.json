@@ -1183,6 +1183,30 @@
         "required": ["class", "source", "observed_at"],
         "type": "object"
       },
+      "JobCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/jobs (S3.9 slice 5, API-P04; SEAM-16 hook job.requested): the exact object version a job.requested job reads. key is the object key, 1 to 1024 bytes of UTF-8 (a longer or invalid key is 422, never truncated). version_id is required: \"null\" is the null version, never the latest",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "key": { "maxLength": 1024, "minLength": 1, "type": "string" },
+          "version_id": { "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$", "type": "string" }
+        },
+        "required": ["bucket_id", "key", "version_id"],
+        "type": "object"
+      },
+      "JobView": {
+        "additionalProperties": false,
+        "description": "A job.requested job as queued (S3.9 slice 5, API-P04): its ID, its state, its hook and the exact source version it reads. The job runs later, under the bucket's job.requested binding",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "hook": { "enum": ["job.requested"], "type": "string" },
+          "job_id": { "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["queued"], "type": "string" },
+          "version_id": { "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$", "type": "string" }
+        },
+        "required": ["job_id", "state", "hook", "bucket_id", "version_id"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -5274,6 +5298,63 @@
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/jobs": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.jobs.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/JobCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobView" } } },
+            "description": "The job as queued: its ID, state queued, hook job.requested and the exact source version"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Request a job.requested job over one exact object version of a bucket of this namespace (S3.9 slice 5; SEAM-16 hook job.requested; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; the tenant comes from the session. version_id is required and names the exact version: \"null\" is the null version, never the latest. A namespace, bucket, key or version the caller cannot read (s3:GetObjectVersion on that version), a delete marker and a missing version all answer the same 404. Only then is a caller whose bucket has no job.requested binding with a covering destination grant refused 403. Off unless storage's [jobs] requested_events is on (501 ERR_FEATURE_DISABLED, nothing written). The request is recorded, audited and queued in one transaction; the job runs later. Idempotency-Key is required: the same key and body answer the same job",
+        "x-nv-stx-action": "mgmt:namespaces.jobs.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-P04",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 8192,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/limits": {
       "get": {

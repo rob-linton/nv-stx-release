@@ -1176,6 +1176,16 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
 
+// S3.9 slice 5: the job request's one transaction (purpose 43), on these fixtures
+#[path = "jobs_admin_tests.rs"]
+mod jobs_admin;
+
+// S3.9 slice 5b B2: the requested job's mint transaction (purpose 45), on these fixtures (`cfg(test)` spelled out, so
+// check-layers reads the file as test-only, not as a caller of the purpose-45 constructor)
+#[cfg(test)]
+#[path = "job_mint_tests.rs"]
+mod job_mint;
+
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;

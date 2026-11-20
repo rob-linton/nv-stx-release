@@ -135,6 +135,22 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x71, Put),
 ];
 
+/// JobRequestAdmin (S3.9 slice 5, nv-stx5's SEAM-03 option (a) of 18 November 2026, purpose 43): Idempotency 0x0B get
+/// and put, OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put; nothing administrative, no delete.
+const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0x80, Get),
+    (0x80, Scan),
+    (0x44, Get),
+    // (5b review HIGH, nv-stx5's ruling of 19 November 2026) the action check's role bindings, read only
+    (0x43, Get),
+    (0x43, Scan),
+];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -254,6 +270,32 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
         )
         .unwrap();
     }
+    // (S3.9 slice 5b B2) the mint's scope always carries its pins, as its product constructor builds it from a feed page
+    if purpose == ScopePurpose::JobRequestedMint {
+        let page = MetadataScope::for_grant_test(
+            tenant(),
+            ns(n),
+            ScopePurpose::FeedDelivery,
+            Some(OWN),
+            deadline(),
+        );
+        return MetadataScope::for_job_requested_mint(
+            &page,
+            crate::authority::JobMintPins {
+                event: OutboxEventKey {
+                    partition: 0,
+                    commit_order: 9,
+                    event: OutboxEventId::from_bytes([0xE9; 16]).unwrap(),
+                },
+                job: job_id(),
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+                session: nv_stx_types::id::CredentialId::from_bytes([0x5E; 16]).unwrap(),
+                grant: nv_stx_types::id::DestinationGrantId::from_bytes([0x44; 16]).unwrap(),
+            },
+            nv_stx_types::id::CommitId::from_bytes([0x78; 16]).unwrap(),
+        )
+        .unwrap();
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -294,6 +336,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 // listed by purpose name, one per entry
                 for (purpose, allows) in [
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::JobRequestAdmin, JOB_REQUEST_ALLOWS),
                     (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                     (
@@ -306,8 +349,10 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 ] {
                     let admin_reads = domain == DomainClass::Administrative
                         && match purpose {
+                            // (5b review HIGH) a job request's owner check reads the same two rows
                             ScopePurpose::NamespaceProfileAdmin
-                            | ScopePurpose::RoleBindingAdmin => {
+                            | ScopePurpose::RoleBindingAdmin
+                            | ScopePurpose::JobRequestAdmin => {
                                 NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
                             }
                             ScopePurpose::BindingAdmin => {
@@ -336,8 +381,9 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+        3 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
+            + JOB_REQUEST_ALLOWS.len()
             + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
@@ -1616,6 +1662,8 @@ every_purpose! {
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
+    JobRequestAdmin,
+    JobRequestedMint,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -2121,6 +2169,14 @@ mod feed_audit;
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
+
+// (S3.9 slice 5) the JobRequestAdmin scope (purpose 43) and the job.requested producer rule
+#[path = "tests_job_request.rs"]
+mod job_request;
+
+// (S3.9 slice 5b B2) the JobRequestedMint scope (purpose 45)
+#[path = "tests_job_mint.rs"]
+mod job_mint;
 
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]

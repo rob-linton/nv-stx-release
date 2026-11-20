@@ -575,6 +575,21 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
 
+# `job.requested_minted` (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): storage minted
+# a job.requested job's source context, or refused that mint, in the mint's own transaction (T1; INV-TEL-02: no record,
+# no mint), one record per mint and per refusal at the mint. `action` 124 = namespaces.jobs.create, the request the
+# job came from; the actor is the requester's principal; the target is the job (`resource_kind` "job", its ID).
+# Details: the job, the POST's mgt.namespace.job_requested event ID, the outcome and, when refused, its closed reason;
+# never the context, a token or free text. 0x00080012 is held by another lane's open PR.
+[[kind]]
+code           = 0x00080013
+name           = "ext.job.requested_minted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtJobRequestedMinted"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited: the job request's grant); SEAM-14 B2/B4 (nv-stx7, 18 Nov 2026: each mint audited, referencing the POST's audit record)"
+
 # `finished` (S3.7 task 4a, WP-D2-07; nv-stx3's SEAM-18 allocation of 18 November 2026, conditions 1-6): a hook
 # delivery job ended (SEAM-16 §3.18.1): `succeeded`, `dead_letter` (a refusal, or its attempts spent) or `cancelled`.
 # Written by nv-stx-storage on the namespace's T1 stream, outbox partition 0, in the same transaction as the job step
@@ -964,6 +979,21 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §6 L208 (the super administrator sets tenant ceilings); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+# `job_requested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a job.requested job
+# requested over `POST /v1/namespaces/{namespace_id}/jobs` (MGT audit_code 124), written by storage in the request's
+# own transaction (T1) with its idempotency record and its one job.requested outbox event. Never sampled. Actor the
+# dispatch's principal, target the job (`resource_kind` "job", its ID), `action` 124, origin http-cluster. Details: the
+# job, the bucket, the source's public version ID and the request key's fingerprint; never the object key or the
+# Idempotency-Key. A refused or concealed request writes nothing, and an idempotent replay no second record.
+# 0x00070017-1B are held by other lanes' open PRs; 0x0007001D is the next free code.
+[[kind]]
+code           = 0x0007001C
+name           = "mgt.namespace.job_requested"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceJobRequested"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope `system.super-admin` RoleBinding 0x06
 # created for a system-home principal (`POST /v1/system/role-bindings`, MGT audit_code 119), by the system root's
