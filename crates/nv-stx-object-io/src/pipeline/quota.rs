@@ -590,11 +590,7 @@ async fn decrement_fast<T: GuardedTxn + Send>(
         return Ok(None);
     };
     let keys: Vec<UsageCounterShardKey> = (0..METERED_SHARDS)
-        .map(|shard| UsageCounterShardKey {
-            bucket,
-            dimension: DIMENSION,
-            shard,
-        })
+        .map(|shard| UsageCounterShardKey::bucket(bucket, DIMENSION, shard))
         .collect();
     // SEAM-21 INV-ADM-03: (M32) unlocked snapshot read: the decision writes no shard, so it locks none (the c32 fix)
     let read = txn.get_many::<UsageCounterShard>(&keys, false).await?;

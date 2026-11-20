@@ -1921,11 +1921,7 @@ fn assert_slow(md: &Mem) {
 fn hold_shards(md: &Mem, ctx: &RequestContext, bucket: BucketId) {
     let mut s = md.0.lock().unwrap();
     for shard in 0..METERED_SHARDS {
-        let k = UsageCounterShardKey {
-            bucket,
-            dimension: DIMENSION,
-            shard,
-        };
+        let k = UsageCounterShardKey::bucket(bucket, DIMENSION, shard);
         s.held.insert(k.encode(&scope(ctx)).unwrap());
     }
 }
@@ -2391,13 +2387,9 @@ fn m32_3_a_limit_set_between_a_deletes_snapshot_and_its_commit_counts_its_negati
         };
         let mut bytes = Vec::new();
         body.encode_body(&mut bytes).unwrap();
-        let key = UsageCounterShardKey {
-            bucket: b,
-            dimension: DIMENSION,
-            shard,
-        }
-        .encode(&scope(&ctx))
-        .unwrap();
+        let key = UsageCounterShardKey::bucket(b, DIMENSION, shard)
+            .encode(&scope(&ctx))
+            .unwrap();
         twin.0.lock().unwrap().rows.insert(key, (bytes, 1));
     }
     let sealed: Rows = twin.0.lock().unwrap().rows.clone();
