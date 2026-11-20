@@ -37,6 +37,8 @@ use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
+use nv_stx_types::context::TenantUserCreateGrant;
+use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -315,7 +317,8 @@ pub enum ScopePurpose {
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
     /// range reads inside that bucket's prefix, writes and deletes), a point get of exactly that bucket's BucketRecord
-    /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent) and outbox partition 0 (append only).
+    /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent), outbox partition 0 (append only) and
+    /// (S3.5 (b)) a point get of one DestinationGrant `0x44` row of its namespace (the create's output grant).
     /// Every other family, bucket, actor or partition, and any call past the deadline, is `MD_SCOPE_VIOLATION`
     /// ([`crate::scope_gate`]). 27, not 19: `LimitsAdmin` holds 19 and 23-26 are given out (BackupPolicyAdmin,
     /// TenantCreate, RoleBindingRead, RoleBindingAdmin), SEAM-03 owner nv-stx5's allocation of 14 November 2026; no
@@ -367,6 +370,12 @@ pub enum ScopePurpose {
     /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
     FolderSecurityAdmin = 16,
     GcPlanning = 8,
+    /// (S6.23 MAJOR-B, H2 ruled (A); the SEAM-03 owner nv-stx5's yes of 18 November 2026, item 2) A returning storage
+    /// node's HeldKeyMarker write before its rejoin ([`MetadataScope::for_held_key_marker`]): the narrow exemption of
+    /// its membership fence. It admits ONLY puts of its own namespace's HeldKeyMarker `0x1D` rows: no read, range read,
+    /// delete, marker or other family ([`crate::scope_gate`]). Its commit is self-marked (an upsert, re-run after a
+    /// crash). CP-019's writer refuses a marker naming another node or another process instance.
+    HeldKeyMarker = 39,
     /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
     /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
     IdentityAdmin = 15,
@@ -386,6 +395,17 @@ pub enum ScopePurpose {
     /// [`MetadataScope::for_admin_audit`], [`GuardedTxn::join_admin_audit`]). Every other family, key, range read,
     /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     IngressGroupsWrite = 46,
+    /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; 54: 47-53
+    /// are held by open branches on 20 November 2026; 54 confirmed by nv-stx5 the same day) CP-023's TimePolicy change under
+    /// a kernel-minted [`TimePolicyWriteGrant`] ([`MetadataScope::for_time_policy_write`]), minted only on the storage
+    /// path that has already decided `mgmt:system.time_policy.update`. It is the authority of CP-019's
+    /// `time_state::update_time_policy` (a CP-019-internal raw-key transaction on infrastructure `0x0F` and the
+    /// infrastructure audit stream, nv-stx's ruling (b) of 10 November 2026), which refuses every other purpose before any
+    /// transaction. Through the scope gate it reaches nothing: every family, key, range read, write, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its key encoders name exactly two administrative rows (XO ruling
+    /// M1): the grant principal's system-home `0x04` and the granting System `0x06`, which that transaction locks and
+    /// re-checks ([`MetadataScope::time_policy_write`]).
+    TimePolicyWrite = 54,
     /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
     /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
     /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
@@ -623,14 +643,29 @@ pub struct MetadataScope {
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
-    /// values its transaction re-checks. `None` for every other scope.
-    ingress_write: Option<IngressWriteFacts>,
+    /// values its transaction re-checks. (S3.6 slice 2, the M2 re-check) Also a grant-built tenant-user
+    /// `PrincipalAdmin` scope's System allow ([`MetadataScope::for_tenant_user_create`]), with the same meaning. One
+    /// slot, read only through the purpose-checked [`MetadataScope::ingress_write`] and
+    /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
+    /// scope (the S3 CreatePrincipal's included).
+    system_allow: Option<IngressWriteFacts>,
+    /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
+    /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
+    time_policy_write: Option<TimePolicyWriteFacts>,
 }
+
+/// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) What a `TimePolicyWrite` scope carries from its kernel-minted
+/// grant: the same four facts as [`IngressWriteFacts`] (the principal, its state generation, the granting System
+/// binding and that row's record revision). CP-019's `update_time_policy` locks exactly that principal's system-home
+/// `0x04` and that `0x06` row in its one transaction and writes nothing unless both still stand as evaluated.
+pub type TimePolicyWriteFacts = IngressWriteFacts;
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
 /// its kernel-minted grant: the principal the System evaluation allowed, its state generation, and the System
 /// RoleBinding `0x06` row (with its record revision) that granted. The write's transaction locks exactly that
 /// principal's system-home `0x04` and that `0x06` row and writes nothing unless both still stand as evaluated.
+/// (S3.6 slice 2) A grant-built tenant-user `PrincipalAdmin` scope carries the same facts of its own System allow
+/// ([`MetadataScope::tenant_user_allow`]), re-checked the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IngressWriteFacts {
     /// The principal allowed.
@@ -746,6 +781,84 @@ impl MetadataScope {
         ))
     }
 
+    /// (S3.6 slice 2, `POST /v1/tenants/{tenant_id}/users`; SEAM-03 owner nv-stx's ruling Q1 option (b) of 20 November
+    /// 2026: no new purpose, no family or key change) The `PrincipalAdmin` scope of a kernel-minted
+    /// [`TenantUserCreateGrant`] (consumed: one grant, one scope), the scope [`MetadataScope::for_principal_admin`]
+    /// gives the S3 CreatePrincipal, built from the grant alone: its tenant and namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], its actor (the System evaluation's allowed principal) as the one actor whose
+    /// Idempotency `0x0B` rows it reaches, its CommitId as its reconcile identity (self-marked: the `0x0B` record
+    /// records it), its deadline, and no principal context (the actor is the grant's). The namespace epoch and policy
+    /// generation are the floors, read by nothing under this purpose. Which tenant the namespace belongs to is not
+    /// decided here: CP-019 point-reads the namespace's own NamespaceFence `0x0F` row (the one read
+    /// [`crate::scope_gate`] admits for it) in the write's transaction and refuses, concealed, a namespace that is not
+    /// the grant's tenant's or not Active. It also carries the allow's facts ([`MetadataScope::tenant_user_allow`]): the
+    /// actor's system-home `0x04` and the deciding System `0x06` are the two administrative rows it reaches, each by
+    /// its exact point get, and CP-019 writes nothing unless both still stand as decided.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Self {
+        Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            // SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
+            IngressWriteFacts {
+                principal: grant.actor(),
+                principal_state_generation: grant.actor_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
+            grant.commit(),
+            grant.deadline(),
+        )
+    }
+
+    /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
+    /// builds one: `allow.principal` is its actor. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_create(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::tenant_user_create(scope, allow, commit, deadline)
+    }
+
+    fn tenant_user_create(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::PrincipalAdmin,
+            Some(OP_CREATE_PRINCIPAL),
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = Some(allow.principal);
+        s.system_allow = Some(allow);
+        s
+    }
+
+    /// (S3.6 slice 2, the M2 re-check) A grant-built tenant-user `PrincipalAdmin` scope's System allow: the actor, its
+    /// state generation, the deciding System binding and that row's record revision. `None` for every other scope (the
+    /// S3 CreatePrincipal's included).
+    pub fn tenant_user_allow(&self) -> Option<&IngressWriteFacts> {
+        self.system_allow
+            .as_ref()
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin)
+    }
+
     /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
     /// kernel-minted `ctx`, as [`MetadataScope::for_principal_admin`] takes them. The kernel mints such a context only
     /// after the namespace decision allowed the caller to administer the namespace (lb, owner-only; interim: owner;
@@ -809,6 +922,63 @@ impl MetadataScope {
             ScopePurpose::GcPlanning
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) The `HeldKeyMarker` scope of a
+    /// returning node's marker write before its rejoin: every field from the kernel-minted context of one of its held
+    /// carriers in that namespace (as [`MetadataScope::for_maintenance`] takes them, so it never widens the namespace),
+    /// self-marked with `commit` (storage-minted per transaction: a marker write is an upsert, re-run after a crash, so
+    /// an undetermined commit is settled by writing again). The store admits under it ONLY puts of the namespace's own
+    /// HeldKeyMarker `0x1D` rows ([`crate::scope_gate`]); CP-019's writer refuses a marker naming another node or
+    /// process instance. The deadline is `deadline` (as [`MetadataScope::for_maintenance`]'s): the carrier's context
+    /// was minted by an earlier pass, and its own deadline may have run out before the write (pilot review HIGH-2).
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; the purpose narrows it, never widens it
+    pub fn for_held_key_marker(ctx: &RequestContext, deadline: Deadline, commit: CommitId) -> Self {
+        let mut parts = Self::parts_of(ctx);
+        parts.deadline = deadline;
+        Self {
+            self_marked: Some(commit),
+            ..Self::build(parts, ScopePurpose::HeldKeyMarker, Some(ctx.operation()))
+        }
+    }
+
+    /// (S6.23 MAJOR-B, pilot review HIGH-1) The scope of a returning node's clean-up of its own HeldKeyMarker rows for
+    /// held keys that resolved with no write of their own (found current or superseded, or settled), after its rejoin
+    /// (unfenced): [`MetadataScope::for_maintenance`]'s scope of the carrier's kernel-minted context with `deadline`,
+    /// self-marked with `commit` (storage-minted per transaction: the clean-up only deletes, so an undetermined commit
+    /// is settled by running it again). It is not the `HeldKeyMarker` scope, which stays put-only.
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
+    pub fn for_held_key_marker_clear(
+        ctx: &RequestContext,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            self_marked: Some(commit),
+            ..Self::for_maintenance(ctx, deadline)
+        }
+    }
+
+    /// (S6.23 MAJOR-B) A test `HeldKeyMarker` scope that no kernel minted, every field from `p`, self-marked with
+    /// `commit`, as [`MetadataScope::for_held_key_marker`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(feature = "test-doubles")]
+    pub fn for_test_held_key_marker(p: TestScopeParts, commit: CommitId) -> Self {
+        Self {
+            self_marked: Some(commit),
+            ..Self::build(
+                ScopeParts {
+                    tenant: p.tenant,
+                    namespace: p.namespace,
+                    principal: Some(p.principal),
+                    policy_generation: p.policy_generation,
+                    namespace_epoch: p.namespace_epoch,
+                    deadline: p.deadline,
+                },
+                ScopePurpose::HeldKeyMarker,
+                None,
+            )
+        }
     }
 
     /// (S4.12b part (b)) A test scope of `purpose` carrying `operation`, in `tenant`'s `namespace`: the gate's tests pair
@@ -1005,7 +1175,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1123,7 +1294,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1248,7 +1420,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1280,7 +1453,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1558,7 +1732,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1660,7 +1835,8 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1771,9 +1947,63 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroupsWrite,
             binding_subject: Some(facts.principal),
             self_marked: Some(commit),
-            ingress_write: Some(facts),
+            system_allow: Some(facts),
             ..Self::cluster_session_read(deadline)
         }
+    }
+
+    /// (SEAM-06 §3.15.5; nv-stx5's SEAM-03 ruling of 20 November 2026, condition 4) The `TimePolicyWrite` scope of a
+    /// kernel-minted [`TimePolicyWriteGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant or
+    /// namespace, the grant's principal as the change's actor ([`MetadataScope::time_policy_writer`]), the grant's
+    /// evaluated facts (principal, state generation, binding and its record revision; XO ruling M1) that the change's
+    /// transaction locks and re-checks ([`MetadataScope::time_policy_write`]) and the grant's deadline. CP-019's
+    /// `update_time_policy` takes it; the scope gate admits nothing under it.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_time_policy_write(grant: TimePolicyWriteGrant) -> Self {
+        Self::time_policy_write_of(
+            TimePolicyWriteFacts {
+                principal: grant.principal(),
+                principal_state_generation: grant.principal_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
+            grant.deadline(),
+        )
+    }
+
+    /// A test `TimePolicyWrite` scope that no kernel minted, as [`MetadataScope::for_time_policy_write`] builds one.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_time_policy_write(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self::time_policy_write_of(facts, deadline)
+    }
+
+    fn time_policy_write_of(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::TimePolicyWrite,
+            binding_subject: Some(facts.principal),
+            time_policy_write: Some(facts),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (SEAM-06 §3.15.5) A `TimePolicyWrite` scope's actor, the principal whose System write was allowed: `Some` only for
+    /// an infrastructure `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other
+    /// scope.
+    pub fn time_policy_writer(&self) -> Option<PrincipalId> {
+        self.time_policy_write().map(|f| f.principal)
+    }
+
+    /// (SEAM-06 §3.15.5, XO ruling M1) A `TimePolicyWrite` scope's evaluated facts: `Some` only for an infrastructure
+    /// `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other scope.
+    pub fn time_policy_write(&self) -> Option<&TimePolicyWriteFacts> {
+        let ok = self.purpose == ScopePurpose::TimePolicyWrite
+            && self.domain == DomainClass::Infrastructure
+            && self.tenant.is_none()
+            && self.namespace.is_none();
+        self.time_policy_write.as_ref().filter(|_| ok)
     }
 
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (B), "the first wired mutator") The product `AdminAudit` scope of the
@@ -1791,7 +2021,7 @@ impl MetadataScope {
             && of.domain == DomainClass::Infrastructure
             && of.tenant.is_none()
             && of.namespace.is_none()
-            && of.ingress_write.is_some();
+            && of.ingress_write().is_some();
         let Some(commit) = of.self_marked.filter(|_| system_mutator) else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         };
@@ -1830,7 +2060,9 @@ impl MetadataScope {
 
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
     pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
-        self.ingress_write.as_ref()
+        self.system_allow
+            .as_ref()
+            .filter(|_| self.purpose == ScopePurpose::IngressGroupsWrite)
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -1929,7 +2161,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2084,7 +2317,8 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -4138,7 +4372,21 @@ impl RecordKey for PrincipalKey {
         let ingress_write_principal = self.home.is_none()
             && scope.purpose == ScopePurpose::IngressGroupsWrite
             && scope
-                .ingress_write
+                .ingress_write()
+                .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (S3.6 slice 2, the M2 re-check) a grant-built tenant-user PrincipalAdmin scope names exactly
+        // its allow's actor's row at the system home, the one 0x04 its transaction re-reads: never another principal or
+        // home, and the S3 CreatePrincipal scope (no allow) names none
+        let tenant_user_actor = self.home.is_none()
+            && scope.purpose == ScopePurpose::PrincipalAdmin
+            && scope
+                .tenant_user_allow()
+                .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, XO ruling M1) a TimePolicyWrite scope names exactly its grant principal's
+        // row at the system home, the one 0x04 CP-019's change transaction locks: never another principal or home
+        let time_policy_principal = self.home.is_none()
+            && scope
+                .time_policy_write()
                 .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home
@@ -4156,6 +4404,8 @@ impl RecordKey for PrincipalKey {
             && !usage_owner
             && !limits_actor_system
             && !ingress_write_principal
+            && !tenant_user_actor
+            && !time_policy_principal
             && !system_grant
         {
             cluster_session_scope(scope)?;
@@ -5742,6 +5992,91 @@ impl crate::records::delete_mark::UnstampedDeleteMark {
             bucket: BucketId::from_bytes(id)
                 .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
         })
+    }
+}
+
+/// The HeldKeyMarker family tag (S6.23 MAJOR-B, H2 ruled (A); the §3.4.4 row follows in the daily docs PR).
+pub const FAMILY_HELD_KEY_MARKER: u8 = 0x1D;
+
+/// HeldKeyMarker `0x1D` key: `(bucket_id, key)` in exactly the ObjectHead `0x10` key tail encoding, one row per key a
+/// returning node holds unpublished ([`crate::records::held_key_marker`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldKeyMarkerKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+impl ReadSetKey for HeldKeyMarkerKey {
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-06: the ObjectHead key tail, byte for byte (nv-stx5's yes, item 1)
+        k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(HeldKeyMarkerKey);
+
+impl ScanKey for HeldKeyMarkerKey {
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let key = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
+        Ok(Self { bucket, key })
+    }
+}
+
+impl Record for crate::records::held_key_marker::HeldKeyMarker {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::held_key_marker::HELD_KEY_MARKER_SCHEMA_VERSION;
+    type Key = HeldKeyMarkerKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::held_key_marker::HELD_KEY_MARKER_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<HeldKeyMarkerKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket and key it is stored under, so one key's marker never holds
+        // another key's reads
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::held_key_marker::HeldKeyMarker {
+    fn own_key(&self) -> Result<HeldKeyMarkerKey, MdError> {
+        let bucket: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("bucket is not 16 bytes"))?;
+        Ok(HeldKeyMarkerKey {
+            bucket: BucketId::from_bytes(bucket)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+            key: ObjectKey::from_wire_bytes(&self.key)
+                .map_err(|_| MdCodecError::ValueMalformed("key is not an ObjectKey"))?,
+        })
+    }
+
+    /// The row's key: the bucket and key it names.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a bucket or key that is not valid.
+    pub fn row_key(&self) -> Result<HeldKeyMarkerKey, MdError> {
+        self.own_key()
     }
 }
 
@@ -7460,6 +7795,25 @@ pub trait GuardedTxn: Send {
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         let _ = m;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+    }
+    /// S6.29-P4b: the infrastructure ClusterMembership `0x22` record, POINT-READ LOCKED inside this transaction (a
+    /// locking read of [`crate::records::cluster_membership::cluster_membership_key`], decoded through its codec's
+    /// checks), never a cached view: a member release or rejoin, which writes the record, and this transaction
+    /// serialise on it. `None`: no record (membership off). A storage node's cross-node fences (DeleteBucket, a
+    /// writer-lock change on a multi-holder product) read it after the bucket record's lock and before the fresh
+    /// NodeWindow scan, and skip only the rows [`crate::records::cluster_membership::window_row_counts`] does not count.
+    /// Nothing is written. The default refuses: an implementor that cannot read the record in its transaction never
+    /// lets a fence skip a row.
+    ///
+    /// # Errors
+    /// `ERR_UNSUPPORTED` (the default); `MD_VALUE_MALFORMED` for a record that does not decode; the store's failure
+    /// class.
+    fn cluster_membership_for_update(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<Option<crate::records::cluster_membership::ClusterMembership>, MdError>,
+    > + Send {
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build()) }
     }
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (A): two scopes, one transaction) Joins `audit`, the `AdminAudit` scope
     /// [`MetadataScope::for_admin_audit`] built of this transaction's own scope, as this transaction's administrative

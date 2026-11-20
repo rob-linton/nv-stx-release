@@ -1,7 +1,16 @@
-//! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2):
-//! SEAM-19 §3.17 steps 1-4 of a provider installation, through the helper's `InstallRelease` and `ActivateGeneration`
-//! verbs (S1.7 PR-1), then the provider's start (S2.2 task 5d-b-1): after `active` is journalled, the agent queues the
-//! helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
+//! `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, SEAM-17 §3.14.3; WP-D0-07 S1.7 PR-2)
+//! has two forms, chosen by the staged release's kind (S2.7 3e B1):
+//!
+//! - **The plugin form** (no `target_instance`; [`create_plugin`], [`accept_plugin`]): a staged `plugin` release is
+//!   journalled `installed` and answered `201` with state `installed`; the worker queues the helper's `InstallRelease`
+//!   only ([`run_plugin`]), never `ActivateGeneration` and never a provider unit. A plugin named with a
+//!   `target_instance` is `MGT_FIELD_INVALID` on `target_instance`. A plugin is never activated at node level; it runs
+//!   per bucket, through a tenant installation and a binding the storage resolver reads (Rule (SEAM-16 §3.7.3)).
+//! - **The provider form** (a `target_instance`): SEAM-19 §3.17 steps 1-4 of a provider installation, through the
+//!   helper's `InstallRelease` and `ActivateGeneration` verbs (S1.7 PR-1), then the provider's start (S2.2 task
+//!   5d-b-1). The rest of this doc is the provider form's, unless it names the plugin form.
+//!
+//! The provider's start: after `active` is journalled, the agent queues the helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
 //! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
 //! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
@@ -34,7 +43,8 @@
 //!      service kinds (`data-service`, `kms-service`, `management-service`, `native-dependency`,
 //!      `third-party-runtime`, `profile`) are `validation_failed` (`MGT_FIELD_INVALID` on
 //!      `release.artifact_digest`), since SEAM-17 §3.14.2 gives them to `/v1/system/upgrades` and
-//!      `/v1/system/service-upgrades`; a `plugin` stays `DEP_HELPER_REFUSED`, the helper's own code for it;
+//!      `/v1/system/service-upgrades`; a `plugin` is `MGT_FIELD_INVALID` on `target_instance`, since a plugin
+//!      release takes the plugin form (no `target_instance`, `201` `installed`, `InstallRelease` only; see above);
 //!   5. the `InstallationId` (0x0042) and `OperationId` are drawn from the OS CSPRNG, and one batch journals the
 //!      `0x8032` `activating{n + 1}` record, the `plugin_installation` operation (`running`) and the
 //!      `ext.installation.activating` audit record. The 202 is answered only after that batch's `fdatasync`
@@ -112,10 +122,20 @@
 //!   A plugin installation (S2.7 3e removal; nv-stx6's SEAM-16 ruling, mirroring the provider removal) is removable
 //!   from `installed` once its create's operation has settled, or from `failed`; while [`install_pending`] it is `409`
 //!   `EXT_INSTALLATION_ACTIVE`, nothing journalled. Its batch is the version-3 record (key 2 `"plugin"`, key 24 `6` or
-//!   `3`) and `ext.installation.removed` with the same prior state, and nothing else: a plugin has no provider session,
-//!   so no drain operation and no handoff; the teardown word is recorded as given. Its `releases/<hex>/` stays (storage
-//!   workers already running from it are not broken), its record no longer counts as installed, and the same release
-//!   may be created again.
+//!   `3`) and `ext.installation.removed` with the same prior state: a plugin has no provider session, so no drain
+//!   and no handoff; the teardown word is recorded as given. Its `releases/<hex>/` stays (no release byte is deleted),
+//!   its record no longer counts as installed, and the same release may be created again. **Withdrawal** (the SEAM-19
+//!   ruling of 20 November 2026, nv-stx3, (i)-(iv) with amendments A-C; the SEAM-16 owner agrees): when the removal
+//!   ends the last live plugin installation of its release (no other installation's latest record of that digest is
+//!   a plugin record neither removed nor failed; `provider_run::plugin_live_after`, the helper's own rule), the batch
+//!   also journals the removal's `plugin_installation` operation (`running`, between the record and the audit record,
+//!   as a drain's), the answer carries it, and a worker then asks the helper's `WithdrawRelease` bound to the
+//!   `removed` record's seq ([`run_withdrawal`]); its answer settles the operation (`succeeded`, `failed` with the
+//!   helper's code, or `awaiting_reconciliation`, re-asked at the next start by [`reconcile`]). The helper writes the
+//!   marker `releases-withdrawn/<hex>`, and storage then refuses the release at tenant-installation create, binding
+//!   create and every dispatch, retiring its workers (`nv-stx-storage` `releases`, `exec::resolver`). A removal that
+//!   leaves another live installation of the release, or removes a failed one, stays journal-only (no operation, no
+//!   helper request). A reinstall's `InstallRelease` removes the marker once the tree verifies. No new record type.
 //! - **The revoke** (SEAM-16 §3.3 `RevocationFloor`, agreed by the SEAM-16 and SEAM-19 owners and the XO):
 //!   `POST …/{installation_id}/revoke` ([`revoke`]) revokes an `active` installation (desired enabled or disabled), in
 //!   group `installations` over the channel. Order: the head's `Idempotency-Key`, the JSON body
@@ -527,9 +547,11 @@ fn kind_field(kind: Option<ArtifactKind>) -> &'static str {
 ///   `/v1/system/service-upgrades` (SEAM-19 §3.19), so the request names the wrong release for this route.
 ///   `MGT_FIELD_INVALID`, which [`create`] answers on [`RELEASE_DIGEST_FIELD`] (as `upgrades.rs` answers a non-core
 ///   `staged_artifact_digest`).
-/// - `plugin` (S2.7 3e B1): installed by the plugin form only, with no `target_instance`; the provider form is
-///   `MGT_FIELD_INVALID` on [`TARGET_INSTANCE_FIELD`] ([`kind_field`]). [`create`] refuses it before the store step;
-///   this arm is the store step's own check of the same rule.
+/// - `plugin` (S2.7 3e B1): installed by the plugin form only, with no `target_instance` (`201` `installed`,
+///   `InstallRelease` only; [`create_plugin`]); the provider form is `MGT_FIELD_INVALID` on [`TARGET_INSTANCE_FIELD`]
+///   ([`kind_field`]). [`create`] refuses it before the store step from its own read of the staged kind; this arm is
+///   the provider form's guard in the store step, reached only if the staged record's kind changed between that read
+///   and [`accept`].
 const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
     match kind {
         ArtifactKind::Provider => None,
@@ -624,13 +646,19 @@ fn first_answer(op: &OperationRecord, state: Option<&str>) -> Option<(Installati
     Some((installation_id, serde_json::to_vec(&body).ok()?))
 }
 
-/// The `0x8032` records in journal order; `Err` when one does not decode (fail closed: no generation is known).
-fn installation_records(frames: &[Frame]) -> Result<Vec<InstallationRecord>, ErrorCode> {
-    Ok(indexed_records(frames)?
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect())
+/// The `0x8032` records in journal order, and apart those naming a provider this core does not host (read for the
+/// revocation floors only: [`revoked_floor`], [`scope_floor`]); `Err` when one does not decode (fail closed: no
+/// generation is known).
+fn installation_records(frames: &[Frame]) -> Result<FloorRecords, ErrorCode> {
+    let (known, unknown) = indexed_records_and_unknown(frames)?;
+    Ok((
+        known.into_iter().map(|(_, r)| r).collect(),
+        unknown.into_iter().map(|(_, u)| u).collect(),
+    ))
 }
+
+/// [`installation_records`]' answer: this core's records, and those naming a provider it does not host.
+type FloorRecords = (Vec<InstallationRecord>, Vec<irec::UnknownInstanceRecord>);
 
 /// The store step of an accepted or replayed create (module doc, steps 1-5).
 fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
@@ -638,7 +666,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = installation_records(t.journal.frames())?;
+    let (records, unknown) = installation_records(t.journal.frames())?;
     // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never mints again
     let used = t
         .ops
@@ -679,7 +707,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     // its revoked installation was removed (the v3 record keeps key 7) or not. This refusal is by the revoked record's
     // exact artifact digest, never by the instance generation; key 7 (the revoked release's security_version + 1) is
     // the floor step 4b applies to the other releases of its scope
-    if let Some(floor) = revoked_floor(&records, &a.artifact.0) {
+    if let Some(floor) = revoked_floor(&records, &unknown, &a.artifact.0) {
         tracing::info!(
             f.instance = a.instance.as_str(),
             f.artifact = %a.artifact,
@@ -711,7 +739,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     }
     // 4b. SEAM-16 §3.3 RevocationFloor: a release below the highest floor in its node scope (the same instance, or the
     // same package name) never installs; equal to the floor is admitted. No floor in scope reads no version
-    if let Some(floor) = scope_floor(&records, t.staged, a.instance.into(), &rec.name) {
+    if let Some(floor) = scope_floor(&records, &unknown, t.staged, a.instance.into(), &rec.name) {
         let sv = p.release_security_version(&a.artifact);
         if sv.is_none_or(|v| u64::from(v) < floor) {
             tracing::info!(
@@ -823,9 +851,10 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
 
 /// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
 /// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
-/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH and revoke
-/// are refused before anything is journalled, and its removal journals no operation: a plugin has no provider to
-/// drain), so the newest operation on its path is its create's. One rule for [`in_flight`], the view's
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation while it is
+/// `installed` (its PATCH and revoke are refused before anything is journalled; only a withdrawing removal journals
+/// one, beside its `removed` record, after which the record is no longer `installed`), so the newest operation on its
+/// path is its create's. One rule for [`in_flight`], the view's
 /// [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1) and the removal's pending refusal.
 fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
     latest.instance.is_plugin()
@@ -904,7 +933,7 @@ fn accept_plugin(
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = installation_records(t.journal.frames())?;
+    let (records, unknown) = installation_records(t.journal.frames())?;
     // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never mints again
     let used = t
         .ops
@@ -942,7 +971,7 @@ fn accept_plugin(
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
     // 3. SEAM-16 owner ruling: a revoked release never installs again, as a plugin either
-    if revoked_floor(&records, &a.artifact.0).is_some() {
+    if revoked_floor(&records, &unknown, &a.artifact.0).is_some() {
         tracing::info!(f.artifact = %a.artifact, "installations: plugin create refused, the release was revoked");
         return Err(dep::DEP_ARTIFACT_REVOKED);
     }
@@ -964,7 +993,7 @@ fn accept_plugin(
         return Err(kind_refusal(rec.kind).unwrap_or(mgt::MGT_FIELD_INVALID));
     }
     // 6. SEAM-16 §3.3 RevocationFloor: the package name's floor (a plugin record has no instance scope)
-    if let Some(floor) = scope_floor(&records, t.staged, Instance::Plugin, &rec.name) {
+    if let Some(floor) = scope_floor(&records, &unknown, t.staged, Instance::Plugin, &rec.name) {
         let sv = p.release_security_version(&a.artifact);
         if sv.is_none_or(|v| u64::from(v) < floor) {
             tracing::info!(
@@ -1202,20 +1231,24 @@ fn create_record(rec: &InstallationRecord) -> bool {
 }
 
 /// The highest revocation floor (key 7) of the `0x8032` records that revoked release `digest`: a `revoked` record, or
-/// the version-3 removal of one (key 24 `revoked`, its key 7 kept). `None` when the release was never revoked.
-fn revoked_floor(records: &[InstallationRecord], digest: &[u8; 32]) -> Option<u64> {
-    records
+/// the version-3 removal of one (key 24 `revoked`, its key 7 kept), on any instance: one of this core's, or one in
+/// `unknown` (a provider this core does not host). `None` when the release was never revoked.
+fn revoked_floor(
+    records: &[InstallationRecord],
+    unknown: &[irec::UnknownInstanceRecord],
+    digest: &[u8; 32],
+) -> Option<u64> {
+    let known = records
         .iter()
-        .filter(|r| {
-            r.artifact == *digest
-                && (r.state == InstallationState::Revoked
-                    || r.removal
-                        .as_ref()
-                        .is_some_and(|m| m.prior == InstallationState::Revoked))
-        })
+        .filter(|r| r.artifact == *digest && floor_carrying(r))
         // the codec guarantees key 7 in both; a missing one still refuses (fail closed)
-        .map(|r| r.floor.unwrap_or_default())
-        .max()
+        .map(|r| r.floor.unwrap_or_default());
+    let other = unknown
+        .iter()
+        // SEAM-19 INV-DEP-62: a revoke recorded on a provider this core does not host still refuses its release here
+        .filter(|u| u.artifact == *digest && unknown_floor_carrying(u))
+        .map(|u| u.floor.unwrap_or_default());
+    known.chain(other).max()
 }
 
 /// Whether `r` carries a revocation floor (SEAM-16 §3.3): a `revoked` record, or the version-3 removal of one (key 24
@@ -1227,26 +1260,39 @@ fn floor_carrying(r: &InstallationRecord) -> bool {
             .is_some_and(|m| m.prior == InstallationState::Revoked)
 }
 
+/// [`floor_carrying`] for a record naming a provider this core does not host.
+fn unknown_floor_carrying(u: &irec::UnknownInstanceRecord) -> bool {
+    u.state == InstallationState::Revoked || u.prior == Some(InstallationState::Revoked)
+}
+
 /// The highest revocation floor in the node scope of a release named `name` on `instance` (SEAM-16 §3.3, the agreed
 /// fail-closed union): every floor-carrying record whose instance is `instance` (a hosted one: a plugin record has no
 /// instance scope, S2.7 3e B1), or whose release's staged package name is `name` (a record whose release is no longer
-/// staged counts by its instance only). `None` when no floor is in scope. A floor-carrying record without key 7 (the
-/// codec refuses one) counts as `u64::MAX` (fail closed).
+/// staged counts by its instance only; one in `unknown`, naming a provider this core does not host, by its package
+/// name only). `None` when no floor is in scope. A floor-carrying record without key 7 (the codec refuses one) counts
+/// as `u64::MAX` (fail closed).
 fn scope_floor(
     records: &[InstallationRecord],
+    unknown: &[irec::UnknownInstanceRecord],
     staged: &HashMap<[u8; 32], StagedArtifactRecord>,
     instance: Instance,
     name: &str,
 ) -> Option<u64> {
-    records
+    let known = records
         .iter()
         .filter(|r| floor_carrying(r))
         .filter(|r| {
             (!instance.is_plugin() && r.instance == instance)
                 || staged.get(&r.artifact).is_some_and(|s| s.name == name)
         })
-        .map(|r| r.floor.unwrap_or(u64::MAX))
-        .max()
+        .map(|r| r.floor.unwrap_or(u64::MAX));
+    let other = unknown
+        .iter()
+        .filter(|u| unknown_floor_carrying(u))
+        // SEAM-19 INV-DEP-62: a floor recorded on a provider this core does not host still binds its package name
+        .filter(|u| staged.get(&u.artifact).is_some_and(|s| s.name == name))
+        .map(|u| u.floor.unwrap_or(u64::MAX));
+    known.chain(other).max()
 }
 
 /// Whether the batch of the operation frame at `at` is a revoke: its `0x8032` record is `revoked` and the record of
@@ -1289,28 +1335,55 @@ fn latest_op(frames: &[Frame], target: &str) -> Option<OperationRecord> {
     last
 }
 
-/// The `0x8032` records in journal order with their frame index; `Err` when one does not decode (fail closed).
+/// The `0x8032` records in journal order with their frame index; `Err` when one does not decode (fail closed). A
+/// record naming a provider this core does not host (well formed in every other rule: a newer core's, field row 43r3)
+/// is left out, so it is never listed, viewed, reconciled or activated; [`indexed_records_and_unknown`] keeps it.
 pub(crate) fn indexed_records(
     frames: &[Frame],
 ) -> Result<Vec<(usize, InstallationRecord)>, ErrorCode> {
-    frames
+    indexed_records_and_unknown(frames).map(|(known, _)| known)
+}
+
+/// [`indexed_records`], plus the records it leaves out because they name a provider this core does not host, with
+/// their frame index: for a reader that must still see what they reference (a staged release they pin).
+pub(crate) fn indexed_records_and_unknown(frames: &[Frame]) -> Result<IndexedRecords, ErrorCode> {
+    let mut known = Vec::new();
+    let mut unknown = Vec::new();
+    for (i, f) in frames
         .iter()
         .enumerate()
         .filter(|(_, f)| f.record_type == irec::RECORD_TYPE)
-        .map(|(i, f)| {
-            irec::decode(&f.payload, f.payload_version)
-                .map(|r| (i, r))
-                .map_err(|e| {
-                    tracing::warn!(
-                        f.seq = f.seq,
-                        error = e.class(),
-                        "installations: a 0x8032 record does not decode"
-                    );
-                    err::ERR_DEPENDENCY_UNAVAILABLE
-                })
-        })
-        .collect()
+    {
+        match irec::decode_classified(&f.payload, f.payload_version) {
+            Ok(irec::Decoded::Known(r)) => known.push((i, r)),
+            // SEAM-19 INV-DEP-62: a provider this core does not host is kept unread, never hosted or activated
+            Ok(irec::Decoded::UnknownInstance(u)) => {
+                tracing::warn!(
+                    f.seq = f.seq,
+                    instance = %u.instance,
+                    "installations: a 0x8032 record names a provider this core does not host; kept unread"
+                );
+                unknown.push((i, u));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    f.seq = f.seq,
+                    error = e.class(),
+                    "installations: a 0x8032 record does not decode"
+                );
+                return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+            }
+        }
+    }
+    Ok((known, unknown))
 }
+
+/// [`indexed_records_and_unknown`]'s answer: the records of this core's providers and plugins, and those naming a
+/// provider it does not host, each with its frame index, in journal order.
+pub(crate) type IndexedRecords = (
+    Vec<(usize, InstallationRecord)>,
+    Vec<(usize, irec::UnknownInstanceRecord)>,
+);
 
 /// The installation that holds `instance` now, with its generation (S2.2 task 5d-a): the one with the instance's
 /// highest-generation `active` record (the later one on a tie); `None` when none was ever active. One implementation,
@@ -1958,6 +2031,18 @@ struct Removed {
     body: Vec<u8>,
     /// Journalled now, with a provider session up from the installation's release.
     handoff: Option<RemovalHandoff>,
+    /// Journalled now, the last live plugin installation of its release: the withdrawal its worker asks.
+    withdrawal: Option<Withdrawal>,
+}
+
+/// What a committed removal of the last live plugin installation of a release hands its worker (SEAM-19 ruling of
+/// 20 November 2026, nv-stx3, (i)): the helper's `WithdrawRelease` of `artifact`, bound to the `removed` record's
+/// seq, and the removal's operation, which its answer settles ([`run_withdrawal`]).
+#[derive(Clone, Copy, Debug)]
+struct Withdrawal {
+    bound: Bound,
+    operation_id: OperationId,
+    artifact: ArtifactDigest,
 }
 
 /// `DELETE …/{installation_id}` once the caller is authorized: the head's key, the body (read and ignored), the
@@ -2005,13 +2090,22 @@ async fn remove_route<S: AsyncRead + Unpin>(
         Ok(Removed {
             replay: true, body, ..
         }) => Answer::Replayed(200, body),
-        Ok(Removed { body, handoff, .. }) => {
+        Ok(Removed {
+            body,
+            handoff,
+            withdrawal,
+            ..
+        }) => {
             // S2.2 task 5d-b-3: the batch has committed; the teardown reaches the provider set in process (never the
             // record), with the drain's operation end, then the reconcile that drains and stops by it runs at the
             // ticker's next tick
             if let Some(h) = handoff {
                 let on_end = h.op.map(|op| removal_end(p, op));
                 p.note_removal(h.instance.as_str(), h.seq, h.mode, on_end);
+            }
+            // the SEAM-19 ruling of 20 November 2026: the batch has committed; the withdrawal runs on its own thread
+            if let Some(w) = withdrawal {
+                spawn_withdrawal(p, w);
             }
             reconcile_after_append(p);
             Answer::Json(200, body)
@@ -2075,6 +2169,85 @@ fn finish_removal(p: &PackageHost, op: OperationId, end: super::providers::Teard
             "installations: the removal's drain ended, but its operation's next rev was not journalled"
         ),
     }
+}
+
+/// Runs the withdrawal `w` on its own thread ([`run_withdrawal`]). A thread that cannot start leaves the operation
+/// `awaiting_reconciliation`, so the next agent start asks the withdrawal again ([`reconcile`]): never a refusal, which
+/// would leave the release served.
+fn spawn_withdrawal(p: &Arc<PackageHost>, w: Withdrawal) {
+    let host = Arc::clone(p);
+    let spawned = std::thread::Builder::new()
+        .name("nv-stx-withdraw".to_owned())
+        .spawn(move || run_withdrawal(&host, &w));
+    if let Err(e) = spawned {
+        tracing::error!(f.installation_id = %w.bound.installation_id.to_text(), error = %e,
+            "installations: no withdrawal thread; the next agent start asks the withdrawal again");
+        finish_withdrawal(p, &w, Step::Unknown);
+    }
+}
+
+/// The helper step of a removal that ended the last live plugin installation of its release (SEAM-19 ruling of
+/// 20 November 2026, nv-stx3, (i)): `WithdrawRelease` of the release, bound to the `removed` record's seq, then its
+/// outcome journalled ([`finish_withdrawal`]). Storage refuses a withdrawn release at tenant-installation create,
+/// binding create and every dispatch.
+fn run_withdrawal(p: &PackageHost, w: &Withdrawal) {
+    let step = ask(
+        p,
+        &w.bound,
+        HelperAction::WithdrawRelease {
+            artifact: w.artifact,
+        },
+    );
+    finish_withdrawal(p, w, step);
+}
+
+/// Journals the outcome of a removal's `WithdrawRelease` as its operation's next rev, alone in its batch (the
+/// removal record and its `ext.installation.removed` audit were journalled before it and are never rewritten; no new
+/// record type, ruling (iv)): executed, `succeeded`; refused, `failed` with the helper's code; unknown,
+/// `awaiting_reconciliation` (the next agent start asks again, [`reconcile`]). Returns whether it was journalled.
+fn finish_withdrawal(p: &PackageHost, w: &Withdrawal, step: Step) -> bool {
+    let (state, code) = match &step {
+        Step::Executed => (OperationState::Succeeded, None),
+        Step::Refused(code) => (OperationState::Failed, Some(code.clone())),
+        Step::Unknown => (OperationState::AwaitingReconciliation, None),
+    };
+    let done = p.install_txn(|t| {
+        let prev = t
+            .ops
+            .get(&w.operation_id)
+            .filter(|r| !r.state.is_terminal())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let next = ops::next(prev, state, code.as_deref(), t.now_unix_ms);
+        // SEAM-17 INV-MGT-07: the operation's next rev is durable before it is served
+        t.journal
+            .append_batch(&[op_entry(&next)?])
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        t.ops.apply(next);
+        Ok(())
+    });
+    match (&done, &step) {
+        (Ok(()), Step::Executed) => tracing::info!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.artifact = %w.artifact,
+            f.journal_seq = w.bound.seq,
+            "installations: the removed plugin release is withdrawn on this node"
+        ),
+        (Ok(()), _) => tracing::error!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.artifact = %w.artifact,
+            f.journal_seq = w.bound.seq,
+            outcome = ?step,
+            "installations: the removed plugin release is not known to be withdrawn; storage may still serve it"
+        ),
+        (Err(e), _) => tracing::error!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.journal_seq = w.bound.seq,
+            outcome = ?step,
+            error = %name(*e),
+            "installations: the withdrawal's outcome was not journalled; a restart asks again"
+        ),
+    }
+    done.is_ok()
 }
 
 /// S2.2 task 5d-b-1 plan decision 1 (the run set and the stop set are recomputed after every `0x8032` append), for the
@@ -2222,10 +2395,13 @@ fn removal_op<'o>(
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
 ///    equal to the audit details'; a revoked installation's key 7 floor kept), for a drain of a running provider its
 ///    `plugin_installation` operation (`running`, no key: the removal's key is in its record), and
-///    `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only after its `fdatasync`; SEAM-18 INV-TEL-02).
+///    `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only after its `fdatasync`; SEAM-18 INV-TEL-02);
+///    for the last live plugin installation of its release, its withdrawal's operation in the drain operation's place
+///    (the SEAM-19 ruling of 20 November 2026, module doc).
 ///
 /// No provider is stopped here, under the store's hold: with a session up, the route hands the teardown (and the
-/// drain's operation) to the provider set after the commit ([`RemovalHandoff`]).
+/// drain's operation) to the provider set after the commit ([`RemovalHandoff`]); a withdrawal is asked after the
+/// commit too ([`Withdrawal`]).
 fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Removed, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
@@ -2247,6 +2423,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
             replay: true,
             body,
             handoff: None,
+            withdrawal: None,
         });
     }
     let frames = t.journal.frames();
@@ -2308,6 +2485,22 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         a.id,
     ) == provider_run::Selection::Current;
     let drains = latest.state == InstallationState::Active && current && up.is_some();
+    // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (i)): removing the last live plugin installation of a release
+    // withdraws the release node-wide (the helper's WithdrawRelease, bound to the removed record); a removal that leaves
+    // another live installation of it, or removes one that was not live, stays journal-only
+    let withdraws = latest.instance.is_plugin()
+        && !matches!(
+            latest.state,
+            InstallationState::Removed | InstallationState::Failed
+        )
+        && !provider_run::plugin_live_after(
+            records
+                .iter()
+                .filter_map(|(i, r)| frames.get(*i).map(|f| (f.seq, r))),
+            &latest.artifact,
+            0,
+            Some(a.id),
+        );
     if pending || !removable {
         tracing::info!(
             f.installation_id = %a.id.to_text(),
@@ -2353,22 +2546,25 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| err::ERR_INTERNAL)?;
     // S2.2 task 5d-b-3 (plan A4): a drain of a running provider is an operation, running until the drain's Stop
-    // returns ([`finish_removal`]); a cancel, or no provider running, changes no runtime state the answer waits on
-    let drain_op = (drains && a.teardown == Teardown::Drain).then(|| OperationRecord {
-        operation_id,
-        kind: OperationKind::PluginInstallation,
-        state: OperationState::Running,
-        target: target.clone(),
-        initiated_by: a.owner,
-        origin: a.origin,
-        // the removal's key is in its record (key 1 of the removal); an operation key would read as a create's
-        idempotency_key: None,
-        development_epoch: t.mode.epoch,
-        accepted_unix_ms: t.now_unix_ms,
-        finished_unix_ms: None,
-        error_detail_code: None,
-        rev: 1,
-    });
+    // returns ([`finish_removal`]); a cancel, or no provider running, changes no runtime state the answer waits on.
+    // The SEAM-19 ruling of 20 November 2026: a withdrawing plugin removal's helper step is one too, running until
+    // its WithdrawRelease answers ([`finish_withdrawal`]); a plugin never drains, so the two never meet
+    let drain_op =
+        ((drains && a.teardown == Teardown::Drain) || withdraws).then(|| OperationRecord {
+            operation_id,
+            kind: OperationKind::PluginInstallation,
+            state: OperationState::Running,
+            target: target.clone(),
+            initiated_by: a.owner,
+            origin: a.origin,
+            // the removal's key is in its record (key 1 of the removal); an operation key would read as a create's
+            idempotency_key: None,
+            development_epoch: t.mode.epoch,
+            accepted_unix_ms: t.now_unix_ms,
+            finished_unix_ms: None,
+            error_detail_code: None,
+            rev: 1,
+        });
     let audited = Started {
         installation_id: a.id,
         // the audit event carries no operation (its details are unchanged by the drain, journalled before it)
@@ -2412,6 +2608,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         f.teardown = a.teardown.name(),
         current,
         drains,
+        withdraws,
         "plugin installation removed; its release files are kept, reclaim pending"
     );
     let records = indexed_records(t.journal.frames())?;
@@ -2419,6 +2616,20 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     let body = removed_body(&records, *at, rec, a.teardown, drain_op.as_ref())?;
     // the batch's one 0x8032 frame, just committed: the removed record's seq the provider set binds the teardown to
     let seq = t.journal.frames().get(*at).map(|f| f.seq);
+    // the SEAM-19 ruling of 20 November 2026: the withdrawal is bound to that same removed record
+    let withdrawal = seq
+        .filter(|_| withdraws)
+        .zip(drain_op.as_ref())
+        .map(|(seq, op)| Withdrawal {
+            bound: Bound {
+                installation_id: a.id,
+                node,
+                epoch: t.mode.epoch,
+                seq,
+            },
+            operation_id: op.operation_id,
+            artifact: ArtifactDigest(latest.artifact),
+        });
     // S2.2 task 5d-b-3: only a running provider is handed over; otherwise the stop set alone decides (no drain)
     let handoff = seq
         .filter(|_| drains)
@@ -2433,6 +2644,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         replay: false,
         body,
         handoff,
+        withdrawal,
     })
 }
 
@@ -2590,7 +2802,7 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = indexed_records(t.journal.frames())?;
+    let (records, unknown) = indexed_records_and_unknown(t.journal.frames())?;
     let frames = t.journal.frames();
     let target = installation_path(&a.id);
     // 1. SEAM-20 §3.17: the key is this principal's on these routes; a replay never revokes again. Read from the
@@ -2673,7 +2885,9 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         .get(&latest.artifact)
         .map_or("", |r| r.name.as_str());
     let plain: Vec<InstallationRecord> = records.iter().map(|(_, r)| r.clone()).collect();
-    let floor = scope_floor(&plain, t.staged, latest.instance, name).map_or(own, |f| f.max(own));
+    let unknown: Vec<irec::UnknownInstanceRecord> = unknown.into_iter().map(|(_, u)| u).collect();
+    let floor =
+        scope_floor(&plain, &unknown, t.staged, latest.instance, name).map_or(own, |f| f.max(own));
     let node = t
         .journal
         .node_id()
@@ -3020,7 +3234,8 @@ fn spawn(p: &Arc<PackageHost>, s: Started) {
 /// to its `installed` record's seq, and nothing else. SEAM-16 INV-EXT-01: a plugin is never a provider process, so it
 /// never reaches `ActivateGeneration` (which refuses a plugin release anyway) and never gets a provider unit; the run
 /// set does not read its record (`provider_run`). The release directory `releases/<hex>/` the helper writes is kept:
-/// nothing removes a release today.
+/// nothing removes a release's bytes. A removal of the last live installation withdraws it instead
+/// ([`run_withdrawal`]), and this `InstallRelease` of a withdrawn release clears the withdrawal once its tree verifies.
 fn run_plugin(p: &PackageHost, s: &Started) {
     let step = ask(
         p,

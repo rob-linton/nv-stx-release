@@ -643,13 +643,16 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list and dev.bundles.capture are answered off the channel's task by `dev::dumps` and `dev::bundle`
-        // (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
+        // dev.dumps.list, dev.dumps.fetch, dev.bundles.capture and dev.test_clock.get are answered off the channel's task by
+        // `dev::dumps`, `dev::bundle` and `dev::test_clock` (their tests: mgmt::dev_dumps's, mgmt::dev_bundles's and
+        // the test-clock tests at the end of this file)
         if op.read
             && !matches!(
                 op.handler,
                 crate::mgmt::console::dev::Handler::DumpsList
+                    | crate::mgmt::console::dev::Handler::DumpsFetch
                     | crate::mgmt::console::dev::Handler::BundleCapture
+                    | crate::mgmt::console::dev::Handler::TestClockGet
             )
         {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
@@ -2451,5 +2454,477 @@ mod storage_faults {
         };
         let d = DevFaultDisarmed::decode(b).unwrap();
         assert_eq!((d.state, d.hits), (FaultDisarmState::Ended, 0));
+    }
+
+    /// nv-stx-storage behind the agent's real storage SCC handle's dial: it answers the `Hello` with a `HelloAck` of
+    /// launch `token_bytes()` offering `dev.faults.v1`, and each fault message with its `FaultResult` (ARMED,
+    /// DISARMED); every fault message that reached it is recorded.
+    struct Answering {
+        reached: Arc<Mutex<Vec<ScBody>>>,
+        answers: VecDeque<Vec<u8>>,
+    }
+
+    impl SccTransport for Answering {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<()> {
+            let answer = match scc::decode_packet(packet).unwrap() {
+                ScBody::Hello(_) => ScBody::HelloAck(HelloAck {
+                    protocol_major: 1,
+                    protocol_minor: 0,
+                    role: i32::from(Role::Storage),
+                    pid: 77,
+                    instance_token: token_bytes(),
+                    loaded_artifact_digest: vec![0xd1; 32],
+                    release_version: "0.1.0".into(),
+                    capabilities: vec![CAP_DEV_FAULTS_V1.to_owned()],
+                }),
+                b @ (ScBody::FaultArm(_) | ScBody::FaultDisarm(_)) => {
+                    let (id, state) = match &b {
+                        ScBody::FaultArm(a) => (a.id.clone(), FaultState::Armed),
+                        ScBody::FaultDisarm(d) => (d.id.clone(), FaultState::Disarmed),
+                        _ => unreachable!(),
+                    };
+                    self.reached.lock().unwrap().push(b);
+                    ScBody::FaultResult(FaultResult {
+                        id,
+                        state: state as i32,
+                        ..FaultResult::default()
+                    })
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            self.answers.push_back(scc::encode_packet(answer).unwrap());
+            Ok(())
+        }
+        fn recv(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(self.answers.pop_front())
+        }
+    }
+
+    /// The agent's one storage launch-token handle (`SupervisorStorageScc`, as `lifecycle::serve` builds it), with no
+    /// launch held, attached as the card's storage-faults end; its dial count and what reached storage.
+    #[allow(clippy::type_complexity)]
+    fn card_with_launch_handle(
+        tag: &str,
+    ) -> (
+        FaultsCard,
+        Arc<crate::mgmt::cluster_session::SupervisorStorageScc>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<ScBody>>>,
+    ) {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let (d, r) = (Arc::clone(&dials), Arc::clone(&reached));
+        let scc = Arc::new(
+            crate::mgmt::cluster_session::SupervisorStorageScc::launched(
+                InstanceToken::from_wire(&token_bytes()).unwrap(),
+                move || {
+                    d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Box::new(Answering {
+                        reached: Arc::clone(&r),
+                        answers: VecDeque::new(),
+                    }) as Box<dyn SccTransport + Send>)
+                },
+            ),
+        );
+        scc.release();
+        let card = FaultsCard::new(tag);
+        card.dev
+            .dev
+            .attach_storage_faults(Arc::clone(&scc) as Arc<dyn StorageFaults>);
+        (card, scc, dials, reached)
+    }
+
+    /// B1 DENY: the storage launch-token handle with no launch held (no storage launched yet) dials nothing, sends
+    /// nothing and the storage arm answers `ERR_DEPENDENCY_UNAVAILABLE`; nothing stays armed.
+    #[test]
+    fn s213_deny_storage_arm_without_a_held_launch_is_dependency_unavailable() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-nolaunch");
+        assert!(!scc.holds_launch());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!(code_of(&resp), Some(err::ERR_DEPENDENCY_UNAVAILABLE));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(reached.lock().unwrap().is_empty());
+        assert_eq!(card.armed(at), 0);
+    }
+
+    /// B1 ALLOW: once the storage launch holds its token on that same handle (`hold`, as `storage_launch` does), the
+    /// storage arm reaches storage (its `FaultArm` with the selector), answers 200, and the disarm reaches it too.
+    #[test]
+    fn s213_allow_storage_arm_reaches_storage_once_the_launch_holds_its_token() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-launch");
+        scc.hold(InstanceToken::from_wire(&token_bytes()).unwrap());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let got = reached.lock().unwrap().clone();
+        assert!(
+            matches!(&got[..], [ScBody::FaultArm(f)] if f.failpoint == "io.w6.before_commit"
+                && f.selector.as_ref().is_some_and(|s| s.key_prefix == b"fp-")),
+            "{got:?}"
+        );
+        assert_eq!(card.armed(at), 1);
+        let resp = card.run(&mut a, &disarm_req(2, 1), at);
+        assert_eq!(resp.http_status, 200);
+        assert!(matches!(
+            reached.lock().unwrap().last(),
+            Some(ScBody::FaultDisarm(_))
+        ));
+        assert_eq!(card.armed(at), 0);
+    }
+}
+
+// ---- SEAM-06 test-clock slice (c): dev.test_clock.set and dev.test_clock.get (nv-stx3's rulings (i), (iv)(b))
+
+mod test_clock {
+    use std::sync::{Arc, Mutex};
+
+    use nv_stx_console_proto::envelope::{
+        ChannelResponse, DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DevTestClock,
+        DevTestClockStep,
+    };
+    use nv_stx_errors::mgt;
+
+    use super::*;
+    use nv_stx_telemetry::audit::kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET;
+    use nv_stx_telemetry::audit::proto::{
+        AuditEvent, actor::Actor as ActorForm, audit_details::Details, mode_stamp::Mode,
+    };
+
+    use crate::devmode::test_clock::{ScriptSink, ScriptSpec, SpecStep};
+    use crate::mgmt::console::delegation::refusal;
+
+    /// Storage's script operation: holds one script and records each call; `refuse` set, a set is refused with it
+    /// (storage's own fail-closed answer) and nothing changes.
+    #[derive(Default)]
+    struct FakeScripts {
+        held: Mutex<Option<ScriptSpec>>,
+        calls: Mutex<Vec<String>>,
+        refuse: Mutex<Option<ErrorCode>>,
+        /// Set: what storage holds (and answers) for a set instead of the script sent.
+        holds: Mutex<Option<ScriptSpec>>,
+    }
+
+    impl FakeScripts {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ScriptSink for FakeScripts {
+        fn set(&self, epoch: NonZeroU64, spec: &ScriptSpec) -> Result<ScriptSpec, ErrorCode> {
+            self.calls.lock().unwrap().push(format!("set {epoch}"));
+            if let Some(code) = *self.refuse.lock().unwrap() {
+                return Err(code);
+            }
+            let held = self
+                .holds
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| spec.clone());
+            *self.held.lock().unwrap() = Some(held.clone());
+            Ok(held)
+        }
+        fn get(&self) -> Result<Option<ScriptSpec>, ErrorCode> {
+            self.calls.lock().unwrap().push("get".into());
+            Ok(self.held.lock().unwrap().clone())
+        }
+        fn clear(&self) -> Option<bool> {
+            self.calls.lock().unwrap().push("clear".into());
+            Some(self.held.lock().unwrap().take().is_some())
+        }
+    }
+
+    /// A card in `Development` at epoch 2 (the faults tests' card) whose storage script operation is `scripts`.
+    fn card(tag: &str) -> (FaultsCard, Arc<FakeScripts>) {
+        let c = FaultsCard::new(tag);
+        let scripts = Arc::new(FakeScripts::default());
+        c.dev
+            .dev
+            .set_test_clock_scripts(Arc::clone(&scripts) as Arc<dyn ScriptSink>);
+        (c, scripts)
+    }
+
+    fn script(steps: Vec<(u64, i64)>, uncertainty_ms: u32) -> DevTestClock {
+        DevTestClock {
+            offset_ms: -5,
+            uncertainty_ms,
+            steps: steps
+                .into_iter()
+                .map(|(at_ms, jump_ms)| DevTestClockStep { at_ms, jump_ms })
+                .collect(),
+            critical_keys: Vec::new(),
+        }
+    }
+
+    /// `dev.test_clock.set` of `body` (a mutation: an operation key) at epoch 2.
+    fn set_req(id: u8, body: BodyDescriptor) -> ChannelRequest {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_TEST_CLOCK_SET_OP.to_owned());
+        r.operation_key = Some(format!("con-tclk-{id:032x}"));
+        r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+        r.body = body;
+        r
+    }
+
+    /// `dev.test_clock.get` (a read) at epoch 2.
+    fn get_req(id: u8) -> ChannelRequest {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_TEST_CLOCK_GET_OP.to_owned());
+        r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+        r
+    }
+
+    /// `r` through the §3.12 checks with `a` and, if they pass, the card's `dev::test_clock`, as the channel runs it.
+    async fn run(c: &FaultsCard, a: &mut SessionAuth, r: &ChannelRequest) -> ChannelResponse {
+        let at = Instant::now();
+        match a.authorize(r, at, at, c.mode()) {
+            Ok(ConsoleOp::Dev(op)) => {
+                crate::mgmt::console::dev::test_clock(op, r, Some(Arc::clone(&c.dev.dev))).await
+            }
+            Ok(other) => panic!("not a dev op: {other:?}"),
+            Err(code) => refusal(r.request_id, code),
+        }
+    }
+
+    fn answered(resp: &ChannelResponse) -> DevTestClock {
+        assert_eq!(
+            (resp.http_status, resp.error.as_ref()),
+            (200, None),
+            "{resp:?}"
+        );
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        DevTestClock::decode(b).unwrap()
+    }
+
+    /// ALLOW: a dev session (a negotiated `pdk` binding, `dev` delegated) on a card in `Development` at the session's
+    /// epoch sets the script (storage is asked once, naming that epoch) and is answered with it; a get round-trips it;
+    /// with no script held, the get is `ERR_CONCEALED_NOT_FOUND` (404).
+    #[tokio::test]
+    async fn tclk_c_allow_a_dev_session_in_its_epoch_sets_and_gets_the_script() {
+        let (c, scripts) = card("tclk-c-allow");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let sent = script(vec![(1_000, -2_000), (3_000, 120_000)], 250);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(sent.encode().unwrap())),
+        )
+        .await;
+        assert_eq!(answered(&resp), sent);
+        assert_eq!(scripts.calls(), ["set 2"]);
+        assert_eq!(answered(&run(&c, &mut a, &get_req(2)).await), sent);
+        assert_eq!(scripts.clear(), Some(true));
+        let resp = run(&c, &mut a, &get_req(3)).await;
+        assert_eq!(
+            (resp.http_status, code_of(&resp)),
+            (404, Some(err::ERR_CONCEALED_NOT_FOUND))
+        );
+    }
+
+    /// DENY, each before storage is asked (its calls stay empty): a production card (the card disabled: check 8's
+    /// `CON_MODE_EPOCH_STALE`, and the handler's own recheck answers the same when called past the checks); a non-dev
+    /// session (`channel.dev` not negotiated, or a `production` console binding: `CON_ACTION_NOT_DELEGATED`); a
+    /// malformed body (not CBOR, no body, a missing key) and a body out of the script's bounds (17 steps, an
+    /// uncertainty above 60 000 ms, a zero jump, steps out of order), each `MGT_FIELD_INVALID`.
+    #[tokio::test]
+    async fn tclk_c_deny_production_a_non_dev_session_and_bad_bodies_before_storage() {
+        let (c, scripts) = card("tclk-c-deny");
+        let ok_body = || BodyDescriptor::Inline(script(vec![], 1).encode().unwrap());
+        // a non-dev session
+        for (role, negotiated) in [(ConsoleRole::Pdk, false), (ConsoleRole::Production, true)] {
+            let mut d = c.deleg.dev_auth(role, negotiated);
+            for r in [set_req(10, ok_body()), get_req(11)] {
+                let resp = run(&c, &mut d, &r).await;
+                assert_eq!(
+                    code_of(&resp),
+                    Some(con::CON_ACTION_NOT_DELEGATED),
+                    "{role:?} {negotiated}"
+                );
+            }
+        }
+        // a malformed or out-of-bounds body
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let seventeen: Vec<(u64, i64)> = (1..=17).map(|i| (i, 1)).collect();
+        // another op's body: key 1 only, so keys 2 and 3 are missing
+        let missing = nv_stx_console_proto::envelope::DevWorkspaceReset {
+            generation: NonZeroU64::new(2).unwrap(),
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let mut id = 20u8;
+        for body in [
+            BodyDescriptor::Inline(b"not cbor".to_vec()),
+            BodyDescriptor::Empty,
+            BodyDescriptor::Inline(missing),
+            BodyDescriptor::Inline(script(seventeen, 1).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![], 60_001).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![(1, 0)], 1).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![(2, 1), (1, 1)], 1).encode().unwrap()),
+        ] {
+            id += 1;
+            let resp = run(&c, &mut a, &set_req(id, body)).await;
+            assert_eq!(code_of(&resp), Some(mgt::MGT_FIELD_INVALID), "body {id}");
+        }
+        assert!(scripts.calls().is_empty(), "{:?}", scripts.calls());
+        // production: the card leaves development
+        c.dev
+            .dev
+            .disable(crate::devmode::tests::ROOT, "done")
+            .unwrap();
+        for r in [set_req(40, ok_body()), get_req(41)] {
+            let resp = run(&c, &mut a, &r).await;
+            assert_eq!(code_of(&resp), Some(con::CON_MODE_EPOCH_STALE));
+            // past the checks, the handler's own recheck of the mode refuses the same
+            let op = crate::mgmt::console::dev::lookup(match &r.op {
+                ChannelOp::Named(n) => n,
+                _ => panic!(),
+            })
+            .unwrap();
+            let resp =
+                crate::mgmt::console::dev::test_clock(op, &r, Some(Arc::clone(&c.dev.dev))).await;
+            assert_eq!(code_of(&resp), Some(con::CON_MODE_EPOCH_STALE));
+        }
+        assert!(scripts.calls().is_empty(), "{:?}", scripts.calls());
+        // owner ruling "(C)", condition 3: no refused set is audited
+        assert!(script_set_records(&c).is_empty());
+    }
+
+    /// The card's `mgt.devmode.test_clock_script_set` records in journal order, decoded.
+    fn script_set_records(c: &FaultsCard) -> Vec<AuditEvent> {
+        c.dev
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
+            })
+            .filter(|ev| ev.kind_code == MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET)
+            .collect()
+    }
+
+    /// ALLOW (owner ruling "(C)", 19 November 2026): an accepted set writes exactly one
+    /// `mgt.devmode.test_clock_script_set` record before it is answered, saying only what storage confirmed (storage
+    /// here holds a script other than the one sent, and the record and the answer carry storage's): the node, the epoch
+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its
+    /// session (request key 14), action 143, the nvcc/1 request, mode `Development` at the epoch. A get writes none.
+    #[tokio::test]
+    async fn tclk_c_allow_an_accepted_set_writes_one_audit_record_of_what_storage_holds() {
+        let (c, scripts) = card("tclk-c-audit-allow");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let holds = ScriptSpec {
+            offset_ms: 7,
+            uncertainty_ms: 250,
+            steps: vec![SpecStep {
+                at_ms: 1_000,
+                jump_ms: -2_000,
+            }],
+        };
+        *scripts.holds.lock().unwrap() = Some(holds);
+        let sent = script(vec![(1_000, -2_000), (3_000, 120_000)], 250);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(sent.encode().unwrap())),
+        )
+        .await;
+        let got = answered(&resp);
+        assert_eq!((got.offset_ms, got.steps.len()), (7, 1));
+        let recs = script_set_records(&c);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        let ev = &recs[0];
+        match ev.details.as_ref().and_then(|d| d.details.clone()) {
+            Some(Details::MgtDevmodeTestClockScriptSet(m)) => {
+                assert_eq!(
+                    (m.node, m.epoch, m.step_count, m.offset_ms),
+                    (crate::devmode::tests::NODE.to_vec(), 2, 1, 7)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match ev.actor.as_ref().and_then(|x| x.actor.clone()) {
+            Some(ActorForm::Principal(p)) => {
+                assert_eq!(
+                    (p.principal_id, p.session_id),
+                    (vec![0x61; 16], vec![0x62; 16])
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((ev.action, ev.request_id.clone()), (143, vec![1; 16]));
+        match ev.mode.as_ref().and_then(|m| m.mode.clone()) {
+            Some(Mode::Development(d)) => assert_eq!(d.epoch, 2),
+            other => panic!("{other:?}"),
+        }
+        // a read is never audited
+        let _ = answered(&run(&c, &mut a, &get_req(2)).await);
+        assert_eq!(script_set_records(&c).len(), 1);
+    }
+
+    /// DENY (owner ruling "(C)", condition 3): a set storage refuses (outside its own development epoch,
+    /// `MGT_DEV_MODE_REQUIRED`, its fail-closed answer) is answered with storage's code, writes no record and leaves the
+    /// script storage holds as it was. (The sets refused before storage write none either: the test above.)
+    #[tokio::test]
+    async fn tclk_c_deny_a_set_storage_refuses_writes_no_record_and_leaves_the_clock() {
+        let (c, scripts) = card("tclk-c-audit-deny");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let first = script(vec![(1_000, 5)], 1);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(first.encode().unwrap())),
+        )
+        .await;
+        assert_eq!(answered(&resp), first);
+        assert_eq!(script_set_records(&c).len(), 1);
+        *scripts.refuse.lock().unwrap() = Some(mgt::MGT_DEV_MODE_REQUIRED);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(
+                2,
+                BodyDescriptor::Inline(script(vec![], 9).encode().unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(code_of(&resp), Some(mgt::MGT_DEV_MODE_REQUIRED));
+        assert_eq!(script_set_records(&c).len(), 1, "no record of the refusal");
+        assert_eq!(scripts.calls(), ["set 2", "set 2"]);
+        *scripts.refuse.lock().unwrap() = None;
+        assert_eq!(answered(&run(&c, &mut a, &get_req(3)).await), first);
+    }
+
+    /// No unaudited script stays installed (owner ruling "(C)", condition 2): storage accepted the set but the audit
+    /// record cannot be written (the journal's audit share is full), so storage is sent the clear at once, the set is
+    /// answered `ERR_DEPENDENCY_UNAVAILABLE` and no record exists.
+    #[tokio::test]
+    async fn tclk_c_an_unwritten_audit_record_clears_storages_script_and_answers_unavailable() {
+        let (c, scripts) = card("tclk-c-audit-fail");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        c.dev.journal.lock().unwrap().audit_full = true;
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(
+                1,
+                BodyDescriptor::Inline(script(vec![(1_000, 5)], 1).encode().unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(code_of(&resp), Some(err::ERR_DEPENDENCY_UNAVAILABLE));
+        assert_eq!(scripts.calls(), ["set 2", "clear"]);
+        assert!(scripts.held.lock().unwrap().is_none());
+        c.dev.journal.lock().unwrap().audit_full = false;
+        assert!(script_set_records(&c).is_empty());
     }
 }

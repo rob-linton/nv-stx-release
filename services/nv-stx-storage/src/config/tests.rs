@@ -1473,6 +1473,35 @@ fn s44_scrub_is_off_by_default_and_refuses_a_bad_rate() {
     }
 }
 
+/// S3.8: `[plugins] capabilities`, the operator's grant to bound workers on the product binding route. Absent: none
+/// (every host call denied). ALLOW: `state.private`, `log.emit` and `metric.emit` load as given. DENY: the webhook
+/// egress (no destinations on this route), an unknown or misspelt name, a name twice, a non-list and an unknown key in
+/// the table refuse the start (exit 78), never dropped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s3_8_plugins_capabilities_are_the_operators_grant() {
+    let d = parse_t(&file(values("plugins-default"), ROLE)).expect("the default config starts");
+    assert!(d.plugin_capabilities.is_empty(), "no grant by default");
+    let mut v = values("plugins-set");
+    v["plugins"] = json!({ "capabilities": ["state.private", "log.emit", "metric.emit"] });
+    let c = parse_t(&file(v, ROLE)).expect("[plugins] loads");
+    assert_eq!(
+        c.plugin_capabilities,
+        ["state.private", "log.emit", "metric.emit"]
+    );
+    for bad in [
+        json!({ "capabilities": ["egress:https-webhook-v1"] }),
+        json!({ "capabilities": ["state.privat"] }),
+        json!({ "capabilities": ["state.private", "state.private"] }),
+        json!({ "capabilities": "state.private" }),
+        json!({ "grant": ["state.private"] }),
+    ] {
+        let mut v = values("plugins-bad");
+        v["plugins"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -2814,7 +2843,8 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
 
 /// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
 /// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
-/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
+/// destination; (S3.8) a grant without a slot. DENY (exit 78): a capability the unit does not implement, the webhook
+/// egress without a slot, a destination without
 /// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
 /// destination key.
 #[cfg(feature = "dev-worker")]
@@ -2868,7 +2898,7 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     assert!(c.capabilities.is_empty() && c.webhooks.is_none());
     let anchors = json!("/etc/nv-stx/anchors.pem");
     for bad in [
-        json!({"capabilities": ["state.private"]}),
+        json!({"capabilities": ["source.read"]}),
         json!({"capabilities": ["egress:s3-replica-v1"]}),
         json!({"webhook_destination": [dest("a", "/k", ns)]}),
         json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
@@ -2883,10 +2913,17 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
             "{bad} was accepted"
         );
     }
-    // a grant without a slot: only the worker unit route applies one
+    // S3.8: a grant without a slot applies on the local route (state.private for a request's correlated state), but
+    // the webhook egress is the worker unit route's only
     let mut v = values("dw-grant-noslot");
-    v["dev_worker"] =
-        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "state.private"]});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities, ["log.emit", "state.private"]);
+    let mut v = values("dw-grant-noslot-egress");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["egress:https-webhook-v1"]});
     assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
     // an unknown destination key refuses the file
     let mut v = values("dw-grant-unknown");
@@ -2894,6 +2931,65 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     extra["token"] = json!("x");
     v["dev_worker"] =
         worker(json!({"webhook_trust_anchors": anchors, "webhook_destination": [extra]}));
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`. ALLOW: destinations with absolute paths, an `ns_`
+/// namespace and trust anchors, read as `[dev_worker]`'s are; absent or empty, none. DENY (exit 78, keyed to the table):
+/// a destination without trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one
+/// name; an unknown key refuses the file.
+#[cfg(feature = "data-path")]
+#[test]
+fn s423_the_product_webhook_egress_table_is_checked() {
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    let mut v = values("we-ok");
+    v["webhook_egress"] = json!({
+        "webhook_trust_anchors": anchors,
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    });
+    let h = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .webhook_egress
+        .expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    for absent in [None, Some(json!({}))] {
+        let mut v = values("we-none");
+        if let Some(t) = absent {
+            v["webhook_egress"] = t;
+        }
+        assert!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .webhook_egress
+                .is_none()
+        );
+    }
+    for bad in [
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("we-bad");
+        v["webhook_egress"] = bad.clone();
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == WEBHOOK_EGRESS_KEY),
+            "{bad} was accepted"
+        );
+    }
+    let mut v = values("we-unknown");
+    v["webhook_egress"] = json!({"webhook_trust_anchors": anchors, "capabilities": ["log.emit"]});
     assert!(parse_t(&file(v, ROLE)).is_err());
 }
 

@@ -1698,6 +1698,87 @@ fn s47_creator_owner_oracle_a_missing_key_and_anothers_key_are_the_same_403() {
     assert_head_denied(&h_missing, "B's HEAD, no such key");
 }
 
+/// S6.23 MAJOR-B, the XO's addendum (the held-key 503 comes only AFTER the caller's authorization on that key passes),
+/// at the lb, the lowest level that holds the authorization decision. The held key is a missing key (no head) whose
+/// ResolveRead CP-019 answers with its held-key refusal (`MD_AUTHORITY_UNAVAILABLE` carrying its Retry-After hint).
+/// DENY: B denied by policy gets, for the held key, exactly what it gets for a missing key (same status, code and error
+/// document), decided before any ResolveRead, so nothing tells a held key from an absent one. ALLOW: B authorized on the
+/// key gets 503 `ServiceUnavailable` with `Retry-After` for the held key, and 404 `NoSuchKey` for the missing key.
+#[test]
+fn s623_majb_a_held_key_is_503_only_after_authorization_passes() {
+    let held = |mut d: Double| {
+        d.resolve_errors = vec![(
+            0,
+            nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .retry_after(1_000)
+                .build(),
+        )];
+        d
+    };
+    let retry_after = |a: &Answer| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+    };
+    // DENY: denied by policy (the CREATOR OWNER grant, B is Other): the held key and the missing key answer alike
+    let (denied_held, d, w1) = served_get(
+        "p-s623-held-denied",
+        held(missing_key(creator_owner_world(Vec::new()))),
+        as_other("GET", ""),
+    );
+    let (denied_missing, _, w2) = served_get(
+        "p-s623-missing-denied",
+        missing_key(creator_owner_world(Vec::new())),
+        as_other("GET", ""),
+    );
+    assert_eq!(
+        denied_held.response.status, denied_missing.response.status,
+        "the same status"
+    );
+    assert_refused(&denied_held, 403, "AccessDenied", "B, the held key");
+    assert_eq!(denied_held.code, denied_missing.code, "the same code");
+    assert_eq!(
+        error_body(&denied_held),
+        error_body(&denied_missing),
+        "the same document"
+    );
+    assert_eq!(
+        retry_after(&denied_held),
+        None,
+        "no Retry-After tells it apart"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0, "decided before any read");
+    assert!(no_served_byte(&w1) && no_served_byte(&w2));
+    // ALLOW: B authorized on the key (its own allow beside the CREATOR OWNER deny)
+    let (allowed_held, d, w3) = served_get(
+        "p-s623-held-allowed",
+        held(missing_key(creator_owner_world_of(
+            creator_owner_deny_then_allows(),
+            Vec::new(),
+        ))),
+        as_other("GET", ""),
+    );
+    assert_refused(&allowed_held, 503, "ServiceUnavailable", "B, the held key");
+    assert!(
+        retry_after(&allowed_held).is_some(),
+        "503 with Retry-After: {:?}",
+        allowed_held.response.headers
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 1);
+    assert!(no_served_byte(&w3));
+    let (allowed_missing, _, _) = served_get(
+        "p-s623-missing-allowed",
+        missing_key(creator_owner_world_of(
+            creator_owner_deny_then_allows(),
+            Vec::new(),
+        )),
+        as_other("GET", ""),
+    );
+    assert_refused(&allowed_missing, 404, "NoSuchKey", "B, a missing key");
+}
+
 /// ALLOW (the oracle itself): beside a `CREATOR OWNER` deny, B's own allow reads a key that does not exist and is never
 /// created: B is "Other" (the deny names the owner, and there is none), so the decision allows, the `ResolveRead` is
 /// pinned to `NoVersion`, still nothing is there, and B gets the plain 404 `NoSuchKey`, as for a key A owns B gets the

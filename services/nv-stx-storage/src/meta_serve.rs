@@ -43,6 +43,58 @@ impl SharedAuthority {
     }
 }
 
+/// SEAM-03 §3.14 (WP-D3-02 task 3; S6.29-P2 closes XO residual R-GC): the GC coordinator thread of a process whose
+/// authority holds an MVCC broker lease, for the life of the process, beside that lease's one keeper (the bed's
+/// `exec::serve` `spawn_gc`, the product's `product_meta::serve`). Every `coordinator_renew_every` it ticks the single-
+/// epoch `GcCoordinator`: at most one instance of the deployment holds the coordinator epoch (CAS in the transaction
+/// that writes the safe point), and only that one advances the safe point, once per `cycle`, to the minimum over every
+/// broker lease's active set (Active and in-grace Expired rows), never past `now - min_mvcc_history`; a coordinator
+/// whose epoch is not current does not advance. Answers whether the thread started: `false` without a broker lease
+/// (nothing to coordinate under) or when the thread could not start (logged; this instance then never advances the safe
+/// point, and another instance's coordinator still can).
+pub(crate) fn spawn_gc_coordinator(meta: SharedAuthority, rt: tokio::runtime::Handle) -> bool {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, Tick};
+    let Some(coordinator) = gc_coordinator(meta.authority().gc_lease()) else {
+        return false;
+    };
+    let cfg = GcConfig::default();
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-mvcc-gc".into())
+        .spawn(move || {
+            let mut last = None;
+            loop {
+                std::thread::sleep(cfg.coordinator_renew_every);
+                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
+                // a role change is worth one line; a steady state is not
+                let role = std::mem::discriminant(&t);
+                if last != Some(role) {
+                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
+                    last = Some(role);
+                }
+                if let Tick::Advanced { .. } = t {
+                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "storage: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
+        );
+        return false;
+    }
+    true
+}
+
+/// The GC coordinator of a process: one exactly when its authority holds an MVCC broker `lease`, as that broker
+/// instance, at the seam's timings (`GcConfig::default`, the timings the product and the bed register their leases
+/// with: `product_meta::connect`, `meta_host`).
+fn gc_coordinator(
+    lease: Option<&Arc<nv_stx_cp_019_tikv_metadata::gc_safepoint::BrokerLease>>,
+) -> Option<nv_stx_cp_019_tikv_metadata::gc_safepoint::GcCoordinator> {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator};
+    lease.map(|l| GcCoordinator::new(l.instance(), GcConfig::default()))
+}
+
 impl PolicyStateStore for SharedAuthority {
     type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
 
@@ -219,6 +271,38 @@ async fn bench_barrier(
     }
 }
 
+/// S6.23 MAJOR-B (`crate::exec::held_keys`): a `ResolveRead` that answers not found (`ERR_CONCEALED_NOT_FOUND`) answers
+/// the retryable `MD_AUTHORITY_UNAVAILABLE` (S3 503, the same refusal as the read barrier's) when the key is held by
+/// this node (its own held set, `crate::exec::held_keys::not_found_held`). Every other answer passes.
+#[cfg(feature = "data-path")]
+pub(crate) fn held_not_found(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    method: u16,
+    body: &[u8],
+    served: Result<Zeroizing<Vec<u8>>, ServeMetaError>,
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+    let Err(ServeMetaError::Failed(e)) = &served else {
+        return served;
+    };
+    if method != nv_stx_cp_019_tikv_metadata::lb_adapter::method::RESOLVE_READ
+        || e.code() != err::ERR_CONCEALED_NOT_FOUND
+    {
+        return served;
+    }
+    let (Some(b), Ok(r)) = (
+        bench,
+        nv_stx_metadata::lb_adapter::wire::decode_resolve_read(body),
+    ) else {
+        return served;
+    };
+    if crate::exec::held_keys::not_found_held(&b.held, &r.ctx.scope, r.bucket.as_bytes(), &r.key) {
+        return Err(ServeMetaError::Failed(
+            crate::exec::held_keys::held_refusal(),
+        ));
+    }
+    served
+}
+
 impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
     /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads). Since
     /// S4.20 slice 1 the bed's start builds its adapter first (`with_meter`) and uses [`Self::from_adapter`]; the
@@ -393,7 +477,14 @@ where
             {
                 return Ok(Err(e));
             }
-            tokio::time::timeout(bound, self.serve_c2(peer, method, body)).await
+            tokio::time::timeout(bound, async {
+                let served = self.serve_c2(peer, method, body).await;
+                // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
+                #[cfg(feature = "data-path")]
+                let served = held_not_found(self.bench(), method, body, served);
+                served
+            })
+            .await
         });
         served_outcome(served, method, bound)
     }
@@ -428,7 +519,14 @@ where
                 done(served_outcome(Ok(Err(e)), method, bound));
                 return;
             }
-            let served = tokio::time::timeout(bound, self.serve_c2(&peer, method, &body)).await;
+            let served = tokio::time::timeout(bound, async {
+                let served = self.serve_c2(&peer, method, &body).await;
+                // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
+                #[cfg(feature = "data-path")]
+                let served = held_not_found(self.bench(), method, &body, served);
+                served
+            })
+            .await;
             done(served_outcome(served, method, bound));
         });
     }
@@ -480,11 +578,14 @@ where
         let bound = crate::broker::bound_for(body);
         // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
         // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        // OQ-D0-17 (B) slice 1: the meta-health read reads PD's view, no published head, so it never waits on the barrier
         #[cfg(feature = "data-path")]
-        if let Err(code) = search_barrier(
-            self.bench.get().map(|b| &**b),
-            self.replayed.get().map(|r| &**r),
-        ) {
+        if !crate::broker::is_meta_health(body)
+            && let Err(code) = search_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+            )
+        {
             return crate::broker::refusal(code);
         }
         let served = self.rt.block_on(async {
@@ -534,3 +635,29 @@ fn search_barrier(
 
 #[cfg(test)]
 pub(crate) mod search_cp018_tests;
+
+#[cfg(test)]
+mod gc_coordinator_tests {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
+    use nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD;
+
+    /// S6.29-P2 DENY: a process whose authority holds no MVCC broker lease (a one-shot tool's) runs no coordinator;
+    /// ALLOW: one that holds a lease (every product and bed start) runs one, as that lease's broker instance.
+    #[test]
+    fn s629_p2_a_coordinator_runs_exactly_when_the_authority_holds_a_broker_lease() {
+        assert!(super::gc_coordinator(None).is_none());
+        let lease = BrokerLease::new(GcConfig::default()).expect("the seam's defaults are valid");
+        assert!(super::gc_coordinator(Some(&lease)).is_some());
+    }
+
+    /// S6.29-P2 (nv-stx5's Q4 condition): the product's timings are the bed's (`GcConfig::default`) and keep the
+    /// hold bound: `min_mvcc_history` above every snapshot hold (OD-MD-35) and at least `broker_ttl + grace + one
+    /// renewal`, so a live reader whose renewal is late is never overtaken by the safe point.
+    #[test]
+    fn s629_p2_the_product_gc_timings_never_overtake_a_late_renewing_reader() {
+        let c = GcConfig::default();
+        assert!(c.check().is_ok());
+        assert!(c.min_mvcc_history > MAX_SNAPSHOT_HOLD);
+        assert!(c.min_mvcc_history >= c.broker_ttl + c.grace + c.broker_renew_every);
+    }
+}

@@ -862,6 +862,10 @@ impl MembershipPort for Port {
                     old.created_on_empty,
                     now.lease.is_some(),
                     now.windows.iter().any(Option::is_some),
+                    nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                        &old,
+                        victim.as_bytes(),
+                    ),
                 ) {
                     return Ok(ReleaseOutcome::NotAllowed);
                 }
@@ -914,6 +918,28 @@ impl MembershipPort for Port {
                 })
             },
         )
+    }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the serial store (nothing in the sim calls it before C2)
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        self.call(|w| {
+            let mut db = w.db();
+            let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+                db.members.as_ref().map(|(r, rev)| (r, *rev)),
+                writer.as_bytes(),
+                bucket.as_bytes(),
+                expected,
+            )?;
+            if let Some(new) = new {
+                db.members = Some((new, expected + 1));
+            }
+            Ok(out)
+        })
     }
 }
 

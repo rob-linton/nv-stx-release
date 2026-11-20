@@ -1,0 +1,44 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nvstx-dev-profile@.service (S2.11 slice 3, WP-D1-11; XO rulings of
+# 18 November 2026). The development profile writer: one instance per capture, %i the capture ID (cp_...). Only
+# nv-stx-helper drain-queue starts it, for a dev_profile request it checked in development mode (the unit name rule,
+# the journal binding, the MainPID), after writing the request file this unit reads; it is never enabled (no [Install]
+# section) and never runs outside development mode. It runs `perf record` of one hosted provider process for at most
+# 5 s with frame-pointer call chains (no stack memory is copied) into <capture>.perf.data: the process keeps running.
+#
+# It runs as the TARGET provider's own service account, as nvstx-dev-dump@ does (the helper's runtime drop-in
+# /run/systemd/system/nvstx-dev-profile@<cp>.service.d/60-nv-stx-dev-dump-user.conf names User= and Group=; without it
+# the writer would be root, and it refuses to run). CAP_PERFMON is its only capability (perf_event_paranoid is 4 on the
+# card: no perf_event_open without it), ambient, and lives only here, in nvstx-dev.slice: no CAP_SYS_ADMIN, no
+# CAP_SYS_PTRACE (XO Q3); as the target's own uid the perf read-mode access check passes for that process only. It
+# writes only its capture directory, which the helper creates for it first and seals (root, read-only) after it exits;
+# the helper writes the profile's label itself.
+[Unit]
+Description=nv-stx development profile writer %i
+
+[Service]
+Type=oneshot
+Slice=nvstx-dev.slice
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper dev-profile %i
+CapabilityBoundingSet=CAP_PERFMON
+AmbientCapabilities=CAP_PERFMON
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/var/lib/nv-stx/dev/dumps/%i
+ReadOnlyPaths=/run/nv-stx/helper/dev-dump
+MemoryMax=256M
+# 5 s of sampling and perf's own start and finish; the helper's wait for the unit is the dump writer's
+TimeoutStartSec=30s
+IPAccounting=yes

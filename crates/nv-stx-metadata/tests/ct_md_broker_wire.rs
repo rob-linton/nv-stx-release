@@ -21,10 +21,12 @@ use core::num::NonZeroU64;
 use nv_stx_errors::{err, md};
 
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, CountVersions, FacetResult, FacetValue,
-    INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, SearchHit, SearchKeyPrefix,
-    SearchPage, SizeRange, VersionCounts, Watermark, decode_answer, decode_answer_for,
-    decode_answer_for_op, decode_request, encode_answer, encode_request,
+    BrokerAnswer, BrokerCall, BrokerOp, BrokerRequest, CountResult, CountVersions, FacetResult,
+    FacetValue, INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, MetaHealth,
+    MetaHealthRequest, PdMember, SearchHit, SearchKeyPrefix, SearchPage, SizeRange, TikvStore,
+    VersionCounts, Watermark, decode_answer, decode_answer_for, decode_answer_for_op, decode_call,
+    decode_health_answer, decode_request, encode_answer, encode_meta_health_request,
+    encode_request,
 };
 use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
@@ -300,7 +302,53 @@ fn expected_answer(name: &str) -> BrokerAnswer {
         "answer-indexes-empty" => BrokerAnswer::Indexes(IndexList::default()),
         "answer-counts" => counts(3, 1),
         "answer-counts-empty-bucket" => counts(0, 0),
+        "answer-health" => BrokerAnswer::Health(MetaHealth {
+            members: vec![member("pd-1", &["https://127.0.0.1:2379"], true)],
+            stores: vec![store(1, "127.0.0.1:20160", true)],
+            max_replicas: 1,
+            down_peer_regions: 0,
+            miss_peer_regions: 0,
+        }),
+        "answer-health-three" => BrokerAnswer::Health(MetaHealth {
+            members: vec![
+                member("pd-1", &["https://10.0.0.1:2379"], true),
+                member(
+                    "pd-2",
+                    &["https://10.0.0.2:2379", "https://pd-2.meta:2379"],
+                    true,
+                ),
+                member("pd-3", &["https://10.0.0.3:2379"], false),
+            ],
+            stores: vec![
+                store(1, "10.0.0.1:20160", true),
+                store(2, "10.0.0.2:20160", true),
+                store(3, "10.0.0.3:20160", false),
+            ],
+            max_replicas: 3,
+            down_peer_regions: 2,
+            miss_peer_regions: 1,
+        }),
         other => panic!("no expected value for {other}"),
+    }
+}
+
+fn bytes_of_case<'a>(all: &'a [Case], name: &str) -> &'a [u8] {
+    &all.iter().find(|c| c.name == name).unwrap().bytes
+}
+
+fn member(name: &str, urls: &[&str], healthy: bool) -> PdMember {
+    PdMember {
+        name: name.to_owned(),
+        client_urls: urls.iter().map(|u| (*u).to_owned()).collect(),
+        healthy,
+    }
+}
+
+fn store(id: u64, address: &str, up: bool) -> TikvStore {
+    TikvStore {
+        id,
+        address: address.to_owned(),
+        up,
     }
 }
 
@@ -320,10 +368,20 @@ fn md_broker_wire_golden() {
             count("answer", false),
             count("answer-to:", true),
             count("answer-to:", false),
+            count("call", true),
+            count("call", false),
         ),
-        (13, 23, 16, 35, 3, 6),
+        (13, 23, 18, 41, 3, 6, 2, 3),
         "the fixture's case counts"
     );
+    // OQ-D0-17 (B) slice 1: a meta-health view answers only the meta-health read; a scoped operation refuses it
+    let health = bytes_of_case(&all, "answer-health");
+    assert!(decode_health_answer(health).is_ok());
+    assert!(decode_health_answer(bytes_of_case(&all, "answer-page")).is_err());
+    assert!(decode_health_answer(bytes_of_case(&all, "answer-refused")).is_ok());
+    for op in [request(None, b"a/", 1000, None).op, list_op(), count_op()] {
+        assert!(decode_answer_for_op(health, &op).is_err());
+    }
     // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either
     let bytes_of = |name: &str| &all.iter().find(|c| c.name == name).unwrap().bytes;
     let search_op = request(None, b"a/", 1000, None).op;
@@ -390,6 +448,22 @@ fn md_broker_wire_golden() {
                 );
             }
             ("answer", false) => assert!(decode_answer(&c.bytes).is_err(), "{} decoded", c.name),
+            // OQ-D0-17 (B) slice 1: the scope-free meta-health read decodes only as a call, never as a scoped request
+            ("call", true) => {
+                let got = decode_call(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+                let want = MetaHealthRequest {
+                    trace: (c.name == "call-meta-health-traced").then_some([9; 32]),
+                };
+                assert_eq!(got, BrokerCall::MetaHealth(want), "{}", c.name);
+                assert_eq!(
+                    encode_meta_health_request(&want),
+                    c.bytes,
+                    "{} re-encodes",
+                    c.name
+                );
+                assert!(decode_request(&c.bytes).is_err(), "{} as scoped", c.name);
+            }
+            ("call", false) => assert!(decode_call(&c.bytes).is_err(), "{} decoded", c.name),
             (op, _) => panic!("{}: unknown op {op}", c.name),
         }
     }

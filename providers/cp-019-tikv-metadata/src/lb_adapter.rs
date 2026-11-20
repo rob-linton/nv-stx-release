@@ -37,8 +37,8 @@ use nv_stx_auth::s3cred::{
 use nv_stx_errors::{Deadline, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, FolderSecurityKey, MdError,
-    NamespaceKey, PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey,
-    S3CredentialKey, STRIPES, StripeScope, Versioned,
+    NamespaceKey, PluginBindingKey, PolicyStripeKey, PrincipalMirrorKey, Record,
+    S3CredentialByIdKey, S3CredentialKey, STRIPES, StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -48,6 +48,7 @@ use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::folder_security::FolderSecurity;
+use nv_stx_metadata::records::plugin_binding::BindingSetHead;
 use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
@@ -479,6 +480,8 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     /// (S4.20 slice 1) The meter ports `AppendMeterCheckpoint` is served with; `None`, the default and every product
     /// build, answers it `ERR_FEATURE_DISABLED`.
     meter: Option<MeterPorts>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health read; `None`, the default, answers it `ERR_FEATURE_DISABLED`.
+    meta_health: Option<std::sync::Arc<dyn crate::meta_health::MetaHealthSource>>,
 }
 
 /// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
@@ -782,7 +785,19 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             authz_providers: None,
             search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
             meter: None,
+            meta_health: None,
         }
+    }
+
+    /// The same adapter answering the broker's meta-health read through `source` (OQ-D0-17 (B) slice 1; storage passes
+    /// [`crate::authority::TikvAuthority::meta_health_reader`], CP-019's own PD link).
+    #[must_use]
+    pub fn with_meta_health(
+        mut self,
+        source: std::sync::Arc<dyn crate::meta_health::MetaHealthSource>,
+    ) -> Self {
+        self.meta_health = Some(source);
+        self
     }
 
     /// The same adapter with the host's admitted authorization providers, which the broker's search resolves a
@@ -1491,6 +1506,17 @@ where
             let role_bindings =
                 role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
                     .await?;
+            // SEAM-03 INV-MD-38: (S3.3 task 6, field 16) the answered bucket's binding-set head row in this snapshot,
+            // keyed by the bucket the read itself resolved (never a caller-named ID); no head row is 0 (R23)
+            let binding_set_generation = match &bucket {
+                Some(ctx) => read_record::<BindingSetHead, _>(
+                    &mut snap,
+                    PluginBindingKey::head(ctx.bucket).encode_in(&scope)?,
+                )
+                .await?
+                .map_or(0, |h| h.binding_set_generation),
+                None => 0,
+            };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1510,6 +1536,7 @@ where
                 caller_is_owner,
                 evaluated_selection,
                 evaluated_delete_marker,
+                binding_set_generation,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1888,6 +1915,8 @@ async fn bucket_second_keys<P: PolicySnapshot>(
         }
         .encode_in(scope),
         BucketPolicyDocumentKey { bucket }.encode_in(scope),
+        // S3.3 task 6: the bucket's binding-set head row (answer field 16), in the same round trip
+        PluginBindingKey::head(bucket).encode_in(scope),
     ]
     .into_iter()
     .filter_map(Result::ok)
