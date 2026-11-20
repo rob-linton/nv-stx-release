@@ -308,17 +308,17 @@ fn s629_the_size_gate_follows_the_declared_length() {
     }
 }
 
-/// S6.29 q121, the rwx4 counted ruling: the default gate is 128 MiB on x86_64 (direct faster from 128 MiB, even at 64
-/// MiB) and off everywhere else (aarch64 even at every size). Literal numbers, not the constant, so a changed default
-/// fails here; and the default limits route a 64 MiB PUT buffered and a 128 MiB one direct on x86_64, the pool's own
-/// setting elsewhere.
+/// S6.29 q121: the default gate is 64 MiB on x86_64 (q121g, XO GO of 20 November 2026: gate 64 MiB beat 128 MiB on
+/// CPU with MiB/s equal or better; before, the rwx4 ruling's 128 MiB) and off everywhere else (aarch64 even at every
+/// size). Literal numbers, not the constant, so a changed default fails here; and the default limits route a PUT one
+/// byte under 64 MiB buffered and a 64 MiB one direct on x86_64, the pool's own setting elsewhere.
 #[test]
 fn s629_the_default_gate_is_the_measured_per_arch_crossover() {
     let d = EngineLimits::DEFAULT;
     if cfg!(target_arch = "x86_64") {
-        assert_eq!(d.direct_min_object_bytes, 134_217_728);
-        assert_eq!(d.write_io_for((128 << 20) - 1), WriteIo::Buffered);
-        assert_eq!(d.write_io_for(64 << 20), WriteIo::Buffered);
+        assert_eq!(d.direct_min_object_bytes, 67_108_864);
+        assert_eq!(d.write_io_for((64 << 20) - 1), WriteIo::Buffered);
+        assert_eq!(d.write_io_for(64 << 20), WriteIo::Direct);
         assert_eq!(d.write_io_for(128 << 20), WriteIo::Direct);
         assert_eq!(d.write_io_for(1 << 30), WriteIo::Direct);
     } else {
