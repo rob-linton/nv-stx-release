@@ -351,6 +351,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             identity,
             platform_baseline,
             card_facts,
+            frontend,
         },
         platform,
     ) = match preflight(&a) {
@@ -1314,6 +1315,36 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )
         .map(std::sync::Arc::new)
     });
+    // S5.8 slice 9 (SEAM-12 §3.10.4 Managed; OD-NET-01 interim delivery (a)): with node.toml's [frontend], the
+    // frontend-reconcile thread keeps nv-stx-frontend on the bound group's rendering, fetched through CP-023's closed
+    // internal op on the agent's own supervised session (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+    // option b)); without it nothing runs. Off the runtime, like upgrade-reconcile
+    if let Some(f) = frontend {
+        let journal = node.journal.clone();
+        let mode = devmode.clone();
+        crate::frontend::production::spawn(crate::frontend::production::Wiring {
+            frontend: f,
+            cluster: crate::attest::agent_cluster(&identity, {
+                use nv_stx_identity::floors::FloorStore as _;
+                node.floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            route: std::sync::Arc::clone(&provider_set)
+                as std::sync::Arc<dyn crate::frontend::InternalRoute>,
+            storage: std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+            services_root: root
+                .parent()
+                .map_or_else(|| root.join("services"), |p| p.join("services")),
+            runtime_dir: runtime_dir.clone(),
+            node: node.node_id,
+            inputs: std::sync::Arc::new(move || {
+                mgmt::unit_requests::inputs(&*journal, mode.as_deref())
+            }),
+        });
+    }
     // S1.18 wiring: agent.mgmt.cluster's product login, attached once storage confirms the product realm from its own
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
@@ -1654,6 +1685,7 @@ pub(crate) fn preflight(
             identity: loaded.config.identity,
             platform_baseline,
             card_facts,
+            frontend: loaded.config.frontend,
         },
         platform,
     ))
@@ -1718,6 +1750,9 @@ pub(crate) struct Binds {
     /// S2.13 PR-4: the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s platform facts;
     /// `None` only when the preset's `bom` is not a digest (it always is, once the preset parsed).
     pub(crate) card_facts: Option<std::sync::Arc<crate::mgmt::dev_bundles::CardFacts>>,
+    /// S5.8 slice 9 (interim (D3)): node.toml's `[frontend]` binding, checked at load; `None` runs no frontend
+    /// reconciler.
+    pub(crate) frontend: Option<nv_stx_config::bootstrap::Frontend>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
