@@ -109,9 +109,11 @@
 //!   with a console, `POST /v1/system/console-bindings` (node administrators only; SEAM-17 §3.17.2, SEAM-23 §3.5.1).
 //!   The body is checked by the node's own validator ([`nv_stx_mgmt_api::console::RegisterConsoleRequest::validate`])
 //!   before any connection, so a refused member (an `http://` URL, a missing or malformed anchor hash, a bad group
-//!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint) goes to stdout;
-//!   the console administrator approves only the request whose fingerprint matches the one read from the card
-//!   (CT-ID-17). Without `--idempotency-key` a key is generated, and a failure ends with its replay command;
+//!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint and
+//!   `request_nonce_sha256`, the SHA-256 of the attempt's request nonce) goes to stdout as the card wrote it; the
+//!   console administrator approves only the request whose fingerprint and nonce digest match the ones read from the
+//!   card (CT-ID-17; SEAM-23 §3.4.3, nv-stx3's ruling of 21 November 2026). Without `--idempotency-key` a key is
+//!   generated, and a failure ends with its replay command;
 //! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
 //!   task 2, [`login`]): the password from the file, the operator host's SSM helper (S2.19 slice 2), or, only with
 //!   `--password-prompt` (S2.19 D2), typed at a prompt on stdin with echo off when stdin is a terminal; `POST
@@ -343,7 +345,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
      console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
-     console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
+     console authorizations approve <user_code> --fingerprint nvfp1:... --request-nonce-sha256 <64 hex> [--actions <a,b>] [--reason <text>]   (--authority console; both from the card's console register answer)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      console trust show   (--authority console)\n          \
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \

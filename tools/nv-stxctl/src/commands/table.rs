@@ -997,7 +997,8 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--groups", "channel_groups"),
             KEY,
         ],
-        "Registers the card with a console; the 202 names the user code and the card's fingerprint.",
+        "Registers the card with a console; the 202 names the user code, the card's fingerprint and its request nonce \
+         digest (request_nonce_sha256), the approval's inputs.",
     ),
     node(
         "login",
@@ -1633,10 +1634,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::pos("user_code"),
             Arg::req("--fingerprint", "fingerprint"),
+            Arg::req("--request-nonce-sha256", "hex64"),
             Arg::opt("--actions", "action_names"),
             Arg::opt("--reason", "text"),
         ],
-        "Approves the pending authorization under a user code, for the card with that fingerprint.",
+        "Approves the pending authorization under a user code, for the card with that fingerprint and request nonce \
+         digest (both from the card's `console register` answer).",
     ),
     console(
         "console.authorizations.deny",
