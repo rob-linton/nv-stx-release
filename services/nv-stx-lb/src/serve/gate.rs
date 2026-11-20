@@ -82,6 +82,26 @@ impl Limits {
 }
 
 impl Limits {
+    /// S5.8 slice 4: SEAM-12 §3.7's `probe` class (`lb.readiness`): 64 connections, 8 per source, 16 handshakes in
+    /// flight, 5 s handshake and first byte (the head), one request per connection. The queue for a handshake permit is
+    /// bounded by the connection cap. Not built here: the per-source handshake limit (4), as for `lb.s3`.
+    pub(crate) fn probe() -> Limits {
+        Limits {
+            connections: 64,
+            per_source: 8,
+            handshakes: 16,
+            handshake_queue: 64,
+            handshake: Duration::from_secs(5),
+            head: Duration::from_secs(5),
+            respond: Duration::from_secs(5),
+            drain: Duration::from_secs(1),
+            drain_bytes: 4 * 1024,
+            held_below: HELD_BELOW,
+            idle: Duration::from_secs(30),
+            requests_per_connection: 1,
+        }
+    }
+
     /// These limits with the configured per-source cap, if any (`net.listeners.lb_s3.max_connections_per_source`; the
     /// configuration refuses 0 and anything above the aggregate cap).
     pub(crate) fn with_per_source(self, per_source: Option<usize>) -> Limits {

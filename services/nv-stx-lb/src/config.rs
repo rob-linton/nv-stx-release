@@ -9,17 +9,23 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
+use nv_stx_net::haproxy::Token;
 use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ServiceKind};
+use nv_stx_types::id::IngressGroupId;
 use serde::Deserialize;
 
 /// SEAM-12 §3.3 listener 0x0010 `lb.s3`.
 pub(crate) const LB_S3: ListenerId = ListenerId(0x0010);
 /// SEAM-12 §3.3: `lb.s3`'s default port.
 pub(crate) const LB_S3_DEFAULT_PORT: u16 = 443;
+/// SEAM-12 §3.3 listener 0x0012 `lb.readiness` (S5.8 slice 4).
+pub(crate) const LB_READINESS: ListenerId = ListenerId(0x0012);
+/// SEAM-12 §3.3: `lb.readiness`'s default port.
+pub(crate) const LB_READINESS_DEFAULT_PORT: u16 = 7444;
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 /// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, the storage socket the lb dials for its sessions.
@@ -125,6 +131,26 @@ pub(crate) struct Values {
     /// trust domain at load.
     #[serde(default)]
     metering: Option<Metering>,
+    /// S5.8 slice 4 (every build; a bed build refuses it): `[readiness]`, the pool and member `lb.readiness` answers
+    /// for (SEAM-12 §3.11.1) and (slice 6) the ingress group whose `frontend` certificates it accepts. Interim: taken
+    /// from the configuration until the agent's frontend reconciler delivers the ingress-group record. Absent:
+    /// `lb.readiness` is not bound.
+    #[serde(default)]
+    readiness: Option<ReadinessValues>,
+}
+
+/// `[readiness]` as written (S5.8 slice 4).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadinessValues {
+    /// The pool reference HAProxy's probe path carries (`nv_stx_net::haproxy::Token`).
+    pool: String,
+    /// This member's opaque reference in the body.
+    member: String,
+    /// S5.8 slice 6: this lb's ingress group (SEAM-02 `IngressGroupId` text, `ig_…`), the only qualifier a probe's
+    /// `frontend/q/<ingress-group-id>` certificate may carry. Required: absent is refused, never an unbound verifier.
+    #[serde(default)]
+    ingress_group: Option<String>,
 }
 
 /// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
@@ -441,6 +467,9 @@ pub(crate) struct Topology {
 #[serde(deny_unknown_fields)]
 struct Net {
     frontend: Frontend,
+    /// S5.8 slice 4: the `Management` plane binding `lb.readiness` binds on; required with `[readiness]`.
+    #[serde(default)]
+    management: Option<Frontend>,
     #[serde(default)]
     listeners: Listeners,
 }
@@ -457,6 +486,16 @@ struct Frontend {
 struct Listeners {
     #[serde(default)]
     lb_s3: LbS3,
+    /// S5.8 slice 4: `lb.readiness`'s port override.
+    #[serde(default)]
+    lb_readiness: LbReadiness,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LbReadiness {
+    #[serde(default)]
+    port: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -849,6 +888,28 @@ pub(crate) struct IdentityFiles {
     pub(crate) stage_spool: Option<PathBuf>,
 }
 
+/// The validated `lb.readiness` inputs (S5.8 slice 4): where it binds and what it answers for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(
+        dead_code,
+        reason = "a bed build refuses [readiness]: it has no frontend plane"
+    )
+)]
+pub(crate) struct ReadinessConfig {
+    /// The `Management` plane binding (SEAM-12 §3.2).
+    pub(crate) management: PlaneBinding,
+    /// The `lb.readiness` override: its port.
+    pub(crate) listener: ListenerOverride,
+    /// The pool this member serves.
+    pub(crate) pool: Token,
+    /// This member's reference.
+    pub(crate) member: Token,
+    /// This lb's ingress group: the `frontend` certificate qualifier `lb.readiness` accepts (S5.8 slice 6).
+    pub(crate) ingress_group: IngressGroupId,
+}
+
 /// The validated configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LbConfig {
@@ -858,6 +919,15 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// `net.listeners.lb_s3.max_connections_per_source`; `None`: the default.
     pub(crate) lb_s3_per_source: Option<usize>,
+    /// S5.8 slice 4: `lb.readiness` (`[readiness]` with `[net.management]`); `None`: not bound.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build refuses [readiness]: it has no frontend plane"
+        )
+    )]
+    pub(crate) readiness: Option<ReadinessConfig>,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
@@ -1159,6 +1229,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             ));
         }
     };
+    let readiness = readiness_config(
+        v.readiness,
+        v.net.management.as_ref(),
+        v.net.listeners.lb_readiness.port,
+    )?;
     let runtime_dir = absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1415,6 +1490,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             disabled: false,
         },
         lb_s3_per_source,
+        readiness,
         runtime_dir,
         storage_rpc_rel,
         storage_payload_rel,
@@ -1444,6 +1520,99 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// S5.8 slice 4: `[readiness]`, `[net.management]` and `net.listeners.lb_readiness.port`, validated together. The
+/// three are refused alone: a binding or port with no `[readiness]`, or a `[readiness]` with no binding.
+fn readiness_config(
+    v: Option<ReadinessValues>,
+    management: Option<&Frontend>,
+    port: Option<u32>,
+) -> Result<Option<ReadinessConfig>, LbConfigError> {
+    let Some(v) = v else {
+        if management.is_some() {
+            return Err(field(
+                "net.management",
+                "is only for lb.readiness: add [readiness]",
+            ));
+        }
+        if port.is_some() {
+            return Err(field(
+                "net.listeners.lb_readiness.port",
+                "is only for lb.readiness: add [readiness]",
+            ));
+        }
+        return Ok(None);
+    };
+    // SEAM-12 INV-NET-23: lb.readiness binds only on the Management plane (SEAM-12 0x0012); a bed build has no
+    // frontend plane in its trust bundle to verify a probe's certificate under (SEAM-13 INV-ID-48), so it refuses
+    if cfg!(feature = "bed-file-identity") {
+        return Err(field(
+            "readiness",
+            "lb.readiness needs the trust bundle's frontend plane: product builds only",
+        ));
+    }
+    let m = management.ok_or(field(
+        "net.management",
+        "lb.readiness needs the Management plane binding",
+    ))?;
+    let interface = IfName::new(&m.interface)
+        .map_err(|_| field("net.management.interface", "not a valid interface name"))?;
+    let address: IpAddr = m
+        .address
+        .parse()
+        .map_err(|_| field("net.management.address", "not an IP literal"))?;
+    // the override or the registry default, never 0: no kernel-chosen port (SEAM-12 §3.4 step 6)
+    let port = match port {
+        None => LB_READINESS_DEFAULT_PORT,
+        Some(p) => u16::try_from(p)
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or(field("net.listeners.lb_readiness.port", "must be 1-65535"))?,
+    };
+    // SEAM-12 INV-NET-27: opaque references only, in the token form the HAProxy renderer writes
+    let token = |s: &str, key| {
+        Token::new(s).ok_or(field(
+            key,
+            "must be 1-32 bytes of [a-z0-9_-], starting with a letter",
+        ))
+    };
+    // SEAM-13 INV-ID-48: the probe verifier binds the frontend qualifier to this ingress group, so [readiness] without
+    // one, or with text that is not a canonical IngressGroupId, refuses the start; it never falls back to unbound
+    let ingress_group = v
+        .ingress_group
+        .as_deref()
+        .ok_or(field(
+            "readiness.ingress_group",
+            "is required with [readiness]: the ingress group lb.readiness accepts probes for",
+        ))
+        .and_then(|s| {
+            IngressGroupId::parse_text(s).map_err(|_| {
+                field(
+                    "readiness.ingress_group",
+                    "must be an ingress-group ID in canonical text (ig_ + 26 lowercase Crockford base32)",
+                )
+            })
+        })?;
+    Ok(Some(ReadinessConfig {
+        management: PlaneBinding {
+            plane: NetworkPlane::Management,
+            interface,
+            addresses: vec![address],
+            link_layer: None,
+            expected_mtu: None,
+        },
+        listener: ListenerOverride {
+            listener: LB_READINESS,
+            instance: 0,
+            port: Some(port),
+            address: None,
+            disabled: false,
+        },
+        pool: token(&v.pool, "readiness.pool")?,
+        member: token(&v.member, "readiness.member")?,
+        ingress_group,
+    }))
 }
 
 /// A refused `placement` table as the field refusal it is (exit 78).

@@ -5,7 +5,8 @@
 //! `generic-host` artifact. For every `[profile.*.libs]` entry of every profile it holds the entry's key (`libdoca_dma`),
 //! the key's artifact-name form (`_` → `-`, `libdoca-dma`: a manifest or dependency `name` is `^[a-z0-9-]{1,64}$`, so
 //! the key itself can never be one when it holds `_`), its `soname` and its `file`, except the keys in
-//! [`EXCLUDED_KEYS`] (libnuma, libnl-3, libnl-route-3), left out in all four forms (owner ruling nv-stx, 12 Nov 2026);
+//! [`EXCLUDED_KEYS`] (libnuma, libnl-3, libnl-route-3, liburing), left out in all four forms (owner ruling nv-stx,
+//! 12 Nov 2026; liburing XO 20 Nov 2026);
 //! every other pin joins the set. The NVIDIA shim gets the same four forms from its CMake target (`OUTPUT_NAME`,
 //! `SOVERSION`, `VERSION` in `native/nvidia-shim/CMakeLists.txt`); SEAM-10 §3.2 names no native-dependency artifact name
 //! for the shim yet, so its library names stand in for one.
@@ -41,8 +42,9 @@ fn literal_safe(s: &str) -> bool {
 
 /// `[profile.*.libs]` keys left out of the set, in all four forms: general Linux libraries pinned only as transitive
 /// dependencies of the card build, not the RDMA/cuObject/DOCA stack that SEAM-19 D35.1 bars from generic-host
-/// artifacts (owner ruling nv-stx, 12 Nov 2026); every other pin joins the set (fail closed).
-pub const EXCLUDED_KEYS: [&str; 3] = ["libnuma", "libnl-3", "libnl-route-3"];
+/// artifacts (owner ruling nv-stx, 12 Nov 2026; liburing, which a generic host may link too, XO ruling of 20 Nov 2026);
+/// every other pin joins the set (fail closed).
+pub const EXCLUDED_KEYS: [&str; 4] = ["libnuma", "libnl-3", "libnl-route-3", "liburing"];
 
 /// The four forms of one library: key, its artifact-name form, soname, file.
 fn forms(key: &str, soname: &str, file: &str) -> [String; 4] {
@@ -132,7 +134,7 @@ pub fn generate_from(pins: &str, cmake: &str) -> Result<Vec<(String, String)>> {
     )?;
     writeln!(
         b,
-        "// nv-stx, 12 Nov 2026); the shim's CMake target gives `lib<OUTPUT_NAME>`, its name"
+        "// nv-stx, 12 Nov 2026; liburing XO 20 Nov 2026); the shim's CMake target gives `lib<OUTPUT_NAME>`, its name"
     )?;
     writeln!(
         b,
@@ -281,11 +283,25 @@ mod tests {
         }
         for g in &got {
             assert!(
-                !(g.starts_with("libnuma") || g.starts_with("libnl-") || g.starts_with("libzstd")),
+                !(g.starts_with("libnuma")
+                    || g.starts_with("libnl-")
+                    || g.starts_with("libzstd")
+                    || g.starts_with("liburing")),
                 "{g} is in the set"
             );
         }
-        // 61 names less the 9 forms of the three excluded keys (their dashed form is the key itself)
-        assert_eq!(got.len(), 52);
+        // 61 names less the 9 forms of the three excluded keys (their dashed form is the key itself), plus the
+        // 39 distinct forms of the 14 NIXL 1.5.2 pins (S0.9 task 4, XO ruling of 20 Nov 2026 (d); a soname equal to
+        // its file name counts once), less the 3 forms of liburing (excluded, XO ruling of 20 Nov 2026 (i))
+        assert_eq!(got.len(), 88);
+        for n in [
+            "libnixl.so",
+            "libplugin_UCX.so",
+            "libnixl-common",
+            "libserdes.so",
+            "libstream.so",
+        ] {
+            assert!(got.iter().any(|g| g == n), "{n} missing from {got:?}");
+        }
     }
 }

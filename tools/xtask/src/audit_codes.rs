@@ -138,14 +138,23 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S2.7 task 3 slice 4: the binding config PATCH (the SEAM-17/18 owner nv-stx3's ruling R27, 16 November 2026;
+    // 117 is the XO's allocation of 16 November 2026, as 110 is S2.12's and 111-116 are other lanes')
+    (117, "namespaces.buckets.plugin_bindings.config.update"),
     // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
+    // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
+    (121, "dev.dumps.capture"),
     // S4.19 T3 (nv-stx3 and the XO, 18 November 2026): the issue of a namespace's BudgetGrant, the action of its
     // adm.budget_grant.issued record (CP-019 `ACTION_BUDGET_GRANT_ISSUE`, a non-route sub-step of
     // metadata.namespace_limits.update); no route. 117-121, 123-132 and 135 are on open PR branches (18 November 2026)
     (122, "budget_grant.issue"),
+    // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
+    // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
+    (123, "dev.profiles.start"),
     // S4.19 T3 user grant (nv-stx3's SEAM-17 ledger, 18 November 2026): PATCH /v1/tenants/{tenant_id}/users/{user_id}/
     // limits, its T2 mgt.tenant.limits_updated event's action. 116-125 are held by other lanes.
     (126, "tenants.users.limits.update"),
@@ -162,6 +171,10 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
+    (145, "dev.sessions.bundles.capture"),
+    // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
+    // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
+    (146, "tenants.users.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

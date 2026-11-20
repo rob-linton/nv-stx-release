@@ -154,6 +154,35 @@ details_schema = "audit-event.v1.proto#TelObservabilityConfigChanged"
 owner_seam     = "SEAM-18"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-18 §3.29 (export-sink configuration)"
 
+# S2.11 slice 2b (WP-D1-11; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a controlled development
+# core dump the card's helper wrote of one hosted provider process (`dev.dumps.capture` over the console channel), written
+# on the card's J1 node stream only when the helper reports it executed, before the capture is answered. Actor the
+# binding's console delegate, target the development session, `action` 121; details ids, digests, sizes and counts
+# only (the capture label's identity, SEAM-18 §3 capture label), never memory bytes, a path, a symbol or an environment.
+[[kind]]
+code           = 0x000C0004
+name           = "tel.capture.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelCaptureCreated"
+owner_seam     = "SEAM-18"
+arch_source    = "PDE §5 L125; SEAM-18 §3 capture label (:2092)"
+
+# S2.11 slice 3 (WP-D1-11; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a controlled development
+# CPU profile (perf.data) the card's helper recorded of one hosted provider process (`dev.profiles.start` over the
+# console channel), written on the card's J1 node stream only when the helper reports it executed, before the profile
+# is answered. Actor the binding's console delegate, target the development session, `action` 123; details ids,
+# digests, sizes and the seconds and frequency actually used only (the capture label's identity, SEAM-18 §3 capture
+# label), never samples, a path, a symbol or an environment.
+[[kind]]
+code           = 0x000C0005
+name           = "tel.profile.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelProfileCreated"
+owner_seam     = "SEAM-18"
+arch_source    = "PDE §5 L125; SEAM-18 §3 capture label (:2092)"
+
 # S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
 # requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
 # `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).
@@ -267,6 +296,22 @@ requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
+
+# S3.6 slice 2 (EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026, nv-stx3's SEAM-18 allocation of the same
+# day): `POST /v1/tenants/{tenant_id}/users` (cluster authority, MGT audit_code 146) created a tenant user and its first
+# S3 credential. Written by CP-019 as the `audit.required` outbox event of the create's own transaction (T1, outbox
+# partition 0, the namespace the user joins), so the rows and their record commit together or not at all; never
+# sampled. Actor the dispatch's principal, target the namespace, `action` 146, origin http-cluster. Details: the new
+# principal's and credential's 16-byte IDs and the access key ID (`NX` and 18 base32 characters), never the secret, its
+# hash or the sealed blob. Code 0x00010007: 0x00010005-06 are held by open SEAM-14 PRs.
+[[kind]]
+code           = 0x00010007
+name           = "auz.principal.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AuzPrincipalCreated"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
 
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
@@ -491,6 +536,25 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ExtBindingDisabled"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.3 (bucket binding lifecycle)"
+
+# `binding.config_updated` (S2.7 task 3 slice 4; the SEAM-17/18 owner nv-stx3's ruling R27 of 16 November 2026): PATCH
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config changed a plugin
+# binding's settings, in the same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency
+# record (A1, T1 `audit.required` outbox row, partition 0; no answer before the commit, INV-TEL-02). A PATCH that left
+# the values unchanged still writes this event at the unchanged generations, with changed_count 0. `action` 117 =
+# `namespaces.buckets.plugin_bindings.config.update`; the actor is the bucket owner; the target is the bucket
+# (resource_kind "bucket"), as for `ext.binding.created`. Details: the binding, its installation, the pinned release, the
+# binding's generation and the bucket's binding set generation after, and changed_count, how many of the request's
+# changes changed a value (0..=256); never a value, a JSON Pointer, schema text or principal-supplied text (R27;
+# SEAM-17 INV-MGT-13).
+[[kind]]
+code           = 0x00080012
+name           = "ext.binding.config_updated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingConfigUpdated"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); PCFG §4 L91 (configuration persists with its audit); SEAM-17 §3.16.6 step 10"
 
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5

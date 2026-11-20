@@ -306,6 +306,7 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -324,6 +325,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
         (kinds::EXT_BINDING_ENABLED, &LEAF),
         (kinds::EXT_BINDING_DISABLED, &LEAF),
+        (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
         (kinds::EXT_JOB_FINISHED, &LEAF),
         (kinds::EXT_HOOK_DENIED, &LEAF),
@@ -374,6 +376,8 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
+        (kinds::TEL_CAPTURE_CREATED, &MGT_MEMBER),
+        (kinds::TEL_PROFILE_CREATED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
         (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
@@ -428,6 +432,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -446,6 +451,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
         Details::ExtBindingEnabled(_) => kinds::EXT_BINDING_ENABLED,
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
+        Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
         Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
         Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
@@ -498,6 +504,8 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
+        Details::TelCaptureCreated(_) => kinds::TEL_CAPTURE_CREATED,
+        Details::TelProfileCreated(_) => kinds::TEL_PROFILE_CREATED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
         Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
@@ -592,6 +600,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// An access key ID's text (SEAM-14 §3.8): `NX` and 18 characters of the RFC 4648 base32 alphabet (`A-Z`, `2-7`).
+fn access_key_id_text(k: &str) -> bool {
+    k.len() == 20
+        && k.starts_with("NX")
+        && k.bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
@@ -1120,6 +1137,27 @@ fn binding_changed_ok(
     ensure(set_generation >= 1, "details.binding_set_generation")
 }
 
+/// The most paths one configuration PATCH names (SEAM-17 §3.16.6; `nv_stx_mgmt_api::pcfg::settings::MAX_CHANGES`).
+const MAX_CONFIG_CHANGED_COUNT: u32 = 256;
+
+/// `ExtBindingConfigUpdated` (S2.7 task 3 slice 4; ruling R27): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), both generations at least 1, and a changed count of at most
+/// 256 (0: nothing changed). Nothing else: no value, JSON Pointer or schema text has a field.
+fn binding_config_updated_ok(b: &proto::ExtBindingConfigUpdated) -> Result<(), AuditCodecError> {
+    ensure(id16(&b.binding_id), "details.binding_id")?;
+    ensure(id16(&b.installation_id), "details.installation_id")?;
+    ensure(digest32(&b.release_digest), "details.release_digest")?;
+    ensure(b.binding_generation >= 1, "details.binding_generation")?;
+    ensure(
+        b.binding_set_generation >= 1,
+        "details.binding_set_generation",
+    )?;
+    ensure(
+        b.changed_count <= MAX_CONFIG_CHANGED_COUNT,
+        "details.changed_count",
+    )
+}
+
 /// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
 /// bytes, not all-zero), the schema digest (32 bytes, all-zero only for a configless release), 1..=26 allowed hook codes
 /// packed one per byte, in 1..=27, strictly increasing, and a generation of at least 1.
@@ -1459,6 +1497,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
         }
+        Details::AuzPrincipalCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S4.2-C) the granted principal and the role by their 16-byte IDs, never a name
@@ -1735,6 +1784,65 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.audit_sink_count",
             )
         }
+        Details::TelCaptureCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // one ELF64 header at least
+            ensure(m.core_size >= 64, "details.core_size")?;
+            ensure(hex64(&m.core_sha256), "details.core_sha256")?;
+            // a process image may hold any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-capture", "details.class")
+        }
+        Details::TelProfileCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // a perf.data file is never empty
+            ensure(m.profile_size >= 1, "details.profile_size")?;
+            ensure(hex64(&m.profile_sha256), "details.profile_sha256")?;
+            ensure((1..=5).contains(&m.seconds), "details.seconds")?;
+            ensure((1..=999).contains(&m.frequency_hz), "details.frequency_hz")?;
+            // samples_lost: any value when present; absent means not read
+            // stacks of a process may name any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-profile", "details.class")
+        }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
                 !matches!(
@@ -1824,6 +1932,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             (b.binding_generation, b.binding_set_generation),
             &[3, 4, 5, 6],
         ),
+        Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

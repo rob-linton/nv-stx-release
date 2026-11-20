@@ -267,6 +267,38 @@ fn s27_binding_admin_reads_one_installation_of_its_own_tenant() {
     );
 }
 
+/// S3.5 (b). ALLOW: a point get of one DestinationGrant 0x44 row of the scope's own namespace, its key built by the
+/// codec from the scope. DENY: the same grant ID under another namespace's header (the codec's key under a scope of
+/// namespace 9), a key with a trailing byte, a grant write, a grant delete and a grant range read.
+#[test]
+fn s35b_binding_admin_reads_one_destination_grant_of_its_own_namespace() {
+    use crate::authority::DestinationGrantKey;
+    use crate::records::destination_grant::DestinationGrant;
+    let s = binding_scope();
+    let mut g = ScopeGate::new(&s).unwrap();
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0x6D; 16]).unwrap();
+    let own = DestinationGrantKey { grant }.encode(&s).unwrap();
+    g.get::<DestinationGrant>(&own).unwrap();
+    // another namespace's key of the same grant
+    let foreign = DestinationGrantKey { grant }
+        .encode(&scope(ScopePurpose::ObjectIo, 9))
+        .unwrap();
+    assert_ne!(foreign, own, "harness: the two namespaces' keys differ");
+    scope_violation(
+        g.get::<DestinationGrant>(&foreign),
+        "another namespace's grant",
+    );
+    let mut longer = own.clone();
+    longer.push(0);
+    scope_violation(g.get::<DestinationGrant>(&longer), "a trailing byte");
+    scope_violation(
+        g.put(&own, &DestinationGrant::default(), Some(None)),
+        "a grant write",
+    );
+    scope_violation(g.delete::<DestinationGrant>(&own), "a grant delete");
+    scope_violation(g.scan_of::<DestinationGrant>(), "a grant range");
+}
+
 /// DENY other families: an object version, a job, a namespace profile, and a BindingAdmin scope with no bucket (the
 /// table's grant-test form) names no binding row at all.
 #[test]

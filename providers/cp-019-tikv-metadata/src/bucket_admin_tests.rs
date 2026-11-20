@@ -86,6 +86,8 @@ pub(crate) struct Mem {
     reads: AtomicUsize,
     /// (KMS 2e (ii-a2)) Each point read's key and whether it was locking (`get_for_update`), in order.
     read_log: Mutex<Vec<(Vec<u8>, bool)>>,
+    /// (S6.29-P4b) For each fresh NodeWindow scan, how many point reads `read_log` held when it ran.
+    scan_at: Mutex<Vec<usize>>,
     /// (KMS 2e (ii-a2)) Guards a transaction asked to bind (every one is refused here).
     guards: AtomicUsize,
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
@@ -518,6 +520,23 @@ impl GuardedTxn for MemTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
+    // (S6.29-P4b) TikvTxn's shape: the 0x22 key read locked (logged as a locking point read), the latest rows, decoded
+    // through the record's codec
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>, MdError>
+    {
+        use nv_stx_metadata::records::cluster_membership::{
+            cluster_membership_key, decode_cluster_membership,
+        };
+        let key = cluster_membership_key()?;
+        self.mem.read_log.lock().unwrap().push((key.clone(), true));
+        let got = self.mem.rows.lock().unwrap().get(&key).cloned();
+        Ok(got
+            .map(|v| decode_cluster_membership(&key, &v))
+            .transpose()?
+            .map(|(r, _)| r))
+    }
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13), unless the scope is self-marked (P9 9b-1)
         if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.writes.is_empty()
@@ -544,9 +563,14 @@ impl GuardedTxn for MemTxn<'_> {
         let mut staged = rows.clone();
         for w in self.writes {
             let (kh, _) = validate_key(&w.key)?;
+            // as CP-019's revision_of: the stored row read with the capabilities the broker knows (a binding with
+            // settings names md.binding-settings, which slice 4's config change deletes and supersedes)
             let current = staged
                 .get(&w.key)
-                .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
+                .map(|b| {
+                    decode_value(&kh, b, crate::authority::KNOWN_CAPS)
+                        .map(|v| v.header.record_revision)
+                })
                 .transpose()?;
             let next = next_revision(current, w.expect)?;
             match w.put {
@@ -613,6 +637,9 @@ impl BucketAdminTxn for MemTxn<'_> {
     // committed rows as they stand now (a fresh snapshot)
     async fn node_windows_fresh(&mut self) -> Result<ScanPairs, MdError> {
         self.mem.pages.fetch_add(1, Ordering::SeqCst);
+        // (S6.29-P4b) where the scan sits among the transaction's point reads
+        let at = self.mem.read_log.lock().unwrap().len();
+        self.mem.scan_at.lock().unwrap().push(at);
         let mut out = Vec::new();
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -1453,6 +1480,206 @@ fn s623_j1b_delete_bucket_scans_every_window_row_but_its_own() {
     assert_eq!(rec.record.state, BucketState::Deleting as i32);
 }
 
+/// S6.29-P4b: `members` as the stored ClusterMembership `0x22` record of `mem` (the codec's own bytes).
+fn put_membership(mem: &Mem, members: Vec<nv_stx_metadata::records::cluster_membership::Member>) {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, cluster_membership_key, encode_cluster_membership,
+    };
+    let key = cluster_membership_key().unwrap();
+    let rec = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members,
+    };
+    let bytes = encode_cluster_membership(&key, &rec, 1).unwrap();
+    mem.insert_value(key, bytes);
+}
+
+/// S6.29-P4b: a valid member entry of `node` in state `s` (declared entries carry no generation, running ones do).
+fn member(
+    node: nv_stx_types::id::NodeId,
+    s: nv_stx_metadata::records::cluster_membership::MemberState,
+) -> nv_stx_metadata::records::cluster_membership::Member {
+    let running = !s.declared();
+    nv_stx_metadata::records::cluster_membership::Member {
+        node: node.as_bytes().to_vec(),
+        state: s as i32,
+        instance_generation: u64::from(running),
+        protocol: u32::from(running),
+        fenced_at_generation: 0,
+        windowless_acks: false,
+    }
+}
+
+/// S6.29-P4b DENY/ALLOW (rulings 1 and 2, membership off): on a multi-holder product node `me`, another node X's row
+/// lists the bucket and there is no ClusterMembership record, so X counts as live: the member-fenced DeleteBucket is
+/// refused `MD_AUTHORITY_UNAVAILABLE` (retryable 503, never 404 and never the non-retryable BucketNotEmpty) and writes
+/// nothing. ALLOW: once X's row settles (lists another bucket only), the same DeleteBucket commits `Deleting`; this
+/// node's own listing never blocks it. Oracle: the unfenced `delete_bucket` over the same rows deletes the bucket.
+#[test]
+fn p4b_product_delete_bucket_refuses_retryably_while_a_live_nodes_row_lists_the_bucket() {
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let (km, vm) = window_row(&d, me, &[0x30]);
+    mem.insert_value(km, vm);
+    let (kx, vx) = window_row(&d, x, &[0x30]);
+    mem.insert_value(kx, vx);
+    let before = mem.snapshot();
+    let e = block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x60),
+        me,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(mem.snapshot(), before, "a refused delete wrote something");
+    let probe = Mem::default();
+    *probe.rows.lock().unwrap() = mem.snapshot();
+    block_on(delete_bucket(&probe, &delete(&d, 0x30, 0x62))).unwrap();
+    // ALLOW: X's row settled; this node's own row still lists the bucket
+    let (kx, vx) = window_row(&d, x, &[0x31]);
+    mem.insert_value(kx, vx);
+    block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        me,
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
+/// S6.29-P4b ruling 2: with a ClusterMembership record, X's row listing the bucket is ignored (ALLOW: Deleting) only
+/// when X's entry is Fenced, Removed, Drained or Declared-api, the set `membership::activate` lets pass; it refuses
+/// (DENY: `MD_AUTHORITY_UNAVAILABLE`, nothing written) when X is Joining, Active, Draining or Declared-seeded (a
+/// may-hold-ack member, live or with a stale lease: the record alone decides, fail closed), and when the record does
+/// not name X at all.
+#[test]
+fn p4b_only_rows_of_members_that_hold_no_ack_are_ignored() {
+    use nv_stx_metadata::records::cluster_membership::MemberState;
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let cases: Vec<(Option<MemberState>, bool)> = vec![
+        (Some(MemberState::Fenced), true),
+        (Some(MemberState::Removed), true),
+        (Some(MemberState::Drained), true),
+        (Some(MemberState::DeclaredApi), true),
+        (Some(MemberState::Joining), false),
+        (Some(MemberState::Active), false),
+        (Some(MemberState::Draining), false),
+        (Some(MemberState::DeclaredSeeded), false),
+        (None, false),
+    ];
+    for (state, allowed) in cases {
+        let mem = Mem::default();
+        block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+        let mut members = vec![member(me, MemberState::Active)];
+        if let Some(s) = state {
+            members.push(member(x, s));
+        }
+        put_membership(&mem, members);
+        let (kx, vx) = window_row(&d, x, &[0x30]);
+        mem.insert_value(kx, vx);
+        let before = mem.snapshot();
+        let out = block_on(delete_bucket_member_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            me,
+        ));
+        if allowed {
+            out.unwrap_or_else(|e| panic!("{state:?}: {}", e.code()));
+            let rec = mem
+                .get::<BucketRecord>(
+                    &d,
+                    &BucketRecordKey {
+                        bucket: bucket(0x30),
+                    },
+                )
+                .unwrap();
+            assert_eq!(rec.record.state, BucketState::Deleting as i32, "{state:?}");
+        } else {
+            assert_eq!(code(out), md::MD_AUTHORITY_UNAVAILABLE, "{state:?}");
+            assert_eq!(mem.snapshot(), before, "{state:?}: wrote something");
+        }
+    }
+}
+
+/// S6.29-P4b ruling 2 (the 0x22 read is in the fence's transaction): one transaction begins; its point reads are the
+/// bucket record LOCKED, then the ClusterMembership `0x22` record LOCKED (never a cached view: a release or rejoin
+/// serialises on it), and the fresh NodeWindow scan runs after both; then the delete's own reads. A membership record
+/// that does not decode refuses (never "no record"), and nothing is written.
+#[test]
+fn p4b_the_membership_point_read_sits_inside_the_fence_transaction() {
+    use nv_stx_metadata::records::cluster_membership::cluster_membership_key;
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let begins = mem.begins();
+    let log_from = mem.read_log().len();
+    block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x60),
+        me,
+    ))
+    .unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    let log = mem.read_log();
+    let ours = log.get(log_from..).unwrap();
+    let record_key = BucketRecordKey {
+        bucket: bucket(0x30),
+    }
+    .encode(&d)
+    .unwrap();
+    assert_eq!(
+        ours.first(),
+        Some(&(record_key, true)),
+        "the bucket record locked first"
+    );
+    assert_eq!(
+        ours.get(1),
+        Some(&(cluster_membership_key().unwrap(), true)),
+        "then the 0x22 record, locked, in the same transaction"
+    );
+    assert_eq!(
+        mem.scan_at.lock().unwrap().last(),
+        Some(&(log_from + 2)),
+        "the fresh scan after both locks"
+    );
+    // a record that does not decode is a refusal, never read as "membership off"
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x31, b"photos", 0x50))).unwrap();
+    mem.insert_value(cluster_membership_key().unwrap(), vec![1, 2, 3]);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(delete_bucket_member_fenced(
+            &mem,
+            &delete(&d, 0x31, 0x61),
+            me,
+        ))),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
 /// S6.23 J1b: the scan is bounded. DENY: more than `NODE_WINDOW_MAX` rows in the namespace is `MD_BOUND_EXCEEDED`
 /// (never a short scan taken as the whole namespace) and nothing is written. ALLOW: exactly `NODE_WINDOW_MAX` rows, none
 /// listing the bucket, pass (a full page continues to the next).
@@ -2140,6 +2367,11 @@ fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_sti
 #[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
+
+// (S3.6 slice 2) The management tenant-user create, over the same authority with the real gate
+#[cfg(test)]
+#[path = "principal_admin_tenant_user_tests.rs"]
+mod principal_admin_tenant_user;
 
 // The first-tenant latch's unit half reuses it too (P9 9b-1)
 #[cfg(test)]

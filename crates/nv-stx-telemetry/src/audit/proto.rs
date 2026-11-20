@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458779, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458779, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -567,6 +567,9 @@ pub mod audit_details {
     /// The `details` oneof.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Details {
+        /// 0x00010007 `auz.principal.created` (SEAM-14; S3.6 slice 2).
+        #[prost(message, tag = "65543")]
+        AuzPrincipalCreated(super::AuzPrincipalCreated),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -621,6 +624,9 @@ pub mod audit_details {
         /// 0x0008000F `ext.binding.disabled` (SEAM-16; S2.7 task 3 slice 3).
         #[prost(message, tag = "524303")]
         ExtBindingDisabled(super::ExtBindingDisabled),
+        /// 0x00080012 `ext.binding.config_updated` (SEAM-16; S2.7 task 3 slice 4).
+        #[prost(message, tag = "524306")]
+        ExtBindingConfigUpdated(super::ExtBindingConfigUpdated),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
@@ -771,6 +777,12 @@ pub mod audit_details {
         /// 0x000C0003 `tel.observability.config_changed` (SEAM-18; S4.22 S1).
         #[prost(message, tag = "786435")]
         TelObservabilityConfigChanged(super::TelObservabilityConfigChanged),
+        /// 0x000C0004 `tel.capture.created` (SEAM-18; S2.11 slice 2b).
+        #[prost(message, tag = "786436")]
+        TelCaptureCreated(super::TelCaptureCreated),
+        /// 0x000C0005 `tel.profile.created` (SEAM-18; S2.11 slice 3).
+        #[prost(message, tag = "786437")]
+        TelProfileCreated(super::TelProfileCreated),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -1068,6 +1080,25 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `AuzPrincipalCreated` (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
+/// its first S3 credential, created by CP-019 in the create's own transaction (T1). The IDs and the access key ID only,
+/// never the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzPrincipalCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the new principal, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: its first credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
@@ -1723,6 +1754,106 @@ pub struct TelObservabilityConfigChanged {
     pub audit_sink_count: u32,
 }
 
+/// `TelCaptureCreated` (S2.11 slice 2b): one controlled development core dump of one hosted provider process. Ids,
+/// digests, sizes and counts only: never memory bytes, a path, a symbol name or an environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelCaptureCreated {
+    /// Required; origin `CONSOLE_CHANNEL`.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B, SEAM-02 `CaptureId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub capture_id: Vec<u8>,
+    /// 16 B, the dumped provider's installation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub installation_id: Vec<u8>,
+    /// 1-32 B, the hosted provider instance.
+    #[prost(string, tag = "4")]
+    pub instance: String,
+    /// 16 B, the development session.
+    #[prost(bytes = "vec", tag = "5")]
+    pub dev_session_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// At least 1: the `0x8032` deciding record the dump was bound to.
+    #[prost(uint64, tag = "7")]
+    pub journal_seq: u64,
+    /// 64 lowercase hex: the installation's release artifact digest.
+    #[prost(string, tag = "8")]
+    pub release_sha256: String,
+    /// The core file's size, at least 64 (one ELF header).
+    #[prost(uint64, tag = "9")]
+    pub core_size: u64,
+    /// 64 lowercase hex: SHA-256 of the core file.
+    #[prost(string, tag = "10")]
+    pub core_sha256: String,
+    /// Readable bytes the size cap left out.
+    #[prost(uint64, tag = "11")]
+    pub truncated_bytes: u64,
+    /// Mappings that could not be read.
+    #[prost(uint64, tag = "12")]
+    pub unreadable_segments: u64,
+    /// Always true.
+    #[prost(bool, tag = "13")]
+    pub may_contain_secrets: bool,
+    /// Always `dev-capture`.
+    #[prost(string, tag = "14")]
+    pub class: String,
+}
+
+/// `TelProfileCreated` (S2.11 slice 3): one controlled development CPU profile (perf.data) of one hosted provider
+/// process. Ids, digests, sizes and the parameters actually used only: never samples, a path, a symbol name or an
+/// environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelProfileCreated {
+    /// Required; origin `CONSOLE_CHANNEL`.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B, SEAM-02 `CaptureId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub capture_id: Vec<u8>,
+    /// 16 B, the profiled provider's installation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub installation_id: Vec<u8>,
+    /// 1-32 B, the hosted provider instance.
+    #[prost(string, tag = "4")]
+    pub instance: String,
+    /// 16 B, the development session.
+    #[prost(bytes = "vec", tag = "5")]
+    pub dev_session_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// At least 1: the deciding record the profile was bound to.
+    #[prost(uint64, tag = "7")]
+    pub journal_seq: u64,
+    /// 64 lowercase hex: the installation's release artifact digest.
+    #[prost(string, tag = "8")]
+    pub release_sha256: String,
+    /// The perf.data file's size, at least 1 (never empty).
+    #[prost(uint64, tag = "9")]
+    pub profile_size: u64,
+    /// 64 lowercase hex: SHA-256 of the perf.data file.
+    #[prost(string, tag = "10")]
+    pub profile_sha256: String,
+    /// 1-5: the seconds the helper actually recorded.
+    #[prost(uint64, tag = "11")]
+    pub seconds: u64,
+    /// 1-999: the sampling frequency the helper actually used.
+    #[prost(uint64, tag = "12")]
+    pub frequency_hz: u64,
+    /// Samples perf reported lost; `None` when not read (never 0 for unknown).
+    #[prost(uint64, optional, tag = "13")]
+    pub samples_lost: Option<u64>,
+    /// Always true.
+    #[prost(bool, tag = "14")]
+    pub may_contain_secrets: bool,
+    /// Always `dev-profile`.
+    #[prost(string, tag = "15")]
+    pub class: String,
+}
+
 /// `TelAuditReserveTierChanged`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TelAuditReserveTierChanged {
@@ -2262,6 +2393,31 @@ pub struct ExtBindingDisabled {
     /// The bucket's `BindingSetGeneration` after, at least 1.
     #[prost(uint64, tag = "7")]
     pub binding_set_generation: u64,
+}
+
+/// `ExtBindingConfigUpdated` (SEAM-16; S2.7 task 3 slice 4): the details of `ext.binding.config_updated`, a bucket's
+/// plugin binding's settings changed (or found unchanged: then the generations are unchanged and `changed_count` is 0).
+/// The bucket is the envelope's target, never a details field. Never a value or a path (SEAM-17 INV-MGT-13).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingConfigUpdated {
+    /// 16 bytes, the SEAM-02 `BindingId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// The binding's generation after, at least 1.
+    #[prost(uint64, tag = "4")]
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub binding_set_generation: u64,
+    /// How many of the request's changes changed a value, 0..=256 (0: nothing changed); a count only (ruling R27).
+    #[prost(uint32, tag = "6")]
+    pub changed_count: u32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).
