@@ -737,6 +737,8 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#MgtBucketOwnershipTransferred",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
+    },
+    KindRow {
         code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         name: "mgt.system.ingress_group_updated",
         streams: &[Stream::Administrative],
