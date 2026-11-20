@@ -1031,6 +1031,13 @@ impl<P: EncodedStore + crate::drives::PoolIdOf> Drop for DataIoDrainLog<P> {
 /// counted reasons held (`direct_write_unaligned`, `direct_write_refused`). `direct_write_opens` 0 with written batches
 /// (`write_dontneed_batches`) says no record ever qualified: below `data_direct_min_bytes`, or the pool has no direct
 /// writer.
+///
+/// S6.27 C1 instrument (XO GO, 20 Nov 2026): every buffered record is counted by its reason, `buffered_below_min`
+/// (direct on, below `data_direct_min_bytes`), `buffered_direct_off` (direct off for the batch), `buffered_other`
+/// (latched, no descriptor, a refused write) or `direct_write_unaligned`, with the stored bytes written each way and
+/// every record's stored length in the `write_size_*` buckets (`lt_4k` = below 4 KiB ... `ge_64m` = 64 MiB or more).
+/// A store lane always has the pool's data I/O state (CP-014 `XfsStore` attaches it to every lane it opens), so there
+/// is no "no I/O lane" reason to count.
 #[cfg(feature = "provider-cp-014")]
 fn log_data_io_counters(pool: [u8; 16], s: &nv_stx_cp_014_xfs_store::data_io::DataIoStats) {
     use std::fmt::Write as _;
@@ -1038,6 +1045,7 @@ fn log_data_io_counters(pool: [u8; 16], s: &nv_stx_cp_014_xfs_store::data_io::Da
         let _ = write!(t, "{b:02x}");
         t
     });
+    let [lt_4k, lt_64k, lt_256k, lt_1m, lt_4m, lt_16m, lt_64m, ge_64m] = s.write_size_hist;
     tracing::info!(
         pool = %id,
         direct_write_opens = s.direct_write_opens,
@@ -1046,6 +1054,19 @@ fn log_data_io_counters(pool: [u8; 16], s: &nv_stx_cp_014_xfs_store::data_io::Da
         direct_write_refused = s.direct_write_refused,
         direct_write_refusal_warns = s.direct_write_refusal_warns,
         write_dontneed_batches = s.write_dontneed_batches,
+        buffered_below_min = s.buffered_below_min,
+        buffered_direct_off = s.buffered_direct_off,
+        buffered_other = s.buffered_other,
+        direct_write_bytes = s.direct_write_bytes,
+        buffered_write_bytes = s.buffered_write_bytes,
+        write_size_lt_4k = lt_4k,
+        write_size_lt_64k = lt_64k,
+        write_size_lt_256k = lt_256k,
+        write_size_lt_1m = lt_1m,
+        write_size_lt_4m = lt_4m,
+        write_size_lt_16m = lt_16m,
+        write_size_lt_64m = lt_64m,
+        write_size_ge_64m = ge_64m,
         "storage data I/O counters at drain"
     );
 }

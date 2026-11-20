@@ -46,6 +46,12 @@ impl crate::drives::PoolIdOf for TestPool {
             direct_write_refused: true,
             direct_write_refusal_warns: 1,
             write_dontneed_batches: 11,
+            buffered_below_min: 13,
+            buffered_direct_off: 17,
+            buffered_other: 19,
+            direct_write_bytes: 23,
+            buffered_write_bytes: 29,
+            write_size_hist: [31, 37, 41, 43, 47, 53, 59, 61],
             ..Default::default()
         })
     }
@@ -1805,6 +1811,20 @@ fn s627q_c1_each_pool_logs_its_direct_write_counters_once_at_drain() {
             "direct_write_refused=true",
             "direct_write_refusal_warns=1",
             "write_dontneed_batches=11",
+            // S6.27 C1 instrument: the buffered reasons, bytes each way and the size buckets
+            "buffered_below_min=13",
+            "buffered_direct_off=17",
+            "buffered_other=19",
+            "direct_write_bytes=23",
+            "buffered_write_bytes=29",
+            "write_size_lt_4k=31",
+            "write_size_lt_64k=37",
+            "write_size_lt_256k=41",
+            "write_size_lt_1m=43",
+            "write_size_lt_4m=47",
+            "write_size_lt_16m=53",
+            "write_size_lt_64m=59",
+            "write_size_ge_64m=61",
         ] {
             assert!(line.contains(field), "{field} missing: {line}");
         }
