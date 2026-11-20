@@ -39,6 +39,8 @@ pub mod manifest;
 pub mod pinned;
 pub mod tar;
 pub mod trust;
+/// OQ-D0-17 (B) slice 2: the interim upstream build record of a `third-party-runtime` entrypoint (OD-DEP-30 open).
+pub mod upstream_build;
 pub mod verify;
 pub mod writer;
 

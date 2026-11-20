@@ -3,7 +3,9 @@
 //! (`nv_stx_metadata::broker`, never `nvrpc/1`). In every build that links CP-019 and has a META host (the product
 //! META host of `default` and `generic`, or the bed's): the broker answers from the same CP-019 adapter and TiKV store
 //! the META host uses (S4.2 slice c, `POST /v1/search`, version counts, metadata indexes). No META host, no socket: the
-//! agent's broker routes stay 503 (fail closed).
+//! agent's broker routes stay 503 (fail closed). OQ-D0-17 (B) slice 1 adds the scope-free meta-health read: CP-019
+//! answers it from PD with its own meta-plane credential within [`CALL_BOUND`], never behind the search barrier; with
+//! no META host there is no socket, so the agent's member-roll gate reads no view and refuses (fail closed).
 //!
 //! - **Socket.** `<runtime_dir>/mdbroker/broker.sock`, mode 0660, in `mdbroker/` (0750, created only when absent),
 //!   never under `storage/` (SEAM-19 §3.9: `nvstx-mdadmin` grants the agent this socket only). Bound through
@@ -68,6 +70,17 @@ pub(crate) fn bound_for(body: &[u8]) -> Duration {
         _ => CALL_BOUND,
     }
 }
+/// Whether `body` is a scope-free meta-plane call: the meta-health read (OQ-D0-17 (B) slice 1) or the member-roll
+/// call (slice 3); both bound by [`CALL_BOUND`] and never behind the search barrier.
+#[cfg(any(feature = "data-path", test))]
+pub(crate) fn is_meta_health(body: &[u8]) -> bool {
+    matches!(
+        nv_stx_metadata::broker::decode_call(body),
+        Ok(nv_stx_metadata::broker::BrokerCall::MetaHealth(_)
+            | nv_stx_metadata::broker::BrokerCall::MetaRoll(_))
+    )
+}
+
 /// The longest one read or write on a connection may block (an idle connection is closed after it).
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 

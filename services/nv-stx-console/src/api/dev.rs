@@ -731,6 +731,8 @@ pub(crate) const STOP_SUFFIX: &str = "/stop";
 /// `POST /dev/v1/sessions/{ds}/stop` (WP-D1-04 task 2; SEAM-17 §3.18.5 session lifecycle): the session's creator ends
 /// it. `created`, `active` or `stopping` becomes `stopped`, and the session's `requested` or `running` builds and runs
 /// are cancelled in the same store batch; a stopped or invalidated session is answered unchanged with nothing written.
+/// The session's faults the card may still hold are disarmed after that batch, each with its remove's audit record in
+/// it ([`disarm_at_stop`]); a card that does not disarm one leaves its record `unknown`, and the stop still completes.
 /// Another principal's session, or none, is the concealed 404 (the owner rule of `D/start`, nv-stx3's T6b ruling). A
 /// stopped session takes no new work: every `D/…` write already requires a live session.
 pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Console>) -> Answer {
@@ -747,7 +749,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
             };
             match x.state {
                 DevSessionState::Stopped | DevSessionState::Invalidated => {
-                    Ok((Vec::new(), (view(x), 0, 0)))
+                    Ok((Vec::new(), (view(x), 0, 0, Vec::new())))
                 }
                 DevSessionState::Created | DevSessionState::Active | DevSessionState::Stopping => {
                     let stopped = DevSession {
@@ -794,7 +796,20 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                         })
                         .collect();
                     let cancelled_runs = run_seqs.len();
-                    let answer = (view(&stopped), cancelled, cancelled_runs);
+                    // WP-D1-13 task 3: every fault the card may still hold (armed, its arm in flight, or an arm whose
+                    // answer was lost) is disarmed after this batch, each with its remove's audit record in it
+                    let live_faults: Vec<(DevFault, Option<NonZeroU64>)> = e
+                        .faults
+                        .iter()
+                        .filter(|f| f.session == ds && !f.state.is_terminal())
+                        .map(|f| (f.clone(), pinned_epoch(x, &f.target.node_id)))
+                        .collect();
+                    let answer = (
+                        view(&stopped),
+                        cancelled,
+                        cancelled_runs,
+                        live_faults.clone(),
+                    );
                     recs.insert(0, Rec::Session(stopped));
                     // SEAM-18 INV-TEL-43: each run the stop cancels gets its own run_cancel record (op 9) after the
                     // stop's, in this batch, so an audit search by run finds the cancellation (owner ruling, 10 Nov 2026)
@@ -817,6 +832,18 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                             None,
                         )
                     }));
+                    for (f, _) in &live_faults {
+                        let node =
+                            NodeId::parse_text(&f.target.node_id).map_err(|_| err::ERR_INTERNAL)?;
+                        drafts.push(audit::dev_fault(
+                            who,
+                            *id.as_bytes(),
+                            2,
+                            f.seq,
+                            &f.failpoint,
+                            *node.as_bytes(),
+                        ));
+                    }
                     recs.extend(audit::records(e, c.store.console_id_bytes(), now, &drafts)?);
                     Ok((recs, answer))
                 }
@@ -825,11 +852,15 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     })
     .await;
     match done {
-        Ok(Ok((v, cancelled, cancelled_runs))) => {
+        Ok(Ok((v, cancelled, cancelled_runs, live_faults))) => {
+            let (disarmed_faults, unsettled_faults) =
+                disarm_at_stop(console, session, &v.session_id, live_faults).await;
             tracing::info!(
                 f.dev_session_id = %v.session_id,
                 f.cancelled_builds = cancelled,
                 f.cancelled_runs = cancelled_runs,
+                f.disarmed_faults = disarmed_faults,
+                f.unsettled_faults = unsettled_faults,
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development session stopped"
             );
@@ -838,6 +869,110 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// WP-D1-13 task 3 (SEAM-17 §3.18.6 `cleanup`: disarmed on session stop): after the stop's batch, the card's
+/// `dev.faults.disarm` for each of session `ds`'s `faults` the card may still hold, one at a time (the card's channel
+/// takes one command at a time), through [`disarm_on_card`] as `remove` relays it. Then one batch settles them: a
+/// disarmed fault is `removed` as `remove` leaves it; one the card did not disarm (no live channel, a lost answer, a
+/// refusal, no pinned epoch) is `unknown` with that code in `detail_code`, never left reading `armed` (the card's own
+/// expiry, at most an hour, ends it). Once a card is unreachable (`CON_CHANNEL_DISCONNECTED`, `CON_REQUEST_EXPIRED`)
+/// its remaining faults are settled with the same code without another wait. A record already terminal by then
+/// (settled by its own create or remove meanwhile) is left as it is. A failure to store the outcomes is logged and the
+/// stop still answers. Returns (disarmed, unsettled).
+async fn disarm_at_stop(
+    console: &Arc<Console>,
+    session: &VerifiedSession,
+    ds: &str,
+    live_faults: Vec<(DevFault, Option<NonZeroU64>)>,
+) -> (usize, usize) {
+    if live_faults.is_empty() {
+        return (0, 0);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return (0, live_faults.len());
+    };
+    let mut unreachable: Vec<(String, ErrorCode)> = Vec::new();
+    let mut outcomes: Vec<(DevFault, Result<DevFaultDisarmed, ErrorCode>)> = Vec::new();
+    for (f, epoch) in live_faults {
+        let node = f.target.node_id.clone();
+        let outcome = if let Some(&(_, code)) = unreachable.iter().find(|(n, _)| *n == node) {
+            Err(code)
+        } else {
+            match (NonZeroU32::new(f.seq), epoch) {
+                (Some(seq), Some(epoch)) => {
+                    disarm_on_card(console, session.principal_id, id, seq, &node, epoch).await
+                }
+                _ => Err(con::CON_TARGET_MISMATCH),
+            }
+        };
+        if let Err(code) = outcome {
+            tracing::warn!(
+                f.dev_session_id = %ds,
+                f.seq = f.seq,
+                f.node_id = %node,
+                f.code = code.get(),
+                "console: session stop did not disarm a development fault; its record reads unknown"
+            );
+            if code == con::CON_CHANNEL_DISCONNECTED || code == con::CON_REQUEST_EXPIRED {
+                unreachable.push((node, code));
+            }
+        }
+        outcomes.push((f, outcome));
+    }
+    let disarmed_n = outcomes.iter().filter(|(_, o)| o.is_ok()).count();
+    let unsettled = outcomes.len() - disarmed_n;
+    let (c, at) = (Arc::clone(console), now_ms());
+    let stored = super::audit::blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let recs = outcomes
+                .iter()
+                .filter_map(|(f, o)| {
+                    let cur = e
+                        .faults
+                        .iter()
+                        .find(|x| x.session == f.session && x.seq == f.seq)?;
+                    if cur.state.is_terminal() {
+                        return None;
+                    }
+                    Some(Rec::Fault(match o {
+                        // the arm was still in flight at the stop and the card answers absent: the disarm may have
+                        // overtaken it, so the card may arm it after this; never claim removed (it ends at expiry)
+                        Ok(answer)
+                            if f.state == FaultState::Requested
+                                && answer.state == FaultDisarmState::Absent =>
+                        {
+                            tracing::warn!(
+                                f.dev_session_id = %f.session,
+                                f.seq = f.seq,
+                                "console: session stop's disarm may have overtaken the fault's arm; its record reads unknown"
+                            );
+                            DevFault {
+                                state: FaultState::Unknown,
+                                detail_code: err::ERR_OUTCOME_UNKNOWN.name().map(str::to_owned),
+                                ..cur.clone()
+                            }
+                        }
+                        Ok(answer) => disarmed(cur, answer, at),
+                        Err(code) => DevFault {
+                            state: FaultState::Unknown,
+                            detail_code: code.name().map(str::to_owned),
+                            ..cur.clone()
+                        },
+                    }))
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, ErrorCode>((recs, ()))
+        })
+    })
+    .await;
+    if !matches!(stored, Ok(Ok(()))) {
+        tracing::error!(
+            f.dev_session_id = %ds,
+            "console: session stop could not store its faults' disarm outcomes"
+        );
+    }
+    (disarmed_n, unsettled)
 }
 
 /// The `D/reset` and `D/reseed` suffixes.
@@ -3220,6 +3355,53 @@ fn disarm_name(s: FaultDisarmState) -> &'static str {
     }
 }
 
+/// Relays the card's `dev.faults.disarm` of session `id`'s fault `seq` to `node` at `epoch` for `principal` (the
+/// operation key `con-dev-fault-{ds}-{seq}-disarm`, so a repeat is the card's same answer): the card's answer, or the
+/// code to answer (the card's refusal, a lost answer, or `ERR_INTERNAL` for an answer that does not decode).
+/// [`remove_fault`] and the session stop ([`stop`]) relay through it.
+async fn disarm_on_card(
+    console: &Console,
+    principal: nv_stx_types::id::PrincipalId,
+    id: DevSessionId,
+    seq: NonZeroU32,
+    node: &str,
+    epoch: NonZeroU64,
+) -> Result<DevFaultDisarmed, ErrorCode> {
+    let body = DevFaultDisarm {
+        seq,
+        critical_keys: Vec::new(),
+    }
+    .encode()
+    .map_err(|_| err::ERR_INTERNAL)?;
+    let call = super::channel::DevCall {
+        op: DEV_FAULTS_DISARM_OP,
+        principal,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_FAULT_TTL_MS,
+        body: Some(body),
+        operation_key: Some(format!("con-dev-fault-{}-{seq}-disarm", id.to_text())),
+    };
+    match relay_fault(console, node, call).await {
+        Relayed::Answer(b) => DevFaultDisarmed::decode(&b).map_err(|_| {
+            tracing::warn!(f.node_id = %node, "console: the card's fault disarm answer does not decode");
+            err::ERR_INTERNAL
+        }),
+        Relayed::Refused(code) | Relayed::Lost(code) => Err(code),
+    }
+}
+
+/// `cur` as the card's disarm `answer` at `at` leaves it: `removed`, with the card's hit count and disarm state.
+fn disarmed(cur: &DevFault, answer: &DevFaultDisarmed, at: u64) -> DevFault {
+    DevFault {
+        state: FaultState::Removed,
+        hits: Some(answer.hits),
+        card_disarm: Some(disarm_name(answer.state).to_owned()),
+        removed_unix_ms: Some(at),
+        ..cur.clone()
+    }
+}
+
 /// What [`remove_fault`]'s first batch decided.
 enum RemoveStep {
     /// Answer this record (already removed, or removed here: the card never armed it).
@@ -3305,32 +3487,10 @@ pub(crate) async fn remove_fault(
         Ok(Err(e)) => return store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     };
-    let Ok(body) = (DevFaultDisarm {
-        seq,
-        critical_keys: Vec::new(),
-    })
-    .encode() else {
-        return Answer::Problem(err::ERR_INTERNAL, None);
-    };
-    let call = super::channel::DevCall {
-        op: DEV_FAULTS_DISARM_OP,
-        principal: session.principal_id,
-        dev_session_id: id,
-        development_epoch: epoch,
-        ttl_ms: DEV_FAULT_TTL_MS,
-        body: Some(body),
-        operation_key: Some(format!("con-dev-fault-{ds}-{seq}-disarm")),
-    };
     let node = f.target.node_id.clone();
-    let answer = match relay_fault(console, &node, call).await {
-        Relayed::Answer(b) => match DevFaultDisarmed::decode(&b) {
-            Ok(d) => d,
-            Err(_) => {
-                tracing::warn!(f.node_id = %node, "console: the card's fault disarm answer does not decode");
-                return Answer::Problem(err::ERR_INTERNAL, None);
-            }
-        },
-        Relayed::Refused(code) | Relayed::Lost(code) => {
+    let answer = match disarm_on_card(console, session.principal_id, id, seq, &node, epoch).await {
+        Ok(d) => d,
+        Err(code) => {
             tracing::info!(
                 f.dev_session_id = %ds,
                 f.seq = n,
@@ -3354,13 +3514,7 @@ pub(crate) async fn remove_fault(
             if cur.state == FaultState::Removed {
                 return Ok((Vec::new(), fault_view(cur)));
             }
-            let rec = DevFault {
-                state: FaultState::Removed,
-                hits: Some(answer.hits),
-                card_disarm: Some(disarm_name(answer.state).to_owned()),
-                removed_unix_ms: Some(at),
-                ..cur.clone()
-            };
+            let rec = disarmed(cur, &answer, at);
             let v = fault_view(&rec);
             Ok((vec![Rec::Fault(rec)], v))
         })

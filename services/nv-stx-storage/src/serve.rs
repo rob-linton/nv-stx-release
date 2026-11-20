@@ -1041,6 +1041,13 @@ pub(crate) async fn product_prestart(
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
+                // S3.6 slice 2: the SCC tenant user create seals with the same delivery, and only while it holds an
+                // Active member (none: every create is refused before anything is minted)
+                let scc_sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>> =
+                    rings.seal.has_active().then(|| {
+                        Arc::new(crate::product_rings::SharedRings(Arc::clone(&rings)))
+                            as Arc<dyn nv_stx_auth::s3cred::SecretSealer>
+                    });
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -1099,6 +1106,11 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                }
+                // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
+                // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
+                // window (`BenchAck::require_window`), so a multi-holder node's reads wait on the other nodes' rows too
+                if let Some(ack) = &bench {
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -1192,6 +1204,8 @@ pub(crate) async fn product_prestart(
                 let resolver = crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
                     crate::exec::resolver::SystemdSlots::new(reach),
+                    // S3.8: under the operator's grant (`[plugins] capabilities`)
+                    cfg.plugin_capabilities.clone(),
                 )
                 .with_meters(plugin_meters.clone());
                 // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
@@ -1284,6 +1298,9 @@ pub(crate) async fn product_prestart(
                         release: staged,
                         descriptor: staged_descriptor,
                         releases: Some(releases),
+                        // S2.8: a release's declared validate callback runs on the binding resolver's workers
+                        callback: Some(Arc::clone(&resolver)
+                            as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
@@ -1295,6 +1312,7 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        let h = h.with_sealer(scc_sealer);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
@@ -1858,6 +1876,13 @@ async fn start_and_serve(
                         } else {
                             host
                         };
+                        // S3.8 slice 8 (`[dev_worker] put_inspect`): the same supervised worker answers put.inspect on a
+                        // whole PutObject's first window, a required gate at W2 before it is staged
+                        let host = if w.put_inspect {
+                            host.with_put_inspect(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
                         // S3.8 slice 3 (`[dev_worker] pre_publish`): the same supervised worker answers
                         // object.pre-publish at W5; its answers mint receipts on this node, so no node refuses the start
                         let host = if w.pre_publish {
@@ -2272,8 +2297,9 @@ async fn start_and_serve(
     drop(acceptors);
     // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
     // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
-    // the rows are written through it). A process that keeps no rows does nothing
-    #[cfg(feature = "bed-config-source")]
+    // the rows are written through it). A process that keeps no rows does nothing (S6.29-P4a: a multi-holder product
+    // start keeps them too; a single-holder one keeps none)
+    #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
     // final seal, so no binding call counts after it

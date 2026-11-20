@@ -973,9 +973,12 @@ async fn get_code(
 
 /// D37 (S17, S18): the servers' own view of a commit, independent of CP-019. `pd_get(path)` and `pd_post(path, body)`
 /// call PD's HTTP API over the run's meta-plane mTLS. Only the real-TiKV test target has one; `tikv-pd-fit authority`
-/// lists S17 and S18 as not run.
+/// lists S17 and S18 as not run. `pd_get_all(path)` is every PD member's own answer to `path` (an error when any member
+/// gives none): PD counts a timestamp request only on the member that serves it, its leader, and a restarted member's
+/// counters start again at 0, so the TSO count is measured over every member, whichever one leads.
 pub(crate) struct ServerProbe<'a> {
     pub(crate) pd_get: &'a (dyn Fn(&str) -> Result<String, String> + Sync),
+    pub(crate) pd_get_all: &'a (dyn Fn(&str) -> Result<Vec<String>, String> + Sync),
     pub(crate) pd_post: &'a (dyn Fn(&str, &str) -> Result<String, String> + Sync),
 }
 
@@ -993,9 +996,11 @@ pub(crate) fn probe_scenarios() -> &'static [&'static str] {
 pub(crate) const PROBE_REASON: &str =
     "not-run: needs PD's HTTP API probe (the real-TiKV test target only)";
 
-/// The timestamp requests PD has served: the sum of every `pd_server_handle_tso_duration_seconds_count` series in PD's
-/// `/metrics` (PD's own counter, updated as it answers). No such series is an error, so a renamed metric never reads
-/// as zero requests.
+/// The timestamp requests PD has served: the sum of every `pd_server_handle_tso_duration_seconds_count` series in every
+/// PD member's `/metrics` (PD's own counter, updated as it answers). PD counts a request on the member that serves it
+/// (the leader) and a restarted member starts again at 0, so one member's counter reads 0 requests whenever another
+/// leads; the sum over the members ([`ServerProbe::pd_get_all`]) counts them whichever member leads. No such series on
+/// any member is an error, so a renamed metric never reads as zero requests.
 ///
 /// It is the oracle for one phase against two because the vendored client takes a timestamp per pessimistic lock
 /// (`for_update_ts`) after the first, whose for_update_ts is the start timestamp (vendored patch 0005, D37 cut 5b),
@@ -1005,9 +1010,9 @@ pub(crate) const PROBE_REASON: &str =
 /// patch 0004) and 2 in two. Before cut 5b it took 2 and 3, before D37 cut 3 3 and 4 (commit's locking read of the
 /// marker and the lease rows), and before patch 0003 one more (`batch_mutate` locked the whole write set again).
 fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
-    let text = (probe.pd_get)("/metrics")?;
+    let texts = (probe.pd_get_all)("/metrics")?;
     let mut sum = None;
-    for l in text.lines() {
+    for l in texts.iter().flat_map(|t| t.lines()) {
         let Some(rest) = l.strip_prefix("pd_server_handle_tso_duration_seconds_count") else {
             continue;
         };
@@ -1022,6 +1027,15 @@ fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
     sum.ok_or_else(|| {
         "PD /metrics has no pd_server_handle_tso_duration_seconds_count series".into()
     })
+}
+
+/// A scenario's result, its failure logged when it is known (target `oqd017b`, the roll test's diagnosis of the
+/// scenarios that read PD's own counters and split API).
+fn traced(name: &str, r: Result<(), String>) -> Result<(), String> {
+    if let Err(e) = &r {
+        tracing::warn!(target: "oqd017b", scenario = name, error = %e, "scenario failed");
+    }
+    r
 }
 
 /// How a measured publication locks its head and version keys before it stages them.
@@ -2149,12 +2163,19 @@ async fn publish_tso_min(
         let k = format!("{prefix}-{i}");
         let g = generation(seed.wrapping_add(2 * i))?;
         let c = run_bytes(seed.wrapping_add(2 * i + 1))?;
+        // diagnosis only (oqd017b run 9: requests counted between publications, no client of the harness asking): the
+        // requests PD served in 150 ms with no publication running, just before this one
+        let idle0 = tso_handled(probe)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let t0 = tso_handled(probe)?;
+        let w = Instant::now();
         step_ok(
             publish_locked(auth, s, bucket, &k, &g, &c, locks).await,
             "publish",
         )?;
         let d = tso_handled(probe)? - t0;
+        tracing::info!(target: "oqd017b", publication = %k, before = t0, delta = d, want, idle_150ms = t0 - idle0,
+            window = ?w.elapsed(), "TSO count around one publication");
         seen.push(d);
         done.push((k, g));
         if d == want {
@@ -2567,10 +2588,32 @@ async fn s18_split_write_set_two_phase(
         ));
     }
     let split = memcomparable(&std::cmp::max(&hk, &vk)[..FAMILY_END]);
-    let answer = (probe.pd_post)(
-        "/pd/api/v1/regions/split",
-        &format!("{{\"split_keys\":[\"{}\"],\"retry_limit\":5}}", hex(&split)),
-    )?;
+    // PD answers the split when its split operator has finished, and after a PD leader change that operator waits for
+    // the new leader to reach the region's leader store (oqd017b run 4: done about 13 s later; run 6: PD's log shows
+    // the operator taking 26.6 s, and each request sent again meanwhile "add region split operator failed"). The
+    // probe's POST waits for PD's answer (the harness sets its read timeout) and the request is sent again on no 200
+    // answer for up to 60 s; the answer and the split itself are checked as before
+    let body = format!("{{\"split_keys\":[\"{}\"],\"retry_limit\":5}}", hex(&split));
+    let window = Instant::now();
+    let mut attempt = 0u32;
+    let answer = loop {
+        attempt += 1;
+        match (probe.pd_post)("/pd/api/v1/regions/split", &body) {
+            Ok(a) => break a,
+            Err(e) if window.elapsed() < Duration::from_secs(60) => {
+                tracing::warn!(target: "oqd017b", attempt, elapsed = ?window.elapsed(), error = %e,
+                    "s18: PD split got no 200 answer, sending it again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{e} ({attempt} attempts in {} ms)",
+                    window.elapsed().as_millis()
+                ));
+            }
+        }
+    };
+    tracing::info!(target: "oqd017b", attempt, elapsed = ?window.elapsed(), answer = %answer, "s18: PD split answered");
     let done: serde_json::Value =
         serde_json::from_str(&answer).map_err(|e| format!("PD split answer: {e}: {answer}"))?;
     if done["processed-percentage"].as_f64() != Some(100.0) {
@@ -2624,6 +2667,17 @@ pub(crate) fn connect_and_run(
     limit: Duration,
     probe: Option<&ServerProbe<'_>>,
 ) -> Vec<Outcome> {
+    connect_and_run_endpoints(&[pd.to_owned()], tls, limit, probe)
+}
+
+/// [`connect_and_run`] against a cluster of several PD endpoints (OQ-D0-17 (B) slice 3: the 3 PD + 3 TiKV roll test
+/// reruns the SEAM-03 scenarios after its rolls): every client is given all of `pds`.
+pub(crate) fn connect_and_run_endpoints(
+    pds: &[String],
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    limit: Duration,
+    probe: Option<&ServerProbe<'_>>,
+) -> Vec<Outcome> {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2635,7 +2689,7 @@ pub(crate) fn connect_and_run(
         let connect = || {
             let cfg =
                 nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
-            TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+            TransactionClient::new_with_config(pds.to_vec(), cfg)
         };
         let all = async {
             match (connect().await, connect().await) {
@@ -2647,7 +2701,7 @@ pub(crate) fn connect_and_run(
                     if std::env::var("NV_STX_FIT_ONLY").is_err() {
                         out.push((
                             "s_mv_metadata_value_sealing",
-                            Box::pin(s_mv_metadata_value_sealing(pd, tls, &raw)).await,
+                            Box::pin(s_mv_metadata_value_sealing(pds, tls, &raw)).await,
                         ));
                     }
                     out
@@ -2713,7 +2767,7 @@ async fn namespace_pairs(
 ///   (`MD_AUTHORITY_UNAVAILABLE`), and nothing is stored; a sealed head copied raw under another key fails to open
 ///   (`MD_VALUE_MALFORMED`).
 async fn s_mv_metadata_value_sealing(
-    pd: &str,
+    pds: &[String],
     tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
     raw: &TransactionClient,
 ) -> Result<(), String> {
@@ -2727,7 +2781,7 @@ async fn s_mv_metadata_value_sealing(
 
     let connect = || async {
         let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
-        TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+        TransactionClient::new_with_config(pds.to_vec(), cfg)
             .await
             .map_err(|e| format!("connect: {e}"))
     };
@@ -3445,16 +3499,25 @@ pub(crate) async fn run(
         // pushed this future past clippy's large_futures bound
         out.push((
             "s17_one_phase_commit",
-            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
+            traced(
+                "s17_one_phase_commit",
+                Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
+            ),
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((
             "s19_lock_ahead_one_request",
-            s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+            traced(
+                "s19_lock_ahead_one_request",
+                s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+            ),
         ));
         out.push((
             "s18_split_write_set_two_phase",
-            s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+            traced(
+                "s18_split_write_set_two_phase",
+                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+            ),
         ));
     }
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
@@ -3507,7 +3570,10 @@ pub(crate) async fn run(
         // pushed this future past clippy's large_futures bound
         out.push((
             "s27_async_commit",
-            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
+            traced(
+                "s27_async_commit",
+                Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
+            ),
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
@@ -5338,7 +5404,8 @@ async fn s46_declare_cluster_member(
             .ok_or("1. no record after the create")?;
         let created = ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: 1,
+            // #3047 SKEW-STALE-READ: `declared_record` creates the record at the windowless floor
+            protocol_floor: nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL,
             created_on_empty: false,
             members: vec![Member::declared_api(n[0])],
         };
@@ -9200,6 +9267,8 @@ async fn s34_ask(
         BrokerAnswer::Refused(c) => Ok(Err(c)),
         BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
         BrokerAnswer::Counts(_) => Err("answer: version counts answering a search".to_owned()),
+        BrokerAnswer::Health(_) => Err("answer: a meta-health view answering a search".to_owned()),
+        BrokerAnswer::Roll(_) => Err("answer: a roll state answering a search".to_owned()),
     }
 }
 
