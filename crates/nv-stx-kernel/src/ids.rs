@@ -496,6 +496,10 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// the cluster TelemetryAssignment `0x11` record's shard when that record is created (CP-019 records them and mints
 /// nothing). §3.2's TEL range row names the management authority; the SEAM-01/02 rows naming storage's kernel are owed
 /// in the same docs PR.
+/// (S4.18 T2-1b, pilot allocation, nv-stx's SEAM-02 ruling of 16 November 2026) And 0x0082 `CheckpointId` and 0x0086
+/// `BackupAttemptId`, a checkpoint ticket's `ck` and `bt`, which the storage kernel alone issues
+/// ([`crate::protection::recovery::mint_ticket_ids`]); CP-005 only echoes them. The BAK range row's cell says
+/// "Management host / kernel"; the row naming storage's kernel is owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -514,6 +518,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ProducerKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -585,6 +591,14 @@ impl IssuedBy<Storage> for nv_stx_types::id::ProducerKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -859,8 +873,8 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.19 T3 and S4.21 5b-2: exactly the seventeen pilot kinds
-        // beyond them
+        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3 and S4.21 5b-2: exactly the nineteen
+        // pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -879,6 +893,8 @@ mod tests {
             admits::<nv_stx_types::id::InstallationKind>(),
             admits::<nv_stx_types::id::ProducerKind>(),
             admits::<nv_stx_types::id::ShardKind>(),
+            admits::<nv_stx_types::id::CheckpointKind>(),
+            admits::<nv_stx_types::id::BackupAttemptKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -886,7 +902,7 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
             ]
             .into()
         );
@@ -994,11 +1010,16 @@ mod tests {
             mint::<Storage, nv_stx_types::id::ProducerKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
+        // S4.18 T2-1b: a checkpoint ticket's ck and bt
+        let ck = mint::<Storage, nv_stx_types::id::CheckpointKind>(&mut e).unwrap();
+        assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
+        let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
+        assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
             ]
         );
     }
