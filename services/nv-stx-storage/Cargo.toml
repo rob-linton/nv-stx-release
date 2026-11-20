@@ -52,7 +52,11 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # itself is off unless `[scrub] bytes_per_s` is set. S4.12b part (b): it also enables the kernel's `scrub-open-mint`,
 # the per-stripe context the reclaimer's parity scrub (`exec::reclaim`, a `data-path` module) opens one sealed member under
 # to verify it before repair (SEAM-14/SEAM-15 owner nv-stx7's condition 1).
-data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-kernel/consumer-register-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# S4.23 task 5 L1 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 2): it also enables nv-stx-extension's
+# `webhook-egress`, the E-12 webhook egress broker (rustls and zeroize join the shipped closure), so a shipped storage's
+# supervised CP-001 worker can reach its own namespace's operator-configured webhook destinations. check-layers names
+# storage and nv-stx-plugin as its only holders (`check_ext_feature_holders`); nothing in this slice grants egress yet.
+data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/scrub-open-mint", "nv-stx-kernel/consumer-register-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts", "nv-stx-extension/webhook-egress"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). S4.12b C3 (XO, 15 November 2026): in `default` and `generic`, so every shipped

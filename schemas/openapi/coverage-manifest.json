@@ -2068,8 +2068,9 @@
       "interface_class": "development-recovery",
       "notes": [
         "The /dev/v1 operations of schemas/openapi/nv-stx-dev.v1.openapi.json, served by nv-stx-console in its pdk role (OD-MGT-16 (a)).",
-        "22 are served (sessions create/list/get/start/stop, the two card reads, os-actions, builds, artifacts, bundles create/list/get, core-bootstraps);",
-        "the 30 carrying x-nv-stx-stage DEV-1 are planned and answer the concealed 404.",
+        "40 are served (sessions create/list/get/start/stop/reset/reseed/readiness, the card reads and dumps, os-actions, builds, artifacts, runs, faults, deployments, bundles create/list/get/export, core-bootstraps);",
+        "the 11 carrying x-nv-stx-stage DEV-1 are planned and answer 501 ERR_FEATURE_PLANNED.",
+        "Bundles export (S2.13 EX-D1-15) answers a captured document's JCS bytes only after the CT-TEL-04 canary scan; bundles restore stays planned.",
         "No nv-stx-agent route serves any of them, so the agent's /v1/capabilities does not list this feature."
       ],
       "operations": [
@@ -2136,6 +2137,9 @@
       "stage": "M0",
       "state": "implemented-unqualified",
       "tests": [
+        "dev_bundles_capture_carries_the_ex_d1_10_content_and_exports_the_digested_jcs_bytes",
+        "dev_bundles_export_posts_no_body_and_prints_the_document_bytes",
+        "dev_bundles_export_refuses_a_planted_canary_and_a_bundle_not_captured",
         "every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not",
         "planned_operations_carry_the_management_marker_and_no_body",
         "the_action_gate_rows_are_the_document_s",
