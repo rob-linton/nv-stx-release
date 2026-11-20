@@ -298,6 +298,9 @@ pub(crate) struct PackageHost {
     /// S2.13 PR-4 (`super::dev_bundles`): the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s
     /// platform facts. Unset (a test's store): the capture is `ERR_UNSUPPORTED`.
     card_facts: std::sync::OnceLock<Arc<super::dev_bundles::CardFacts>>,
+    /// OQ-D0-17 (B) slice 1 (`roll_safety`): the CP-019 broker client (`storage.broker.local`) the third-party-runtime
+    /// roll's quorum gate reads PD's view through. Unset (a test's store): no view can be read, so every roll is refused.
+    broker: std::sync::OnceLock<Arc<dyn super::search::BrokerClient>>,
     inner: Mutex<Inner>,
 }
 
@@ -1076,6 +1079,7 @@ impl PackageHost {
             release_layout: ReleaseLayout::card(),
             preset_dropins: std::sync::OnceLock::new(),
             card_facts: std::sync::OnceLock::new(),
+            broker: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -2452,6 +2456,16 @@ impl PackageHost {
     /// The admitted preset's drop-ins; empty when none were set.
     pub(crate) fn preset_dropins(&self) -> super::unit_requests::PresetDropins {
         self.preset_dropins.get().cloned().unwrap_or_default()
+    }
+
+    /// Sets the CP-019 broker client (OQ-D0-17 (B) slice 1, `roll_safety`), once, at agent start.
+    pub(crate) fn set_broker(&self, b: Arc<dyn super::search::BrokerClient>) {
+        let _ = self.broker.set(b);
+    }
+
+    /// The CP-019 broker client; `None` before [`Self::set_broker`] (a test's store).
+    pub(crate) fn broker(&self) -> Option<Arc<dyn super::search::BrokerClient>> {
+        self.broker.get().cloned()
     }
 
     /// Sets the admitted node facts and their BOM (S2.13 PR-4, `dev.bundles.capture`), once, at agent start.
@@ -4788,6 +4802,9 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 }
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+/// OQ-D0-17 (B) slice 1: the quorum gate of a third-party-runtime (TiKV/PD) member roll.
+pub(crate) mod meta_roll;
+pub(crate) mod roll_safety;
 pub(crate) mod service_upgrades;
 /// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.
 pub(crate) mod staged_get;

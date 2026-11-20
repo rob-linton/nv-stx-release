@@ -3,6 +3,29 @@
 use super::*;
 use serde_json::json;
 
+const NS: [u8; 16] = [0x22; 16];
+const BUCKET: [u8; 16] = [0x91; 16];
+const RELEASE: [u8; 32] = [0xab; 32];
+
+/// The verified chain a create names.
+fn chain() -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(NS).unwrap(),
+    }
+}
+
+/// A site with no callback runner (a bed `[dev_gate]` start).
+fn bed() -> CallbackSite<'static> {
+    CallbackSite {
+        runner: None,
+        release: RELEASE,
+        scope: chain(),
+        bucket: BUCKET,
+        policy_generation: 7,
+    }
+}
+
 /// The SHA-256 of the JCS bytes of [`scopes`], computed outside Rust (Python `json.dumps(sort_keys=True,
 /// separators=(",", ":"))` + `hashlib.sha256`), so the admit's own digest is checked against an independent oracle.
 const SCOPES_DIGEST: &str = "5bf3bef28ad41bb7fb5a3bf2f6709eb5ad659bd780ef6ca2fe0d67586be76140";
@@ -66,7 +89,7 @@ fn s27_a_wrong_digest_a_callback_or_not_json_is_refused() {
 fn s27_valid_settings_are_stored_canonical_under_the_descriptors_digest() {
     let d = staged();
     let sent = json!({"mode": "observe", "max_id_len": 16});
-    let (digest, settings) = binding_settings(Some(&d), Some(sent)).unwrap();
+    let (digest, settings) = binding_settings(Some(&d), Some(sent), &bed()).unwrap();
     assert_eq!(hex(digest), SCOPES_DIGEST);
     let bytes = settings.unwrap();
     assert_eq!(bytes, br#"{"max_id_len":16,"mode":"observe"}"#);
@@ -79,7 +102,7 @@ fn s27_valid_settings_are_stored_canonical_under_the_descriptors_digest() {
 fn s27_settings_the_schema_refuses_are_refused() {
     let d = staged();
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
-    let refused = |v: Option<Value>| binding_settings(Some(&d), v).unwrap_err();
+    let refused = |v: Option<Value>| binding_settings(Some(&d), v, &bed()).unwrap_err();
     assert_eq!(refused(Some(json!({"mode": "loud"}))), invalid);
     assert_eq!(
         refused(Some(json!({"mode": "observe", "extra": 1}))),
@@ -99,8 +122,8 @@ fn s27_settings_the_schema_refuses_are_refused() {
 }
 
 /// DENY: a release that declares a `validate` callback for the binding scope gets no settings stored, valid ones
-/// included, until the broker can run the callback (SEAM-17 INV-MGT-39, CT-MGT-39's refusal half). ALLOW: the same
-/// write under the same schema without the callback is accepted.
+/// included, where this build has no runner for it (a bed start; SEAM-17 INV-MGT-39). ALLOW: the same write under the
+/// same schema without the callback is accepted.
 #[test]
 fn s27_a_declared_validate_callback_refuses_the_settings_write() {
     let mut v: Value =
@@ -112,24 +135,215 @@ fn s27_a_declared_validate_callback_refuses_the_settings_write() {
     let with_cb = StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap();
     let write = || Some(json!({"mode": "observe"}));
     assert_eq!(
-        binding_settings(Some(&with_cb), write()),
+        binding_settings(Some(&with_cb), write(), &bed()),
         Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    // (S2.8) the schema runs first: a candidate it refuses never reaches the callback
+    assert_eq!(
+        binding_settings(Some(&with_cb), None, &bed()),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    let (_, stored) = binding_settings(Some(&staged()), write(), &bed()).unwrap();
+    assert_eq!(stored.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+}
+
+/// The probe-like descriptor declaring a `validate` callback `check_mode` for the binding scope.
+fn with_callback() -> StagedDescriptor {
+    let mut v: Value =
+        serde_json::from_slice(&descriptor_bytes(&scopes(), SCOPES_DIGEST, false)).unwrap();
+    v["callbacks"] = json!([{"name": "check_mode", "kind": "validate", "scope": "bucket_binding",
+        "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+        "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []}]);
+    StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap()
+}
+
+/// One question a runner was asked: the release, the namespace and the candidate's fields.
+type Asked = ([u8; 32], [u8; 16], Vec<String>);
+
+/// A callback runner answering `answer`, recording each question it was asked.
+struct Stub {
+    answer: Result<ValidateVerdict, ExtError>,
+    asked: std::sync::Mutex<Vec<Asked>>,
+}
+
+impl Stub {
+    fn new(answer: Result<ValidateVerdict, ExtError>) -> Self {
+        Self {
+            answer,
+            asked: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SettingsCallback for Stub {
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &ValidateQuery,
+    ) -> Result<ValidateVerdict, ExtError> {
+        self.asked.lock().unwrap().push((
+            release,
+            namespace,
+            query.fields().map(str::to_owned).collect(),
+        ));
+        self.answer.clone()
+    }
+}
+
+fn site(runner: &Stub) -> CallbackSite<'_> {
+    CallbackSite {
+        runner: Some(runner),
+        ..bed()
+    }
+}
+
+/// S2.8 (SEAM-17 §3.16.6 step 8, INV-MGT-39). ALLOW: a declared `validate` callback that answers VALID lets the
+/// schema-valid settings be stored canonical; it was asked once, for the pinned release in the create's namespace,
+/// with the candidate's fields. DENY: an INVALID verdict refuses the write `MGT_FIELD_INVALID`; a callback that fails
+/// (a timeout, a crash, no worker) refuses it `MGT_VALIDATION_UNAVAILABLE`; a candidate the schema refuses never
+/// reaches the callback.
+#[test]
+fn s28_a_declared_validate_callback_decides_the_settings_write() {
+    let d = with_callback();
+    let write = || Some(json!({"max_id_len": 8, "mode": "observe"}));
+    // ALLOW
+    let valid = Stub::new(Ok(ValidateVerdict::Valid));
+    let (digest, stored) = binding_settings(Some(&d), write(), &site(&valid)).unwrap();
+    assert_eq!(digest, d.schema_digest());
+    assert_eq!(
+        stored.as_deref(),
+        Some(&br#"{"max_id_len":8,"mode":"observe"}"#[..])
     );
     assert_eq!(
-        binding_settings(Some(&with_cb), None),
-        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+        *valid.asked.lock().unwrap(),
+        vec![(
+            RELEASE,
+            NS,
+            vec!["max_id_len".to_owned(), "mode".to_owned()]
+        )]
     );
-    let (_, stored) = binding_settings(Some(&staged()), write()).unwrap();
-    assert_eq!(stored.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+    // DENY: the callback's own refusal
+    let invalid = Stub::new(Ok(ValidateVerdict::Invalid(vec![
+        nv_stx_extension::rpc::callback::Finding {
+            field_id: "mode".into(),
+            code: "NOT_FOR_THIS_BUCKET".into(),
+            message: "observe is not allowed here".into(),
+        },
+    ])));
+    assert_eq!(
+        binding_settings(Some(&d), write(), &site(&invalid)),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    // DENY: a callback that does not answer is never a pass
+    for e in [
+        ExtError::HookTimeout,
+        ExtError::ProviderUnavailable,
+        ExtError::HookError,
+    ] {
+        let failed = Stub::new(Err(e));
+        assert_eq!(
+            binding_settings(Some(&d), write(), &site(&failed)),
+            Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE),
+            "{e:?}"
+        );
+    }
+    // the schema runs first: a refused candidate never reaches the callback
+    let unasked = Stub::new(Ok(ValidateVerdict::Valid));
+    assert_eq!(
+        binding_settings(
+            Some(&d),
+            Some(json!({"mode": "observe", "extra": 1})),
+            &site(&unasked)
+        ),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    assert!(unasked.asked.lock().unwrap().is_empty());
+}
+
+/// S2.8, review H1 (XO ordering test, `plugin_binding::grant_then_settings`, the step `create_binding` runs). DENY:
+/// a create with no grant on its namespace (the live view holds no Active namespace of that scope; another tenant's
+/// scope over a live namespace; this instance not admitted) is refused concealed, `ERR_CONCEALED_NOT_FOUND`, before
+/// the release's validate callback is asked: the runner, the resolver's only way to start a preview worker, is never
+/// called. ALLOW: with the grant, the callback is asked once, for the pinned release in the granted namespace, and
+/// its VALID verdict stores the settings under the grant's scope and the live policy generation.
+#[test]
+fn s28_h1_a_create_without_a_grant_is_refused_before_any_callback_runs() {
+    use crate::scc_metadata::plugin_binding::{create_input, grant_then_settings};
+    use crate::scc_metadata::tests::{
+        admitted_live, binding_body, binding_request, grant_local, grant_scope,
+    };
+    let d = with_callback();
+    let local = grant_local();
+    let body = binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#).replace(
+        r#""subscriptions""#,
+        r#""settings":{"mode":"observe"},"subscriptions""#,
+    );
+    let input = || create_input(&binding_request(&body)).unwrap();
+    assert_eq!(input().scope, grant_scope());
+    let deadline = || {
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), std::time::Duration::from_secs(2))
+    };
+    let runner = Stub::new(Ok(ValidateVerdict::Valid));
+    let run = |live: &crate::scc_metadata::ProfileLive,
+               i: &mut crate::scc_metadata::plugin_binding::CreateInput| {
+        grant_then_settings(
+            live,
+            &local,
+            i,
+            deadline(),
+            Some(&d),
+            Some(&runner),
+            RELEASE,
+        )
+    };
+    // DENY: a namespace the live view does not hold (unknown, another tenant's or not Active)
+    let mut other_ns = input();
+    other_ns.scope.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x82; 16]).unwrap();
+    // DENY: another tenant's scope, over the live namespace (the kernel's grant refuses the mismatch)
+    let mut other_tenant = input();
+    other_tenant.scope.tenant = nv_stx_types::id::TenantId::from_bytes([0x62; 16]).unwrap();
+    let denied = [
+        (admitted_live(other_ns.scope), other_ns),
+        (admitted_live(grant_scope()), other_tenant),
+        (
+            crate::scc_metadata::ProfileLive {
+                admission: None,
+                ..admitted_live(grant_scope())
+            },
+            input(),
+        ),
+    ];
+    for (i, (live, mut create)) in denied.into_iter().enumerate() {
+        assert_eq!(
+            run(&live, &mut create).err(),
+            Some(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+            "case {i}"
+        );
+    }
+    assert!(
+        runner.asked.lock().unwrap().is_empty(),
+        "a callback ran without a grant"
+    );
+    // ALLOW: the granted create asks the callback once and stores its settings
+    let a = run(&admitted_live(grant_scope()), &mut input()).unwrap();
+    assert_eq!(a.grant.scope(), grant_scope());
+    assert_eq!(a.policy_generation, 5);
+    assert_eq!(a.schema_digest, d.schema_digest());
+    assert_eq!(a.settings.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+    assert_eq!(
+        *runner.asked.lock().unwrap(),
+        vec![(RELEASE, [0x81; 16], vec!["mode".to_owned()])]
+    );
 }
 
 /// DENY + ALLOW: with no descriptor (a configless release) or a configless one, a binding carries no settings and a
 /// request that sends some is refused.
 #[test]
 fn s27_a_configless_release_takes_no_settings() {
-    assert_eq!(binding_settings(None, None), Ok(([0; 32], None)));
+    assert_eq!(binding_settings(None, None, &bed()), Ok(([0; 32], None)));
     assert_eq!(
-        binding_settings(None, Some(json!({}))),
+        binding_settings(None, Some(json!({})), &bed()),
         Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
     );
     let configless_scopes = json!([{"scope": "bucket_binding",
@@ -137,9 +351,198 @@ fn s27_a_configless_release_takes_no_settings() {
     let cfg = nv_stx_metadata::records::binding_settings::CONFIGLESS_SCOPES_SHA256;
     let d =
         StagedDescriptor::admit(&descriptor_bytes(&configless_scopes, &hex(cfg), true)).unwrap();
-    assert_eq!(binding_settings(Some(&d), None), Ok((cfg, None)));
+    assert_eq!(binding_settings(Some(&d), None, &bed()), Ok((cfg, None)));
     assert_eq!(
-        binding_settings(Some(&d), Some(json!({"mode": "observe"}))),
+        binding_settings(Some(&d), Some(json!({"mode": "observe"})), &bed()),
         Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+}
+
+use nv_stx_mgmt_api::pcfg::settings::Change;
+
+fn set(path: &str, value: Value) -> Change {
+    Change::Set {
+        path: path.into(),
+        value,
+    }
+}
+
+fn unset(path: &str) -> Change {
+    Change::Unset { path: path.into() }
+}
+
+/// S2.7 task 3 slice 4, ALLOW: a set merges into the stored values and the candidate is stored canonical, counting one
+/// changed path; an unset removes the field again; a set to the stored value is the same bytes with no changed path (so
+/// CP-019 writes no generation); MD's canonical check accepts every result.
+#[test]
+fn s27g_a_patch_merges_validates_and_counts_changed_values() {
+    let d = staged();
+    let digest = d.schema_digest();
+    let stored = br#"{"mode":"observe"}"#;
+    let (a, n) = binding_patch(
+        Some(&d),
+        &digest,
+        Some(stored),
+        &[set("/max_id_len", json!(16))],
+    )
+    .unwrap();
+    let a = a.unwrap();
+    assert_eq!(a, br#"{"max_id_len":16,"mode":"observe"}"#);
+    assert_eq!(n, 1);
+    nv_stx_metadata::records::binding_settings::check_settings(&a, &digest).unwrap();
+    let (b, n) = binding_patch(Some(&d), &digest, Some(&a), &[unset("/max_id_len")]).unwrap();
+    assert_eq!(b.as_deref(), Some(&stored[..]));
+    assert_eq!(n, 1);
+    let (c, n) = binding_patch(
+        Some(&d),
+        &digest,
+        Some(stored),
+        &[set("/mode", json!("observe")), unset("/max_id_len")],
+    )
+    .unwrap();
+    assert_eq!((c.as_deref(), n), (Some(&stored[..]), 0));
+    // the stored values are read, never replaced: an omitted field keeps its value
+    let (e, n) = binding_patch(
+        Some(&d),
+        &digest,
+        Some(&a),
+        &[set("/mode", json!("enforce"))],
+    )
+    .unwrap();
+    assert_eq!(e.unwrap(), br#"{"max_id_len":16,"mode":"enforce"}"#);
+    assert_eq!(n, 1);
+}
+
+/// S2.7 task 3 slice 4, DENY: a value the schema refuses (`MGT_FIELD_INVALID`), a non-integer (`MGT_FIELD_NOT_INTEGER`),
+/// an unset of a required field, a path naming nothing or the root, a duplicate (`MGT_PATCH_PATH_INVALID`), a change
+/// of a configless binding, a pinned schema whose descriptor this node does not hold (`EXT_PROVIDER_MISSING`), and a
+/// release declaring a validate callback (`MGT_VALIDATION_UNAVAILABLE`). ALLOW pair: a configless binding's empty change
+/// list changes nothing.
+#[test]
+fn s27g_a_patch_the_descriptor_refuses_is_refused() {
+    use nv_stx_errors::{ext, mgt};
+    let d = staged();
+    let digest = d.schema_digest();
+    let stored = Some(&br#"{"mode":"observe"}"#[..]);
+    let refused =
+        |changes: &[Change]| binding_patch(Some(&d), &digest, stored, changes).unwrap_err();
+    assert_eq!(
+        refused(&[set("/mode", json!("turbo"))]),
+        mgt::MGT_FIELD_INVALID
+    );
+    assert_eq!(
+        refused(&[set("/max_id_len", json!(3.5))]),
+        mgt::MGT_FIELD_NOT_INTEGER
+    );
+    assert_eq!(refused(&[unset("/mode")]), mgt::MGT_FIELD_INVALID);
+    for bad in [
+        vec![set("/nope", json!(1))],
+        vec![set("", json!({}))],
+        vec![unset("/mode"), unset("/mode")],
+    ] {
+        assert_eq!(refused(&bad), mgt::MGT_PATCH_PATH_INVALID, "{bad:?}");
+    }
+    let cfg = nv_stx_metadata::records::binding_settings::CONFIGLESS_SCOPES_SHA256;
+    assert_eq!(
+        binding_patch(Some(&d), &cfg, None, &[set("/mode", json!("observe"))]),
+        Err(mgt::MGT_FIELD_INVALID)
+    );
+    assert_eq!(binding_patch(Some(&d), &cfg, None, &[]), Ok((None, 0)));
+    // a binding pinning another schema, or a node with no descriptor
+    let other = [0xab; 32];
+    for desc in [Some(&d), None] {
+        assert_eq!(
+            binding_patch(desc, &other, stored, &[set("/mode", json!("observe"))]),
+            Err(ext::EXT_PROVIDER_MISSING)
+        );
+    }
+    let mut v: Value =
+        serde_json::from_slice(&descriptor_bytes(&scopes(), SCOPES_DIGEST, false)).unwrap();
+    v["callbacks"] = json!([{"name": "check_mode", "kind": "validate", "scope": "bucket_binding",
+        "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+        "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []}]);
+    let with_cb = StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(
+        binding_patch(
+            Some(&with_cb),
+            &digest,
+            stored,
+            &[set("/mode", json!("enforce"))]
+        ),
+        Err(mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+}
+
+/// The staged descriptor built from `value` directly, skipping admission: the lint refuses every secret form today,
+/// so the fail-closed check behind it is reachable only so (ruling R27 item 5).
+fn unadmitted(value: Value) -> StagedDescriptor {
+    let byte_len = serde_json::to_vec(&value).unwrap().len();
+    StagedDescriptor {
+        value,
+        byte_len,
+        package: "pdk-probe".to_owned(),
+        schema_digest: hex_digest(SCOPES_DIGEST),
+    }
+}
+
+fn hex_digest(text: &str) -> [u8; 32] {
+    super::super::plugin_binding::sha256_text(&format!("sha256:{text}")).unwrap()
+}
+
+/// DENY (ruling R27 item 5): a pinned descriptor with a secret field refuses every PATCH `ERR_FEATURE_PLANNED` before
+/// any value is merged, even an empty change list: a non-plain `fields` entry (or one with no sensitivity), and in the
+/// `bucket_binding` schema a `writeOnly`, a `format` of `nv-stx-secret-ref` or an `x-nv-stx-secret*` keyword.
+/// PRESERVE: the same descriptor without them still patches, and a property merely named `format` is no secret.
+#[test]
+fn s27g_a_descriptor_with_a_secret_field_refuses_the_patch() {
+    let base: Value =
+        serde_json::from_slice(&descriptor_bytes(&scopes(), SCOPES_DIGEST, false)).unwrap();
+    let digest = hex_digest(SCOPES_DIGEST);
+    let stored = Some(&br#"{"mode":"observe"}"#[..]);
+    let change = [set("/mode", json!("enforce"))];
+    let mode = "/scopes/0/schema/properties/mode";
+    let mut variants: Vec<Value> = Vec::new();
+    for fields in [
+        json!([{"field_id": "token", "sensitivity": "secret_reference"}]),
+        json!([{"field_id": "token"}]),
+    ] {
+        let mut v = base.clone();
+        v["fields"] = fields;
+        variants.push(v);
+    }
+    for (key, value) in [
+        ("writeOnly", json!(true)),
+        ("format", json!("nv-stx-secret-ref")),
+        ("x-nv-stx-secret", json!(true)),
+    ] {
+        let mut v = base.clone();
+        v.pointer_mut(mode).unwrap()[key] = value;
+        variants.push(v);
+    }
+    for v in variants {
+        let d = unadmitted(v.clone());
+        assert!(d.has_secret_field(), "{v}");
+        for changes in [&change[..], &[]] {
+            assert_eq!(
+                binding_patch(Some(&d), &digest, stored, changes),
+                Err(nv_stx_errors::err::ERR_FEATURE_PLANNED),
+                "{v}"
+            );
+        }
+    }
+    // PRESERVE: plain fields and a property named `format` are no secret; the patch proceeds
+    let mut plain = base.clone();
+    plain["fields"] = json!([{"field_id": "mode", "sensitivity": "plain"}]);
+    assert!(!unadmitted(plain).has_secret_field());
+    let mut named = base.clone();
+    named.pointer_mut("/scopes/0/schema/properties").unwrap()["format"] =
+        json!({"type": "string", "maxLength": 8});
+    assert!(!unadmitted(named).has_secret_field());
+    let d = unadmitted(base);
+    assert!(!d.has_secret_field());
+    let (next, count) = binding_patch(Some(&d), &digest, stored, &change).unwrap();
+    assert_eq!(
+        (next.as_deref(), count),
+        (Some(&br#"{"mode":"enforce"}"#[..]), 1)
     );
 }

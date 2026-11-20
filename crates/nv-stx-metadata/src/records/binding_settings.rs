@@ -36,6 +36,16 @@ pub const CLEARED_AT_CAP: u16 = 0x0006;
 // SEAM-03 INV-MD-39: SEAM-02 §3.12 md.delete-mark 0x0007 (SEAM-03 owner's yes of 18 Nov 2026, row pending in the daily
 // docs PR)
 pub const DELETE_MARK_CAP: u16 = 0x0007;
+/// SEAM-02 §3.12 `compact_code` of `md.binding-output` (minimum version 1, semantics MD): the value header's
+/// `required_caps` names it exactly when a PluginBinding body carries field 17 `output` (S3.5 (b),
+/// [`check_output_caps`]).
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.binding-output 0x0008 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
+pub const BINDING_OUTPUT_CAP: u16 = 0x0008;
+/// SEAM-02 §3.12 `compact_code` of `md.binding-created-by` (minimum version 1, semantics MD): the value header's
+/// `required_caps` names it exactly when a PluginBinding body carries field 30 `created_by`
+/// ([`check_created_by_caps`]).
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.binding-created-by 0x0009 (row pending in the daily docs PR)
+pub const BINDING_CREATED_BY_CAP: u16 = 0x0009;
 /// The shortest settings value: `{}`.
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).
@@ -145,6 +155,43 @@ pub fn check_cleared_at_caps(
         (false, None | Some(false)) | (true, Some(true)) => Ok(()),
         (true, _) => Err(bad("md.cleared_at required without cleared_at_tso")),
         (false, Some(true)) => Err(bad("cleared_at_tso without md.cleared_at")),
+    }
+}
+
+/// S3.5 (b) (SEAM-03 INV-MD-39): the header names [`BINDING_OUTPUT_CAP`] exactly when the body is a PluginBinding that
+/// carries field 17 `output`. `has_output` is `None` for a body of another schema. Both mismatches are refused: the
+/// capability without the field, and the field without the capability (a reader that predates the field would
+/// otherwise refuse the binding as malformed instead of naming the capability it lacks).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when the capability and the field disagree.
+pub fn check_output_caps(
+    required_caps: &[u16],
+    has_output: Option<bool>,
+) -> Result<(), MdCodecError> {
+    let cap = required_caps.contains(&BINDING_OUTPUT_CAP);
+    match (cap, has_output) {
+        (false, None | Some(false)) | (true, Some(true)) => Ok(()),
+        (true, _) => Err(bad("md.binding-output required without output")),
+        (false, Some(true)) => Err(bad("output without md.binding-output")),
+    }
+}
+
+/// (SEAM-03 INV-MD-39) The header names [`BINDING_CREATED_BY_CAP`] exactly when the body is a PluginBinding that
+/// carries field 30 `created_by`. `has_created_by` is `None` for a body of another schema. Both mismatches are refused,
+/// as [`check_output_caps`]'s.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when the capability and the field disagree.
+pub fn check_created_by_caps(
+    required_caps: &[u16],
+    has_created_by: Option<bool>,
+) -> Result<(), MdCodecError> {
+    let cap = required_caps.contains(&BINDING_CREATED_BY_CAP);
+    match (cap, has_created_by) {
+        (false, None | Some(false)) | (true, Some(true)) => Ok(()),
+        (true, _) => Err(bad("md.binding-created-by required without created_by")),
+        (false, Some(true)) => Err(bad("created_by without md.binding-created-by")),
     }
 }
 
@@ -569,6 +616,46 @@ mod tests {
             check_lineage_caps(&[LINEAGE_CAP], None).is_err(),
             "cap on another schema"
         );
+    }
+
+    /// S3.5 (b): `md.binding-output` goes with PluginBinding field 17 and with nothing else. Both refusals: the
+    /// capability without the field (and on another schema), and the field without the capability.
+    #[test]
+    fn s35b_binding_output_capability_iff_output() {
+        assert_eq!(BINDING_OUTPUT_CAP, 0x0008);
+        check_output_caps(&[], None).unwrap();
+        check_output_caps(&[], Some(false)).unwrap();
+        check_output_caps(&[BINDING_OUTPUT_CAP], Some(true)).unwrap();
+        check_output_caps(&[BINDING_SETTINGS_CAP, BINDING_OUTPUT_CAP], Some(true)).unwrap();
+        // the settings capability is not this rule's
+        check_output_caps(&[BINDING_SETTINGS_CAP], Some(false)).unwrap();
+        assert!(
+            check_output_caps(&[BINDING_SETTINGS_CAP], Some(true)).is_err(),
+            "field without cap"
+        );
+        assert!(
+            check_output_caps(&[BINDING_OUTPUT_CAP], Some(false)).is_err(),
+            "cap without field"
+        );
+        assert!(
+            check_output_caps(&[BINDING_OUTPUT_CAP], None).is_err(),
+            "cap on another schema"
+        );
+    }
+
+    /// `md.binding-created-by` goes with PluginBinding field 30 and with nothing else: ALLOW the pair and neither;
+    /// DENY the capability without the field (and on another schema) and the field without the capability.
+    #[test]
+    fn binding_created_by_capability_iff_created_by() {
+        assert_eq!(BINDING_CREATED_BY_CAP, 0x0009);
+        check_created_by_caps(&[], None).unwrap();
+        check_created_by_caps(&[], Some(false)).unwrap();
+        check_created_by_caps(&[BINDING_CREATED_BY_CAP], Some(true)).unwrap();
+        check_created_by_caps(&[BINDING_OUTPUT_CAP, BINDING_CREATED_BY_CAP], Some(true)).unwrap();
+        check_created_by_caps(&[BINDING_OUTPUT_CAP], Some(false)).unwrap();
+        assert!(check_created_by_caps(&[BINDING_OUTPUT_CAP], Some(true)).is_err());
+        assert!(check_created_by_caps(&[BINDING_CREATED_BY_CAP], Some(false)).is_err());
+        assert!(check_created_by_caps(&[BINDING_CREATED_BY_CAP], None).is_err());
     }
 
     /// S6.23: `md.cleared_at` goes with a stamped ObjectHead and with nothing else. Both refusals: the capability

@@ -76,12 +76,21 @@ impl DriveConfig {
 /// A pool's `POOL.desc` identity, as every kind-1 locator names it (SEAM-04 §3.14).
 pub(crate) trait PoolIdOf {
     fn pool_id(&self) -> DriveId;
+    /// s627q C1: the pool's CP-014 data-I/O counters, for the drain log (`pools::DataIoDrainLog`); `None` for a pool
+    /// that has none (the test doubles).
+    #[cfg(feature = "provider-cp-014")]
+    fn data_io_stats(&self) -> Option<nv_stx_cp_014_xfs_store::data_io::DataIoStats> {
+        None
+    }
 }
 
 #[cfg(feature = "provider-cp-014")]
 impl PoolIdOf for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
     fn pool_id(&self) -> DriveId {
         self.store().config().pool_id
+    }
+    fn data_io_stats(&self) -> Option<nv_stx_cp_014_xfs_store::data_io::DataIoStats> {
+        Some(self.store().data_io_stats())
     }
 }
 

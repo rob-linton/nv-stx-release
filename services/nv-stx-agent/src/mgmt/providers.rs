@@ -873,17 +873,19 @@ struct Restart {
 /// runs it on its own short-lived thread (S2.2 task 5d-b).
 pub(crate) type Stopper = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>;
 
-/// The least time between two `UnitControl Stop` requests for one instance ([`ProviderSet::stop_unwanted`]), so that a
-/// persistent refusal cannot spin the helper queue.
+/// The least time between two `UnitControl Stop` requests for one instance bound to the same record
+/// ([`ProviderSet::stop_unwanted`]), so that a persistent refusal cannot spin the helper queue. A newer record's Stop is
+/// never held back by an older record's (43r5 EX17-CANCEL).
 pub(crate) const STOP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One instance's owed Stop: whether one is in flight, when the last one was queued, and the seq of the record a Stop
-/// was executed for. An executed Stop is not asked again for the same record, even if a socket path outlives it (the
-/// template's `RemoveOnStop=yes` removes it, but a file left by an older template stays); a newer record clears it.
+/// One instance's owed Stop: whether one is in flight, when the last one was queued and the seq it was bound to, and
+/// the seq of the record a Stop was executed for. An executed Stop is not asked again for the same record, even if a
+/// socket path outlives it (the template's `RemoveOnStop=yes` removes it, but a file left by an older template stays);
+/// a newer record clears it.
 #[derive(Default)]
 struct Stopping {
     in_flight: Arc<AtomicBool>,
-    last: Option<Instant>,
+    last: Option<(Instant, u64)>,
     done: Arc<Mutex<Option<u64>>>,
     /// The teardown mode of a revoke or a removal this process journalled for the instance, keyed by that record's seq
     /// (S2.2 M3 [`ProviderSet::note_revoke`]; S2.2 task 5d-b-3 [`ProviderSet::note_removal`]): read only while that
@@ -1550,7 +1552,7 @@ impl ProviderSet {
                         // the Stop is taken now, bound to the record's seq
                         let on_end = st.held.take().and_then(|h| h.on_end);
                         st.in_flight.store(true, Ordering::SeqCst);
-                        st.last = Some(Instant::now());
+                        st.last = Some((Instant::now(), seq));
                         let sup = slot.take();
                         status.set(ProviderState::NotInstalled);
                         let ctl = Arc::new(DrainCtl::new(preempted == Some(spec.instance)));
@@ -1631,7 +1633,8 @@ impl ProviderSet {
     /// Queues the `UnitControl Stop` of every instance in `stop` (its current installation's latest `0x8032` record is
     /// desired disabled, failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's
     /// seq, unless one is in
-    /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
+    /// flight for it, the last for that same record was queued less than the Stop interval ago (none yet, or the last
+    /// was for another record: at once), or one was already
     /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
     /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
     /// fallback is not in `stop`), and nothing on `Err` (A1 mirror: an unreadable journal stops nothing).
@@ -1670,8 +1673,11 @@ impl ProviderSet {
             }
             *done = None;
             drop(done);
+            // SEAM-16 INV-EXT-13: the interval holds back only a repeat for this record; a newer one is stopped at once
             if st.in_flight.load(Ordering::SeqCst)
-                || st.last.is_some_and(|t| t.elapsed() < self.stop_interval)
+                || st
+                    .last
+                    .is_some_and(|(t, q)| q == seq && t.elapsed() < self.stop_interval)
                 || !socket_live(&(self.cfg)(spec).unit_socket)
             {
                 continue;
@@ -1680,7 +1686,7 @@ impl ProviderSet {
                 continue;
             };
             st.in_flight.store(true, Ordering::SeqCst);
-            st.last = Some(Instant::now());
+            st.last = Some((Instant::now(), seq));
             // S2.2 M3: the Stop is taken; a mode held for it is spent (here, cancel: no session is held), and a
             // removal's operation is told by this Stop (S2.2 task 5d-b-3)
             let on_end = st.held.take().and_then(|h| h.on_end);
@@ -2131,6 +2137,31 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
     }
 }
 
+/// (S5.8 slice 9) The agent's frontend reconciler's one internal request, on CP-023's supervised session: the closed
+/// `ingress_group.frontend_config.internal` op on its own method (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8
+/// slice 9, option b)). The session is the one the supervisor dialled as the agent's account, which CP-023 checks by
+/// `SO_PEERCRED` before `HELLO`; the request carries no principal.
+impl crate::frontend::InternalRoute for ProviderSet {
+    fn internal(
+        &self,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
+        self.route_method_to(
+            CP023.instance,
+            nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
+            nv_stx_mgmt_api::dispatch::METHOD_FRONTEND_CONFIG_INTERNAL,
+            request,
+            relay,
+        )
+    }
+}
+
 impl ProviderSet {
     /// One routed request on `instance`'s supervised session (CP-023, CP-005 or CP-020's management session), held for
     /// the whole dispatch (nested requests included); [`RouteFailure::NotSent`] when the instance is not hosted or not running.
@@ -2138,6 +2169,29 @@ impl ProviderSet {
         &self,
         instance: &'static str,
         role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
+        self.route_method_to(
+            instance,
+            role,
+            nv_stx_mgmt_api::dispatch::METHOD_ROUTE,
+            request,
+            relay,
+        )
+    }
+
+    /// [`Self::route_to`] on `method` of the family.
+    fn route_method_to(
+        &self,
+        instance: &'static str,
+        role: nv_stx_mgmt_api::discovery::ProviderRole,
+        method: u16,
         request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
@@ -2159,12 +2213,13 @@ impl ProviderSet {
             .and_then(Option::as_ref)
             .map(|s| Arc::clone(&s.control))
             .ok_or(RouteFailure::NotSent)?;
-        route_on(
+        route_on_method(
             instance,
             &control,
             CP023_SESSION_WAIT,
             || self.running_release(instance),
             role,
+            method,
             request,
             relay,
         )
@@ -2202,12 +2257,40 @@ const CP023_SESSION_WAIT: Duration = Duration::from_secs(4);
 /// production): past it, [`RouteFailure::NotSent`] (503 `EXT_PROVIDER_UNAVAILABLE`), with nothing sent and neither
 /// `digest` nor `relay` called. `digest` gives the admitted release of the session held (its supervisor set it before
 /// storing the session).
+#[cfg_attr(not(test), allow(dead_code))]
 fn route_on(
     instance: &'static str,
     control: &Control,
     wait: Duration,
     digest: impl FnOnce() -> Option<[u8; 32]>,
     role: nv_stx_mgmt_api::discovery::ProviderRole,
+    request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+    relay: &mut dyn FnMut(
+        &[u8; 32],
+        nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+    ) -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure> {
+    route_on_method(
+        instance,
+        control,
+        wait,
+        digest,
+        role,
+        nv_stx_mgmt_api::dispatch::METHOD_ROUTE,
+        request,
+        relay,
+    )
+}
+
+/// [`route_on`] on `method` of the family (S5.8 slice 9: the frontend reconciler's internal method).
+#[allow(clippy::too_many_arguments)] // route_on's inputs and the method
+fn route_on_method(
+    instance: &'static str,
+    control: &Control,
+    wait: Duration,
+    digest: impl FnOnce() -> Option<[u8; 32]>,
+    role: nv_stx_mgmt_api::discovery::ProviderRole,
+    method: u16,
     request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
     relay: &mut dyn FnMut(
         &[u8; 32],
@@ -2226,7 +2309,7 @@ fn route_on(
     };
     let digest = digest().ok_or(RouteFailure::NotSent)?;
     let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
-    super::cluster_dispatch::dispatch_on(session, &digest, role, request, relay)
+    super::cluster_dispatch::dispatch_on_method(session, &digest, role, method, request, relay)
 }
 
 fn liveness(mut watch: UnixStream) -> String {

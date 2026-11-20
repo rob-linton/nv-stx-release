@@ -351,6 +351,8 @@ pub(crate) async fn build(
             ProductRefused::Internal(format!("metadata-value sealer: {}", e.code()))
         })?;
     }
+    // OQ-D0-17 (B) slice 1: the broker's meta-health read, over CP-019's own PD endpoints and link
+    let meta_health = authority.meta_health_reader();
     let authority = Arc::new(authority);
     tracing::info!(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
@@ -369,14 +371,18 @@ pub(crate) async fn build(
     }
     // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
     // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
-    Ok(adapter(
+    let built = adapter(
         stand_ins,
         SharedAuthority(Arc::clone(&authority)),
         id.cluster,
         rings,
         SyncedUpper::PRODUCT,
     )
-    .with_meter(meter_ports(authority, accept)))
+    .with_meter(meter_ports(authority, accept));
+    Ok(match meta_health {
+        Some(r) => built.with_meta_health(Arc::new(r)),
+        None => built,
+    })
 }
 
 /// The product META host's store alone, for identity `id`: the meta-plane credential re-checked, CP-019's PD

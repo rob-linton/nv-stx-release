@@ -324,6 +324,8 @@ fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> Deri
         // (S4.7, SEAM-14 §3.16, merged from main) the invoking principal's product decision runs before the lineage
         // owner read: the bucket's owner, whose PutObject the CP-018 fixture allows
         invoker: Some(fx::p(fx::OWNER)),
+        // the bed's dev gate has no binding record: the sink's own `[dev_gate] output_grant`
+        grant: nv_stx_extension_api::publication::OutputGrant::Host,
     }
 }
 
@@ -623,7 +625,7 @@ type Erased = Arc<dyn Any + Send + Sync>;
 struct Captured(Mutex<Option<(Erased, Erased)>>);
 
 impl DataSink for Captured {
-    fn hosted(&self, engine: Erased, store: Erased) {
+    fn hosted(self: Arc<Self>, engine: Erased, store: Erased) {
         *self.0.lock().unwrap() = Some((engine, store));
     }
 }
@@ -727,7 +729,7 @@ fn commit_between(
 )]
 async fn revoke_between(
     meta: &SharedAuthority,
-    sink_with: &impl Fn(Option<BetweenHook>) -> DerivedSink,
+    sink_with: &impl Fn(Option<BetweenHook>) -> DerivedSink<SharedBedSource>,
     source: &nv_stx_types::context::RequestContext,
     pool_root: &Path,
     case: &str,
@@ -835,7 +837,11 @@ impl Bed {
     /// The sink as `ExecHost::derived_sink` builds it, with `lineage` (the key on, `READER` owning the binding) or not,
     /// and the `between` test seam (S3.5 key-on item 7: awaited after the owner read, before the publication
     /// transaction).
-    fn sink(&self, lineage: Option<LineageBinding>, between: Option<BetweenHook>) -> DerivedSink {
+    fn sink(
+        &self,
+        lineage: Option<LineageBinding>,
+        between: Option<BetweenHook>,
+    ) -> DerivedSink<SharedBedSource> {
         DerivedSink {
             meta: self.meta.clone(),
             reads: self.reads.clone(),

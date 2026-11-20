@@ -82,6 +82,11 @@ pub const MAX_REQUEST_BYTES: u64 = 64 << 10;
 /// The longest unit name accepted.
 const MAX_UNIT_BYTES: usize = 128;
 
+/// (S5.8 slice 9) The HAProxy frontend unit (SEAM-19 §3.5 `nv-stx-frontend.service`, `ExecReload=`): the helper's
+/// `UnitControl` accepts it for [`UnitOp::Reload`] only, with no instance token and an all-zero `expected_release`
+/// (a third-party runtime, no admitted nv-stx release); every other op on it is refused.
+pub const FRONTEND_UNIT: &str = "nv-stx-frontend.service";
+
 /// The `UnitControl` operations (SEAM-19 §3.6 `UnitOp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,8 +234,8 @@ impl FromStr for HostedInstance {
 
 /// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
 /// instance, or (the co-owners' Q2 lift, 13 November 2026) a role, `{"role": "kms"}` on the wire. The parser builds a
-/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`, `lb`); every other role is reserved and
-/// refused, and the helper checks the role again before it acts.
+/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`, `lb`, `metadata-tikv`,
+/// `metadata-pd`); every other role is reserved and refused, and the helper checks the role again before it acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationTarget {
     /// `installations/<instance>/`.
@@ -245,17 +250,18 @@ pub const fn role_target_name(role: ServiceRole) -> &'static str {
     crate::readiness::role_name(role)
 }
 
-/// Reads a role target: a known role name that is activated (`kms`, `storage`, `lb`); a known role that is not is
-/// reserved.
+/// Reads a role target: a known role name that is activated (`kms`, `storage`, `lb`, `metadata-tikv`, `metadata-pd`);
+/// a known role that is not is reserved.
 fn role_target(s: &str) -> Result<ServiceRole, RequestInvalid> {
     let role = ServiceRole::ALL
         .into_iter()
         .find(|r| role_target_name(*r) == s)
         .ok_or(RequestInvalid("target role is not a service role name"))?;
-    // the co-owners' Q2 lift, the XO's q134 and S4.22: kms, storage and lb, every other role reserved
+    // the co-owners' Q2 lift, the XO's q134, S4.22 and OQ-D0-17 (B): kms, storage, lb, metadata-tikv and metadata-pd,
+    // every other role reserved
     if !crate::role_activation::activated(role) {
         return Err(RequestInvalid(
-            "target role is reserved: only kms, storage and lb are activated",
+            "target role is reserved: only kms, storage, lb, metadata-tikv and metadata-pd are activated",
         ));
     }
     Ok(role)
@@ -319,6 +325,20 @@ pub enum HelperAction {
         /// The development session that asked (the capture label's `session`).
         session: DevSessionId,
     },
+    /// A development CPU profile (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): `perf record` of the running provider
+    /// process of `instance` for `spec`, bound as [`Self::DevDump`] is. Development mode only.
+    DevProfile {
+        /// The installation.
+        installation_id: InstallationId,
+        /// Its hosted provider instance.
+        instance: HostedInstance,
+        /// The capture's ID: the profile writer unit's instance and the profile files' stem.
+        capture_id: CaptureId,
+        /// The development session that asked (the profile label's `session`).
+        session: DevSessionId,
+        /// Seconds and samples per second, each in its range.
+        spec: crate::dev_dump::ProfileSpec,
+    },
 }
 
 impl HelperAction {
@@ -331,6 +351,7 @@ impl HelperAction {
             Self::ActivateGeneration { .. } => "activate_generation",
             Self::InstallUnit { .. } => "install_unit",
             Self::DevDump { .. } => "dev_dump",
+            Self::DevProfile { .. } => "dev_profile",
         }
     }
 }
@@ -403,6 +424,14 @@ enum RawAction {
         instance: String,
         capture_id: String,
         session: String,
+    },
+    DevProfile {
+        installation_id: String,
+        instance: String,
+        capture_id: String,
+        session: String,
+        seconds: u64,
+        hz: u64,
     },
 }
 
@@ -557,6 +586,24 @@ impl HelperRequest {
                 capture_id: text(&capture_id, "capture_id is not a capture ID")?,
                 session: text(&session, "session is not a development session ID")?,
             },
+            RawAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                seconds,
+                hz,
+            } => HelperAction::DevProfile {
+                installation_id: text(
+                    &installation_id,
+                    "installation_id is not an installation ID",
+                )?,
+                instance: instance.parse()?,
+                capture_id: text(&capture_id, "capture_id is not a capture ID")?,
+                session: text(&session, "session is not a development session ID")?,
+                spec: crate::dev_dump::ProfileSpec::new(seconds, hz)
+                    .ok_or(RequestInvalid("seconds or hz is out of range"))?,
+            },
         };
         Ok(Self {
             request_id: text(&raw.request_id, "request_id is not an operation ID")?,
@@ -668,6 +715,24 @@ impl HelperRequest {
                 action.insert("instance".into(), Value::String(instance.as_str().into()));
                 action.insert("capture_id".into(), Value::String(capture_id.to_string()));
                 action.insert("session".into(), Value::String(session.to_string()));
+            }
+            HelperAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                spec,
+            } => {
+                action.insert("verb".into(), Value::String("dev_profile".into()));
+                action.insert(
+                    "installation_id".into(),
+                    Value::String(installation_id.to_string()),
+                );
+                action.insert("instance".into(), Value::String(instance.as_str().into()));
+                action.insert("capture_id".into(), Value::String(capture_id.to_string()));
+                action.insert("session".into(), Value::String(session.to_string()));
+                action.insert("seconds".into(), Value::from(spec.seconds()));
+                action.insert("hz".into(), Value::from(spec.hz()));
             }
         }
         let mut m = serde_json::Map::new();
@@ -1324,16 +1389,20 @@ mod tests {
         assert!(parse(&with_action(activate())).is_ok());
     }
 
-    /// The co-owners' Q2 lift (13 November 2026), the XO's q134 (storage) and S4.22 (lb). ALLOW: `{"role": "kms"}`
-    /// reads as `Role(Kms)`, `{"role": "storage"}` as `Role(Storage)` and `{"role": "lb"}` as `Role(Lb)`, each
-    /// round-tripping through `to_json` in the wire shape written out here. DENY: every other role name is reserved, an
-    /// unknown name, a `null` member, a role beside an installation and an extra member are refused.
+    /// The co-owners' Q2 lift (13 November 2026), the XO's q134 (storage), S4.22 (lb) and OQ-D0-17 (B) slice 2 (the
+    /// TiKV and PD members). ALLOW: `{"role": "kms"}` reads as `Role(Kms)`, `{"role": "storage"}` as `Role(Storage)`,
+    /// `{"role": "lb"}` as `Role(Lb)`, `{"role": "metadata-tikv"}` as `Role(MetadataTikv)` and `{"role":
+    /// "metadata-pd"}` as `Role(MetadataPd)`, each round-tripping through `to_json` in the wire shape written out here.
+    /// DENY: every other role name is reserved, an unknown name, a `null` member, a role beside an installation and an
+    /// extra member are refused.
     #[test]
     fn the_kms_role_target_reads_and_every_other_role_is_reserved() {
         for (name, role) in [
             ("kms", ServiceRole::Kms),
             ("storage", ServiceRole::Storage),
             ("lb", ServiceRole::Lb),
+            ("metadata-tikv", ServiceRole::MetadataTikv),
+            ("metadata-pd", ServiceRole::MetadataPd),
         ] {
             let mut a = activate();
             a["target"] = json!({ "role": name });
@@ -1353,21 +1422,13 @@ mod tests {
             assert_eq!(wire["action"], a);
             assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
         }
-        for name in [
-            "agent",
-            "console",
-            "verifier",
-            "plugin-worker",
-            "metadata-tikv",
-            "metadata-pd",
-            "frontend",
-        ] {
+        for name in ["agent", "console", "verifier", "plugin-worker", "frontend"] {
             let mut a = activate();
             a["target"] = json!({ "role": name });
             assert_eq!(
                 parse(&with_action(a)),
                 Err(RequestInvalid(
-                    "target role is reserved: only kms, storage and lb are activated"
+                    "target role is reserved: only kms, storage, lb, metadata-tikv and metadata-pd are activated"
                 )),
                 "{name}"
             );

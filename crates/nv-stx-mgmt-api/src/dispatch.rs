@@ -66,8 +66,20 @@ pub const FAMILY_ID: &str = "nv-stx.mgmt-handler.v1";
 /// [`FAMILY_ID`]'s major version.
 pub const FAMILY_MAJOR: u32 = 1;
 /// (KMS 2e (ii-a2)) The `DISPATCH` method of one routed request on [`FAMILY_ID`]: the body is a [`DispatchRequest`],
-/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family.
+/// the result a [`DispatchResponse`]. The only method a routed request rides (S5.8 slice 9 adds the closed internal
+/// [`METHOD_FRONTEND_CONFIG_INTERNAL`]).
 pub const METHOD_ROUTE: u16 = 1;
+/// (S5.8 slice 9; SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)) The `DISPATCH` method of the
+/// one closed internal operation, [`OPERATION_FRONTEND_CONFIG_INTERNAL`], which only the agent's frontend reconciler
+/// sends on CP-023's `nvpv/1` session (authenticated by `SO_PEERCRED` as the agent's account). The body is a
+/// [`DispatchRequest`] with field 3 (the agent's own cluster) and no principal, chain, parameter, query, key or body;
+/// the result a [`DispatchResponse`]. It is in no route registry row and has no CLI verb; CP-023 refuses every other
+/// operation on it, and refuses this operation on [`METHOD_ROUTE`].
+/// Its number is `0x0010`, apart from the routed method and from the low numbers existing harnesses probe as unserved.
+pub const METHOD_FRONTEND_CONFIG_INTERNAL: u16 = 0x0010;
+/// (S5.8 slice 9) The one operation [`METHOD_FRONTEND_CONFIG_INTERNAL`] carries: the rendered HAProxy configuration of
+/// this node's own `[frontend]` binding, `{text, digest, revision}`, read-only.
+pub const OPERATION_FRONTEND_CONFIG_INTERNAL: &str = "ingress_group.frontend_config.internal";
 /// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
 /// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
 pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;

@@ -10,11 +10,16 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service`, `nv-stx-storage.service` and, since S4.22, `nv-stx-lb.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, `nv-stx-storage.service`, since S4.22 `nv-stx-lb.service`, and since OQ-D0-17 (B) slice 2
+//!    the third-party-runtime `nv-stx-tikv.service` and `nv-stx-pd.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
 //!    so a role unit can always be stopped (the co-owners' Stop ruling, Q-c, 13 Nov 2026); every other op is refused.
+//!    The metadata members are the exception (OQ-D0-17 (B) slice 3, review L3 and L4): their `Stop` needs the epoch
+//!    and a `journal_seq` naming the role's current `activating` record, which only the agent's quorum-gated roll
+//!    journals ([`gated_meta_stop`]), and their `Start` and `Restart` also need the rendered budget drop-in
+//!    ([`preset_rendered`]).
 //!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
@@ -42,6 +47,11 @@
 //!      `expected_release`, the persisted epoch and its service account;
 //!    - when the journal cannot be read whole, `Stop` still passes on the unit rule alone (a provider can always be
 //!      stopped; logged at warn), while `Start` fails closed (whether a record exists is unknown);
+//!
+//!    (S5.8 slice 9) `nv-stx-frontend.service` (HAProxy) has its own rule ([`authorize_frontend`]): `Reload` only, no
+//!    instance token, an all-zero `expected_release` and the persisted epoch; `systemctl reload` of it is the whole
+//!    action, and start, stop, restart and reload_dropins of it are refused. CP-023's service drop-in also carries
+//!    node.toml's `[frontend]` binding (`node_environment`);
 //! 5. acts: `Start` writes the socket and service drop-ins, both rendered by the row
 //!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
 //!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment; for a row
@@ -96,14 +106,15 @@ use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
     INTERIM_PROVIDER_UNITS, INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit,
-    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account,
-    interim_provider_unit,
+    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, frontend_environment,
+    interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
-    ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
+    ActivationTarget, FRONTEND_UNIT, HelperAction, HelperRequest, HelperResult, LaunchToken,
+    Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
@@ -238,6 +249,35 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
         activation: Activation::Required,
         adopts_link: true,
     },
+    // The TiKV store and the PD member (OQ-D0-17 (B) slice 2): third-party-runtime releases of the pinned v8.5.8
+    // binaries (`cargo xtask package-runtime`), one unit each (packaging/meta/systemd/nv-stx-{tikv,pd}.service:
+    // `User=nvstx-tikv`, shared, SEAM-19 §3.4; `ExecStart=` below `roles/<role>/active/bin/<entrypoint>`). The role is
+    // the SEAM-18 `svc` spelling, as every row's. `Required`: activated one member at a time through
+    // `ActivateGeneration` (slice 3 drives the roll); never an adopted link, since no card has a hand-laid one.
+    RoleUnit {
+        unit: "nv-stx-tikv.service",
+        role: "metadata-tikv",
+        entrypoint: "tikv-server",
+        env_file: "nv-stx-tikv.service.env",
+        service_role: ServiceRole::MetadataTikv,
+        kind: ArtifactKind::ThirdPartyRuntime,
+        class: ExecutionClass::ThirdPartyRuntime,
+        account: "nvstx-tikv",
+        activation: Activation::Required,
+        adopts_link: false,
+    },
+    RoleUnit {
+        unit: "nv-stx-pd.service",
+        role: "metadata-pd",
+        entrypoint: "pd-server",
+        env_file: "nv-stx-pd.service.env",
+        service_role: ServiceRole::MetadataPd,
+        kind: ArtifactKind::ThirdPartyRuntime,
+        class: ExecutionClass::ThirdPartyRuntime,
+        account: "nvstx-tikv",
+        activation: Activation::Required,
+        adopts_link: false,
+    },
 ];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
@@ -277,6 +317,8 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// (S5.8 slice 9) `systemctl reload nv-stx-frontend.service`: HAProxy re-reads its configuration.
+    ReloadFrontend,
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
     /// `systemd-sysusers --inline <line>`: a compiled row's own account line
@@ -300,6 +342,7 @@ impl Call {
             Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
             Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
             Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::ReloadFrontend => v(&[SYSTEMCTL, "reload", FRONTEND_UNIT]),
             Self::Sysusers(d) => vec![
                 SYSTEMD_SYSUSERS.to_owned(),
                 format!(
@@ -900,6 +943,8 @@ pub(crate) enum Plan {
     },
     /// Stop a role unit and remove its instance token.
     RoleStop(&'static RoleUnit),
+    /// (S5.8 slice 9) `systemctl reload` of [`FRONTEND_UNIT`].
+    FrontendReload,
 }
 
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
@@ -911,13 +956,31 @@ fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
 /// The service drop-in lines of `row`'s node.toml settings (S4.28 R2b; `InterimProviderUnit::node_environment`):
 /// empty, and node.toml not read, for a row with none; otherwise read from the root-owned `/etc/nv-stx/node.toml` and
 /// checked again by the writer. A missing or refused value refuses the Start before anything is written.
+///
+/// (S5.8 slice 9) CP-023's row also carries this node's `[frontend]` binding
+/// (`nv_stx_config::bootstrap::frontend_environment`), the only scope its closed internal frontend-config op renders
+/// (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b); interim (D3), replaced by the assignment
+/// record (SEAM-11/12)). It never refuses the Start: node.toml missing, untrusted or without `[frontend]` writes no
+/// such line, and CP-023 then holds no binding (its internal op refuses, fail closed).
 fn node_environment(h: &Host, row: &InterimProviderUnit) -> Result<String, Refusal> {
-    if row.node_environment.is_empty() {
-        return Ok(String::new());
+    let mut text = if row.node_environment.is_empty() {
+        String::new()
+    } else {
+        let node = read_node(h)?;
+        row.node_environment(&node.bmc)
+            .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))?
+    };
+    if row.instance == "cp-023" {
+        // SEAM-14 INV-AUZ-15: the binding comes from the root-owned node.toml only, never from the request
+        match read_node(h) {
+            Ok(node) => text.push_str(&frontend_environment(row.instance, node.frontend.as_ref())),
+            Err(r) => {
+                tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = row.service,
+                    f.detail = %r.detail, "drain-queue: no frontend binding in CP-023's drop-in (node.toml unread)");
+            }
+        }
     }
-    let node = read_node(h)?;
-    row.node_environment(&node.bmc)
-        .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))
+    Ok(text)
 }
 
 /// The root-owned `/etc/nv-stx/node.toml`, parsed: a regular file of root's, neither group- nor other-writable and at
@@ -1021,6 +1084,10 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
+    // S5.8 slice 9: the HAProxy frontend unit has its own rule, Reload only ([`authorize_frontend`])
+    if unit.as_str() == FRONTEND_UNIT {
+        return authorize_frontend(req, journal);
+    }
     // a role unit of the compiled set has its own rule (module doc, step 4)
     if let Some(role) = role_unit(unit.as_str()) {
         return authorize_role(h, agent, req, role, journal);
@@ -1260,7 +1327,12 @@ pub(crate) fn authorize_role(
                 )));
             }
             // a role unit can always be stopped (the co-owners' ruling Q-c, 13 November 2026): Stop reads no journal
-            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule
+            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule. A metadata
+            // member is the exception (OQ-D0-17 (B) slice 3, review L3): stopping it can drop PD's or TiKV's quorum,
+            // so it is stopped only under the quorum-gated roll's own journal state
+            if is_meta_role(row) {
+                gated_meta_stop(req, row, journal)?;
+            }
             return Ok(Plan::RoleStop(row));
         }
         other => {
@@ -1300,6 +1372,10 @@ pub(crate) fn authorize_role(
     match row.activation {
         Activation::Required => current_activation(h, agent, req, row, &release, journal)?,
     }
+    // OQ-D0-17 (B) slice 3, review L4: a metadata member never starts without its rendered budget
+    if is_meta_role(row) {
+        preset_rendered(h, row.unit)?;
+    }
     tracing::info!(
         svc = "agent",
         instance = "nv-stx-helper",
@@ -1315,6 +1391,101 @@ pub(crate) fn authorize_role(
         release,
         token: token.clone(),
     })
+}
+
+/// The authority of a `UnitControl` naming [`FRONTEND_UNIT`] (S5.8 slice 9; SEAM-19 §3.5 `ExecReload=`, §3.6
+/// `UnitOp::Reload`; SEAM-12 §3.10.4): `Reload` only, with no instance token, an all-zero `expected_release` (HAProxy
+/// is a third-party runtime with no admitted nv-stx release) and the persisted epoch. `Start`, `Stop`, `Restart` and
+/// `ReloadDropins` are refused: the agent's frontend reconciler only ever asks a running HAProxy to re-read its
+/// configuration, and what runs is the unit's own business.
+fn authorize_frontend(
+    req: &HelperRequest,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        instance_token,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
+    // SEAM-19 INV-DEP-34: one verb on one compiled unit, never a start, stop or restart of it
+    if *op != UnitOp::Reload {
+        return Err(Refusal::refused(format!(
+            "op {} is not reload: {FRONTEND_UNIT} accepts reload only",
+            op.as_str()
+        )));
+    }
+    if instance_token.is_some() {
+        return Err(Refusal::refused(format!(
+            "an instance_token is not accepted for {FRONTEND_UNIT}"
+        )));
+    }
+    if expected_release.0 != [0; 32] {
+        return Err(Refusal::refused(format!(
+            "expected_release must be all zero for {FRONTEND_UNIT}: it has no admitted nv-stx release"
+        )));
+    }
+    persisted_epoch(req, journal)?;
+    Ok(Plan::FrontendReload)
+}
+
+/// Whether `row` is a metadata member's (the third-party-runtime TiKV store or PD member, OQ-D0-17 (B)).
+fn is_meta_role(row: &RoleUnit) -> bool {
+    matches!(
+        row.service_role,
+        ServiceRole::MetadataTikv | ServiceRole::MetadataPd
+    )
+}
+
+/// The rule of a metadata member's `Stop` (OQ-D0-17 (B) slice 3, review L3): the helper has no view of PD, so the
+/// quorum gate stays in the agent, and the helper refuses every stop the gate did not pass. The request's
+/// `journal_seq` must name the role's latest `RoleActivation` record, in state `activating`: the install/restart
+/// boundary, which only the agent's roll journals, after its quorum gate and drain. The epoch must be the persisted
+/// one. Anything else (no record, an `active` or `failed` record, a superseded one) is refused with nothing stopped.
+fn gated_meta_stop(
+    req: &HelperRequest,
+    row: &RoleUnit,
+    journal: &mut dyn JournalSource,
+) -> Result<(), Refusal> {
+    persisted_epoch(req, journal)?;
+    let folds = journal.role_activations()?;
+    let last = folds.get(&row.service_role.code()).map(|f| &f.last);
+    match last {
+        Some(l) if l.seq == req.journal_seq && l.record.state == ActivationState::Activating => {
+            Ok(())
+        }
+        _ => Err(Refusal::refused(format!(
+            "stop of metadata member {} needs journal_seq naming role {}'s current activating RoleActivation record \
+             (only the agent's quorum-gated roll journals one); journal_seq {} does not",
+            row.unit, row.role, req.journal_seq
+        ))),
+    }
+}
+
+/// The rule of a metadata member's `Start` or `Restart` (OQ-D0-17 (B) slice 3, review L4): its budget drop-in
+/// (`/usr/local/lib/systemd/system/<unit>.d/50-nv-stx-preset.conf`, which `install_unit` writes) must be rendered, so
+/// its memory, CPU, `TasksMax` and `LimitNOFILE` never come from nothing. A missing file, or one that is not the
+/// renderer's (its stamp line), is refused with nothing started.
+fn preset_rendered(h: &Host, unit: &str) -> Result<(), Refusal> {
+    let file = nv_stx_config::preset::PRESET_DROPIN;
+    let dir = format!("{unit}.d");
+    let text = match fsview::open_dir(&h.root, UNIT_DIR_REL)
+        .and_then(|units| fsview::open_dir(&units, &dir))
+    {
+        Ok(d) => read_beneath(&d, file)?,
+        Err(_) => None,
+    };
+    match text {
+        Some(t) if t.starts_with(b"# nv-stx preset=") => Ok(()),
+        _ => Err(Refusal::refused(format!(
+            "{unit} has no rendered {dir}/{file}: a metadata member is started only under its budget"
+        ))),
+    }
 }
 
 /// The request's `expected_development_epoch` must be the persisted one (§3.6 helper rules); an unreadable journal
@@ -1395,14 +1566,15 @@ fn current_activation(
 }
 
 /// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift and the XO's q134:
-/// kms and storage; S4.22: lb; the parser already refused every other role, checked again here) whose compiled row is
+/// kms and storage; S4.22: lb; OQ-D0-17 (B): metadata-tikv and metadata-pd; the parser already refused every other
+/// role, checked again here) whose compiled row is
 /// [`Activation::Required`]. Reads no journal, so any other role is refused before any journal read or write.
 fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
     role_row(role)
         .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "role {role:?} is reserved: only kms, storage and lb are activated"
+                "role {role:?} is reserved: only kms, storage, lb, metadata-tikv and metadata-pd are activated"
             ))
         })
 }
@@ -1875,6 +2047,10 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 unit.unit
             ))
         }
+        Plan::FrontendReload => {
+            ran(sys.run(Call::ReloadFrontend), Call::ReloadFrontend)?;
+            Ok(format!("{FRONTEND_UNIT} reloaded"))
+        }
     }
 }
 
@@ -1981,8 +2157,8 @@ fn act(
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
-        // S2.11 slice 2: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
-        HelperAction::DevDump { .. } => crate::dev_dump::serve(
+        // S2.11 slices 2 and 3: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
+        HelperAction::DevDump { .. } | HelperAction::DevProfile { .. } => crate::dev_dump::serve(
             h,
             agent.gid,
             req,
@@ -2043,7 +2219,7 @@ pub(crate) fn drain_queue_with(
         },
     };
     queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &result.to_json())?;
-    queue::record_done(&helper, h.root_uid, &id, &result)?;
+    queue::record_done(&helper, h.root_uid, &agent, &id, &result)?;
     outcome.map(|_| Done::Executed)
 }
 
@@ -2083,3 +2259,8 @@ mod unrecorded_tests;
 #[cfg(test)]
 #[path = "unit_control_role_tests.rs"]
 mod role_tests;
+
+/// (S5.8 slice 9) The HAProxy frontend unit's `UnitControl`: `Reload` only.
+#[cfg(test)]
+#[path = "unit_control_frontend_tests.rs"]
+mod frontend_tests;

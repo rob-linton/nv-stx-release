@@ -154,7 +154,8 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
 /// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in
 /// the JSON and the Rust catalogue alike: System scope, system only, exactly the catalogue action
 /// `mgmt:tenants.limits.update` and no wildcard. The action: System scope, system only, no reason, assurance 1, held by
-/// that role alone (never by `system.infrastructure-admin`).
+/// that role alone (never by `system.infrastructure-admin`). (S5.8 slice 3) Row 1 also holds every
+/// `system.infrastructure-admin` action.
 #[test]
 fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const LIMITS: &str = "mgmt:tenants.limits.update";
@@ -163,13 +164,22 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[14] = 0x01;
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
-    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, exactly these two
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S5.8 slice 3, nv-stx7 SEAM-14
+    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov,
+    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) and the tenant user's create:
+    // exactly these five
     const GRANT: &str = "mgmt:system.role_bindings.create";
+    const USERS: &str = "mgmt:tenants.users.create";
+    const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
+    const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
-    assert_eq!(rust.actions, [LIMITS, GRANT]);
+    assert_eq!(
+        rust.actions,
+        [LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE]
+    );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
         .as_array()
@@ -180,7 +190,26 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["id"], "00000000000000000000000000000101");
     assert_eq!(row["scope_kind"], "system");
     assert_eq!(row["system_only"], true);
-    assert_eq!(row["actions"], serde_json::json!([LIMITS, GRANT]));
+    assert_eq!(
+        row["actions"],
+        serde_json::json!([LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE])
+    );
+    // every system.infrastructure-admin action is super-admin's too, so may_grant rule 6 lets a super administrator
+    // grant that role (in both files)
+    let infra = catalogue::builtin_role(
+        &RoleId::from_bytes(catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN).unwrap(),
+    )
+    .unwrap();
+    assert!(infra.actions.iter().all(|a| rust.allows(a)));
+    let json_infra = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "system.infrastructure-admin")
+        .unwrap();
+    for a in json_infra["actions"].as_array().unwrap() {
+        assert!(row["actions"].as_array().unwrap().contains(a), "{a}");
+    }
     assert!(
         !row["actions"]
             .as_array()
@@ -249,6 +278,90 @@ fn s42c_the_system_grant_action_is_the_registry_operation_and_only_super_admin_h
     assert!(
         !infra.allows(&want),
         "system.infrastructure-admin never holds it"
+    );
+}
+
+/// (S3.6 slice 2, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 20 November 2026) `mgmt:tenants.users.create` is `mgmt:` +
+/// the operation name SEAM-17's route registry gives `POST /v1/tenants/{tenant_id}/users` (read from the registry file,
+/// never copied from the catalogue), in both catalogue files with the limits update's fields (System, system-only, no
+/// reason, assurance 1). ALLOW: `system.super-admin` holds it. DENY: no other built-in role does,
+/// `system.infrastructure-admin` and every tenant and namespace role included (the tenant administrator grant is
+/// deferred, SEAM-14 line 3043), and the system root's closed implicit set does not name it.
+#[test]
+fn s36u_the_tenant_user_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["method"] == "POST" && r["path_template"] == "/v1/tenants/{tenant_id}/users")
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(catalogue::ACTION_TENANTS_USERS_CREATE, want);
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let rust = catalogue::action(&want).expect("in the Rust catalogue");
+    let limits = catalogue::action(catalogue::ACTION_TENANT_LIMITS_UPDATE).unwrap();
+    assert_eq!(
+        (
+            rust.scope_kind,
+            rust.system_only,
+            rust.requires_reason,
+            rust.min_assurance,
+            rust.separation_of_duties,
+            rust.data_access
+        ),
+        (
+            limits.scope_kind,
+            limits.system_only,
+            limits.requires_reason,
+            limits.min_assurance,
+            limits.separation_of_duties,
+            limits.data_access
+        )
+    );
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only);
+    let json = load("actions.v1.json");
+    let rows = json["actions"].as_array().unwrap();
+    let mut j = rows
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("in actions.v1.json")
+        .clone();
+    let mut l = rows
+        .iter()
+        .find(|r| r["id"] == catalogue::ACTION_TENANT_LIMITS_UPDATE)
+        .unwrap()
+        .clone();
+    j.as_object_mut().unwrap().remove("id");
+    l.as_object_mut().unwrap().remove("id");
+    assert_eq!(j, l, "every field but the id is the limits update's");
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == want.as_str())
+        })
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["system.super-admin"]);
+    assert!(
+        !nv_stx_auth::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&want.as_str()),
+        "the system root's implicit set does not hold it"
     );
 }
 
