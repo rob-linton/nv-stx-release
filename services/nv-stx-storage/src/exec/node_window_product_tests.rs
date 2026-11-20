@@ -760,12 +760,16 @@ fn p4c_a_product_complete_takes_two_sync_with_the_barrier_installed_whatever_mem
     assert!(!complete_window(false, false, true), "no window");
     let src = serve_src();
     let arm = once(&src, "fncomplete_one_sync(");
+    // q150 P1: a start keeping a window (windowless set on every product start too) takes the membership gate, never
+    // the windowless one, so a kept product window takes two-sync until the predicate flips
     let gate = once(
         &src,
         "letwindow=super::complete_sync::complete_window(self.host.source.window_source().is_some(),ack.window_kept(),\
-         super::bench_ack::product_cluster_one_sync_ready(),);if!super::complete_sync::one_sync_membership(window,\
-         self.host.reclaim.live().has_remote()&&super::bench_ack::holders_advertise_barrier(ack,a.ctx.scope()),)\
-         {ack.fell_back();returntwo_sync();}",
+         super::bench_ack::product_cluster_one_sync_ready(),);letadmitted=ifwindow||ack.window_kept(){\
+         super::complete_sync::one_sync_membership(window,self.host.reclaim.live().has_remote()&&\
+         super::bench_ack::holders_advertise_barrier(ack,a.ctx.scope()),)}else{super::complete_sync::\
+         one_sync_windowless(ack.windowless().is_some(),ack.lease().is_some(),)};if!admitted{ack.fell_back();\
+         returntwo_sync();}",
     );
     assert!(arm < gate && gate < arm + src[arm..].find("bench.start(").unwrap());
 }

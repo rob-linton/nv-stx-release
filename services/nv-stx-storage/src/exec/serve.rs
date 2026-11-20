@@ -8054,13 +8054,15 @@ impl<S: ExecSource> SessionExec<S> {
         // q150 P1: a start that keeps no window (a product start) tries one-sync only as a windowless node with a writer
         // lease; the decision is then the one-sync PUT's own, made for THIS Complete at its key's place below
         // (`bench.start`, i.e. `BenchAck::admit`: lease held for an ack, not draining, not demoted, no fallback).
-        // S6.29-P4c: a product start's window counts only once product multi-node one-sync is on
+        // S6.29-P4c: a product start's window counts only once product multi-node one-sync is on; a start that keeps a
+        // window (a multi-holder product start, windowless set too) never reaches the windowless gate, so until then its
+        // Complete takes two-sync, counted
         let window = super::complete_sync::complete_window(
             self.host.source.window_source().is_some(),
             ack.window_kept(),
             super::bench_ack::product_cluster_one_sync_ready(),
         );
-        let admitted = if window {
+        let admitted = if window || ack.window_kept() {
             super::complete_sync::one_sync_membership(
                 window,
                 self.host.reclaim.live().has_remote()
