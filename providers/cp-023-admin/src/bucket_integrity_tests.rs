@@ -86,6 +86,7 @@ fn request(operation: &str, if_match: Option<u64>, body: &str) -> DispatchReques
         principal_state_generation: PSG,
         query: Vec::new(),
         development_epoch: 0,
+        kms_admin: None,
     }
 }
 
