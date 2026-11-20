@@ -255,6 +255,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     scrub: ScrubValues,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`, XO MAJOR of 17 November 2026): the bytes one reclaimer pass may move
+    /// off pools past high-water to pools below it; absent is 1 GiB, 0 is no rebalance. `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    rebalance: RebalanceValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -327,6 +333,30 @@ pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECT
 struct ScrubValues {
     #[serde(default)]
     bytes_per_s: u64,
+}
+
+/// S4.4 task 5b: the `[rebalance]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RebalanceValues {
+    #[serde(default = "rebalance_bytes_per_pass_default")]
+    bytes_per_pass: u64,
+}
+
+#[cfg(feature = "data-path")]
+impl Default for RebalanceValues {
+    fn default() -> Self {
+        Self {
+            bytes_per_pass: rebalance_bytes_per_pass_default(),
+        }
+    }
+}
+
+/// S4.4 task 5b: 1 GiB per reclaimer pass (one pass a minute: 60 GiB an hour off pools past high-water).
+#[cfg(feature = "data-path")]
+const fn rebalance_bytes_per_pass_default() -> u64 {
+    1 << 30
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -2158,6 +2188,9 @@ pub(crate) struct StorageConfig {
     /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
     #[cfg(feature = "data-path")]
     pub(crate) scrub_bytes_per_s: u64,
+    /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
+    #[cfg(feature = "data-path")]
+    pub(crate) rebalance_bytes_per_pass: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2879,6 +2912,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
+        rebalance_bytes_per_pass: v.rebalance.bytes_per_pass,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]

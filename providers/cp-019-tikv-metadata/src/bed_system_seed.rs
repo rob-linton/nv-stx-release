@@ -8,8 +8,8 @@
 //!   read back through CP-019's own decoder before anything is sent.
 //! - **System RoleBinding `0x06`.** One Active System-scope binding of a named principal to the built-in
 //!   `system.infrastructure-admin` (SEAM-14 §3.9; `nv_stx_auth::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN`), under the
-//!   System administrative header, owner stamp all-zero. The system root's implicit grant has no product source (part
-//!   I), so this binding is a bed's only ALLOW. Storage's System evaluate answers CONCEALED for a principal with no
+//!   System administrative header, owner stamp all-zero. The system root holds no implicit read (S4.2-D: its closed
+//!   implicit set is the single-use first grant only), so this binding is a bed's only ALLOW. Storage's System evaluate answers CONCEALED for a principal with no
 //!   system-home Principal `0x04`, so the same transaction writes that row too when it is absent (Active, state
 //!   generation 1), and requires an existing one to be the principal's own, at the system home, Active.
 //! - **The principal is fresh** (nv-stx7's SEAM-14 condition 3). Before anything else the transaction lists the keys of
