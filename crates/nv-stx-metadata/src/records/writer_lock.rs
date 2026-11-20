@@ -245,19 +245,24 @@ pub const WRITER_FENCE_ABSENT: u8 = 0x01;
 /// `WriterFencePin` form tag: the key's WriterLock record was `released` at a fencing counter (the tag, then the counter
 /// as a u64 big-endian, 9 bytes, the counter >= 1).
 pub const WRITER_FENCE_RELEASED: u8 = 0x02;
-/// Reserved `WriterFencePin` form tag: held by the presented token's lock (S5.12 step 2b, not defined yet). Refused by
-/// [`WriterFencePin::from_bytes`] until that step defines its bytes.
-pub const WRITER_FENCE_HELD_RESERVED: u8 = 0x03;
+/// `WriterFencePin` form tag: the upload was created by the holder of the key's `active` lock, presenting its token (S5.12
+/// step 2b): the tag, then the holding's fencing counter as a u64 big-endian, then its 16-byte lock session (25 bytes,
+/// the counter >= 1, the session not all zero).
+pub const WRITER_FENCE_HELD: u8 = 0x03;
 
-/// SEAM-06 §3.9 `WriterFenceRef`, the form a MultipartUpload `0x30` pins in `writer_fence` at Create (S5.12 step 2a):
-/// what the key's WriterLock `0x12` record was in the Create transaction. Create admits only an absent or a `released`
-/// record (`Guard::NoWriterLock`), so those are the two forms. The record is never deleted and its fencing counter only
-/// grows (an acquire and a break each move it), so any lock held on the key since Create leaves a record that differs
-/// from the pin, for good: Complete compares the pin with the current record and refuses a difference (`LK_FENCED`).
+/// SEAM-06 §3.9 `WriterFenceRef`, the form a MultipartUpload `0x30` pins in `writer_fence` at Create (S5.12 steps 2a,
+/// 2b): what the key's WriterLock `0x12` record was in the Create transaction. A token-less Create admits only an absent
+/// or a `released` record (`Guard::NoWriterLock`), the first two forms; the lock holder's Create (`Guard::WriterLockHeld`)
+/// admits only its own `active` holding, the third. The record is never deleted and its fencing counter only grows (an
+/// acquire and a break each move it), and a fencing counter names one holding (one session), so any other lock held on
+/// the key since Create leaves a record that differs from the pin, for good: Complete compares the pin with the current
+/// record (or holding) and refuses a difference (`LK_FENCED`).
 ///
 /// Bytes (deterministic, one form per value): a 1-byte form tag, then the form's fields. [`WRITER_FENCE_ABSENT`] alone;
-/// [`WRITER_FENCE_RELEASED`] then the counter u64 big-endian; [`WRITER_FENCE_HELD_RESERVED`] and every other tag are
-/// refused. An empty `writer_fence` is "not pinned" (an upload created before step 2a), never one of these forms.
+/// [`WRITER_FENCE_RELEASED`] then the counter u64 big-endian; [`WRITER_FENCE_HELD`] then the counter u64 big-endian and
+/// the 16-byte session; every other tag is refused. An empty `writer_fence` is "not pinned" (an upload created before
+/// step 2a), never one of these forms. The held form names the holding by its counter and session only: the owner and the
+/// namespace epoch are the record's, which `WriterLock::held_refusal` checks against the request at each step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriterFencePin {
     /// No WriterLock record for the key.
@@ -266,6 +271,13 @@ pub enum WriterFencePin {
     Released {
         /// The released record's `fencing_counter`.
         fencing_counter: u64,
+    },
+    /// Created by the holder of the `active` lock at this fencing counter (>= 1) and session (S5.12 step 2b).
+    Held {
+        /// The holding's `fencing_counter`.
+        fencing_counter: u64,
+        /// The holding's 16-byte lock session (`owner_session`), never all zero.
+        session: [u8; 16],
     },
 }
 
@@ -284,6 +296,15 @@ impl WriterFencePin {
         }
     }
 
+    /// The pin of the lock holder's own Create (S5.12 step 2b): [`Self::Held`] at `holder`'s fencing counter and session.
+    #[must_use]
+    pub fn held(holder: &LockHolder) -> Self {
+        Self::Held {
+            fencing_counter: holder.fencing_counter,
+            session: holder.session,
+        }
+    }
+
     /// The pin's bytes (the type doc's form).
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
@@ -295,6 +316,16 @@ impl WriterFencePin {
                 b.extend_from_slice(&fencing_counter.to_be_bytes());
                 b
             }
+            Self::Held {
+                fencing_counter,
+                session,
+            } => {
+                let mut b = Vec::with_capacity(25);
+                b.push(WRITER_FENCE_HELD);
+                b.extend_from_slice(&fencing_counter.to_be_bytes());
+                b.extend_from_slice(&session);
+                b
+            }
         }
     }
 
@@ -302,7 +333,8 @@ impl WriterFencePin {
     /// whose Complete keeps only `Guard::NoWriterLock`, today's behaviour).
     ///
     /// # Errors
-    /// `MD_VALUE_MALFORMED` for an unknown or reserved form tag, a form of another length, or a released counter of 0.
+    /// `MD_VALUE_MALFORMED` for an unknown form tag, a form of another length, a counter of 0, or a held form's all-zero
+    /// session.
     pub fn from_bytes(b: &[u8]) -> Result<Option<Self>, MdCodecError> {
         match b {
             [] => Ok(None),
@@ -317,9 +349,26 @@ impl WriterFencePin {
                     fencing_counter => Ok(Some(Self::Released { fencing_counter })),
                 }
             }
-            _ => Err(bad(
-                "writer_fence form unknown, reserved or of another length",
-            )),
+            [WRITER_FENCE_HELD, rest @ ..] => {
+                let form: [u8; 24] = rest
+                    .try_into()
+                    .map_err(|_| bad("writer_fence held form is not 25 bytes"))?;
+                let (c, s) = form.split_at(8);
+                let fencing_counter = u64::from_be_bytes(c.try_into().unwrap_or([0; 8]));
+                let session: [u8; 16] = s.try_into().unwrap_or([0; 16]);
+                // SEAM-06 INV-LK-37: a fencing value is never 0; a lock session is a SEAM-02 id, never all zero
+                if fencing_counter == 0 {
+                    return Err(bad("writer_fence held at fencing counter 0"));
+                }
+                if session == [0; 16] {
+                    return Err(bad("writer_fence held by an all-zero session"));
+                }
+                Ok(Some(Self::Held {
+                    fencing_counter,
+                    session,
+                }))
+            }
+            _ => Err(bad("writer_fence form unknown or of another length")),
         }
     }
 }
@@ -470,35 +519,58 @@ mod tests {
         }
     }
 
-    /// S5.12 step 2a, the `WriterFencePin` bytes: each form round-trips in its fixed bytes; empty is "not pinned"; an
-    /// unknown tag, the reserved held tag, another length and a released counter of 0 are refused. `of` pins only an
-    /// absent or a released record, and a re-acquire or a break (counter moved) never gives the same pin again.
+    /// S5.12 steps 2a and 2b, the `WriterFencePin` bytes: each form round-trips in its fixed bytes (the held form: tag,
+    /// counter u64 big-endian, session); empty is "not pinned"; an unknown tag, a form of another length, a counter of 0
+    /// and a held form's all-zero session are refused. `of` pins only an absent or a released record, and a re-acquire
+    /// or a break (counter moved) never gives the same pin again; `held` pins the holder's counter and session.
     #[test]
     fn a_writer_fence_pin_round_trips_and_refuses_unknown_forms() {
         let released = WriterFencePin::Released {
             fencing_counter: 0x0102_0304_0506_0708,
+        };
+        let held = WriterFencePin::Held {
+            fencing_counter: 0x0102_0304_0506_0708,
+            session: [0x5E; 16],
         };
         assert_eq!(WriterFencePin::Absent.to_bytes(), vec![WRITER_FENCE_ABSENT]);
         assert_eq!(
             released.to_bytes(),
             vec![WRITER_FENCE_RELEASED, 1, 2, 3, 4, 5, 6, 7, 8]
         );
-        for pin in [WriterFencePin::Absent, released] {
+        let mut held_bytes = vec![WRITER_FENCE_HELD, 1, 2, 3, 4, 5, 6, 7, 8];
+        held_bytes.extend_from_slice(&[0x5E; 16]);
+        assert_eq!(held.to_bytes(), held_bytes);
+        for pin in [WriterFencePin::Absent, released, held] {
             assert_eq!(
                 WriterFencePin::from_bytes(&pin.to_bytes()).unwrap(),
                 Some(pin)
             );
         }
         assert_eq!(WriterFencePin::from_bytes(&[]).unwrap(), None);
+        let held_with = |counter: [u8; 8], session: [u8; 16]| {
+            let mut b = vec![WRITER_FENCE_HELD];
+            b.extend_from_slice(&counter);
+            b.extend_from_slice(&session);
+            b
+        };
+        let mut held_long = held_bytes.clone();
+        held_long.push(0);
+        let mut held_short = held_bytes.clone();
+        held_short.pop();
         for bad_form in [
             vec![0x00],
-            vec![WRITER_FENCE_HELD_RESERVED],
+            vec![WRITER_FENCE_HELD],
             vec![0x04],
             vec![0xFF, 1],
             vec![WRITER_FENCE_ABSENT, 0],
             vec![WRITER_FENCE_RELEASED, 1, 2, 3],
             vec![WRITER_FENCE_RELEASED, 0, 0, 0, 0, 0, 0, 0, 1, 0],
             vec![WRITER_FENCE_RELEASED, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![WRITER_FENCE_HELD, 0, 0, 0, 0, 0, 0, 0, 1],
+            held_short,
+            held_long,
+            held_with([0; 8], [0x5E; 16]),
+            held_with([0, 0, 0, 0, 0, 0, 0, 1], [0; 16]),
         ] {
             assert!(
                 WriterFencePin::from_bytes(&bad_form).is_err(),
@@ -535,6 +607,36 @@ mod tests {
             WriterFencePin::of(Some(&rel))
         );
         assert_ne!(WriterFencePin::of(Some(&rel)), WriterFencePin::of(None));
+        // `held`: the holder's counter and session; another holding (counter or session) is another pin
+        let holder = LockHolder {
+            fencing_counter: 3,
+            session: [0x5E; 16],
+            owner: [6; 16],
+            namespace_epoch: 1,
+        };
+        assert_eq!(
+            WriterFencePin::held(&holder),
+            WriterFencePin::Held {
+                fencing_counter: 3,
+                session: [0x5E; 16]
+            }
+        );
+        for other in [
+            LockHolder {
+                fencing_counter: 4,
+                ..holder
+            },
+            LockHolder {
+                session: [0x5F; 16],
+                ..holder
+            },
+        ] {
+            assert_ne!(WriterFencePin::held(&other), WriterFencePin::held(&holder));
+        }
+        assert_ne!(
+            Some(WriterFencePin::held(&holder)),
+            WriterFencePin::of(Some(&rel))
+        );
     }
 
     /// S4.6 slice 3, `Guard::WriterLockHeld`'s mapping (nv-stx5's ruling; SEAM-06 §3.9 rows 4-13). ALLOW: the active

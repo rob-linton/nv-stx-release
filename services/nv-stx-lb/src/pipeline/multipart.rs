@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::exec::{DispatchParts, ExecClient};
-use super::relay::{Relay, Sink, body_key, body_left, code, declared_len, exec_err};
+use super::relay::{Relay, Sink, body_key, body_left, code, declared_len, exec_err, put_lock};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -67,12 +67,13 @@ pub(super) fn operation_code(op: S3OperationId) -> Option<OperationCode> {
 }
 
 /// The kernel's capability issuer for this request, bound to its context: (write generation, read generation, range,
-/// kind).
+/// kind, the SEAM-05 `io` bytes: S5.12 step 2b, a lock holder's step names its token's fingerprint there, as a PUT's).
 pub(super) type Issue<'a> = dyn Fn(
         Option<InternalGenerationId>,
         Option<InternalGenerationId>,
         ByteRange,
         CapKind,
+        Option<&[u8]>,
     ) -> Result<IssuedCapability, S3Error>
     + Sync
     + 'a;
@@ -103,6 +104,24 @@ impl<C: MonotonicClock> Pipeline<C> {
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
         let r = m.r;
+        // S5.12 step 2b (SEAM-06 §3.9 "Multipart on a held object"): the lock holder's own Create, UploadPart and
+        // Complete, as its whole PutObject (S4.6 slice 3). CP-021 admits a signed x-nv-stx-lock-token on these three
+        // steps only; it passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the one
+        // LK_TOKEN_INVALID (INV-LK-17), before anything is sent. Its bytes ride the target's lock_token (SEAM-08
+        // UploadTarget 7, PartTarget 8, CompleteTarget 10) and the step's capability io names their lock_token_fp, the
+        // PUT's put_lock. No token: (None, None), the step unchanged
+        let presented = match m.normalized.op {
+            S3OperationId::CreateMultipartUpload
+            | S3OperationId::UploadPart
+            | S3OperationId::CompleteMultipartUpload => {
+                nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?
+            }
+            _ => None,
+        };
+        let (lock_token, io_fields) =
+            put_lock(presented.as_deref(), self.cluster, r.authority.scope())?;
+        // the target field's bytes, as PutMetadata::with_lock_token takes them (empty: no token)
+        let lock_bytes = || lock_token.as_ref().map(|t| t.to_vec()).unwrap_or_default();
         let request_id = &r.header.request_id;
         // SEAM-14 INV-AUZ-64: a fresh generation for every step, never the client's
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(entropy)
@@ -111,7 +130,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let bucket = m.bucket.as_bytes().to_vec();
         let key = m.key.to_vec();
         let mut token = |range: ByteRange, kind: CapKind| -> Result<(), S3Error> {
-            let t = (m.issue)(Some(generation), None, range, kind)?;
+            let t = (m.issue)(Some(generation), None, range, kind, io_fields.as_deref())?;
             parts.capability = Zeroizing::new(t.into_token());
             Ok(())
         };
@@ -131,6 +150,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // the algorithm x-amz-checksum-algorithm requested (CP-021 refused one not served), recorded on
                     // the upload by storage
                     checksum_alg: checksum_alg(create_checksum_algorithm(r.p)?),
+                    // S5.12 step 2b: field 7, the bytes the io slot's fingerprint names (empty: no token)
+                    lock_token: lock_bytes(),
                 };
                 m.exec.upload(m.eh, parts, target).await.map_err(exec_err)?;
                 let object = object_key(m.key)?;
@@ -153,6 +174,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     op: px::UPLOAD_OP_ABORT,
                     generation: gen_bytes,
                     checksum_alg: px::CHECKSUM_ALG_NONE,
+                    // CP-021 refuses a lock token on an Abort (owed), and storage refuses one there
+                    lock_token: Vec::new(),
                 };
                 m.exec.upload(m.eh, parts, target).await.map_err(exec_err)?;
                 Ok(self
@@ -182,6 +205,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // the algorithm of the trailer checksum the validator compares; storage refuses one other than
                     // the upload's
                     checksum_alg: checksum_alg(part_checksum_algorithm(r.p, r.ev)?),
+                    // S5.12 step 2b: field 8, the bytes the io slot's fingerprint names (empty: no token)
+                    lock_token: lock_bytes(),
                 };
                 let mut put = m
                     .exec
@@ -276,6 +301,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     continued: false,
                     expected_head,
                     if_none_match_any,
+                    // S5.12 step 2b: field 10, the bytes the io slot's fingerprint names (empty: no token)
+                    lock_token: lock_bytes(),
                 };
                 let plan =
                     plan_complete(target, m.exec.request_cap(), m.exec.complete_continuation())?;
@@ -450,6 +477,7 @@ mod tests {
             continued: false,
             expected_head: None,
             if_none_match_any: false,
+            lock_token: Vec::new(),
         }
     }
 
