@@ -9,6 +9,7 @@
  *            <NAME>=<value> with setenv: an environment pinned only after UCX loaded. The harness sets them, never the
  *            shim (the verifier is read-only).
  * Exit 0 when the outcome is the expected one, 1 when not, 2 for NO DATA. */
+#define _POSIX_C_SOURCE 200809L /* setenv and environ under -std=c11 */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>

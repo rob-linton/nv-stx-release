@@ -119,7 +119,9 @@ fn compare(text: &str, pins: &BTreeMap<String, String>) -> Result<(), String> {
     if &ucx == pins {
         Ok(())
     } else {
-        Err(format!("unit UCX_* {ucx:?} != vendor-pins process_env {pins:?}"))
+        Err(format!(
+            "unit UCX_* {ucx:?} != vendor-pins process_env {pins:?}"
+        ))
     }
 }
 
@@ -161,7 +163,10 @@ fn ucx_pin_drift_in_a_unit_is_refused() {
         ),
         (
             "an EnvironmentFile=",
-            text.replace("[Service]\n", "[Service]\nEnvironmentFile=-/etc/nv-stx/ucx.env\n"),
+            text.replace(
+                "[Service]\n",
+                "[Service]\nEnvironmentFile=-/etc/nv-stx/ucx.env\n",
+            ),
         ),
     ];
     for (what, edited) in edits {
