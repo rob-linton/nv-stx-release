@@ -54,6 +54,13 @@
 //! names a `save` set; never a request or response body, a filled value or the token. Cleanup never undoes a `mgmt`
 //! step: a scenario deletes what it creates.
 //!
+//! A `mgmt` step's `precondition` (S3.3) is judged only once the step held (its status, problem code, `expect.json` and
+//! `save` pointers; a step that failed any of them keeps that result). A required value that is not in the answer, or
+//! a pointer that is absent, makes the step [`StepResult::PreconditionFailed`]: the run stops there as
+//! `HarnessFailure`, its `harness_failure` naming the step and the precondition's `reason` (or `absent`) and pointer,
+//! never a value. Like any stop, every later step is `not-run` and nothing more is sent (no S3 request); the step
+//! records no assertion, its `save`s are not taken, and cleanup runs as always.
+//!
 //! Lock steps (`op = "lock"`, S5.12): one `POST /{bucket}/{key}?x-nv-stx-lock-<lock>` with `Content-Length: 0`, sent
 //! and judged as an S3 step. Its `lock_token`, `expected_counter` and `reason` (and a `put`'s `lock_token`) are filled
 //! from the placeholders first and sent as `x-nv-stx-lock-*` headers, each in SigV4's `SignedHeaders` (SEAM-07
@@ -63,6 +70,11 @@
 //! `save` set, never a token or any other filled value. On any S3 step, `expect.retry_after` is checked once the
 //! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
 //! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
+//!
+//! A put's `meta` (S3.3): each entry's placeholders are filled and the limits checked again, then it is sent as
+//! `x-amz-meta-<key>` in SigV4's `SignedHeaders`, like the lock headers; a placeholder with no value, or a filled value
+//! over a limit, sends nothing and is `HarnessFailure` ([`StepResult::NotSent`]). The body is unchanged. Its
+//! `steps.json.raw` line lists the key names as `meta`, never a value.
 //!
 //! Fault steps (`op = "fault"`, `class = "tier-b"`; WP-D4-02 task 3): run through the external lab fault controller
 //! bound with [`Options::fault_controller`] (`--fault-controller <path>`), never through the product: precheck, action
@@ -117,7 +129,8 @@ use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
     BodyExpect, Class, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario,
-    Step, fill, fill_json, object_index_for, tier_b_path_refusal, valid_header_text,
+    Step, fill, fill_json, meta_header, meta_limit_refusal, object_index_for, tier_b_path_refusal,
+    valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
@@ -319,6 +332,9 @@ pub enum StepResult {
     /// The lab fault controller failed (not started, timed out, a non-zero exit, no recognised state, or a postcheck
     /// not showing the action's state): a harness failure.
     ControllerFailed,
+    /// A `mgmt` step answered as expected, but its `precondition` did not hold (a value that is not the required one,
+    /// or an absent pointer): the bed is not set up for the rest of the scenario, a harness failure that stops the run.
+    PreconditionFailed,
     /// A dry run's `fault` step: prechecked, never fired. It does not stop the run, and the run is never `Pass`.
     DryRun,
     /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
@@ -370,6 +386,9 @@ pub struct StepReport {
     /// A `lock` step's operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock: Option<&'static str>,
+    /// A `put` step's `meta` key names, sent as `x-amz-meta-<key>` (never their values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub meta: Vec<String>,
     /// `expect.retry_after`, and whether the answer carried `Retry-After` (S3 steps that got an answer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_retry_after: Option<bool>,
@@ -607,8 +626,8 @@ struct HeadSpec<'a> {
     query: &'a str,
     /// The `Content-Length`, when the request has one.
     len: Option<u64>,
-    /// More headers (the `x-nv-stx-lock-*` ones), each signed like the rest.
-    extra: &'a [(&'static str, String)],
+    /// More headers (the `x-nv-stx-lock-*` and `x-amz-meta-*` ones), each signed like the rest.
+    extra: &'a [(String, String)],
 }
 
 /// The signed request head: the request line and its headers (`UNSIGNED-PAYLOAD`, every header signed).
@@ -644,8 +663,9 @@ fn signed_head(
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
-    // SEAM-07 INV-S3-25: every x-nv-stx-* header is signed; `sign` signs every header it is given
-    headers.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+    // SEAM-07 INV-S3-25: every x-nv-stx-* header is signed (and so is every x-amz-meta-*); `sign` signs every header
+    // it is given
+    headers.extend(extra.iter().cloned());
     let p = SigningParams {
         region: &ep.region,
         service: "s3",
@@ -708,8 +728,8 @@ struct Ask<'a> {
     want_len: Option<u64>,
     /// A `lock` step's operation.
     lock: Option<LockAction>,
-    /// The filled `x-nv-stx-lock-*` headers ([`lock_headers`]).
-    headers: &'a [(&'static str, String)],
+    /// The filled `x-nv-stx-lock-*` and `x-amz-meta-*` headers ([`step_headers`]).
+    headers: &'a [(String, String)],
 }
 
 /// One step's exchange on a fresh connection. `body` is the PUT body's (seed, [`object_index_for`]).
@@ -881,6 +901,43 @@ fn lock_headers(
             Ok((header, v))
         })
         .collect()
+}
+
+/// A put's `x-amz-meta-*` headers, their placeholders filled from `vars`, the filled values checked against the
+/// limits again ([`meta_limit_refusal`]). The error names the key and placeholder, never a value.
+fn meta_headers(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let filled = s
+        .meta
+        .iter()
+        .map(|(k, t)| {
+            let v = fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("meta.{k}: {e}"))?;
+            Ok((k.as_str(), v))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if let Some(why) = meta_limit_refusal(filled.iter().map(|(k, v)| (*k, v.as_str()))) {
+        return Err(format!("{why} once filled"));
+    }
+    Ok(filled
+        .into_iter()
+        .map(|(k, v)| (meta_header(k), v))
+        .collect())
+}
+
+/// Every extra header an S3 step sends, each signed: its `x-nv-stx-lock-*` ([`lock_headers`]), then a put's
+/// `x-amz-meta-*` ([`meta_headers`]).
+fn step_headers(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut h: Vec<(String, String)> = lock_headers(s, vars)?
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    h.extend(meta_headers(s, vars)?);
+    Ok(h)
 }
 
 /// Judges one step's answer against its expectation.
@@ -1232,6 +1289,12 @@ async fn mgmt_step(
     }
     match check_answer(s, &q, doc.as_ref(), &r.observed_pointers) {
         Ok(saved) => {
+            // the step held; its precondition decides whether the bed lets the run go on
+            if let Some(d) = precondition_refusal(s, vars, doc.as_ref()) {
+                r.result = StepResult::PreconditionFailed;
+                r.detail = Some(d);
+                return;
+            }
             r.result = StepResult::AsExpected;
             r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
             vars.extend(saved);
@@ -1241,6 +1304,40 @@ async fn mgmt_step(
             r.detail = Some(d);
         }
     }
+}
+
+/// Why a step's `precondition` does not hold in the answer `doc`, or `None` (none, or it holds). A required value
+/// that cannot be filled, a value that is not the required one: `reason`; an absent pointer (or not a string, number
+/// or boolean there): `absent`, else `reason`. An absent pointer never holds. The message names the pointer, never a
+/// value.
+fn precondition_refusal(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+    doc: Option<&serde_json::Value>,
+) -> Option<String> {
+    let p = s.precondition.as_ref()?;
+    for (ptr, t) in &p.json {
+        let want = match fill(t, |n| vars.get(n).cloned()) {
+            Ok(w) => w,
+            Err(e) => return Some(format!("{}: precondition.json `{ptr}`: {e}", p.reason)),
+        };
+        match scalar_at(doc, ptr) {
+            None => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is absent or not a string, number or boolean",
+                    p.absent.as_deref().unwrap_or(&p.reason)
+                ));
+            }
+            Some(v) if v != want => {
+                return Some(format!(
+                    "{}: precondition `{ptr}` is not the required value",
+                    p.reason
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
@@ -1365,6 +1462,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             observed_pointers: Vec::new(),
             saved: Vec::new(),
             lock: s.lock.map(LockAction::as_str),
+            meta: s.meta.keys().cloned().collect(),
             expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
             observed_retry_after: None,
             fault: None,
@@ -1444,7 +1542,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 steps[i].result = StepResult::AsExpected;
                 continue;
             }
-            let extra = match lock_headers(s, &vars) {
+            let extra = match step_headers(s, &vars) {
                 Ok(h) => h,
                 Err(d) => {
                     steps[i].result = StepResult::NotSent;
@@ -1674,6 +1772,16 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::PreconditionFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} ({} {}): precondition not met, no later step was run: {}",
+                    s.step,
+                    s.op,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some(_) => (Outcome::ProductFailure, None),
         }
     };
@@ -1690,6 +1798,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 | StepResult::NotReached
                 | StepResult::NotSent
                 | StepResult::PrecheckFailed
+                | StepResult::PreconditionFailed
                 | StepResult::ControllerFailed
                 | StepResult::CtlFailed
                 | StepResult::DryRun
@@ -1887,7 +1996,7 @@ mod tests {
 
     const DATE: &str = "20261117T120000Z";
 
-    fn head(extra: &[(&'static str, String)], query: &str) -> (String, Vec<(String, String)>) {
+    fn head(extra: &[(String, String)], query: &str) -> (String, Vec<(String, String)>) {
         signed_head(
             &endpoint(),
             &HeadSpec {
@@ -1900,6 +2009,126 @@ mod tests {
             DATE,
         )
         .unwrap()
+    }
+
+    fn owned(h: Vec<(&'static str, String)>) -> Vec<(String, String)> {
+        h.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    /// The `SignedHeaders` names of an `Authorization` value.
+    fn signed_names(auth: &str) -> Vec<&str> {
+        auth.split("SignedHeaders=")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .unwrap()
+            .split(';')
+            .collect()
+    }
+
+    fn put_step(toml: &str) -> Step {
+        let sc = Scenario::parse(&format!(
+            "schema = \"nv-stx.scenario.v1\"\ncode = \"ext\"\nname = \"t\"\nseed = 1\npurpose = \"p\"\n\
+             [health]\nprobes = [\"s3-endpoint-reachable\"]\n[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{toml}"
+        ))
+        .unwrap();
+        sc.steps[0].clone()
+    }
+
+    /// Each `meta` entry is sent as `x-amz-meta-<key>`, its placeholder filled, in `SignedHeaders`, and its value is
+    /// covered by the signature (another value signs differently); a put's lock token and meta go together. PRESERVE:
+    /// a put without `meta` sends no `x-amz-meta-*`.
+    #[test]
+    fn signer_covers_the_meta_headers() {
+        let s = put_step(
+            "lock_token = \"{tok}\"\nmeta = { dataset-id = \"ds-{n}\", classification = \"internal\" }\n",
+        );
+        let vars: BTreeMap<String, String> = [("tok", "T0K"), ("n", "7")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let extra = step_headers(&s, &vars).unwrap();
+        assert_eq!(
+            extra,
+            [
+                ("x-nv-stx-lock-token".to_owned(), "T0K".to_owned()),
+                (
+                    "x-amz-meta-classification".to_owned(),
+                    "internal".to_owned()
+                ),
+                ("x-amz-meta-dataset-id".to_owned(), "ds-7".to_owned()),
+            ]
+        );
+        let (_, h) = head(&extra, "");
+        for (name, value) in &extra {
+            assert!(
+                h.iter().any(|(k, v)| k == name && v == value),
+                "{name} not sent: {h:?}"
+            );
+        }
+        let auth = authorization(&h).to_owned();
+        let signed = signed_names(&auth);
+        for name in [
+            "x-amz-meta-classification",
+            "x-amz-meta-dataset-id",
+            "x-nv-stx-lock-token",
+            "host",
+        ] {
+            assert!(
+                signed.contains(&name),
+                "{name} not in SignedHeaders {signed:?}"
+            );
+        }
+        let mut other = extra.clone();
+        other[2].1 = "ds-8".to_owned();
+        let (_, other_head) = head(&other, "");
+        assert_ne!(auth, authorization(&other_head), "the meta value is signed");
+        // PRESERVE: no meta, no x-amz-meta-*
+        let plain = step_headers(&put_step(""), &vars).unwrap();
+        assert!(plain.is_empty());
+        let (_, h) = head(&plain, "");
+        assert!(!h.iter().any(|(k, _)| k.starts_with("x-amz-meta-")));
+        assert!(!authorization(&h).contains("x-amz-meta-"));
+    }
+
+    /// DENY: a meta placeholder with no value, or a filled value over the limits or not printable ASCII, sends
+    /// nothing; the message names the key and placeholder, never a value.
+    #[test]
+    fn meta_headers_check_the_filled_values() {
+        let s = put_step("meta = { dataset-id = \"{ds}\" }\n");
+        let mut vars = BTreeMap::new();
+        assert_eq!(
+            step_headers(&s, &vars).unwrap_err(),
+            "meta.dataset-id: placeholder `{ds}` has no value"
+        );
+        for (v, why) in [
+            (
+                format!("secret{}", "x".repeat(251)),
+                "meta.dataset-id is longer than 256 bytes once filled",
+            ),
+            (
+                "secret\nvalue".to_owned(),
+                "meta.dataset-id is not 1 or more printable ASCII once filled",
+            ),
+            (
+                String::new(),
+                "meta.dataset-id is not 1 or more printable ASCII once filled",
+            ),
+        ] {
+            vars.insert("ds".to_owned(), v);
+            let e = step_headers(&s, &vars).unwrap_err();
+            assert_eq!(e, why);
+            assert!(!e.contains("secret"));
+        }
+        // the total, once filled: 8 values that are short as written and 256 bytes once filled
+        let many: Vec<String> = (0..8).map(|i| format!("k{i} = \"{{ds}}\"")).collect();
+        let s = put_step(&format!("meta = {{ {} }}\n", many.join(", ")));
+        vars.insert("ds".to_owned(), "v".repeat(256));
+        assert_eq!(
+            step_headers(&s, &vars).unwrap_err(),
+            "meta's keys and values hold 2064 bytes, more than 2048 once filled"
+        );
+        vars.insert("ds".to_owned(), "ds-7".to_owned());
+        assert_eq!(step_headers(&s, &vars).unwrap().len(), 8);
     }
 
     fn authorization(h: &[(String, String)]) -> &str {
@@ -1917,7 +2146,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        let extra = lock_headers(&s, &vars).unwrap();
+        let extra = owned(lock_headers(&s, &vars).unwrap());
         let (line, h) = head(&extra, s.lock.unwrap().query());
         assert_eq!(line, "POST /bkt/k?x-nv-stx-lock-break HTTP/1.1");
         for (name, value) in [
@@ -1951,7 +2180,7 @@ mod tests {
         }
         // the value is signed, not just listed
         let other = vec![
-            ("x-nv-stx-lock-token", "T0L".to_owned()),
+            ("x-nv-stx-lock-token".to_owned(), "T0L".to_owned()),
             extra[1].clone(),
             extra[2].clone(),
         ];
