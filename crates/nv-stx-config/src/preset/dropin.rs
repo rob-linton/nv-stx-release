@@ -16,6 +16,44 @@ use super::model::{CpuSet, MAX_SAFE_INTEGER, MAX_WEIGHT, ResourcePreset, UnitBud
 /// The drop-in's file name (§3.5, §3.9).
 pub const PRESET_DROPIN: &str = "50-nv-stx-preset.conf";
 
+/// The metadata members' units (OQ-D0-17 (B) slice 3, review L4): role units the helper writes a preset drop-in for
+/// beside the provider units, and starts only once it is rendered.
+pub const META_ROLE_UNITS: &[&str] = &["nv-stx-tikv.service", "nv-stx-pd.service"];
+
+/// The preset id of [`meta_role_default`]'s budgets.
+pub const META_DEFAULT_PRESET: &str = "seam19-dev-start@1";
+
+const GIB: u64 = 1 << 30;
+const TIKV_MEMORY: u64 = 6 << 30;
+
+/// The budget of a metadata member's unit when the admitted preset names none (OQ-D0-17 (B) slice 3, review L4):
+/// §3.8's starting preset for the single fsp01 card. `nv-stx-tikv`: 4 cores (`CPUQuota=400%`), `MemoryMax` 6 GiB,
+/// memlock 0; `nv-stx-pd`: 1 core, 1 GiB, memlock 0. §3.8 names CPU sets (2-5 and 6) that a node with other CPUs may not
+/// have, so the quota stands in for them; it gives no `MemoryHigh`, `TasksMax` or `LimitNOFILE`, so `MemoryHigh` is
+/// the cap itself, and `LimitNOFILE` is TiKV's own start-up demand rounded up (13,288 at `max-open-files` 4096,
+/// `tests/benchmarks/m0/tikv-pd-METHOD.md` §3.1 item 8). `None` for any other unit.
+#[must_use]
+pub fn meta_role_default(unit: &str) -> Option<PresetDropIn> {
+    // the quota in thousandths of a core
+    let (quota_milli, memory, tasks, nofile) = match unit {
+        "nv-stx-tikv.service" => (4000, TIKV_MEMORY, 4096, 16_384),
+        "nv-stx-pd.service" => (1000, GIB, 1024, 8192),
+        _ => return None,
+    };
+    Some(PresetDropIn {
+        preset: META_DEFAULT_PRESET.to_owned(),
+        allowed_cpus: None,
+        cpu_weight: 100,
+        cpu_quota_milli: Some(quota_milli),
+        memory_high_bytes: memory,
+        memory_max_bytes: memory,
+        memlock_bytes: 0,
+        tasks_max: tasks,
+        nofile_max: nofile,
+        io_weight: 100,
+    })
+}
+
 /// The rendered limits of one unit (§3.5): exactly the keys a [`UnitBudget`] sets for systemd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetDropIn {

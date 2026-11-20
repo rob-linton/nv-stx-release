@@ -63,6 +63,7 @@ fn load_null(max_regions: u32) -> NativeContext {
         ContextConfig {
             development_mode: true,
             max_regions,
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
             ..ContextConfig::default()
         },
     )

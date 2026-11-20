@@ -45,6 +45,7 @@
     { "id": 30, "name": "InvalidOp" }, { "id": 31, "name": "FenceUnproven" }, { "id": 32, "name": "SimulatedVendorError" },
     { "id": 33, "name": "DataIntegrity" }, { "id": 34, "name": "UnsupportedAlgorithm" }, { "id": 35, "name": "DiscoveryFailed" },
     { "id": 36, "name": "DeviceSkipped" }, { "id": 37, "name": "RegionReleaseFailed" }, { "id": 38, "name": "BackendOpenFailed" },
-    { "id": 39, "name": "CuobjToken" }, { "id": 40, "name": "CuobjEndpoint" }, { "id": 41, "name": "CuobjTokenBusy" }
+    { "id": 39, "name": "CuobjToken" }, { "id": 40, "name": "CuobjEndpoint" }, { "id": 41, "name": "CuobjTokenBusy" },
+    { "id": 42, "name": "ProcessPins" }
   ]
 }

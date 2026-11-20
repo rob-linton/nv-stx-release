@@ -795,6 +795,15 @@ impl Flat {
                     f.u(&format!("{p}generation"), x.generation);
                     f.b(&format!("{p}node"), &x.node);
                 }
+                Some(Details::AuzPrincipalCreated(x)) => {
+                    let p = f.m("details.auz_principal_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {

@@ -339,6 +339,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          slice 11",
     ),
+    // S3.6 slice 2: the tenant user's create, cluster authority only (421 on agent.mgmt), reachable through `api call
+    // --authority cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
+    allow(
+        Registry,
+        "tenants.users.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "tenants.usage.get",
