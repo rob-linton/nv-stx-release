@@ -37,7 +37,8 @@
       "scope_kind": "system",
       "system_only": true,
       "actions": [
-        "mgmt:system.ingress_groups.read"
+        "mgmt:system.ingress_groups.read",
+        "mgmt:system.ingress_groups.write"
       ],
       "never_combined_with": []
     },

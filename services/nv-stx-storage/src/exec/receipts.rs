@@ -141,6 +141,36 @@ impl ReceiptBook {
         })
     }
 
+    /// S3.3 (WP-D2-03 tasks 1-2, SEAM-16 §3.16.1): the receipts of a stored binding's `object.pre-publish` gate on a
+    /// resolving host, minted on `node`. Authorship is the binding the bucket's records name, never the gate's answer:
+    /// its ID, its generation and the release it pins, at the binding-set generation of the head row read with it; the
+    /// configuration digest frames the binding's validated settings. Reuse is off. `None` when an ID or a generation is
+    /// not valid (a binding-set generation of 0, a binding not named by a stored read, included).
+    pub(crate) fn for_binding(node: NodeId, b: &super::binding_gate::Bound) -> Option<Self> {
+        let settings: &[u8] = b.settings.as_deref().unwrap_or_default();
+        let config_digest = framed(
+            b"nv-stx.binding.config.v1",
+            &[&b.release, &b.generation.to_be_bytes(), settings],
+        );
+        Some(Self {
+            authorship: SessionAuthorship {
+                issued_by: ServiceInstanceRef {
+                    node,
+                    role: ServiceRole::Storage,
+                },
+                worker: None,
+                binding: BindingId::from_bytes(b.binding).ok()?,
+                binding_generation: BindingGeneration::new(b.generation)?,
+                release_digest: ArtifactDigest(b.release),
+                config_digest,
+            },
+            binding_set_generation: BindingSetGeneration::new(b.set_generation)?,
+            reuse_ms: None,
+            clock: unix_ms,
+            kept: Mutex::new(VecDeque::new()),
+        })
+    }
+
     /// The facts of candidate `c` (generation `candidate`, logical bytes digesting to `content_digest`) under `ctx`.
     pub(crate) fn facts(
         &self,

@@ -145,6 +145,7 @@ pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<
         generation,
         release,
         settings: settings.map(<[u8]>::to_vec),
+        set_generation: 1,
         namespace: Some(NS),
     }
 }
@@ -153,6 +154,7 @@ fn ask(w: &BoundWorker, md: &[(&[u8], &[u8])]) -> Result<GateOutcome, ExtError> 
     w.supervisor.gate_configured(
         &w.key,
         &w.config,
+        None,
         HookId::from_name("put.admit").unwrap(),
         MetadataView {
             content_type: b"text/csv",

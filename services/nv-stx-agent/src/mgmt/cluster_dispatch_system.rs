@@ -58,10 +58,21 @@
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
+//! - **(S5.8 slice 2) The write.** `system.ingress_groups.update` (`PUT S/ingress-groups/{ingress_group_id}`,
+//!   [`is_system_write_row`]) takes the checks above (no query), then the row's own refusals before storage is asked
+//!   ([`super::outer_request_acting`] with `Acting::SystemRow`): a body over 16384 bytes is 413; no `If-Match` is 428
+//!   `ERR_PRECONDITION_REQUIRED` with nothing sent, `"0"` or `"r0"` is create-only (field 5 `0`), `"r<n>"` replaces at
+//!   record revision `n`, any other tag 412; no `Idempotency-Key` is 400 `ERR_IDEMPOTENCY_KEY_REQUIRED`; field 9 binds the
+//!   system actor, the exact `If-Match` and the body. Then storage's evaluate for `mgmt:system.ingress_groups.write`
+//!   (nv-stx7's ruling (a): `system.infrastructure-admin` only), refused and re-resolved as above, except that a
+//!   second `STALE` is 409 `AUZ_POLICY_CHANGED` (a mutation, as the tenant limits change). The decision is the edge
+//!   gate: storage evaluates again and seals its allow on the granting binding, and CP-019 locks that binding and the
+//!   principal in the write's own transaction. Field 14 is the generation the `ALLOW` answered for.
 
 use nv_stx_auth::catalogue::{
-    ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE,
-    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
+    ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+    ACTION_TENANT_LIMITS_UPDATE, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET,
+    ACTION_TENANTS_LIST,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -76,6 +87,8 @@ pub(crate) const OP_GET: &str = "system.ingress_groups.get";
 /// `GET S/ingress-groups/{ingress_group_id}/frontend-config?frontend=<fe>` (CP-023's
 /// `ingress_groups::OP_FRONTEND_CONFIG`).
 pub(crate) const OP_FRONTEND_CONFIG: &str = "system.ingress_groups.frontend_config";
+/// (S5.8 slice 2) `PUT S/ingress-groups/{ingress_group_id}` (CP-023's `ingress_groups::OP_UPDATE`).
+pub(crate) const OP_UPDATE: &str = "system.ingress_groups.update";
 /// The System rows' one path parameter (CP-023's `PARAM_INGRESS_GROUP_ID`).
 pub(crate) const PARAM_INGRESS_GROUP_ID: &str = "ingress_group_id";
 /// `frontend_config`'s one query parameter (CP-023's `QUERY_FRONTEND`).
@@ -93,7 +106,7 @@ enum QueryRule {
 /// The query rule of a System row, `None` for any other row.
 fn query_rule(operation: &str) -> Option<QueryRule> {
     match operation {
-        OP_GET => Some(QueryRule::Empty),
+        OP_GET | OP_UPDATE => Some(QueryRule::Empty),
         OP_FRONTEND_CONFIG => Some(QueryRule::Frontend),
         _ => None,
     }
@@ -102,6 +115,11 @@ fn query_rule(operation: &str) -> Option<QueryRule> {
 /// Whether `row` is a System row this module serves.
 pub(crate) fn is_system_row(row: &RouteSpec) -> bool {
     query_rule(row.operation.0).is_some()
+}
+
+/// (S5.8 slice 2) Whether `row` is a System row that writes (module docs, "The write").
+pub(crate) fn is_system_write_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_UPDATE
 }
 
 /// `PATCH T/limits` (CP-023's `limits::OP_TENANT_UPDATE`): the one tenant row a system principal acts on (S4.2-B).
@@ -311,6 +329,9 @@ impl ClusterDispatch {
         request: &RequestId,
     ) -> Result<Routed, Refused> {
         let call = system_call(session, input)?;
+        if is_system_write_row(input.row) {
+            return self.run_system_write(session, reresolve, input, request, call);
+        }
         let permit = self.system_permit(
             session,
             reresolve,
@@ -368,6 +389,52 @@ impl ClusterDispatch {
 }
 
 impl ClusterDispatch {
+    /// (S5.8 slice 2) A System write row for the verified `session` (module docs, "The write"), after `call`'s checks.
+    ///
+    /// # Errors
+    /// [`Refused`].
+    fn run_system_write(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+        call: SystemCall,
+    ) -> Result<Routed, Refused> {
+        // the row's own refusals (body bound, If-Match, key) before storage is asked
+        let mut outer = outer_request_acting(
+            session,
+            input,
+            request,
+            self.development_epoch(),
+            Acting::SystemRow,
+        )?;
+        let permit = self.system_permit(
+            session,
+            reresolve,
+            ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+            call.cluster,
+            request,
+            // a mutation: the principal moved under the write is 409 AUZ_POLICY_CHANGED, retried fresh
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
+        )?;
+        tracing::debug!(
+            snapshot_ts = permit.snapshot_ts(),
+            "cluster dispatch: storage allowed the system write; dispatching to CP-023"
+        );
+        outer.path_params = call.path_params;
+        outer.query = call.query;
+        // field 14: the generation the ALLOW answered for (the re-resolved session's after a STALE)
+        outer.principal_state_generation = permit.principal_state_generation();
+        if dispatch::check_request(&outer).is_err() {
+            tracing::error!(
+                "cluster dispatch: the system write's dispatch breaks its own schema; refused"
+            );
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        self.send(session, input.row, &outer)
+    }
+
     /// Storage's System decision for `action` over `[System(cluster)]` (module docs, "Authorization"); a second
     /// `STALE` is answered `stale`.
     ///

@@ -115,6 +115,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
+    (108, "namespaces.buckets.plugin_bindings.enable"),
+    (109, "namespaces.buckets.plugin_bindings.disable"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -148,6 +151,19 @@ pub const CODES: &[(u32, &str)] = &[
     // list of one tenant and namespace get, audited as the tenant reads (auz.system_read.*)
     (129, "tenants.namespaces.list"),
     (130, "namespaces.get"),
+    // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
+    // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
+    (131, "ext.job.finished"),
+    // S3.7 (WP-D2-07 task 4b; nv-stx3's SEAM-18 ruling, 18 November 2026): the action of the kernel S1 writer's
+    // ext.hook.denied record (crates/nv-stx-kernel/src/resources/audit/writer.rs `HOOK_DENIED_ACTION`); no route
+    (132, "ext.hook.denied"),
+    // S3.7 (nv-stx3's SEAM-18 ruling R45, 18 November 2026): the action of storage's ext.job.replayed record
+    // (services/nv-stx-storage/src/exec/jobs/audit.rs `REPLAYED_ACTION`); no route
+    (135, "ext.job.replayed"),
+    // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
+    // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
+    // open PR branches (lane nv-stx8's re-check, 18 November 2026)
+    (136, "system.ingress_groups.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

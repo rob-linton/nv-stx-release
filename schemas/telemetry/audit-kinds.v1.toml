@@ -491,6 +491,39 @@ details_schema = "audit-event.v1.proto#ExtTenantInstallationCreated"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7 (installations)"
 
+# `binding.enabled` (S2.7 task 3 slice 3; nv-stx3's SEAM-17/18 allocation of 15 November 2026): POST
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable enabled a plugin binding,
+# in the same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency record (A1, T1
+# `audit.required` outbox row, partition 0; no answer before the commit, INV-TEL-02). An enable that changed nothing
+# (already enabled at that state) still writes this event, from and to the same state at the unchanged generations.
+# `action` 108 = `namespaces.buckets.plugin_bindings.enable`; the actor is the bucket owner; the target is the bucket
+# (resource_kind "bucket"), as for `ext.binding.created`. Details: the created shape (the binding, its installation, the
+# pinned release) with the effective states before and after (R22's codes; after: Pending or Active), the binding's
+# generation and the bucket's binding set generation after; never settings, names or principal-supplied text. A refused
+# enable writes no event.
+[[kind]]
+code           = 0x0008000E
+name           = "ext.binding.enabled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingEnabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7.3 (bucket binding lifecycle)"
+
+# `binding.disabled` (S2.7 task 3 slice 3; nv-stx3's allocation of 15 November 2026): POST .../plugin-bindings/
+# {plugin_binding_id}/disable disabled a plugin binding, in the same CP-019 transaction as its rows (A1, T1, partition 0), as
+# `ext.binding.enabled`. `action` 109 = `namespaces.buckets.plugin_bindings.disable`. Details: the same shape; the state
+# after is Draining, Cancelling or Disabled (DEV-1 writes Disabled). Disabling keeps every earlier audit event
+# (INV-TEL-42).
+[[kind]]
+code           = 0x0008000F
+name           = "ext.binding.disabled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingDisabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.3 (bucket binding lifecycle)"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its
@@ -509,6 +542,66 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
+
+# `finished` (S3.7 task 4a, WP-D2-07; nv-stx3's SEAM-18 allocation of 18 November 2026, conditions 1-6): a hook
+# delivery job ended (SEAM-16 §3.18.1): `succeeded`, `dead_letter` (a refusal, or its attempts spent) or `cancelled`.
+# Written by nv-stx-storage on the namespace's T1 stream, outbox partition 0, in the same transaction as the job step
+# that ends the job, and only in that step: a re-run of the step on an ended job is refused and writes nothing, so a
+# job end has exactly one event. A2, not A1: the job's durable record is the authority and is written first in the
+# transaction, which the audit event only joins; nothing answers a client. An authorised dead-letter replay that ends the
+# job again writes one more event, with `replays` naming the run. The actor is the system service `storage`; the target
+# is the event's bucket (resource_kind "bucket"); `action` 131 (nv-stx3's allocation: no route drives it). Details: IDs, generations, counts and closed code names only; no
+# object key, user metadata or payload (CT-TEL-12).
+[[kind]]
+code           = 0x00080014
+name           = "ext.job.finished"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#ExtJobFinished"
+owner_seam     = "SEAM-16"
+arch_source    = "MKT L499 (durable job: retry/dead-letter and cancellation state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (job states)"
+
+# `denied` (S3.7 task 4b, WP-D2-07; nv-stx3's SEAM-18 allocation and ruling of 18 November 2026: "via S1 + emission
+# fold", conditions 1-6 and S1 1-5): a metadata gate refused a PUT: `put.admit`, or `object.pre-publish` (a PutObject's
+# or a Complete's). Written by nv-stx-storage's S1 writer (the node spool), never on the answer path: the refusal is
+# answered first and the hand-over is one non-blocking enqueue, so an unavailable or read-only spool never changes the
+# refusal (it is counted, never admitted). Folded at emission: one record per (namespace, bucket, hook, refusal code)
+# per 60 s window, written at the window's end, naming its first refusal (`request_id`) and carrying the window's other
+# refusals in `suppressed`; at most 1,024 such keys, beyond which a hook's refusals are counted into its overflow
+# record. A2, not A1: a refusal changes no state and nothing is acknowledged. Stream: the namespace's (S1 transport,
+# stream scope Namespace, forwarded to its T1 stream once the forwarder exists, OD-TEL-24); an overflow record counts
+# refusals of many namespaces, so it is node-scoped (stream and target scope Node) and names no bucket. The actor is
+# the system service `storage`; the outcome is `denied` with the refusal's SEAM-20 code name; `action` 132 (nv-stx3's
+# allocation: no route drives it). Details: the hook, the code, the bucket and the counts; no object key, user
+# metadata or payload (CT-TEL-12).
+[[kind]]
+code           = 0x00080015
+name           = "ext.hook.denied"
+stream         = ["namespace", "node"]
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#ExtHookDenied"
+owner_seam     = "SEAM-16"
+arch_source    = "MKT L196 (put.admit: continue or deny); MKT L200 (object.pre-publish: bounded checks before the commit transaction); SEAM-16 §3.10.4 (failure policies); SEAM-18 §3.7 L660 (S1: denied requests not tied to an MD transaction on lb/storage)"
+
+# `replayed` (S3.7 follow-up, WP-D2-07; nv-stx3's SEAM-18 ruling R45 of 18 November 2026, conditions 1-6 as for
+# `ext.job.finished`): a dead-letter hook delivery job was replayed (SEAM-16 §3.18.1 `dead_letter --> queued`, the
+# storage feed's timed revive of a job whose attempts were spent). Written by nv-stx-storage on the namespace's T1
+# stream, outbox partition 0, in the same transaction as the replay, and only there: exactly one event per committed
+# transition; a refused replay (the job is not a replayable dead-letter, or not yet due) or a raced one (the
+# compare-and-set loser) writes none. `replays` is the job's count after the transition, so the trail of one job reads
+# `ext.job.finished` (replays r), `ext.job.replayed` (r + 1), `ext.job.finished` (r + 1). A2, as `ext.job.finished`:
+# the job record is the authority, written first in the transaction. The actor is the system service `storage`; the
+# target is the job's bucket (resource_kind "bucket"); `action` 135 (nv-stx3's allocation: no route drives it).
+# Details: the job, its hook, the replays count, the kept fence, the last outcome as a code name and the binding pair;
+# no object key, user metadata or payload (CT-TEL-12).
+[[kind]]
+code           = 0x00080016
+name           = "ext.job.replayed"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#ExtJobReplayed"
+owner_seam     = "SEAM-16"
+arch_source    = "MKT L499 (durable job: retry/dead-letter state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (dead_letter --> queued)"
 
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
@@ -814,7 +907,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026). Reserved
 # after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
 # `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
-# 0x0007001A is the next free code.
+# 0x0007001A-1B are held by open PR branches, 0x0007001C is reserved for nv-stx6's `mgt.namespace.job_requested`,
+# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below); 0x0007001E is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -855,6 +949,23 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+# S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17/18 ruling): an infrastructure administrator created or replaced one ingress
+# group (`PUT /v1/system/ingress-groups/{ingress_group_id}`, MGT audit_code 136). Written by CP-019 into the system's T2
+# administrative stream (partition 0) by `append_admin_audit`, in the group write's own transaction (the #2382 shape);
+# never sampled. Actor the dispatch's principal, target the group (`resource_kind` "ingress_group"). Details: the
+# group's ID, the prior record revision (0 on a create), the new one and `created`; the revisions are also field 16. No
+# address, hostname, alias or SNI of the body. Code 0x0007001D: 0x00070017 is #2821's, 0x00070019 is S4.2-C's (above),
+# 0x0007001A-1B are held by open PR branches and 0x0007001C is reserved for nv-stx6's mgt.namespace.job_requested
+# (SEAM-18 ledger; nv-stx3, 18 November 2026).
+[[kind]]
+code           = 0x0007001D
+name           = "mgt.system.ingress_group_updated"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes

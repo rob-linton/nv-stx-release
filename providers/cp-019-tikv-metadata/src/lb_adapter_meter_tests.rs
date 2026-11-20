@@ -819,4 +819,54 @@ mod own_meter_producer {
         assert_eq!(accept.producer_of(&node(0x41), 1, 0), Some(producer(0x62)));
         assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
     }
+
+    /// S3.4 (SEAM-25 owner condition (1), 19 November 2026): the storage plugin-work producer does not widen the lb
+    /// gate. DENY: node 0x4A, with no ingress row, holds a storage node's ExtensionHost producer, recorded by its own
+    /// start (`own_extension_host_producer`); an lb on 0x4A and a storage peer on 0x4A asking method 15 are still the
+    /// uniform `BIL_EVIDENCE_REJECTED`, with nothing minted or written. PRESERVE: lb 0x4C (ACTIVE ingress) is answered an
+    /// LbRelay producer (kind 1), never the ExtensionHost one.
+    #[test]
+    fn s34_deny_an_extension_host_producer_never_opens_the_lb_gate() {
+        let fx = fixture();
+        let req = encode_own_meter_producer();
+        let (m, accept) = world(true);
+        let issuer = Arc::new(Issuer::default());
+        let own_host = block(crate::own_producer::own_extension_host_producer(
+            &*m,
+            &*issuer,
+            &node(0x4A),
+        ))
+        .unwrap();
+        let a = with_producers(&fx, &m, accept, &issuer);
+        let before = m.rows.lock().unwrap().clone();
+        let draws = issuer.draws.load(Ordering::SeqCst);
+        let storage_peer = ServiceInstanceRef {
+            node: node(0x4A),
+            role: ServiceRole::Storage,
+        };
+        for (what, peer) in [
+            ("an lb with no ingress row", lb(0x4A)),
+            ("a storage peer", storage_peer),
+        ] {
+            let e = own(&a, &peer, &req).expect_err(what);
+            assert_eq!(e.code(), bil::BIL_EVIDENCE_REJECTED, "{what}");
+        }
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), draws, "nothing minted");
+        assert_eq!(*m.rows.lock().unwrap(), before, "nothing written");
+        // PRESERVE: the assigned lb gets its own LbRelay producer, distinct from the storage node's
+        let answer = decode_own_meter_producer_answer(&own(&a, &lb(0x4C), &req).unwrap()).unwrap();
+        assert_ne!(answer.producer_id, own_host.producer_id);
+        let stored = records(&m);
+        assert_eq!(stored.len(), 1);
+        assert!(
+            stored[0]
+                .2
+                .contains(&(node(0x4A), 6, 0, own_host.producer_id))
+        );
+        assert!(
+            stored[0]
+                .2
+                .contains(&(node(0x4C), 1, 0, answer.producer_id))
+        );
+    }
 }

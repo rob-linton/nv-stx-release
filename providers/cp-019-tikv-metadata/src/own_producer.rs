@@ -52,6 +52,29 @@ use crate::infra_assign::{AssignmentStore, delete_telemetry_assignment, put_tele
 pub const CLUSTER_SITE_RACK: &[u8] = b"cluster";
 /// The index of an nv-stx-lb node's one `LbRelay` producer.
 pub const LB_PRODUCER_INDEX: u16 = 0;
+/// The SEAM-18 §3.18 `ProducerKind` code of `ExtensionHost`: a storage node's plugin-work producer (SEAM-16 §3.25).
+pub const PRODUCER_KIND_EXTENSION_HOST: u8 = 6;
+/// The index of a storage node's one `ExtensionHost` producer.
+pub const EXTENSION_HOST_PRODUCER_INDEX: u16 = 0;
+
+/// The two producer slots this module may record, each a fixed `(kind, index)`: no caller names another kind or index
+/// (S3.4 product producers, SEAM-25 owner condition (1), 19 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnSlot {
+    /// An nv-stx-lb's `(LbRelay, 0)`, asked through C2 `OwnMeterProducer` behind the lb gate.
+    LbRelay,
+    /// A storage node's `(ExtensionHost, 0)`, asked in process by that node's own start.
+    ExtensionHost,
+}
+
+impl OwnSlot {
+    const fn kind_index(self) -> (u8, u16) {
+        match self {
+            Self::LbRelay => (PRODUCER_KIND_LB_RELAY, LB_PRODUCER_INDEX),
+            Self::ExtensionHost => (PRODUCER_KIND_EXTENSION_HOST, EXTENSION_HOST_PRODUCER_INDEX),
+        }
+    }
+}
 /// The most read-decide-write rounds one [`own_lb_producer`] runs before a still-racing family is `MD_CONFLICT`.
 pub const OWN_ROUNDS: u32 = 8;
 
@@ -148,15 +171,16 @@ async fn load<S: AssignmentStore + ?Sized>(store: &S) -> Result<Vec<Stored>, MdE
         .collect()
 }
 
-/// The answer for `(node, LbRelay, 0)` if a record holds it.
-fn find(records: &[Stored], node: &NodeId) -> Option<OwnMeterProducerAnswer> {
+/// The answer for `(node, own)` if a record holds it.
+fn find(records: &[Stored], node: &NodeId, own: OwnSlot) -> Option<OwnMeterProducerAnswer> {
+    let (kind, index) = own.kind_index();
     records.iter().find_map(|r| {
         let p = r.body.producers.iter().find(|p| {
             slot(p)
                 == (
                     node.as_bytes().as_slice(),
-                    u32::from(PRODUCER_KIND_LB_RELAY),
-                    u32::from(LB_PRODUCER_INDEX),
+                    u32::from(kind),
+                    u32::from(index),
                 )
         })?;
         let (_, _, index, id) = p.parts()?;
@@ -214,6 +238,33 @@ pub async fn own_lb_producer<S: AssignmentStore + ?Sized>(
     issuer: &dyn ProducerIssuer,
     node: &NodeId,
 ) -> Result<OwnMeterProducerAnswer, MdError> {
+    own_producer(store, issuer, node, OwnSlot::LbRelay).await
+}
+
+/// S3.4 (SEAM-25 owner ruling B2 as amended, 19 November 2026: a product build's producer comes from the cluster's
+/// TelemetryAssignment `producers[]`): the plugin-work producer a storage node stamps on its broker checkpoints, the one
+/// recorded for `(node, ExtensionHost, 0)`, or a new one minted by `issuer` and recorded as [`own_lb_producer`] records
+/// an lb's. The caller is the storage node's own start, in process, with `node` its verified product identity's node:
+/// this function is never reached from the wire (no C2 method asks it), and it records no other kind or index.
+///
+/// # Errors
+/// [`own_lb_producer`]'s.
+pub async fn own_extension_host_producer<S: AssignmentStore + ?Sized>(
+    store: &S,
+    issuer: &dyn ProducerIssuer,
+    node: &NodeId,
+) -> Result<OwnMeterProducerAnswer, MdError> {
+    own_producer(store, issuer, node, OwnSlot::ExtensionHost).await
+}
+
+/// The record half for `(node, own)` ([`own_lb_producer`]'s rules, for either slot).
+async fn own_producer<S: AssignmentStore + ?Sized>(
+    store: &S,
+    issuer: &dyn ProducerIssuer,
+    node: &NodeId,
+    own: OwnSlot,
+) -> Result<OwnMeterProducerAnswer, MdError> {
+    let (kind, index) = own.kind_index();
     for _ in 0..OWN_ROUNDS {
         let records = load(store).await?;
         let cluster: Vec<&Stored> = records
@@ -229,11 +280,11 @@ pub async fn own_lb_producer<S: AssignmentStore + ?Sized>(
             }
             continue;
         }
-        if let Some(answer) = find(&records, node) {
+        if let Some(answer) = find(&records, node, own) {
             return Ok(answer);
         }
         let producer = issuer.producer()?;
-        let mine = Producer::new(node, PRODUCER_KIND_LB_RELAY, LB_PRODUCER_INDEX, &producer);
+        let mine = Producer::new(node, kind, index, &producer);
         let written = match cluster.first() {
             // the cluster's first producer: the record is created, then re-read (another node may have created one
             // under another shard at once; the next round converges and answers)
@@ -264,7 +315,7 @@ pub async fn own_lb_producer<S: AssignmentStore + ?Sized>(
                 let assignment_generation = NonZeroU64::new(generation).ok_or_else(conflict)?;
                 return Ok(OwnMeterProducerAnswer {
                     producer_id: producer,
-                    producer_index: LB_PRODUCER_INDEX,
+                    producer_index: index,
                     assignment_generation,
                 });
             }
@@ -276,7 +327,8 @@ pub async fn own_lb_producer<S: AssignmentStore + ?Sized>(
     }
     tracing::warn!(
         rounds = OWN_ROUNDS,
-        "md.own_producer: the TelemetryAssignment family still races; the lb asks again"
+        producer_kind = kind,
+        "md.own_producer: the TelemetryAssignment family still races; the caller asks again"
     );
     Err(conflict())
 }
