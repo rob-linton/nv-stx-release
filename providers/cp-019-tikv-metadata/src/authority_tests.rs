@@ -903,6 +903,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         })
         .unwrap()
     };
