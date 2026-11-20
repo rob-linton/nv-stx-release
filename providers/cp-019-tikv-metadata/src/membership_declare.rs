@@ -332,12 +332,13 @@ pub(crate) fn admin_apply(
                 "the last Active member".to_owned(),
             ));
         }
-        // q162 C2 (C1 review M2): the default dead-disk policy, `REMOVE_UNBLOCKS_LISTED_FENCED` off
+        // q162 C2 (C1 review M2): `REMOVE_UNBLOCKS_LISTED_FENCED` off, kept by q163 = B (the list expires on its own)
         AdminStep::StillListed => {
             tracing::info!(
                 operation,
                 "cluster membership remove: the Fenced node still lists pending buckets (acked writes it may hold \
-                 unpublished); refused, those buckets stay read-refused until it returns"
+                 unpublished); refused, those buckets stay read-refused until it returns or its list expires after \
+                 membership.unblock_after_ms (audited), and the remove is allowed from then on"
             );
             return Err(detailed(
                 dm::DM_ILLEGAL_TRANSITION,

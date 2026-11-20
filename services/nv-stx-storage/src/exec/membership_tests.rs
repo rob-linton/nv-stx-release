@@ -280,6 +280,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         empty,
         create: true,
         release_after: T,
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }

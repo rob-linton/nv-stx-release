@@ -6388,6 +6388,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
+/// transaction runs on this authority's own client.
+#[path = "membership_unblock.rs"]
+pub mod membership_unblock;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

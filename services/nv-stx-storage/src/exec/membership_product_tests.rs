@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::authority::membership_unblock::{
+    ListExpiryOutcome, ListExpiryStep, list_expiry_step,
+};
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome, release_allowed};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err};
@@ -42,6 +45,10 @@ struct Map {
     add_fault: Mutex<Option<AddFault>>,
     /// q162 C2: a put over another revision answers `MD_CONFLICT` (CP-019's CAS) instead of failing the harness.
     cas: AtomicBool,
+    /// q163 = B: the LIST_EXPIRED records committed (victim, buckets, all), in seq order.
+    expiries: Mutex<Vec<(NodeId, Vec<[u8; 16]>, bool)>>,
+    /// q163 = B: the next committed expiry answers an error (a crash after the commit: an unknown outcome).
+    expire_unknown: AtomicBool,
 }
 
 /// q162 C2: how [`Map::add_pending_bucket`] fails.
@@ -125,6 +132,51 @@ impl MembershipPort for Map {
         })
     }
 
+    // q163 = B: CP-019's `expire_fenced_list` rule over the in-memory record (the activity compare, then
+    // `list_expiry_step`); the list cleared and its one record committed together
+    fn expire_fenced_list(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        let now = self.activity(&[victim])?.1.remove(0);
+        if now.revisions() != seen.revisions() {
+            return Ok(ListExpiryOutcome::Changed);
+        }
+        let mut rec = self.record.lock().unwrap();
+        let step = list_expiry_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            victim.as_bytes(),
+            expected,
+        )?;
+        let (record, buckets, all) = match step {
+            ListExpiryStep::Changed => return Ok(ListExpiryOutcome::Changed),
+            ListExpiryStep::NotAllowed => return Ok(ListExpiryOutcome::NotAllowed),
+            ListExpiryStep::Expire {
+                record,
+                buckets,
+                all,
+            } => (record, buckets, all),
+        };
+        let cluster_epoch = record.cluster_epoch;
+        *rec = Some((record, expected + 1));
+        let mut audit = self.expiries.lock().unwrap();
+        audit.push((victim, buckets.clone(), all));
+        if self.expire_unknown.swap(false, Ordering::SeqCst) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        Ok(ListExpiryOutcome::Expired {
+            buckets,
+            all,
+            cluster_epoch,
+            audit_seq: u64::try_from(audit.len()).unwrap(),
+        })
+    }
+
     // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
     fn add_pending_bucket(
         &self,
@@ -191,6 +243,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }
@@ -2190,4 +2243,321 @@ fn q162_c2_a_protocol_2_member_keeps_the_floor_and_no_list_is_written() {
     two.members.pop();
     raise_floor(&mut two);
     assert_eq!(two.protocol_floor, 3);
+}
+
+// ---- q163 = B: a dead member's listed buckets serve again after the unblock timeout, audited ----
+
+/// q163 = B: X starts alone, lists bucket 0x42 before its one-sync ack and stops with the PUT unpublished; Y joins
+/// beside it with the product's unblock timeout (24 h), releases X after T (60 s of TiKV time) and goes Active, and
+/// its next pass (at the answered TiKV time) first observes X's Fenced, listing entry. Answers Y's node, lease, join
+/// and lease port, and that time.
+fn y_beside_a_released_listing_x(
+    map: &Arc<Map>,
+) -> (
+    Arc<super::bench_ack::BenchAck>,
+    Arc<WriterLease>,
+    Join,
+    GenRows,
+    u64,
+) {
+    use super::bench_ack::BenchAck;
+    let (x, y) = (id(0x51), id(0x52));
+    let b = bucket_of(0x42);
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let (xa, xl, xj) = listing_node(map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
+    let held = xa
+        .admit(b, b"k")
+        .expect("X alone lists B and answers one-sync");
+    drop(held);
+    assert_eq!(own_of(map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    stale_row(map, x);
+    let (ya, yl, yj) = listing_node(map, y, 8, Arc::new(BenchAck::default()));
+    let yj = Join {
+        release_after: Duration::from_millis(super::membership::RELEASE_AFTER_MIN_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
+        ..yj
+    };
+    let yr = GenRows::at(1);
+    map.now_ms.store(0, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined());
+    let t = super::membership::RELEASE_AFTER_MIN_MS + 1;
+    map.now_ms.store(t, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert_eq!(yl.releases().0, 1, "harness: Y released X");
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.active(), "harness: Y is Active beside the Fenced X");
+    assert_eq!(own_of(map, x).member_state(), MemberState::Fenced);
+    (ya, yl, yj, yr, t)
+}
+
+/// The q163 WARN lines among captured `events`.
+fn unblock_warns(events: &str) -> Vec<&str> {
+    events
+        .lines()
+        .filter(|l| l.starts_with("WARN ") && l.contains("q163: a released member stayed absent"))
+        .collect()
+}
+
+/// q163 = B, the operator's ruling, end to end through `renew_and_join` and the barriers (`meta_barrier`,
+/// `read_barrier`, `cross_node_barrier`). DENY: until X has been silent for the unblock timeout (24 h, the product
+/// default) after Y first saw its Fenced, listing entry, bucket B stays refused at all three barriers (retryable), up to
+/// 1 ms before it, and an administrator's remove of X is still refused (`StillListed`); no record, no WARN. ALLOW: at the
+/// timeout Y expires X's list: exactly ONE LIST_EXPIRED record (naming B, not `pending_all`) and exactly ONE WARN naming
+/// X, B in hex, `pending_all` false and the key range "the whole bucket"; X stays Fenced with its list empty; from the
+/// next pass B serves at all three barriers, and the remove is allowed. Later passes write and warn nothing more.
+#[test]
+fn q163_b_a_dead_members_buckets_serve_again_after_the_timeout_with_one_record_and_one_warn() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::records::cluster_membership::{AdminStep, removed_record};
+    use nv_stx_rpc::proto::exec as px;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let map = Arc::new(Map::default());
+    let (ya, yl, yj, yr, seen_at) = y_beside_a_released_listing_x(&map);
+    let (x, b, c) = (id(0x51), bucket_of(0x42), bucket_of(0x43));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let served = |bucket: nv_stx_types::id::BucketId| {
+        [
+            rt.block_on(ya.meta_barrier(
+                m::RESOLVE_READ,
+                &resolve_read(bucket, b"k"),
+                Duration::from_millis(50),
+            )),
+            read_barrier(&ya, Some(&get), Some(bucket), &scope),
+            cross_node_barrier(&ya, &scope, bucket),
+        ]
+    };
+    let timeout = super::membership::DEFAULT_UNBLOCK_AFTER_MS;
+    assert_eq!(timeout, 86_400_000, "the product default is 24 h");
+    let removal = || {
+        let (r, _) = map.record.lock().unwrap().clone().unwrap();
+        removed_record(Some(&r), x.as_bytes())
+    };
+    // DENY: before the timeout
+    let (_, events) = super::tests::captured(|| {
+        for at in [seen_at + 1, seen_at + timeout / 2, seen_at + timeout - 1] {
+            map.now_ms.store(at, Ordering::SeqCst);
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+            assert_eq!(
+                served(b),
+                [false; 3],
+                "DENY at {at}: B served before the timeout"
+            );
+            assert_eq!(served(c), [true; 3], "C refused at {at}");
+        }
+    });
+    assert_eq!(yl.unblocks().0, 0);
+    assert!(
+        map.expiries.lock().unwrap().is_empty(),
+        "a record before the timeout"
+    );
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert_eq!(
+        removal(),
+        AdminStep::StillListed,
+        "Remove before the timeout"
+    );
+    // ALLOW: at the timeout, then two more passes
+    let (_, events) = super::tests::captured(|| {
+        map.now_ms.store(seen_at + timeout, Ordering::SeqCst);
+        let _ = renew_and_join(&yl, &yr, Some(&yj));
+        for _ in 0..2 {
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+        }
+    });
+    assert_eq!(
+        *map.expiries.lock().unwrap(),
+        vec![(x, vec![*b.as_bytes()], false)],
+        "exactly one record, naming B"
+    );
+    let (n, report) = yl.unblocks();
+    assert_eq!(n, 1);
+    let report = report.unwrap();
+    assert_eq!(
+        (
+            report.victim,
+            report.buckets.clone(),
+            report.all,
+            report.audit_seq
+        ),
+        (x, vec![*b.as_bytes()], false, 1)
+    );
+    let warns = unblock_warns(&events);
+    assert_eq!(warns.len(), 1, "exactly one WARN: {events}");
+    let hex_b: String = b.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+    for want in [
+        hex_b.as_str(),
+        "key_range=\"the whole bucket\"",
+        "pending_all=false",
+        "audit_status=\"LIST_EXPIRED\"",
+        x.to_text().as_str(),
+    ] {
+        assert!(warns[0].contains(want), "{want} missing: {}", warns[0]);
+    }
+    let fenced = own_of(&map, x);
+    assert_eq!(fenced.member_state(), MemberState::Fenced);
+    assert!(!fenced.lists_pending(), "the list expired");
+    assert_eq!(served(b), [true; 3], "ALLOW after the timeout: B refused");
+    assert_eq!(served(c), [true; 3]);
+    assert!(
+        matches!(removal(), AdminStep::Write(_)),
+        "Remove after the expiry"
+    );
+}
+
+/// q163 = B: a member that returns before the timeout resolves as before and no loss is recorded. X's new process
+/// (lease generation 2: a new lease row, as its rejoin writes) rejoins Joining with its list carried, so Y keeps refusing
+/// B; once X's start settled, its demotion clears its flag and list itself, and B serves. Y's later passes, long past
+/// the timeout, find no Fenced listing member: no LIST_EXPIRED record, no WARN, no report.
+#[test]
+fn q163_b_a_member_that_returns_before_the_timeout_resolves_with_no_loss_record() {
+    use super::bench_ack::{BenchAck, cross_node_barrier};
+    let map = Arc::new(Map::default());
+    let (ya, yl, yj, yr, seen_at) = y_beside_a_released_listing_x(&map);
+    let (x, b) = (id(0x51), bucket_of(0x42));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let timeout = super::membership::DEFAULT_UNBLOCK_AFTER_MS;
+    map.now_ms.store(seen_at + timeout / 2, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    // X returns: its rejoin's new lease row, then its join over the Fenced entry carries the list
+    map.rows.lock().unwrap().insert(
+        *x.as_bytes(),
+        MemberLease {
+            node: x.as_bytes().to_vec(),
+            instance: vec![9; 16],
+            generation: 2,
+            renew_seq: 0,
+            ttl_ms: 20_000,
+            renew_ms: 5_000,
+            fenced_at_generation: 0,
+        },
+    );
+    let (_, xl, xj) = listing_node(&map, x, 9, Arc::new(BenchAck::default()));
+    let xr = GenRows::at(2);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let back = own_of(&map, x);
+    assert_eq!(back.member_state(), MemberState::Joining);
+    assert_eq!(
+        back.pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "the join carries the list"
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(
+        !cross_node_barrier(&ya, &scope, b),
+        "B served while X reconciles"
+    );
+    // X settles: its demotion, then the flag and list clear (its own CAS)
+    for _ in 0..3 {
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+    }
+    let resolved = own_of(&map, x);
+    assert!(
+        !resolved.windowless_acks && !resolved.lists_pending(),
+        "{resolved:?}"
+    );
+    // long past the timeout: Y finds nothing to expire
+    let (_, events) = super::tests::captured(|| {
+        for at in [seen_at + timeout, seen_at + 2 * timeout] {
+            map.now_ms.store(at, Ordering::SeqCst);
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+        }
+    });
+    assert!(map.expiries.lock().unwrap().is_empty(), "a loss record");
+    assert_eq!(yl.unblocks().0, 0);
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert!(
+        cross_node_barrier(&ya, &scope, b),
+        "B refused after X resolved"
+    );
+}
+
+/// q163 = B, idempotence. A record with X Fenced and listing B, Y and W Active, X silent. Y's expiry commits but its
+/// answer is lost (a crash after the commit): one record, and Y reports nothing (no WARN: the durable record is the
+/// report). Y's retry (its next pass, fresh read) finds no listing member; Y's retry over the revision it read is
+/// `Changed`; W, a second member observing the same silence over the old revision, gets `Changed`, and over the new
+/// one finds nothing: no duplicate record, no WARN, and the record ends exactly as one clean expiry leaves it.
+#[test]
+fn q163_b_a_crash_during_the_expiry_or_a_second_member_writes_no_duplicate() {
+    use nv_stx_metadata::records::cluster_membership::expired_list_record;
+    let (x, y, w) = (id(0x51), id(0x52), id(0x53));
+    let b = bucket_of(0x42);
+    let member = |n: u8, s: MemberState| Member {
+        node: vec![n; 16],
+        state: s as i32,
+        instance_generation: 1,
+        protocol: MEMBERSHIP_PROTOCOL,
+        fenced_at_generation: u64::from(s == MemberState::Fenced),
+        windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
+    };
+    let listed = record(vec![
+        Member {
+            windowless_acks: true,
+            pending_buckets: vec![b.as_bytes().to_vec()],
+            ..member(0x51, MemberState::Fenced)
+        },
+        member(0x52, MemberState::Active),
+        member(0x53, MemberState::Active),
+    ]);
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((listed.clone(), 9));
+    stale_row(&map, x);
+    let node = |n: NodeId, inst: u8| {
+        Arc::new(WriterLease::new(true, n, [inst; 16], 20_000, 5_000).require_join())
+    };
+    let (yl, wl) = (node(y, 8), node(w, 9));
+    let j = Join {
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
+        ..product_join(&map)
+    };
+    let stored = map.read().unwrap().unwrap();
+    // both observe the silence from 0; at the timeout Y commits and loses the answer
+    map.now_ms.store(0, Ordering::SeqCst);
+    super::membership::unblock_pass(&yl, &j, &stored);
+    super::membership::unblock_pass(&wl, &j, &stored);
+    map.now_ms.store(
+        super::membership::DEFAULT_UNBLOCK_AFTER_MS,
+        Ordering::SeqCst,
+    );
+    map.expire_unknown.store(true, Ordering::SeqCst);
+    let (_, events) = super::tests::captured(|| {
+        super::membership::unblock_pass(&yl, &j, &stored);
+        // Y's retry over the revision it read, and W over the same old read: Changed
+        super::membership::unblock_pass(&yl, &j, &stored);
+        super::membership::unblock_pass(&wl, &j, &stored);
+        // both over a fresh read: nothing lists any more
+        let fresh = map.read().unwrap().unwrap();
+        super::membership::unblock_pass(&yl, &j, &fresh);
+        super::membership::unblock_pass(&wl, &j, &fresh);
+    });
+    assert_eq!(
+        *map.expiries.lock().unwrap(),
+        vec![(x, vec![*b.as_bytes()], false)],
+        "exactly one record"
+    );
+    assert_eq!((yl.unblocks().0, wl.unblocks().0), (0, 0));
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert_eq!(
+        map.read().unwrap().unwrap(),
+        (expired_list_record(&listed, x.as_bytes()).unwrap(), 10),
+        "the record ends as one clean expiry leaves it"
+    );
 }

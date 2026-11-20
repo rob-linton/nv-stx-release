@@ -841,6 +841,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     member_lease: (Option<[u8; 16]>, u32, u32),
     /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
     release_after_ms: u64,
+    /// q163 = B: `membership.unblock_after_ms` (checked at load: `super::membership::check_unblock_after`).
+    unblock_after_ms: u64,
     /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
@@ -1135,6 +1137,7 @@ impl<S: ExecSource> ExecHost<S> {
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            unblock_after_ms: super::membership::DEFAULT_UNBLOCK_AFTER_MS,
             product_membership: false,
             product_holders: Vec::new(),
             #[cfg(test)]
@@ -1422,6 +1425,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// and the product's).
     pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
         self.release_after_ms = ms;
+        self
+    }
+
+    /// q163 = B: `membership.unblock_after_ms`, the unblock observer's timeout (checked at load; default 24 h).
+    pub(crate) fn with_unblock_after(mut self, ms: u64) -> Self {
+        self.unblock_after_ms = ms;
         self
     }
 
@@ -1718,6 +1727,8 @@ impl<S: ExecSource> ExecHost<S> {
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // q163 = B: how long a released member's kept list blocks its buckets before it expires
+            unblock_after: std::time::Duration::from_millis(self.unblock_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);

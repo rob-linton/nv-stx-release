@@ -524,6 +524,10 @@ struct MembershipValues {
     /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
     #[serde(default = "release_after_ms_default")]
     release_after_ms: u64,
+    /// [`MEMBERSHIP_UNBLOCK_AFTER_KEY`]: the silence after which a released member's pending bucket list expires, in
+    /// ms (default 86 400 000, 24 h).
+    #[serde(default = "unblock_after_ms_default")]
+    unblock_after_ms: u64,
 }
 
 #[cfg(feature = "data-path")]
@@ -535,6 +539,7 @@ impl Default for MembershipValues {
             #[cfg(feature = "bed-config-source")]
             lease_renew_ms: lease_renew_ms_default(),
             release_after_ms: release_after_ms_default(),
+            unblock_after_ms: unblock_after_ms_default(),
         }
     }
 }
@@ -542,6 +547,11 @@ impl Default for MembershipValues {
 #[cfg(feature = "data-path")]
 fn release_after_ms_default() -> u64 {
     crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
+}
+
+#[cfg(feature = "data-path")]
+fn unblock_after_ms_default() -> u64 {
+    crate::exec::membership::DEFAULT_UNBLOCK_AFTER_MS
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -568,6 +578,13 @@ pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 /// S6.23 L1: every `data-path` build (a product build's TTL is the writer lease's default, 20 s).
 #[cfg(feature = "data-path")]
 pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
+
+/// The key path of the unblock timeout (q163 = B, the operator's ruling of 20 November 2026): how long a released
+/// member that still lists pending buckets must stay silent before an Active member expires its list (audited) and its
+/// buckets serve again. Default 24 h; refused at load below 3 600 000 ms (1 h) or below
+/// [`MEMBERSHIP_RELEASE_AFTER_KEY`]'s value (`crate::exec::membership::check_unblock_after`). Every `data-path` build.
+#[cfg(feature = "data-path")]
+pub(crate) const MEMBERSHIP_UNBLOCK_AFTER_KEY: &str = "membership.unblock_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -2251,6 +2268,9 @@ pub(crate) struct StorageConfig {
     /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
     #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
+    /// q163 = B: the unblock timeout in ms ([`MEMBERSHIP_UNBLOCK_AFTER_KEY`]; every `data-path` build).
+    #[cfg(feature = "data-path")]
+    pub(crate) membership_unblock_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
@@ -2787,6 +2807,13 @@ fn parse_inner(
         {
             return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
         }
+        // q163 = B: the unblock timeout at least 1 h and at least T, refused at start, never clamped
+        if let Err(rule) = crate::exec::membership::check_unblock_after(
+            v.membership.unblock_after_ms,
+            v.membership.release_after_ms,
+        ) {
+            return Err(field(MEMBERSHIP_UNBLOCK_AFTER_KEY, rule));
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -2955,6 +2982,8 @@ fn parse_inner(
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
+        #[cfg(feature = "data-path")]
+        membership_unblock_after_ms: v.membership.unblock_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]

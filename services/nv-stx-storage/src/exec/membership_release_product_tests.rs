@@ -223,6 +223,7 @@ fn product_join(store: &Arc<Store>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }

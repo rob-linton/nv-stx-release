@@ -1524,7 +1524,9 @@ arch_source    = "MVP §10 L678 (officer shares: approval quorum, never audited 
 # stream (families 0x12/0x13, partition 0) inside the release transaction itself, so the release and its record commit
 # together or not at all (bed-only in this slice). status PROVISIONAL at the release (MGT action 111
 # `membership.release`), FINAL at the member's return (M6b-2). Details the member, the releasing member, the cluster
-# epoch, the release TSO and counts only; never a bucket, key or ack.
+# epoch, the release TSO and counts only; never a key or ack, and never a bucket except in a LIST_EXPIRED record
+# (operator ruling q163 = B, 20 November 2026: the one record of a Fenced member's expired pending bucket list names
+# each affected 16-byte BucketId, or every bucket, and the key range, the whole bucket).
 [[kind]]
 code           = 0x00060001
 name           = "top.membership.changed"

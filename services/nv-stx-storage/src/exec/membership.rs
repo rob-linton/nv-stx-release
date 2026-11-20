@@ -53,6 +53,14 @@
 //!   period right before the ack (else the write takes two-sync); the start empties the list only once its replay
 //!   settled ([`windowless_pass`]); this binary runs protocol 3 and raises the floor to 3 only when every member that
 //!   may hold an ack runs 3 ([`raise_floor`]).
+//! - **Unblock after the timeout** (q163 = B, the operator's ruling of 20 November 2026; [`unblock_pass`]): a released
+//!   member's kept list makes every other member refuse its buckets (retryable) until it returns. When it stays absent
+//!   for `membership.unblock_after_ms` (default 24 h, [`check_unblock_after`]), observed by an Active member on TiKV
+//!   time as the release is, that member expires the list (CP-019 `expire_fenced_list`: the list cleared and ONE
+//!   LIST_EXPIRED audit record naming every bucket, in one transaction) and logs ONE WARN ([`UnblockReport`]). The
+//!   buckets then serve with no operator step; writes only the dead disk held read as their older version (the q90
+//!   single-copy risk the operator accepted). A member that returns before the timeout resolves as before (its
+//!   reconcile, then its rejoin and start shrink empty the list) and no loss is recorded.
 //!
 //! No lb in this slice.
 
@@ -60,6 +68,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use nv_stx_cp_019_tikv_metadata::authority::membership_unblock::ListExpiryOutcome;
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, PendingAddOutcome, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
@@ -143,6 +152,24 @@ pub(crate) trait MembershipPort: Send + Sync {
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
+    /// q163 = B: expires the pending bucket list of the Fenced `victim` by `writer` (an Active member) over record
+    /// revision `expected`, only if its activity is still `seen` (CP-019 `expire_fenced_list`): the list cleared and
+    /// its one LIST_EXPIRED `top.membership.changed` record (event `ids`) committed in one transaction. A port with none
+    /// (a test double) answers unavailable: nothing ever expires through it.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (M8), `MD_CONFLICT`, `TEL_AUDIT_RESERVE_FULL` (nothing expired), the store's (the outcome
+    /// may be unknown).
+    fn expire_fenced_list(
+        &self,
+        _writer: NodeId,
+        _victim: NodeId,
+        _expected: u64,
+        _seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+    }
     /// q162 C (C1): adds `bucket` to `writer`'s own pending bucket list over record revision `expected` (CP-019
     /// `add_pending_bucket`: insert only, own windowless entry at floor 3). C2: [`PendingList::list`], before a
     /// windowless one-sync ack in a bucket this process's mirror does not list.
@@ -194,6 +221,10 @@ pub(crate) struct Join {
     /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
     /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
     pub(crate) release_after: Duration,
+    /// q163 = B: how long a Fenced member that still lists pending buckets must show no activity before this node, if
+    /// Active, expires its list (the config's `membership.unblock_after_ms`, checked at load by
+    /// [`check_unblock_after`]; [`DEFAULT_UNBLOCK_AFTER_MS`] by default).
+    pub(crate) unblock_after: Duration,
     /// S6.23 M9-2b: this process's one-sync acks not yet published (`BenchAck::pending_all`), read by the drain pass
     /// ([`drain_pass`]); `None` (no count to read): this node never marks itself Drained (fail closed).
     pub(crate) pending: Option<PendingCount>,
@@ -641,7 +672,8 @@ pub(crate) fn peer_buckets_of(rec: &ClusterMembership, own: NodeId) -> BTreeSet<
 ///   `pending_all`, an EMPTY list, or a protocol below [`PENDING_LIST_PROTOCOL`] (today's writers list nothing, so
 ///   this is the gate before C exactly), or a Fenced member keeps `pending_all`.
 /// - Otherwise `Listed` with the union of the lists of every other flagged member that may hold an ack and of every
-///   Fenced member (a released member keeps its list until it returns), or `Clear` when that union is empty.
+///   Fenced member (a released member keeps its list until it returns or, q163 = B, the list expires), or `Clear` when
+///   that union is empty.
 ///
 /// Answers the state, the members it names and the refused buckets (empty unless `Listed`).
 fn peer_verdict(
@@ -1650,6 +1682,28 @@ pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'
     Ok(())
 }
 
+/// q163 = B: the unblock timeout's default (24 h, the operator's ruling), `membership.unblock_after_ms`'s.
+pub(crate) const DEFAULT_UNBLOCK_AFTER_MS: u64 = 86_400_000;
+/// q163 = B: the least unblock timeout the config takes (1 h): a returning node's reboot or repair usually ends within
+/// it, and below it an outage that would have resolved turns into a declared loss.
+pub(crate) const UNBLOCK_AFTER_MIN_MS: u64 = 3_600_000;
+
+/// The config rule of `membership.unblock_after_ms` (q163 = B): at least [`UNBLOCK_AFTER_MIN_MS`] and at least the
+/// release delay `release_ms` (T). Its clock starts only once the member is Fenced (after T) and this observer sees its
+/// listing entry, so a listed bucket serves again no earlier than T + the timeout after the member's last activity.
+///
+/// # Errors
+/// The rule broken, as text.
+pub(crate) fn check_unblock_after(unblock_ms: u64, release_ms: u64) -> Result<(), &'static str> {
+    if unblock_ms < UNBLOCK_AFTER_MIN_MS {
+        return Err("below 3 600 000 ms (1 h, the least time a dead disk's buckets stay refused)");
+    }
+    if unblock_ms < release_ms {
+        return Err("below membership.release_after_ms (the release delay)");
+    }
+    Ok(())
+}
+
 /// THE BRANCH POINT (S6.23 M6a; decided rule, XO MAJOR + SEAM-11 co-owner nv-stx3 option 2, 15 November 2026): whether
 /// a member unchanged for T may be released, as this observer saw it: `created_on_empty` (the record's), `lease_seen`
 /// (a MemberLease `0x21` row of it was seen at some observation), `window_rows` (its NodeWindow `0x1B` rows in the bed
@@ -1698,6 +1752,39 @@ impl ReleaseWatch {
         now_ms: u64,
         t: Duration,
     ) -> Vec<usize> {
+        self.due(rec, subjects, acts, now_ms, t, |lease_seen, act| {
+            release_allowed(
+                rec.created_on_empty,
+                lease_seen,
+                act.windows.iter().any(Option::is_some),
+            )
+        })
+    }
+
+    /// q163 = B: [`Self::observe`]'s silence rule alone (no release rule), for the unblock observer's own memory: the
+    /// indices of the subjects (the Fenced members that still list) unchanged for at least `t`.
+    pub(crate) fn observe_silent(
+        &self,
+        rec: &ClusterMembership,
+        subjects: &[NodeId],
+        acts: &[MemberActivity],
+        now_ms: u64,
+        t: Duration,
+    ) -> Vec<usize> {
+        self.due(rec, subjects, acts, now_ms, t, |_, _| true)
+    }
+
+    /// The silence rule: notes `acts` over `rec`, forgets nodes not in `subjects`, and answers the subjects unchanged
+    /// for at least `t` that `admit` (whether a lease row of it was ever seen, its activity now) admits.
+    fn due(
+        &self,
+        rec: &ClusterMembership,
+        subjects: &[NodeId],
+        acts: &[MemberActivity],
+        now_ms: u64,
+        t: Duration,
+        admit: impl Fn(bool, &MemberActivity) -> bool,
+    ) -> Vec<usize> {
         let t_ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX);
         let mut w = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         w.retain(|n, _| subjects.iter().any(|s| s.as_bytes() == n));
@@ -1718,13 +1805,7 @@ impl ReleaseWatch {
                 e.seen = seen;
                 e.first_ms = now_ms;
             }
-            if now_ms.saturating_sub(e.first_ms) >= t_ms
-                && release_allowed(
-                    rec.created_on_empty,
-                    e.lease_seen,
-                    act.windows.iter().any(Option::is_some),
-                )
-            {
+            if now_ms.saturating_sub(e.first_ms) >= t_ms && admit(e.lease_seen, act) {
                 due.push(k);
             }
         }
@@ -1855,6 +1936,156 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
             code = %e.code(),
             ?victim,
             "S6.23 M6a: the release did not commit (or its outcome is unknown); the next pass's read decides"
+        ),
+    }
+}
+
+/// q163 = B: the other members of `rec` whose pending bucket list may expire: Fenced and still listing (a bucket or
+/// `pending_all`).
+pub(crate) fn unblock_subjects(rec: &ClusterMembership, own: NodeId) -> Vec<NodeId> {
+    rec.members
+        .iter()
+        .filter(|m| {
+            m.node.as_slice() != own.as_bytes()
+                && m.member_state() == MemberState::Fenced
+                && m.lists_pending()
+        })
+        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
+        .filter_map(|n| NodeId::from_bytes(n).ok())
+        .collect()
+}
+
+/// q163 = B: the report of one committed list expiry: the loss the operator accepted, named once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnblockReport {
+    /// The Fenced member whose list expired.
+    pub(crate) victim: NodeId,
+    /// The buckets its list named, ascending (empty with `all`).
+    pub(crate) buckets: Vec<[u8; 16]>,
+    /// Its list was `pending_all`: every bucket.
+    pub(crate) all: bool,
+    /// The record's cluster epoch.
+    pub(crate) cluster_epoch: u64,
+    /// The seq of the expiry's LIST_EXPIRED `top.membership.changed` record on the infrastructure T2 stream
+    /// (partition 0), committed in the expiry's transaction.
+    pub(crate) audit_seq: u64,
+}
+
+impl UnblockReport {
+    /// The affected key range of each bucket: q162 C tracks buckets only.
+    pub(crate) const KEY_RANGE: &'static str = "the whole bucket";
+
+    /// The buckets as text: each BucketId in hex, or `all` for a `pending_all` list.
+    pub(crate) fn bucket_text(&self) -> Vec<String> {
+        if self.all {
+            return vec!["all".to_owned()];
+        }
+        self.buckets
+            .iter()
+            .map(|b| b.iter().map(|x| format!("{x:02x}")).collect())
+            .collect()
+    }
+
+    /// Emits its ONE WARN. Only the member whose expiry CAS committed calls it, so a loss is never warned twice; the
+    /// durable record is the SEAM-18 one CP-019 committed with the expiry (`bed-meta.py audit --infrastructure`).
+    pub(crate) fn emit(&self) {
+        tracing::warn!(
+            audit_event = "top.membership.changed",
+            audit_status = "LIST_EXPIRED",
+            audit_seq = self.audit_seq,
+            victim = %self.victim.to_text(),
+            cluster_epoch = self.cluster_epoch,
+            buckets = ?self.bucket_text(),
+            pending_all = self.all,
+            key_range = Self::KEY_RANGE,
+            "q163: a released member stayed absent for unblock_after_ms; its pending bucket list expired and these \
+             buckets serve again (key range: the whole bucket; pending_all: every bucket). Writes acknowledged by \
+             that member alone and never published read as their older version: they are lost unless it returns; \
+             the LIST_EXPIRED record is infrastructure audit seq audit_seq"
+        );
+    }
+}
+
+/// q163 = B (operator ruling, 20 November 2026): one unblock pass of this joined, Active process holding its renewed
+/// lease over `stored` (the record this pass read): one activity read of the Fenced members that still list
+/// ([`unblock_subjects`]), then at most one expiry, of the first one [`ReleaseWatch::observe_silent`] answers silent for
+/// `unblock_after` on TiKV time (the release's rule: this process's own memory, so a restart restarts the watch, a
+/// delay and never an early expiry). CP-019 `expire_fenced_list` decides again inside its transaction (the record at
+/// the revision read, the member still Fenced and listing, its rows unchanged). On `Expired` only, one WARN
+/// ([`UnblockReport::emit`]); `Changed`, `NotAllowed`, a conflict or an unknown outcome are decided by the next
+/// pass's reads (a committed expiry then answers `Changed` or `NotAllowed` and warns nothing).
+pub(crate) fn unblock_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMembership, u64)) {
+    let (rec, revision) = stored;
+    let own = lease.node();
+    let subjects = unblock_subjects(rec, own);
+    let watch = lease.unblock_watch();
+    if subjects.is_empty() {
+        // forget every earlier sighting: a member that lists again starts a new clock
+        watch.observe_silent(rec, &[], &[], 0, join.unblock_after);
+        return;
+    }
+    let due = match join.port.activity(&subjects) {
+        Ok((now_ms, acts)) if acts.len() == subjects.len() => watch
+            .observe_silent(rec, &subjects, &acts, now_ms, join.unblock_after)
+            .first()
+            .map(|k| (subjects[*k], acts[*k].clone())),
+        Ok(_) | Err(_) => {
+            tracing::debug!(
+                "q163: the listing Fenced members' activity was not read; no unblock this pass"
+            );
+            None
+        }
+    };
+    let Some((victim, seen)) = due else { return };
+    let ids = match release_ids() {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(
+                code = %e.code(),
+                victim = %victim.to_text(),
+                "q163: no audit event ID could be minted; the list does not expire"
+            );
+            return;
+        }
+    };
+    match join
+        .port
+        .expire_fenced_list(own, victim, *revision, &seen, &ids)
+    {
+        Ok(ListExpiryOutcome::Expired {
+            buckets,
+            all,
+            cluster_epoch,
+            audit_seq,
+        }) => {
+            watch.forget(victim);
+            lease.note_unblock(UnblockReport {
+                victim,
+                buckets,
+                all,
+                cluster_epoch,
+                audit_seq,
+            });
+        }
+        // SEAM-18 INV-TEL-02: the infrastructure stream at its mutation-floor refuses the expiry with its record
+        Err(e) if e.code() == tel::TEL_AUDIT_RESERVE_FULL => tracing::warn!(
+            code = %e.code(),
+            victim = %victim.to_text(),
+            "q163: the list expiry was refused TEL_AUDIT_RESERVE_FULL (the infrastructure audit stream is at its \
+             mutation-floor); nothing expired, its buckets stay refused, the next pass tries again"
+        ),
+        Ok(ListExpiryOutcome::Changed) => tracing::debug!(
+            victim = %victim.to_text(),
+            "q163: the member or the record changed since the observation; its list did not expire"
+        ),
+        Ok(ListExpiryOutcome::NotAllowed) => tracing::debug!(
+            victim = %victim.to_text(),
+            "q163: the member lists nothing any more (expired already, or it returned); nothing to expire"
+        ),
+        Err(e) => tracing::warn!(
+            code = %e.code(),
+            victim = %victim.to_text(),
+            "q163: the list expiry did not commit (or its outcome is unknown); the next pass's read decides"
         ),
     }
 }
@@ -2040,6 +2271,24 @@ impl MembershipPort for MdMembership {
         ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
         self.rt.block_on(self.meta.authority().release_member(
+            writer,
+            victim,
+            expected,
+            seen,
+            &self.namespaces,
+            ids,
+        ))
+    }
+
+    fn expire_fenced_list(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        self.rt.block_on(self.meta.authority().expire_fenced_list(
             writer,
             victim,
             expected,

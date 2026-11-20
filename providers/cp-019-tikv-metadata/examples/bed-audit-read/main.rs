@@ -165,8 +165,16 @@ fn infra_line(
         let status = match TopMembershipStatus::try_from(m.status) {
             Ok(TopMembershipStatus::Provisional) => "PROVISIONAL",
             Ok(TopMembershipStatus::Final) => "FINAL",
+            Ok(TopMembershipStatus::ListExpired) => "LIST_EXPIRED",
             _ => "unknown",
         };
+        // q163 = B: the one record of an expired pending bucket list names its buckets (hex) or every bucket
+        if m.status == TopMembershipStatus::ListExpired as i32 {
+            out["expired_buckets"] =
+                json!(m.expired_buckets.chunks(16).map(hex).collect::<Vec<_>>());
+            out["expired_all"] = json!(m.expired_all);
+            out["key_range"] = json!("whole bucket");
+        }
         out["member"] = json!(node_text(&m.member));
         out["released_by"] = json!(node_text(&m.released_by));
         out["cluster_epoch"] = json!(m.cluster_epoch);
