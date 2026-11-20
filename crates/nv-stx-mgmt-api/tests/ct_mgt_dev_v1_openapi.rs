@@ -107,7 +107,7 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 6] = [
+const CODE_ONLY: [(&str, &str); 8] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
@@ -119,6 +119,10 @@ const CODE_ONLY: [(&str, &str); 6] = [
     // (§3.18.5 has no route for them yet)
     ("GET", "/cards/{node_id}/dumps"),
     ("POST", "/cards/{node_id}/dumps"),
+    // S2.11 slice 2b: one chunk of a capture's core file, relaying `dev.dumps.fetch`
+    ("GET", "/cards/{node_id}/dumps/{capture_id}/core"),
+    // S2.11 slice 3: a CPU profile of the same process, relaying `dev.profiles.start`
+    ("POST", "/cards/{node_id}/profiles"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -322,7 +326,7 @@ fn the_card_views_are_the_seam_text_s() {
         "development_epoch",
     ];
     let mut dump_all = dump_u64s.to_vec();
-    dump_all.extend(["capture_id", "installation_id", "instance"]);
+    dump_all.extend(["capture_id", "installation_id", "instance", "kind"]);
     assert_eq!(props("DumpView"), set(&dump_all));
     for f in dump_u64s {
         assert_eq!(s["DumpView"]["properties"][f]["type"], "string", "{f}");
@@ -357,7 +361,45 @@ fn the_card_views_are_the_seam_text_s() {
         id("DumpCapturedView", "capture_id"),
         "^cp_[0-9a-hjkmnp-tv-z]{26}$"
     );
+    assert_eq!(
+        s["DumpView"]["properties"]["kind"]["enum"],
+        serde_json::json!(["core", "profile"])
+    );
+    // S2.11 slice 3: `/profiles` POST takes `{installation_id, seconds, hz?}` (1..=5 and 1..=999) and answers
+    // `{capture_id, size, sha256, seconds, hz}`
+    let post = &paths[format!("{D}/cards/{{node_id}}/profiles").as_str()]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartedView"
+    );
+    assert_eq!(
+        props("ProfileStartRequest"),
+        set(&["installation_id", "seconds", "hz"])
+    );
+    let r = &s["ProfileStartRequest"]["properties"];
+    assert_eq!(
+        (
+            r["seconds"]["minimum"].clone(),
+            r["seconds"]["maximum"].clone()
+        ),
+        (1.into(), 5.into())
+    );
+    assert_eq!(
+        (r["hz"]["minimum"].clone(), r["hz"]["maximum"].clone()),
+        (1.into(), 999.into())
+    );
+    assert_eq!(
+        props("ProfileStartedView"),
+        set(&["capture_id", "size", "sha256", "seconds", "hz"])
+    );
+    assert_eq!(id("ProfileStartedView", "sha256"), "^[0-9a-f]{64}$");
     for n in [
+        "ProfileStartRequest",
+        "ProfileStartedView",
         "DumpsView",
         "DumpView",
         "DumpCaptureRequest",
