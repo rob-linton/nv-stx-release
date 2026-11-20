@@ -101,8 +101,9 @@ pub(crate) struct Values {
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     topology: Option<TopologyValues>,
-    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
-    #[cfg(feature = "bed-config-source")]
+    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). A bed build accepts every switch; S6.29 P5
+    /// (q150): a `data-path` product build accepts only `writer_lock_acquire` (any other key is unknown, exit 78).
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     #[serde(default)]
     namespace_profiles: NamespaceProfiles,
     /// WP-D1-07 slice 2: the development gate ([`DevGateValues`]). Only a `dev-gate` build accepts it; every other
@@ -193,7 +194,7 @@ pub(crate) struct Values {
     /// S6.29 q121 ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]; Rob, "ship whatever is fastest"): the PUT size gate. A PUT
     /// (or part) of at least this many declared bytes writes its records `O_DIRECT`, a smaller one buffered; 0 is the
     /// gate off (every PUT on `data_write_direct`). 4 MiB to 5 GiB or 0; absent: the engine's per-arch default
-    /// (`EngineLimits::DEFAULT`: 128 MiB on x86_64, off elsewhere, rwx4 counted). `data-path` builds only (every other build: unknown key, exit 78).
+    /// (`EngineLimits::DEFAULT`: 64 MiB on x86_64, off elsewhere; q121g). `data-path` builds only (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_object_bytes: Option<u64>,
@@ -1631,36 +1632,43 @@ pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_d
 pub(crate) const MAX_GET_WHOLE_DIGEST_ON: usize = 1024;
 
 /// PILOT (XO, 7 November 2026; the operator's "faster than MinIO" directive, item B2): the per-namespace profile
-/// switches storage applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown
-/// key (exit 78).
-#[cfg(feature = "bed-config-source")]
+/// switches storage applies. A `bed-config-source` build accepts every switch; S6.29 P5 (q150, Rob 18 Nov: move the
+/// bed-only write-path features into the shipped build): a `data-path` product build accepts only
+/// `writer_lock_acquire`, and refuses every other switch as an unknown key (exit 78). A build with neither refuses the
+/// table as an unknown key.
+#[cfg(any(feature = "bed-config-source", feature = "data-path"))]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamespaceProfiles {
     /// The namespaces (SEAM-02 canonical text) whose whole-object GET also checks the version's `payload_sha256`
     /// (switch ON). Every other namespace skips it (OFF, the default since B2); the per-record CRC-32C still verifies
     /// every byte before it is sent.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     get_whole_digest_on: Vec<String>,
     /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
     /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
     /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     inline_max_bytes: Option<u64>,
     /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
     /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
     /// changes.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     content_type_index: bool,
     /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
     /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
     /// event). Absent or false: off.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
-    /// always be released.
+    /// always be released. S6.29 P5: a product build reads it too; there the acquire also needs SEAM-06 trusted time
+    /// (`writer_lock_time_gate`, `ERR_FEATURE_UNQUALIFIED` without it).
     #[serde(default)]
     writer_lock_acquire: bool,
 }
@@ -2298,7 +2306,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bed-config-source")]
     pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.29 P5: read by the product start too.
+    #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
     pub(crate) writer_lock_acquire: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
@@ -3043,7 +3052,7 @@ fn parse_inner(
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
         size_index: v.namespace_profiles.size_index,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(any(feature = "bed-config-source", feature = "data-path"))]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,

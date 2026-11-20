@@ -709,6 +709,8 @@ where
         ec: None,
         copies: None,
         release: None,
+        // a repository body is no restart replay's publication: no HeldKeyMarker row to delete
+        held_marker: false,
     };
     match publisher.publish(&req).await {
         Ok(out) if out.generation == generation => Ok(Stored {

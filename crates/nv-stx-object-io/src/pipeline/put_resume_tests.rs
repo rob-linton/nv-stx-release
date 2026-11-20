@@ -315,6 +315,7 @@ mod answered {
             context: b.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         };
         let scope = MetadataScope::from_verified(&c.ctx, ScopePurpose::ObjectIo).unwrap();
         let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();

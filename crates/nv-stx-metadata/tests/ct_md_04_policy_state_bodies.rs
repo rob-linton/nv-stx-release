@@ -121,6 +121,7 @@ fn record() -> BucketRecord {
         state: BucketState::Active as i32,
         context: context(false).to_cbe_vec(),
         folders_ever: false,
+        require_whole_sha256: false,
         provider_attachment: Vec::new(),
     }
 }
@@ -150,8 +151,9 @@ fn check_case<T: Body + Record + Debug + PartialEq>(c: &Case, want: Option<T>) {
 fn ct_md_04_policy_state_bodies_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    // S4.7 adds field 11 (`folders_ever`): one ok case (true) and one negative (false written explicitly)
-    assert_eq!((ok.len(), bad.len()), (7, 36), "case set changed");
+    // S4.7 adds field 11 (`folders_ever`): one ok case (true) and one negative (false written explicitly); q143 PR 3 adds
+    // field 12 (`require_whole_sha256`) the same way
+    assert_eq!((ok.len(), bad.len()), (8, 37), "case set changed");
     for c in &all {
         match (c.message.as_str(), c.name.as_str()) {
             ("BucketNameEntry", n) => check_case(
@@ -200,6 +202,14 @@ fn ct_md_04_policy_state_bodies_golden() {
                     ..record()
                 }),
             ),
+            // q143 PR 3: field 12, every PUT into the bucket gets a SHA-256 permit
+            ("BucketRecord", "record-require-whole-sha256") => check_case(
+                c,
+                Some(BucketRecord {
+                    require_whole_sha256: true,
+                    ..record()
+                }),
+            ),
             ("BucketRecord", _) => check_case::<BucketRecord>(c, None),
             ("PolicyDocument", n) => check_case(
                 c,
@@ -215,6 +225,54 @@ fn ct_md_04_policy_state_bodies_golden() {
             ),
             (m, n) => panic!("{n}: unknown message {m}"),
         }
+    }
+}
+
+/// The golden case named `name`.
+fn case(name: &str) -> Case {
+    cases().into_iter().find(|c| c.name == name).unwrap()
+}
+
+/// q143 PR 3 (nv-stx's condition (a) 1-2, nv-stx5's condition 2), Rule (SEAM-03 §3.6.11 R4):
+/// - PRESERVE: a record written before field 12 (`record-plain`) decodes under this code with the flag clear and
+///   re-encodes byte for byte, so the new reader changes nothing for an old record;
+/// - set, then clear: the cleared record is byte-identical to the one before the set (the field is removed, never
+///   written false), so an older reader can read it again;
+/// - DENY: an encoded explicit false is non-canonical and refused `MD_VALUE_MALFORMED`, alone and after field 11.
+#[test]
+fn q143_require_whole_sha256_absent_means_false_and_clears_byte_identical() {
+    let plain = case("record-plain");
+    let old: BucketRecord = decode_body(&plain.bytes).unwrap();
+    assert!(!old.require_whole_sha256);
+    assert_eq!(encode_body(&old).unwrap(), plain.bytes, "PRESERVE");
+    // set: exactly the golden `record-require-whole-sha256` bytes, the old bytes plus `60 01`
+    let set = BucketRecord {
+        require_whole_sha256: true,
+        ..old.clone()
+    };
+    let set_bytes = encode_body(&set).unwrap();
+    assert_eq!(set_bytes, case("record-require-whole-sha256").bytes);
+    assert_eq!(set_bytes, [plain.bytes.as_slice(), &[0x60, 0x01]].concat());
+    // clear: back to the old bytes
+    let cleared = BucketRecord {
+        require_whole_sha256: false,
+        ..decode_body::<BucketRecord>(&set_bytes).unwrap()
+    };
+    assert_eq!(
+        encode_body(&cleared).unwrap(),
+        plain.bytes,
+        "a clear is byte-identical"
+    );
+    // DENY: an explicit false, alone or after field 11, is refused
+    for body in [
+        [plain.bytes.as_slice(), &[0x60, 0x00]].concat(),
+        [plain.bytes.as_slice(), &[0x58, 0x01, 0x60, 0x00]].concat(),
+    ] {
+        let err = decode_body::<BucketRecord>(&body).unwrap_err();
+        assert_eq!(
+            nv_stx_errors::NvStxError::from(err).code(),
+            md::MD_VALUE_MALFORMED
+        );
     }
 }
 

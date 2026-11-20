@@ -13,6 +13,7 @@
 //! - DENY (`ERR_CONCEALED_NOT_FOUND` 404, no `0x08`/`0x45` row): the namespace exists under tenant B only; tenant A's
 //!   namespace is Suspended.
 //! - DENY (`AUZ_DEPENDENCY_UNAVAILABLE` 503): no sealer, before any admission view, grant or transaction.
+//! - DENY (`ERR_IDEMPOTENCY_KEY_REUSED` 409, nothing written): the same key naming another namespace of the tenant.
 
 use super::*;
 use crate::scc_metadata::tenant_user::{OP_TENANT_USER_CREATE, answer};
@@ -84,7 +85,12 @@ fn create(rid: [u8; 16], home: Option<[u8; 16]>, fp: u8) -> DispatchRequest {
 /// The NamespaceFence `0x0F` of namespace [`NS`] under `tenant`, written out from its layout (the namespace header,
 /// then the family byte), in `state`.
 fn plant_fence(d: &Deps, tenant: [u8; 16], state: FenceState) {
-    let mut key = nv_stx_metadata::key::ScopeHeader::namespace(&tenant, &NS)
+    plant_fence_of(d, tenant, NS, state);
+}
+
+/// [`plant_fence`] for namespace `ns`.
+fn plant_fence_of(d: &Deps, tenant: [u8; 16], ns: [u8; 16], state: FenceState) {
+    let mut key = nv_stx_metadata::key::ScopeHeader::namespace(&tenant, &ns)
         .unwrap()
         .as_bytes()
         .to_vec();
@@ -172,6 +178,42 @@ fn s36u_a_super_admin_creates_a_user_and_its_first_key_once() {
     assert_eq!(replay["secret_status"], "already_delivered");
     assert_eq!(again.audit_ref, r.audit_ref, "the first commit's audit row");
     assert_eq!(rows(&d), after, "a replay wrote nothing");
+}
+
+/// DENY (pilot review M1 of #3342; SEAM-03 owner nv-stx's M1 ruling; SEAM-20 INV-ERR-24): after a create in namespace
+/// [`NS`], the same Idempotency-Key naming another namespace of tenant A is 409 `ERR_IDEMPOTENCY_KEY_REUSED` with
+/// nothing written (no second principal, secret, `0x08` or `0x45`), though CP-023 forwards the same binding digest (the
+/// fixture's constant: CP-019's fold of the namespace alone tells them apart). ALLOW beside it: the same request
+/// replays with `secret: null`; a fresh key creates in the other namespace.
+#[test]
+fn s36u_same_key_other_namespace_is_key_reused() {
+    const NS2: [u8; 16] = [0x3D; 16];
+    let d = writable();
+    plant_fence_of(&d, TENANT_A, NS2, FenceState::Active);
+    d.system_bind(0x58, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+    let first = run(&d, &create(fresh(), None, 0xf5));
+    assert_eq!(first.status, 201, "{}", detail_code(&first));
+    let created: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+    let before = rows(&d);
+    let mut other = create(fresh(), None, 0xf5);
+    other.body = NS2.to_vec();
+    let r = run(&d, &other);
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED")
+    );
+    assert_eq!(rows(&d), before, "no second principal, 0x08 or 0x45");
+    // ALLOW: the same request replays, with no secret
+    let again = run(&d, &create(fresh(), None, 0xf5));
+    assert_eq!(again.status, 201, "{}", detail_code(&again));
+    let replay: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(replay["user_id"], created["user_id"]);
+    assert!(replay["secret"].is_null());
+    assert_eq!(rows(&d), before);
+    // PRESERVE: a fresh key creates in the other namespace
+    let mut fresh_key = create(fresh(), None, 0xf6);
+    fresh_key.body = NS2.to_vec();
+    assert_eq!(run(&d, &fresh_key).status, 201);
 }
 
 /// DENY (403 `AUZ_DENIED`, nothing written) beside the ALLOW above: an infrastructure administrator, a tenant-home
