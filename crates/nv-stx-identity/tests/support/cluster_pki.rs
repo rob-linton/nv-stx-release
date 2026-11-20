@@ -166,6 +166,38 @@ pub(crate) fn load_endpoint_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, Stri
     Ca::reload(ENDPOINT_CA_CN, pkcs8, cert_der)
 }
 
+/// The bed frontend-plane CA's common name (SEAM-13 §3.1 `frontend` plane, the stand-in for the operator CA that
+/// signs HAProxy's readiness client certificates).
+pub(crate) const FRONTEND_CA_CN: &str = "nv-stx bed frontend CA";
+
+/// A fresh P-256 frontend-plane CA, self-signed and outside the cluster root, valid `[not_before_s, not_after_s]`: its
+/// own key, so no `svc` or `meta` path ever reaches it and it reaches none of theirs. It issues frontend leaves
+/// directly.
+///
+/// # Errors
+/// A message when the key or certificate cannot be made.
+pub(crate) fn new_frontend_ca(not_before_s: u64, not_after_s: u64) -> Result<Ca, String> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(err)?;
+    let mut params = ca_params(FRONTEND_CA_CN);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    validity(&mut params, not_before_s, not_after_s)?;
+    params.serial_number = Some(serial()?);
+    let der = params.self_signed(&key).map_err(err)?.der().to_vec();
+    let mut params = ca_params(FRONTEND_CA_CN);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    Ok(Ca { key, params, der })
+}
+
+/// The frontend CA reloaded from its PKCS#8 key and certificate.
+///
+/// # Errors
+/// A message when the key does not load.
+pub(crate) fn load_frontend_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
+    let mut ca = Ca::reload(FRONTEND_CA_CN, pkcs8, cert_der)?;
+    ca.params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    Ok(ca)
+}
+
 /// The svc CA reloaded from its PKCS#8 key and certificate.
 ///
 /// # Errors
@@ -337,6 +369,39 @@ impl Ca {
             ));
         }
         p.subject_alt_names = sans;
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
+
+    /// A client-only end-entity certificate for the P-256 point `point`, named `cn`, with `uri` as its one SAN URI,
+    /// signed by this issuer: extended key usage clientAuth only, never serverAuth (SEAM-13 §3.12 `frontend-client-v1`).
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_client_leaf(
+        &self,
+        point: &[u8],
+        cn: &str,
+        uri: &str,
+        (not_before_s, not_after_s): (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        p.subject_alt_names = vec![SanType::URI(
+            Ia5String::try_from(uri.to_owned()).map_err(err)?,
+        )];
         let issuer = Issuer::from_params(&self.params, &self.key);
         Ok(p.signed_by(&P256Point(point), &issuer)
             .map_err(err)?

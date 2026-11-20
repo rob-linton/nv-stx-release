@@ -22,14 +22,15 @@
 //! - **Verdict.** SEAM-11's pure member-roll verdict (`nv_stx_topology::meta_quorum`): `Safe`, `Unsafe(reason)` or
 //!   `Unknown(reason)`; the caller treats `Unknown` as unsafe.
 //!
-//! This slice only gates: `service_upgrades::plan` refuses `DEP_ROLL_QUORUM_UNSAFE` on `Unsafe` or `Unknown`, and
-//! `unsupported_feature` on `Safe` (the roll itself is slice 3). Nothing here restarts, drains or writes anything.
+//! This module only reads and judges: `service_upgrades::plan` refuses `DEP_ROLL_QUORUM_UNSAFE` on `Unsafe` or
+//! `Unknown` and journals the plan on `Safe`; the roll itself (slice 3) is `super::meta_roll`, which reads the gate
+//! again before its drain. Nothing here restarts, drains or writes anything.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use nv_stx_metadata::broker::{self, BrokerAnswer, MetaHealth, MetaHealthRequest};
+use nv_stx_metadata::broker::{self, BrokerAnswer, MetaHealth, MetaHealthRequest, RollMember};
 use nv_stx_topology::meta_quorum::{
     MemberHealth, MetaQuorumView, MetaRollTarget, StoreHealth, Verdict, meta_roll_verdict,
 };
@@ -182,6 +183,8 @@ pub(crate) fn view_of(h: &MetaHealth, local: impl Fn(IpAddr) -> bool) -> MetaQuo
         max_replicas: h.max_replicas,
         down_peer_regions: h.down_peer_regions,
         miss_peer_regions: h.miss_peer_regions,
+        // the meta-health read carries no roll evidence; the roll's own gate adds its MetaRoll hold's count
+        other_rolls: 0,
     }
 }
 
@@ -195,31 +198,70 @@ pub(crate) fn assess(
     let Some(client) = broker_client else {
         return Verdict::Unknown("no CP-019 broker client is attached".into());
     };
-    let request = broker::encode_meta_health_request(&MetaHealthRequest::default());
-    let Ok(bytes) = client.call_within(&request, CALL_TIMEOUT) else {
-        return Verdict::Unknown(
-            "the CP-019 broker (storage.broker.local) did not answer: no storage, no META host, or a timeout"
-                .into(),
-        );
-    };
-    let view = match broker::decode_health_answer(&bytes) {
-        Ok(BrokerAnswer::Health(h)) => h,
-        Ok(BrokerAnswer::Refused(code)) => {
-            return Verdict::Unknown(format!(
-                "the CP-019 broker refused the meta-health read ({code})"
-            ));
-        }
-        Ok(_) | Err(_) => {
-            return Verdict::Unknown(
-                "the CP-019 broker's meta-health answer did not decode".into(),
-            );
-        }
+    let view = match read_health(client.as_ref()) {
+        Ok(v) => v,
+        Err(why) => return Verdict::Unknown(why),
     };
     let addrs = match addrs() {
         Ok(a) => a,
         Err(why) => return Verdict::Unknown(format!("this node's addresses: {why}")),
     };
     meta_roll_verdict(target, &view_of(&view, |ip| is_local(ip, &addrs)))
+}
+
+/// PD's view through the broker's meta-health read (module docs, "View"). Blocking.
+///
+/// # Errors
+/// No answer, a refusal, or an answer that does not decode (the text names which).
+pub(crate) fn read_health(client: &dyn BrokerClient) -> Result<MetaHealth, String> {
+    let request = broker::encode_meta_health_request(&MetaHealthRequest::default());
+    let Ok(bytes) = client.call_within(&request, CALL_TIMEOUT) else {
+        return Err(
+            "the CP-019 broker (storage.broker.local) did not answer: no storage, no META host, or a timeout"
+                .into(),
+        );
+    };
+    match broker::decode_health_answer(&bytes) {
+        Ok(BrokerAnswer::Health(h)) => Ok(h),
+        Ok(BrokerAnswer::Refused(code)) => Err(format!(
+            "the CP-019 broker refused the meta-health read ({code})"
+        )),
+        Ok(_) | Err(_) => Err("the CP-019 broker's meta-health answer did not decode".into()),
+    }
+}
+
+/// This node's `target` member as PD names it (OQ-D0-17 (B) slice 3): the one store (TiKV) or PD member whose
+/// advertised host `local` accepts, by store ID or member name.
+///
+/// # Errors
+/// None or several match (the text names how many).
+pub(crate) fn local_member(
+    h: &MetaHealth,
+    target: MetaRollTarget,
+    local: impl Fn(IpAddr) -> bool,
+) -> Result<RollMember, String> {
+    let is = |s: &str| host_ip(s).is_some_and(&local);
+    let found: Vec<RollMember> = match target {
+        MetaRollTarget::Tikv => h
+            .stores
+            .iter()
+            .filter(|s| is(&s.address))
+            .map(|s| RollMember::Store(s.id))
+            .collect(),
+        MetaRollTarget::Pd => h
+            .members
+            .iter()
+            .filter(|m| m.client_urls.iter().any(|u| is(u)))
+            .map(|m| RollMember::Pd(m.name.clone()))
+            .collect(),
+    };
+    match <[RollMember; 1]>::try_from(found) {
+        Ok([m]) => Ok(m),
+        Err(v) => Err(format!(
+            "{} local {target:?} members in PD's view, not one",
+            v.len()
+        )),
+    }
 }
 
 #[cfg(test)]
