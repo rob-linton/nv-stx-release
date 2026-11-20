@@ -833,9 +833,38 @@ pub(crate) const COMMANDS: &[Command] = &[
         "upgrades.show",
         &["upgrades", "show"],
         &[R("system.upgrades.get")],
-        &[Arg::pos("upgrade_id")],
-        "One core upgrade.",
-    ),
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+        ],
+        "One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["upgrades", "show", "op_00000000000000000000000001"],
+        &[
+            "upgrades",
+            "show",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "the view; with --wait, completed"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            13,
+            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+             limit",
+        ),
+        (
+            17,
+            "--wait: still in progress at the limit; the upgrade continues on the node and result is the last view",
+        ),
+    ]),
     node(
         "console.bindings.show",
         &["console", "bindings", "show"],
