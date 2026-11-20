@@ -714,6 +714,7 @@ fn resolver_at_state(state: &std::path::Path, n: u32, answer: Answer) -> (Resolv
             launches: Arc::clone(&launches),
             answer,
             grants: Grants::default(),
+            resolvers: GrantResolvers::default(),
         }),
         1_000_000..1_000_000 + n,
     );
