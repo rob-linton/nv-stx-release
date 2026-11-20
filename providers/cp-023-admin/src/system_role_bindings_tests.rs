@@ -163,6 +163,30 @@ fn s42c_allow_a_system_caller_forwards_the_one_binding_and_answers_201() {
     assert_eq!(b.not_after_ns, None);
 }
 
+/// S5.8 slice 3 ALLOW: the route forwards `system.infrastructure-admin` as that role's ID, the System scope and nothing
+/// else; DENY (paired in the shape test below): a system role outside the two grantable ones forwards nothing.
+#[test]
+fn s58_allow_the_infrastructure_admin_role_is_forwarded_with_its_own_id() {
+    let p = PrincipalId::from_bytes(SUBJECT).unwrap();
+    let f = Fwd::new(201, t2());
+    let body = format!(r#"{{"principal_id":"{p}","role":"system.infrastructure-admin"}}"#);
+    assert_eq!(create(&request(&[], &body), &f).status, 201);
+    let seen = f.seen.borrow();
+    let b: RoleBinding = prost::Message::decode(seen[0].body.as_slice()).unwrap();
+    assert_eq!(b.role_id, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec());
+    assert_eq!(b.scope.unwrap().kind, BindingScopeKind::System as i32);
+    drop(seen);
+    for role in ["system.kms-admin", "system.root", "tenant.admin"] {
+        let f = Fwd::new(201, t2());
+        let body = format!(r#"{{"principal_id":"{p}","role":"{role}"}}"#);
+        assert_eq!(
+            detail_code(&create(&request(&[], &body), &f)),
+            "MGT_FIELD_INVALID"
+        );
+        assert!(f.seen.borrow().is_empty());
+    }
+}
+
 #[test]
 fn s42c_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing() {
     let p = PrincipalId::from_bytes(SUBJECT).unwrap();
@@ -170,7 +194,7 @@ fn s42c_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing()
         (vec![0x61; 16], grant_json(""), "AUZ_DENIED"),
         (
             Vec::new(),
-            format!(r#"{{"principal_id":"{p}","role":"system.infrastructure-admin"}}"#),
+            format!(r#"{{"principal_id":"{p}","role":"namespace.admin"}}"#),
             "MGT_FIELD_INVALID",
         ),
         (

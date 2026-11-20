@@ -1,0 +1,123 @@
+# S3.3, a required gate on a card (MASTER_PLAN deliverable tests/scenarios/ext/receipts-required-gates/). Format:
+# tests/scenarios/src/scenario/mod.rs (put `meta`, mgmt steps, negative pairing); run rules: run.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `ext` is SEAM-16's code.
+#
+# What it shows: CP-007 installed for the tenant and bound to a bucket as a required sync `put.admit` gate admits a PUT
+# whose user metadata matches its schema and denies one without `dataset-id`; the denied key is never written.
+#
+# One file carries both cases: the format's negative step must pair with an EARLIER POSITIVE step of the same run
+# (`negative.paired_positive`), so the deny PUT pairs with the allow PUT on the same bucket, actor and binding.
+#
+# NEEDS, before it can run (it parses and loads now): #2581 + nv-stx's effective_state PR (#2919), and the bed below.
+# - PR #2581 (PR/s27-3e-shipped-resolver) on main: both management routes below exist only there, not in main's
+#   generated routes (#2581 crates/nv-stx-mgmt-api/src/generated/routes.rs:1948-1966 bind, :1967-1985 install);
+# - nv-stx's effective_state PR (#2919, stacked on #2581) on main: it adds `"effective_state"` (a lower-case string:
+#   pending, active, draining, cancelling, suspended or disabled) to the bind's 201. The bind step's precondition
+#   needs it: without it the run stops at the bind as HarnessFailure (the `absent` reason), never as a pass;
+# - the CP-007 release STAGED on the node: a binding is created Active only when its release is staged there, else
+#   Pending (#2581 providers/cp-019-tikv-metadata/src/plugin_binding.rs:289-294), and a Pending required gate refuses
+#   every PUT (EXT_PROVIDER_UNAVAILABLE). The bind's precondition ends the run as HarnessFailure on any state but
+#   active, before any S3 request, so a setup problem is never reported as a product failure;
+# - a CP-007 release in the node's release tree: the install answers EXT_PROVIDER_MISSING (503) when the release is not
+#   staged or installed (#2581 services/nv-stx-storage/src/scc_metadata/tenant_installation.rs:9-11);
+# - a FRESH bucket per run: a binding has no delete route, so a second run on the same bucket would find it bound.
+#   Each run's Idempotency-Keys derive from {bucket_id}, so a new bucket never replays an old run's answers.
+# - a management token of a principal of the tenant that owns the bucket (tenant root for the install, bucket owner for
+#   the bind: #2581 providers/cp-023-admin/src/tenant_installation.rs:10-11, plugin_binding.rs:10-12).
+#
+# Vars (--var):
+#   tenant_id      the tenant's ID text (`<prefix>_<26 base32>`)
+#   namespace_id   the bucket's namespace ID text
+#   bucket_id      the bucket's ID text; the bucket is also the run's --bucket (by name)
+#   release_digest the CP-007 release, `sha256:<64 lower hex>` (#2581 scc_metadata/plugin_binding.rs:104-115
+#                  `sha256_text`, used by both routes; tenant_installation.rs:108)
+#
+# Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file>
+#      --bucket <fresh bucket name> --mgmt <https://host[:port]>,<0600 token file>
+#      --var tenant_id=<id> --var namespace_id=<id> --var bucket_id=<id> --var release_digest=sha256:<hex>
+#      --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "receipts-required-gates"
+seed    = 20261117
+purpose = "A required sync put.admit gate (CP-007 bound to a fresh bucket) admits a PUT whose user metadata matches CP-007's schema and denies one without dataset-id (AccessDenied, EXT_HOOK_DENIED), which writes nothing."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+# 1. Install CP-007 for the tenant (#2581 routes.rs:1967-1985: POST, cluster authority, Idempotency-Key required, a
+#    create). Body: scc_metadata/tenant_installation.rs:42-50 CreateBody (unknown members refused). The 201 is
+#    `{"installation_id","generation":"1"}` (tenant_installation.rs:18, :266), which CP-023 answers as it is
+#    (providers/cp-023-admin/src/tenant_installation.rs:15-17).
+[[step]]
+id              = "install"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant_id}/plugin-installations"
+idempotency_key = "s33-install-{bucket_id}"
+body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit", "object.pre-publish"], automatic_bucket_activation = false }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation_id = "/installation_id" }
+
+# 2. Bind it to the bucket as a required sync put.admit gate (#2581 routes.rs:1948-1966: POST, cluster authority,
+#    Idempotency-Key required; the binding is replayed by it). No If-Match: a create has none (412,
+#    providers/cp-023-admin/src/plugin_binding.rs:13). Body: scc_metadata/plugin_binding.rs:55-76 CreateBody and
+#    SubscriptionBody; deadline_ms in 1..=30000 for sync (crates/nv-stx-metadata/src/records/plugin_binding.rs:28-29).
+#    The 201 is `{"binding_id","generation":"1"}` (scc_metadata/plugin_binding.rs:22, :341), plus `effective_state`
+#    with nv-stx's effective_state PR (#2919). Precondition: the binding is `active` (any other state, or none, ends the
+#    run as HarnessFailure here: no PUT is sent).
+[[step]]
+id              = "bind"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings"
+idempotency_key = "s33-bind-{bucket_id}"
+body            = { installation_id = "{installation_id}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 2000 }] }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding_id = "/binding_id" }
+precondition    = { json = { "/effective_state" = "active" }, reason = "binding not active (pending: staged release != CP-007 digest)", absent = "effective_state absent: server lacks the effective_state PR (#2919)" }
+
+# 3. ALLOW: user metadata CP-007's default schema admits (#2581 plugins/cp-007-validator/src/main.rs:16-24
+#    validate_metadata, :94-104 the same metadata continues; schema.rs:48-62: dataset-id and classification required,
+#    record-count an optional integer).
+[[step]]
+id     = "put-allowed"
+op     = "put"
+key    = "scenarios/ext/receipts-required-gates/allowed-1"
+size   = 65536
+meta   = { dataset-id = "ds-7", classification = "internal", record-count = "42" }
+expect = { status = 200 }
+
+# 4. The admitted object reads back byte-identical.
+[[step]]
+id     = "get-allowed"
+op     = "get"
+key    = "scenarios/ext/receipts-required-gates/allowed-1"
+expect = { status = 200, body = "same-as-put" }
+
+# 5. DENY: dataset-id deliberately omitted (CP-007 main.rs:106-112: "dataset-id: required"). The required gate's veto is
+#    EXT_HOOK_DENIED, kind gate_rejected (schemas/errors/ext.v1.toml:96-98), rendered as S3 AccessDenied, HTTP 403
+#    (schemas/errors/s3-mapping.v1.toml:147-149). The guard is the answer's S3 <Code> (the format reads it first, then
+#    x-nv-stx-error-code); the pairing with step 3 (same actor, bucket and binding, accepted) rules out a credential
+#    or policy refusal.
+[[step]]
+id       = "put-denied"
+op       = "put"
+key      = "scenarios/ext/receipts-required-gates/denied-1"
+size     = 65536
+meta     = { classification = "public" }
+expect   = { status = 403 }
+negative = { paired_positive = "put-allowed", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "deliberate-omission" }
+
+# 6. The denied PUT wrote nothing.
+[[step]]
+id     = "head-denied"
+op     = "head"
+key    = "scenarios/ext/receipts-required-gates/denied-1"
+expect = { status = 404 }
+
+# 7. Delete the admitted object (the installation and binding stay: the bucket is fresh per run).
+[[step]]
+id  = "delete-allowed"
+op  = "delete"
+key = "scenarios/ext/receipts-required-gates/allowed-1"
