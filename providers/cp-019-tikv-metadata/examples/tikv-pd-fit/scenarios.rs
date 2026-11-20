@@ -4809,7 +4809,8 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    let result = async {
+    // boxed (clippy large_futures): 16408 bytes after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
+    let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);
         let instance = run_bytes(0x47)?;
@@ -5005,7 +5006,7 @@ async fn s45_member_methods_product(
             Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => Ok(()),
             m => Err(format!("the withdraw's marker: {m:?}")),
         }
-    }
+    })
     .await;
     raw_write(raw, rkey, None).await?;
     raw_write(raw, lkey, None).await?;
