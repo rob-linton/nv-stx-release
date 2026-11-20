@@ -104,6 +104,10 @@
 //!   (a mutation, with a fresh operation key and an 8.5 s TTL); the card writes the core file and decides, and its
 //!   refusal passes through with its code. The console stores no record of a capture; the card records it
 //!   (`tel.capture.created`, J1) before it answers.
+//! - `POST /dev/v1/sessions/{ds}/cards/{node_id}/profiles` ([`start_profile`], S2.11 slice 3):
+//!   `{"installation_id": "in_…", "seconds": 1..=5, "hz": 1..=999}` (`hz` defaults to 99), relayed as a capture is to
+//!   the card's `dev.profiles.start`; the card samples the provider process synchronously and records it
+//!   (`tel.profile.created`, J1) before it answers. The profile is listed (`kind` `profile`) and fetched as a dump.
 //! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/dumps/{capture_id}/core?offset=<u64>&length=<1..=61440>`
 //!   ([`fetch_dump`], S2.11 slice 2b): one chunk of a capture's core file, relayed under the same checks as the card
 //!   reads to the card's `dev.dumps.fetch`; the chunk at offset 0 carries the core's SHA-256 from the card's
@@ -157,10 +161,11 @@ use serde::{Deserialize, Serialize};
 use nv_stx_console_proto::envelope::{
     self as wire, DEV_BUNDLES_CAPTURE_OP, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
     DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
-    DevCapabilities, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps,
-    DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses, DevStateSnapshot,
-    DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState, MAX_DEV_DUMP_CHUNK,
+    DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
+    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevDumpCapture, DevDumpCaptured, DevDumpChunk,
+    DevDumpFetch, DevDumps, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses,
+    DevProfileStart, DevProfileStarted, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    FaultDisarmState, MAX_DEV_DUMP_CHUNK,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -1427,6 +1432,19 @@ const STATE_SUFFIX: &str = "/state";
 const PROCESSES_SUFFIX: &str = "/processes";
 /// The suffix of `GET` and `POST D/cards/{node_id}/dumps`.
 const DUMPS_SUFFIX: &str = "/dumps";
+/// The suffix of `POST D/cards/{node_id}/profiles`.
+const PROFILES_SUFFIX: &str = "/profiles";
+
+/// `…/{ds}/cards/{node_id}/profiles`: `(ds, node_id)`.
+pub(crate) fn profiles_path(target: &str) -> Option<(&str, &str)> {
+    let rest = target
+        .strip_prefix(DEV_SESSIONS_PATH)?
+        .strip_prefix('/')?
+        .strip_suffix(PROFILES_SUFFIX)?;
+    let (ds, node) = rest.split_once(CARDS_SEGMENT)?;
+    (!ds.is_empty() && !ds.contains('/') && !node.is_empty() && !node.contains('/'))
+        .then_some((ds, node))
+}
 /// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
 const DEV_READ_TTL_MS: u64 = 5_000;
 /// The TTL of a `dev.dumps.capture` (keys 12 and 14.7): inside the console's 10 s HTTP deadline
@@ -1492,6 +1510,8 @@ struct DumpView {
     truncated_bytes: String,
     unreadable_segments: String,
     development_epoch: String,
+    /// `core` or `profile` (S2.11 slice 3).
+    kind: &'static str,
 }
 
 /// The JSON of a card's `dev.dumps.fetch` answer: the chunk's offset and the core's size when read (u64s as decimal
@@ -1510,6 +1530,34 @@ struct DumpChunkView {
 #[serde(deny_unknown_fields)]
 struct DumpCaptureRequest {
     installation_id: String,
+}
+
+/// The body of `POST D/cards/{node_id}/profiles`: the installation whose provider process the card samples, for how
+/// many seconds and at what frequency.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileStartRequest {
+    installation_id: String,
+    seconds: u64,
+    #[serde(default = "default_profile_hz")]
+    hz: u64,
+}
+
+/// The default sampling frequency of `POST D/cards/{node_id}/profiles` (perf's conventional 99 Hz, off any timer
+/// tick).
+fn default_profile_hz() -> u64 {
+    99
+}
+
+/// The JSON of a card's `dev.profiles.start` answer: the capture ID's text form, the profile file's size and SHA-256
+/// (64 lowercase hex digits) and the seconds and frequency the card used (u64s as decimal strings).
+#[derive(Debug, Serialize)]
+struct ProfileStartedView {
+    capture_id: String,
+    size: String,
+    sha256: String,
+    seconds: String,
+    hz: String,
 }
 
 /// The JSON of a card's `dev.dumps.capture` answer: the capture ID's text form, the core file's size and SHA-256
@@ -1598,6 +1646,7 @@ fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
                             truncated_bytes: d.truncated_bytes.to_string(),
                             unreadable_segments: d.unreadable_segments.to_string(),
                             development_epoch: d.development_epoch.to_string(),
+                            kind: d.kind.as_str(),
                         })
                         .collect(),
                     omitted: x.omitted.to_string(),
@@ -1708,23 +1757,9 @@ pub(crate) async fn capture_dump(
     session: &VerifiedSession,
     console: &Console,
 ) -> Answer {
-    if !pdk(console) {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    }
-    let Ok(id) = DevSessionId::parse_text(ds) else {
-        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
-    };
-    let by = session.principal_id.to_text();
-    let now = now_ms();
-    let pinned = console.store.read(|e| {
-        e.session(ds)
-            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
-            .and_then(|x| pinned_epoch(x, node))
-    });
-    let epoch = match pinned {
-        Ok(Some(p)) => p,
-        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
-        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    let (id, epoch) = match pinned_session(ds, node, session, console) {
+        Ok(p) => p,
+        Err(a) => return a,
     };
     let Some(req) = parse::<DumpCaptureRequest>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
@@ -1739,31 +1774,17 @@ pub(crate) async fn capture_dump(
     .encode() else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
-    let mut token = [0u8; 16];
-    if IdEntropy::fill(&mut entropy(), &mut token).is_err() {
-        return Answer::Problem(err::ERR_INTERNAL, None);
-    }
-    let call = super::channel::DevCall {
-        op: DEV_DUMPS_CAPTURE_OP,
-        principal: session.principal_id,
-        dev_session_id: id,
-        development_epoch: epoch,
-        ttl_ms: DEV_DUMP_TTL_MS,
-        body: Some(wire_body),
-        operation_key: Some(format!("con-dev-dump-{ds}-{}", hex(&token))),
-    };
-    let rx = match console.channels.send_dev(node, call) {
-        Ok(rx) => rx,
-        Err(code) => return Answer::Problem(code, None),
-    };
-    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
-    let wait = std::time::Duration::from_millis(DEV_DUMP_TTL_MS + 1_000);
-    let answer = match tokio::time::timeout(wait, rx).await {
-        Ok(Ok(a)) => a,
-        // the session ended before the card answered
-        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
-        Err(_) => Err(con::CON_REQUEST_EXPIRED),
-    };
+    let answer = relay_capture(
+        ds,
+        node,
+        session,
+        console,
+        (id, epoch),
+        DEV_DUMPS_CAPTURE_OP,
+        "dump",
+        wire_body,
+    )
+    .await;
     let b = match answer {
         Ok(b) => b,
         Err(code) => {
@@ -1798,6 +1819,160 @@ pub(crate) async fn capture_dump(
             size: x.size.to_string(),
             sha256: hex(&x.sha256),
             truncated_bytes: x.truncated_bytes.to_string(),
+        },
+    )
+}
+
+/// Step 1 of [`capture_dump`] and [`start_profile`]: the caller owns the live `active` session `ds` that pinned
+/// `node` (else the concealed 404); its ID and the card's pinned epoch.
+fn pinned_session(
+    ds: &str,
+    node: &str,
+    session: &VerifiedSession,
+    console: &Console,
+) -> Result<(DevSessionId, NonZeroU64), Answer> {
+    if !pdk(console) {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| pinned_epoch(x, node))
+    });
+    match pinned {
+        Ok(Some(p)) => Ok((id, p)),
+        Ok(None) => Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None)),
+        Err(_) => Err(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None)),
+    }
+}
+
+/// Step 3 of [`capture_dump`] and [`start_profile`]: `op` with `wire_body` over the card's live session at the pinned
+/// epoch, with a fresh operation key `con-dev-{what}-{ds}-{32 hex}` (each request is a new capture) and
+/// [`DEV_DUMP_TTL_MS`]; the card's 200 body, or its code (no live channel `CON_CHANNEL_DISCONNECTED`, a lost answer
+/// `CON_REQUEST_EXPIRED` or `CON_CHANNEL_DISCONNECTED`).
+#[allow(clippy::too_many_arguments)]
+async fn relay_capture(
+    ds: &str,
+    node: &str,
+    session: &VerifiedSession,
+    console: &Console,
+    (id, epoch): (DevSessionId, NonZeroU64),
+    op: &'static str,
+    what: &str,
+    wire_body: Vec<u8>,
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut token = [0u8; 16];
+    if IdEntropy::fill(&mut entropy(), &mut token).is_err() {
+        return Err(err::ERR_INTERNAL);
+    }
+    let call = super::channel::DevCall {
+        op,
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_DUMP_TTL_MS,
+        body: Some(wire_body),
+        operation_key: Some(format!("con-dev-{what}-{ds}-{}", hex(&token))),
+    };
+    let rx = console.channels.send_dev(node, call)?;
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_DUMP_TTL_MS + 1_000);
+    match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        // the session ended before the card answered
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/cards/{node_id}/profiles` (S2.11 slice 3; XO, 18 November 2026: synchronous, at most
+/// 5 s): relays one CPU profile to the card's `dev.profiles.start`; the card decides as for a capture and samples the
+/// provider process as its own user with `CAP_PERFMON` only.
+///
+/// 1. As [`capture_dump`]'s step 1.
+/// 2. The body is `{"installation_id": "in_…", "seconds": 1..=5, "hz": 1..=999}` (`hz` optional, 99), nothing else
+///    (else `ERR_MALFORMED_MESSAGE`, nothing sent).
+/// 3. As [`capture_dump`]'s step 3 with `dev.profiles.start` and the key `con-dev-profile-{ds}-{32 hex}`.
+/// 4. The card's 200 is answered 200 as [`ProfileStartedView`]; its refusal with its code unchanged.
+///
+/// The console stores no record of a profile: the card records it (`tel.profile.created`, J1) before it answers.
+pub(crate) async fn start_profile(
+    ds: &str,
+    node: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    let pinned = match pinned_session(ds, node, session, console) {
+        Ok(p) => p,
+        Err(a) => return a,
+    };
+    let Some(req) = parse::<ProfileStartRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let Ok(installation) = InstallationId::parse_text(&req.installation_id) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    // the encoder refuses seconds or hz out of range: malformed, nothing sent
+    let Ok(wire_body) = (DevProfileStart {
+        installation_id: installation,
+        seconds: req.seconds,
+        hz: req.hz,
+        critical_keys: Vec::new(),
+    })
+    .encode() else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let b = match relay_capture(
+        ds,
+        node,
+        session,
+        console,
+        pinned,
+        DEV_PROFILES_START_OP,
+        "profile",
+        wire_body,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(code) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.node_id = %node,
+                f.installation_id = %req.installation_id,
+                f.code = code.get(),
+                "console: development profile not taken, the card's answer relayed"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
+    let Ok(x) = DevProfileStarted::decode(&b) else {
+        tracing::warn!(f.node_id = %node, f.op = DEV_PROFILES_START_OP, "console: the card's answer does not decode");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let capture_id = x.capture_id.to_text();
+    tracing::info!(
+        f.dev_session_id = %ds,
+        f.node_id = %node,
+        f.installation_id = %req.installation_id,
+        f.capture_id = %capture_id,
+        f.principal_id = %session.principal_id.to_text(),
+        "console: development profile taken by the card"
+    );
+    json(
+        200,
+        &ProfileStartedView {
+            capture_id,
+            size: x.size.to_string(),
+            sha256: hex(&x.sha256),
+            seconds: x.seconds.to_string(),
+            hz: x.hz.to_string(),
         },
     )
 }

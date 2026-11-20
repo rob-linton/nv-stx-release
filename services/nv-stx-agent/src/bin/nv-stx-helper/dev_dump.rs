@@ -143,7 +143,16 @@ impl DumpPorts for SystemDumpPorts {
     }
 }
 
-/// The `dev_dump` verb (module doc).
+/// Which writer an argv runs: `dev-dump` (the core writer) or `dev-profile` (S2.11 slice 3, `perf record`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// `nvstx-dev-dump@<capture>`.
+    Dump,
+    /// `nvstx-dev-profile@<capture>`.
+    Profile,
+}
+
+/// The `dev_dump` and `dev_profile` verbs (module doc).
 pub(crate) fn serve(
     h: &Host,
     agent_gid: u32,
@@ -151,20 +160,37 @@ pub(crate) fn serve(
     journal: &mut dyn JournalSource,
     ports: &mut dyn DumpPorts,
 ) -> Result<String, Refusal> {
-    let HelperAction::DevDump {
-        installation_id,
-        instance,
-        capture_id,
-        session,
-    } = &req.action
-    else {
-        return Err(Refusal::refused("dev_dump: not a dev_dump request"));
-    };
-    let target = Target {
-        unit: dd::provider_service(*instance),
-        installation_id: *installation_id,
-        capture_id: *capture_id,
-        session: *session,
+    let target = match &req.action {
+        HelperAction::DevDump {
+            installation_id,
+            instance,
+            capture_id,
+            session,
+        } => Target {
+            unit: dd::provider_service(*instance),
+            installation_id: *installation_id,
+            capture_id: *capture_id,
+            session: *session,
+            profile: None,
+        },
+        HelperAction::DevProfile {
+            installation_id,
+            instance,
+            capture_id,
+            session,
+            spec,
+        } => Target {
+            unit: dd::provider_service(*instance),
+            installation_id: *installation_id,
+            capture_id: *capture_id,
+            session: *session,
+            profile: Some(*spec),
+        },
+        _ => {
+            return Err(Refusal::refused(
+                "dev_dump: not a dev_dump or dev_profile request",
+            ));
+        }
     };
     serve_target(h, agent_gid, req, &target, journal, ports)
 }
@@ -175,6 +201,8 @@ pub(crate) struct Target {
     pub(crate) installation_id: InstallationId,
     pub(crate) capture_id: CaptureId,
     pub(crate) session: nv_stx_types::id::DevSessionId,
+    /// `Some` for a profile (S2.11 slice 3).
+    pub(crate) profile: Option<dd::ProfileSpec>,
 }
 
 /// Steps 1-8 of the verb for `t`.
@@ -246,10 +274,15 @@ pub(crate) fn serve_target(
         release: Some(release),
         development_epoch: epoch,
         session: t.session,
+        profile: t.profile,
     };
     queue::write_atomic(&reqdir, &name, &file.to_json(), 0o640, Some(account.gid))?;
     // 7. the writer as the account (a runtime drop-in), bounded; its request file and drop-in go whatever it did
-    let writer = dd::writer_unit(t.capture_id);
+    let writer = if t.profile.is_some() {
+        dd::profile_unit(t.capture_id)
+    } else {
+        dd::writer_unit(t.capture_id)
+    };
     let started = unit_control::runtime_dropin_dir(h, &writer)
         .and_then(|d| {
             queue::write_atomic(
@@ -277,8 +310,29 @@ pub(crate) fn serve_target(
             "dev_dump: the writer's account drop-in could not be removed");
     }
     started?;
-    // 8. sealed: the account loses the directory and the files (root's, read-only), then read back by the helper
-    let dir = seal(h, &dumps, t.capture_id, &account, agent_gid)?;
+    // 8. sealed: the account loses the directory and the files (root's, read-only), then read back by the helper; a
+    //    profile's label is the helper's own, written into the sealed directory
+    if let Some(spec) = t.profile {
+        let profile = dd::profile_name(t.capture_id);
+        let dir = seal(
+            h,
+            &dumps,
+            t.capture_id,
+            &account,
+            agent_gid,
+            &[profile.as_str()],
+        )?;
+        return report_profile(h, &dir, &file, spec, pid, agent_gid);
+    }
+    let (core, label) = (dd::core_name(t.capture_id), dd::label_name(t.capture_id));
+    let dir = seal(
+        h,
+        &dumps,
+        t.capture_id,
+        &account,
+        agent_gid,
+        &[core.as_str(), label.as_str()],
+    )?;
     report(h, &dir, &file)
 }
 
@@ -354,6 +408,7 @@ fn seal(
     capture: CaptureId,
     a: &Account,
     agent_gid: u32,
+    files: &[&str],
 ) -> Result<OwnedFd, Refusal> {
     let name = capture.to_string();
     let dir = fsview::open_dir(dumps, &name).map_err(|e| errno(&name, e))?;
@@ -366,12 +421,10 @@ fn seal(
     let root = Some(Uid::from_raw(h.root_uid));
     rustix::fs::fchown(&dir, root, Some(Gid::from_raw(agent_gid))).map_err(|e| errno(&name, e))?;
     rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o750)).map_err(|e| errno(&name, e))?;
-    for (file, gid, perm) in [
-        (dd::core_name(capture), agent_gid, 0o440),
-        (dd::label_name(capture), agent_gid, 0o440),
-    ] {
-        let fd = fsview::open_file(&dir, &file).map_err(|e| errno(&file, e))?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| errno(&file, e))?;
+    for &file in files {
+        let (gid, perm) = (agent_gid, 0o440);
+        let fd = fsview::open_file(&dir, file).map_err(|e| errno(file, e))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| errno(file, e))?;
         let regular =
             rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile;
         if !regular || st.st_uid != a.uid || st.st_nlink != 1 {
@@ -379,8 +432,8 @@ fn seal(
                 "dev_dump: {file} is not a regular file of the writer account's with one link"
             )));
         }
-        rustix::fs::fchown(&fd, root, Some(Gid::from_raw(gid))).map_err(|e| errno(&file, e))?;
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(perm)).map_err(|e| errno(&file, e))?;
+        rustix::fs::fchown(&fd, root, Some(Gid::from_raw(gid))).map_err(|e| errno(file, e))?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(perm)).map_err(|e| errno(file, e))?;
     }
     Ok(dir)
 }
@@ -529,6 +582,71 @@ fn report(h: &Host, dir: &OwnedFd, want: &DevDumpRequest) -> Result<String, Refu
         f.capture_id = %capture, f.unit = %dd::provider_service(label.instance), f.size = r.size,
         f.truncated_bytes = r.truncated_bytes, f.unreadable_segments = r.unreadable_segments,
         "dev_dump: capture written");
+    Ok(r.to_detail())
+}
+
+/// Step 8 of a profile, after [`seal`]: the helper writes the profile's label itself (root `nvstx-agent` 0440, into the
+/// sealed directory: the account never writes it), then reads the profile back (root 0440, at least one byte and at
+/// most [`dd::MAX_PROFILE_FILE_BYTES`]) for its size and SHA-256.
+fn report_profile(
+    h: &Host,
+    dir: &OwnedFd,
+    want: &DevDumpRequest,
+    spec: dd::ProfileSpec,
+    pid: u32,
+    agent_gid: u32,
+) -> Result<String, Refusal> {
+    let capture = want.capture_id;
+    let label = dd::ProfileLabel {
+        capture_id: capture,
+        session: want.session,
+        development_epoch: want.development_epoch,
+        instance: want.instance,
+        installation_id: want.installation_id,
+        release: want.release,
+        pid,
+        spec,
+    };
+    queue::write_atomic(
+        dir,
+        &dd::label_name(capture),
+        &label.to_json(),
+        0o440,
+        Some(agent_gid),
+    )?;
+    let name = dd::profile_name(capture);
+    let mut f = File::from(root_file(h, dir, &name, 0o440)?);
+    let mut hasher = Hasher::new();
+    let mut size: u64 = 0;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| Refusal::transient(format!("{name}: {}", e.kind())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+        size = size.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if size > dd::MAX_PROFILE_FILE_BYTES {
+            return Err(Refusal::refused(format!(
+                "dev_profile: {name} is longer than the writer can write ({} bytes)",
+                dd::MAX_PROFILE_FILE_BYTES
+            )));
+        }
+    }
+    if size == 0 {
+        return Err(Refusal::refused(format!("dev_profile: {name} is empty")));
+    }
+    let r = dd::ProfileReport {
+        capture_id: capture,
+        size,
+        sha256: hasher.finish(),
+        spec,
+    };
+    tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core",
+        f.capture_id = %capture, f.unit = %dd::provider_service(want.instance), f.size = r.size,
+        f.seconds = spec.seconds(), f.hz = spec.hz(), "dev_profile: profile written");
     Ok(r.to_detail())
 }
 
@@ -958,13 +1076,13 @@ fn release_of_exe(proc: &ProcRoot, pid: u32) -> Option<ArtifactDigest> {
     None
 }
 
-/// The writer (module doc): request file, unit name, cgroup, core, label.
-pub(crate) fn run_writer(
+/// Both writers' first steps (module doc): the request file (root 0640, one capture's, its unit dumpable) and the
+/// process's cgroup (still the unit's: the first `/proc` open). Returns the request and its unit.
+fn checked_request(
     capture: CaptureId,
     paths: &WriterPaths,
     proc: &ProcRoot,
-    cap: u64,
-) -> Result<CoreSummary, Refusal> {
+) -> Result<(DevDumpRequest, String), Refusal> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let req_path = paths.requests.join(dd::request_name(capture));
     let f = std::fs::OpenOptions::new()
@@ -1003,6 +1121,23 @@ pub(crate) fn run_writer(
     if !ours {
         return Err(Refusal::refused(
             "the process's cgroup is not the provider unit's (it exited, or its pid was reused)",
+        ));
+    }
+    Ok((req, unit))
+}
+
+/// The dump writer (module doc): request file, unit name, cgroup, core, label.
+pub(crate) fn run_writer(
+    capture: CaptureId,
+    paths: &WriterPaths,
+    proc: &ProcRoot,
+    cap: u64,
+) -> Result<CoreSummary, Refusal> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (req, unit) = checked_request(capture, paths, proc)?;
+    if req.profile.is_some() {
+        return Err(Refusal::refused(
+            "a profile request reached the dump writer",
         ));
     }
     let core_path = paths.dumps.join(dd::core_name(capture));
@@ -1058,21 +1193,100 @@ pub(crate) fn run_writer(
     Ok(summary)
 }
 
-/// The production writer: `/proc`, the card's directories, [`MAX_CORE_BYTES`]; the exit status.
-pub(crate) fn run_system(capture: CaptureId) -> u8 {
+/// `perf`, as linux-tools installs it on the card (17 November slice-0 read: `perf version 6.8.12`).
+pub(crate) const PERF: &str = "/usr/bin/perf";
+
+/// The profile's `perf record` arguments for `pid`, `spec` and the output `out` (S2.11 slice 3): frame-pointer call
+/// chains only (`--call-graph fp`: no stack memory is copied, unlike `dwarf`), 16 pages per buffer (inside the per-user
+/// `perf_event_mlock_kb` without CAP_IPC_LOCK), no build-ID cache (`-N`, `-B`: nothing is written outside `out`), the
+/// size cap, and the bounded `sleep` that ends the recording.
+pub(crate) fn perf_args(
+    pid: u32,
+    spec: dd::ProfileSpec,
+    out: &std::path::Path,
+) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = [
+        "record".to_owned(),
+        "-p".to_owned(),
+        pid.to_string(),
+        "-F".to_owned(),
+        spec.hz().to_string(),
+        "-g".to_owned(),
+        "--call-graph".to_owned(),
+        "fp".to_owned(),
+        "-m".to_owned(),
+        "16".to_owned(),
+        "-N".to_owned(),
+        "-B".to_owned(),
+        // perf's parser needs a unit (B/K/M/G): a bare number is a usage error (exit 129; review H1)
+        format!("--max-size={}M", dd::MAX_PROFILE_BYTES >> 20),
+        "-o".to_owned(),
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    v.push(out.as_os_str().to_owned());
+    v.extend(["--", "/usr/bin/sleep"].map(Into::into));
+    v.push(spec.seconds().to_string().into());
+    v
+}
+
+/// The profile writer (module doc, S2.11 slice 3): the request (which must carry a spec), the unit name and the cgroup
+/// as the dump writer checks them, then `perf record` of the process into `<capture>.perf.data`, which must not exist
+/// yet. `run` runs perf (the real command in production).
+pub(crate) fn run_profile(
+    capture: CaptureId,
+    paths: &WriterPaths,
+    proc: &ProcRoot,
+    run: &mut dyn FnMut(&[std::ffi::OsString]) -> std::io::Result<std::process::ExitStatus>,
+) -> Result<(), Refusal> {
+    let (req, unit) = checked_request(capture, paths, proc)?;
+    let Some(spec) = req.profile else {
+        return Err(Refusal::refused(
+            "a dump request reached the profile writer",
+        ));
+    };
+    let out = paths.dumps.join(dd::profile_name(capture));
+    if std::fs::symlink_metadata(&out).is_ok() {
+        return Err(Refusal::refused("the profile file already exists"));
+    }
+    let args = perf_args(req.pid, spec, &out);
+    let status = run(&args).map_err(|e| io("perf", &e))?;
+    if !status.success() {
+        return Err(Refusal::refused(format!("perf record exited {status}")));
+    }
+    tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core",
+        f.capture_id = %capture, f.unit = %unit, f.class = dd::PROFILE_CLASS, f.may_contain_secrets = true,
+        f.seconds = spec.seconds(), f.hz = spec.hz(), "dev-profile: profile recorded");
+    Ok(())
+}
+
+/// The production writers: `/proc`, the card's directories, [`MAX_CORE_BYTES`] or `perf`; the exit status.
+pub(crate) fn run_system(writer: Writer, capture: CaptureId) -> u8 {
     let paths = WriterPaths {
         requests: PathBuf::from(dd::DEV_DUMP_REQUEST_DIR),
         dumps: PathBuf::from(dd::DEV_DUMPS_DIR).join(capture.to_string()),
         root_uid: 0,
     };
-    // the writer runs only as the target's account (the helper's runtime drop-in); without it, it would be root
+    let proc = ProcRoot::new("/proc");
+    // a writer runs only as the target's account (the helper's runtime drop-in); without it, it would be root
     // SEAM-13 INV-ID-58: the process's uids come only from nv_stx_net::proc_ids::current()
     let run = if effective_uid_is_root(nv_stx_net::proc_ids::current().ok().map(|ids| ids.euid)) {
         Err(Refusal::refused(
             "the dump writer runs as root: its account drop-in is missing",
         ))
     } else {
-        run_writer(capture, &paths, &ProcRoot::new("/proc"), MAX_CORE_BYTES)
+        match writer {
+            Writer::Dump => run_writer(capture, &paths, &proc, MAX_CORE_BYTES).map(|_| ()),
+            Writer::Profile => run_profile(capture, &paths, &proc, &mut |args| {
+                std::process::Command::new(PERF)
+                    .args(args)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .stdin(std::process::Stdio::null())
+                    .status()
+            }),
+        }
     };
     match run {
         Ok(_) => 0,

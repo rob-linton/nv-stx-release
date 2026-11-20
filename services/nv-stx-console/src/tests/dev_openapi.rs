@@ -24,7 +24,7 @@ use super::{PASSWORD, ask, client, login};
 use crate::api::actions::{self, ROUTE_ACTIONS, Required};
 use crate::api::dev::{
     CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, dump_fetch_path,
-    fault_path,
+    fault_path, profiles_path,
 };
 use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
@@ -215,6 +215,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     serde_json::json!({"artifact_digest": digest, "artifact_kind": "core", "target": card})
                 }
                 "dumps" => serde_json::json!({"installation_id": format!("in_{}", "1".repeat(26))}),
+                "profiles" => {
+                    serde_json::json!({"installation_id": format!("in_{}", "1".repeat(26)), "seconds": 1})
+                }
                 "core-bootstraps" => serde_json::json!({
                     "host_key_fingerprint": format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz"),
                     "account": "ubuntu", "artifact_digest": digest,
@@ -297,6 +300,14 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
+            if let Some((s, n)) = profiles_path(&path) {
+                // routed by the parser api.rs dispatches on (S2.11 slice 3); 404 here because the session is not
+                // active, which is checked before the body
+                assert_eq!((s, n), (ds.as_str(), card.as_str()), "{what}");
+                assert_eq!(m, "POST", "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
             if let Some(FaultPath::Item(s, n)) = fault_path(&path) {
                 // routed by the parser api.rs dispatches on; answered 404 here only because no fault exists: the
                 // created session pins no card, so the create above is CON_TARGET_MISMATCH and records nothing
@@ -333,9 +344,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
         // the third card read, D/cards/{node_id}/processes, since S2.11, the two D/cards/{node_id}/dumps operations
-        // (list and capture) since S2.11 slice 2, the core fetch since slice 2b, and D/bundles/{seq}/export since
-        // S2.13 EX-D1-15 (here a requested bundle's export: ERR_FAILED_PREREQUISITE)
-        assert_eq!((served, held), (41, 11));
+        // (list and capture) since S2.11 slice 2, the core fetch since slice 2b, the profile start since slice 3, and
+        // D/bundles/{seq}/export since S2.13 EX-D1-15 (here a requested bundle's export: ERR_FAILED_PREREQUISITE)
+        assert_eq!((served, held), (42, 11));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
