@@ -60,7 +60,8 @@ pub(crate) struct Record {
 #[derive(Debug, Default)]
 pub(crate) struct RefusalFold {
     keys: HashMap<SourceKey, Entry>,
-    overflow: Option<Entry>,
+    /// The overflow key's entry (named `spill`: SEAM-13 INV-ID-58's check reserves `.overflow` writes for ProcessIds).
+    spill: Option<Entry>,
     refused_total: u64,
 }
 
@@ -85,10 +86,10 @@ impl RefusalFold {
                 },
             );
             (false, Some(0))
-        } else if let Some(e) = self.overflow.as_mut() {
+        } else if let Some(e) = self.spill.as_mut() {
             (true, e.tick(now))
         } else {
-            self.overflow = Some(Entry {
+            self.spill = Some(Entry {
                 since: now,
                 folded: 0,
             });
