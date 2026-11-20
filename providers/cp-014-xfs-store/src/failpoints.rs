@@ -24,6 +24,11 @@
 //!   hits, the next `n` `EncodedStore` reads of that segment (`read_record`, `read_record_for_seal`) fail at its open
 //!   as `openat2` does at the process's fd limit (`EMFILE`),
 //!   through the reader's own errno mapping.
+//!
+//! #3177 review M1 (the write path's fd-limit retry is per lane group):
+//! - [`Failpoint::LaneCreateEmfile`] (`pf.lane.create_emfile`): armed for one pool with `n` hits, the store's next `n`
+//!   lane creations on that pool fail before any I/O as a segment open does at the process's fd limit (`EMFILE`),
+//!   through the open's own errno mapping.
 
 use std::sync::Mutex;
 
@@ -38,11 +43,14 @@ pub enum Failpoint {
     ScrubReadEio,
     /// `pf.read.open_emfile`: the armed reader open of one segment fails with `EMFILE`.
     ReadOpenEmfile,
+    /// `pf.lane.create_emfile`: the store's armed lane creation on one pool fails with `EMFILE`.
+    LaneCreateEmfile,
 }
 
 impl Failpoint {
     /// Every point, in name order.
-    pub const ALL: [Failpoint; 4] = [
+    pub const ALL: [Failpoint; 5] = [
+        Failpoint::LaneCreateEmfile,
         Failpoint::Fdatasync,
         Failpoint::TornTail,
         Failpoint::ReadOpenEmfile,
@@ -57,6 +65,7 @@ impl Failpoint {
             Failpoint::Fdatasync => "pf.lane.fdatasync",
             Failpoint::ScrubReadEio => "pf.scrub.read_eio",
             Failpoint::ReadOpenEmfile => "pf.read.open_emfile",
+            Failpoint::LaneCreateEmfile => "pf.lane.create_emfile",
         }
     }
 

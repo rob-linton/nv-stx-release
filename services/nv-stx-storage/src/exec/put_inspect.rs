@@ -46,6 +46,8 @@ pub(crate) fn run(
             mode: "streaming",
             outcome,
             binding_generation: None,
+            receipt: None,
+            release: None,
         },
         out.is_ok(),
     );

@@ -91,6 +91,7 @@ use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
+use super::codec::{CodecError, RecordCodec};
 use super::engine::{GetRequest, ReadRange, VersionSelector, admit_get, bind_store_scope};
 use super::read::{ReadConfig, ReadMeters, ReadPath, ReadRefused, ReadStream, start_read_path};
 use super::seal::{OpenError, RecordOpener, Superseding};
@@ -248,6 +249,10 @@ pub enum Integrity {
     /// PROFILE_CONTEXT or KEY_CONTEXT) or envelope did not authenticate, or the KMS refused its envelope. No byte of the
     /// record is released (SEAM-15 INV-KEY-28).
     Sealed,
+    /// S4.8 task 3: a compressed record did not decode to exactly its directory's logical length (malformed, truncated,
+    /// a failed frame checksum or another length), or its header names another codec version than its directory entry.
+    /// No byte of the record is released.
+    Decode,
 }
 
 /// A GET's typed failure. [`GetError::into_error`] maps it to a registered code at the boundary (SEAM-20 INV-ERR-02).
@@ -525,12 +530,23 @@ fn sealed_repr(repr: &RecordRepr) -> bool {
         && repr.chunking == RecordRepr::NONE.chunking
 }
 
+/// S4.8 task 3: whether `repr` is a compressed record this build can decode: a codec of the SEAM-02 compression family
+/// other than `none`, with no encryption and raw framing, read only when the engine holds a [`RecordCodec`].
+fn compressed_repr(repr: &RecordRepr) -> bool {
+    let [family, _] = repr.compression.to_be_bytes();
+    repr.compression != RecordRepr::NONE.compression
+        && family == 0x01
+        && repr.encryption == RecordRepr::NONE.encryption
+        && repr.chunking == RecordRepr::NONE.chunking
+}
+
 /// The expected values of one record, from the RecordDirectoryEntry this GET's snapshot read (SEAM-09 §3.4 rule (b)).
 /// The only producer of [`ExpectedRecord`]; its one input is the directory entry (and whether the engine can open a
-/// sealed record at all).
+/// sealed record, or decode a compressed one, at all).
 fn expected_from_directory(
     entry: &RecordDirectoryEntry,
     can_open: bool,
+    can_decode: bool,
 ) -> Result<ExpectedRecord, GetError> {
     let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
     let record_id: [u8; 16] = entry.record_id.as_slice().try_into().map_err(|_| dir())?;
@@ -545,9 +561,13 @@ fn expected_from_directory(
         compression: repr_code(rep.compression.as_ref()).ok_or_else(dir)?,
         chunking: repr_code(rep.chunking.as_ref()).ok_or_else(dir)?,
     };
-    // SEAM-05 INV-IO-11: a record is read only by the representation recorded on it; all-none is served here, and a
-    // sealed record only through the engine's opener (a build without one refuses it, never reads it as raw)
-    if repr != RecordRepr::NONE && !(can_open && sealed_repr(&repr)) {
+    // SEAM-05 INV-IO-11: a record is read only by the representation recorded on it; all-none is served here, a
+    // sealed record only through the engine's opener and (S4.8 task 3) a compressed one only through its codec (a build
+    // without them refuses it, never reads it as raw)
+    if repr != RecordRepr::NONE
+        && !(can_open && sealed_repr(&repr))
+        && !(can_decode && compressed_repr(&repr))
+    {
         return Err(GetError::Unsupported(Unsupported::Representation));
     }
     Ok(ExpectedRecord {
@@ -680,6 +700,15 @@ fn window_check(
     Ok(())
 }
 
+/// S4.8 task 3: how one compressed record's window is decoded: the engine's codec, and the compression tag and logical
+/// length its directory entry names.
+#[derive(Clone)]
+struct Decode {
+    codec: Arc<dyn RecordCodec>,
+    tag: nv_stx_types::repr::ReprTag,
+    logical_length: u64,
+}
+
 /// One planned record read: the request it belongs to, what to read, what it must match, and the part to send.
 #[derive(Clone)]
 struct Window {
@@ -722,6 +751,10 @@ struct Window {
     /// (S4.3 PR-B) A sealed record's newest SupersedingEnvelope `0x26` row, read in this GET's snapshot; the opener
     /// uses it in place of the record's own WRAPPED_DEK (SEAM-15 §3.7). `None` for every other window.
     superseding: Option<Arc<Superseding>>,
+    /// S4.8 task 3: `Some` exactly for a compressed record: the engine's codec and the compression tag its directory
+    /// entry names. The record is read whole into a private buffer, checked against the directory, decoded into a buffer
+    /// of the directory's logical length, and only then the window's part copied into the lease ([`fetch_decoded`]).
+    codec: Option<Decode>,
     /// Rob q125: the record's other copies this GET may read (a placement whose allocation the request has a scope
     /// for), tried in order when the read of `req.locator` fails or does not verify ([`fetch_checked`]).
     alternates: Vec<(RecordLocatorV1, Arc<StoreScope>)>,
@@ -943,6 +976,10 @@ async fn fetch_copy<S: EncodedStore>(
     pool: &HostPool,
     win: Window,
 ) -> Result<Served, GetError> {
+    // S4.8 task 3: a compressed record is never striped (its PUT refuses an EC layout), so it is read whole and decoded
+    if win.codec.is_some() {
+        return fetch_decoded(store, pool, win).await;
+    }
     if win.opener.is_some() {
         // S4.12b C1: a sealed stripe's member is read as any sealed record; when that fails, rebuilt and opened
         #[cfg(feature = "ec-provisional")]
@@ -1102,6 +1139,101 @@ fn open_sealed(
     Ok(Served { lease, wire: None })
 }
 
+/// S4.8 task 3 (SEAM-05 R5-R6, INV-IO-12, OD-IO-21): one compressed record's window. The whole stored record is read into
+/// a private buffer (never a lease, so no undecoded byte can be handed out); the returned header must name the
+/// directory's record, security domain, length, representation and codec version, and the bytes must have the
+/// directory's `payload_crc32c` (the store also verified its blocks and trailer). Then the codec decodes it into a
+/// buffer of exactly the directory's `logical_length` (bounded by the plan to one slot; never sized from the stored
+/// stream), and any decode failure or other length is an integrity failure with no byte released. Only then is the
+/// window's part (logical offsets) copied into a lease of this request, which the verifier checks against the CRC-32C of
+/// exactly those bytes, and narrowed. A range is served only from the decoded, verified whole record.
+async fn fetch_decoded<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    if !win.live.load(Ordering::Acquire) {
+        return Err(GetError::Backpressure);
+    }
+    let Decode {
+        codec,
+        tag,
+        logical_length,
+    } = win.codec.clone().ok_or(GetError::Internal)?;
+    let report = |k: Integrity| {
+        reported(
+            GetError::Integrity(k),
+            &win.generation,
+            Some(&win.expected.facts.record_id),
+        )
+    };
+    let stored = win.expected.facts.stored_length;
+    let n = usize::try_from(stored).map_err(|_| GetError::Internal)?;
+    let mut buf = vec![0u8; n];
+    let rec = store
+        .read_record(&win.store_scope, win.req, &mut buf)
+        .await
+        .map_err(GetError::Store)?;
+    // SEAM-05 INV-IO-12: the store returned the whole record, before it is decoded
+    if rec.verified
+        != (StoredRange {
+            start: 0,
+            len: stored,
+        })
+    {
+        return Err(report(Integrity::WindowMismatch));
+    }
+    sealed_facts(&rec.header, &win.expected, rec.payload).map_err(report)?;
+    // the header's codec version is the directory's, and its logical length the one the plan bounded
+    if rec.header.compression_version != tag.version
+        || rec.header.compression_code != tag.code
+        || rec.header.logical_length != logical_length
+    {
+        return Err(report(Integrity::WindowMismatch));
+    }
+    let logical = usize::try_from(logical_length).map_err(|_| GetError::Internal)?;
+    let mut plain = vec![0u8; logical];
+    // SEAM-05 INV-IO-12: decoded bytes exist only once they decoded to exactly the directory's logical length
+    codec
+        .decode(tag, rec.payload, &mut plain)
+        .map_err(|e| match e {
+            CodecError::Unsupported => GetError::Unsupported(Unsupported::Representation),
+            CodecError::Malformed | CodecError::Encode => report(Integrity::Decode),
+        })?;
+    let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
+    let end = start
+        .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
+        .ok_or(GetError::Internal)?;
+    let part = plain.get(start..end).ok_or(GetError::Internal)?;
+    // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
+    let mut lease = match &win.slot {
+        Some((slots, index)) => grant_granted_slot(slots, *index, &win)?,
+        None => pool
+            .grant(&win.ctx, win.exec)
+            .map_err(|_| GetError::Backpressure)?,
+    };
+    lease
+        .write(part)
+        .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+    let len = u64::try_from(part.len()).map_err(|_| GetError::Internal)?;
+    let facts = RecordFacts {
+        record_id: win.expected.facts.record_id,
+        security_domain: win.expected.facts.security_domain,
+        stored_length: len,
+        repr: RecordRepr::NONE,
+    };
+    let check = RecordCheck {
+        directory: facts,
+        payload_crc32c: nv_stx_format::crc32c::crc32c(part),
+        range: CheckRange::Whole,
+    };
+    // SEAM-05 INV-IO-12: the decoded bytes go on only as the verifier's output
+    let lease = lease
+        .into_verified(&facts, &check)
+        .map_err(|(_l, e)| report(Integrity::Record(e)))?;
+    Ok(Served { lease, wire: None })
+}
+
 /// A record read into a lease, not yet verified.
 struct Fetched {
     lease: HostLease,
@@ -1253,6 +1385,13 @@ fn in_place_runtime() -> bool {
 /// (R-E read-into-slot; #1393 review M1) How long a window waits for the slot the lb granted it while a lease of an
 /// earlier GET on the same session still holds that slot.
 const STALE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// (s629p) How long a GET's open waits for a stream slot to settle when every slot is taken and at least one is draining
+/// (an aborted GET's handle dropped while a store read of it still runs; `ReadPath::open_waiting`). The same event as
+/// [`STALE_SLOT_WAIT`]: the in-flight read of an earlier, aborted GET that must end before its resource is free. The
+/// read path has no per-read deadline of its own (a store read is CP-014's blocking file I/O), so the open waits as
+/// long as the window does for that read, and is refused `ERR_RESERVE_EXHAUSTED` as before past it.
+const GET_DRAIN_WAIT: std::time::Duration = STALE_SLOT_WAIT;
 
 /// Leases slot `index`, which the lb granted for `win`, to `win`'s request. A GET that ended early (an aborted stream)
 /// can leave a read in flight holding one of its slots after storage's terminal frame returned the slots to the lb, so
@@ -1567,6 +1706,9 @@ pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> Who
     }
 }
 
+/// The acquire site of a GET's read stream ([`GetEngine::stream_holders`]): the session's open, after its plan.
+pub const GET_OPEN_SITE: &str = "get.open_session";
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -1576,6 +1718,8 @@ pub struct GetEngine<M> {
     window_bytes: u64,
     readahead: usize,
     path: ReadPath<InternalGenerationId, Window, Served, GetError>,
+    /// The bound of a GET open's wait for a draining stream slot ([`GET_DRAIN_WAIT`]; a test sets its own).
+    drain_wait: std::time::Duration,
     /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
     pool: HostPool,
     /// The read stage's work, for a one-window GET read on its own thread ([`ReadInPlace`]).
@@ -1590,6 +1734,9 @@ pub struct GetEngine<M> {
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.8 task 3: the record codec the host injected ([`GetEngine::set_record_codec`]); without one a compressed
+    /// record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
+    codec: std::sync::OnceLock<Arc<dyn RecordCodec>>,
     /// S4.12b C2: the manifest-auth authenticator a sealed stripe's descriptor tag is checked with
     /// ([`GetEngine::set_descriptor_auth`]); without one a sealed stripe is refused, never read unauthenticated.
     #[cfg(feature = "ec-provisional")]
@@ -1688,6 +1835,8 @@ struct PlannedRead {
     live_generation: u64,
     /// Rob q125: the record's other placements (copies on other pools), in the entry's order after `req.locator`.
     alternates: Vec<RecordLocatorV1>,
+    /// S4.8 task 3: a compressed record's directory compression tag and logical length (see [`Window::codec`]).
+    decoded: Option<(nv_stx_types::repr::ReprTag, u64)>,
 }
 
 /// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
@@ -1812,12 +1961,14 @@ impl<M: SnapshotSource> GetEngine<M> {
             window_bytes: read_window_bytes(slot_bytes),
             readahead: cfg.readahead.max(1),
             path,
+            drain_wait: GET_DRAIN_WAIT,
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
             repair: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
+            codec: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
             descriptor_auth: std::sync::OnceLock::new(),
         }
@@ -1849,9 +2000,28 @@ impl<M: SnapshotSource> GetEngine<M> {
         self.opener.set(opener).is_ok()
     }
 
+    /// S4.8 task 3: injects the codec every GET of a compressed record decodes it with (storage's `provider-cp-010`
+    /// build). Set once; whether this call set it.
+    pub fn set_record_codec(&self, codec: Arc<dyn RecordCodec>) -> bool {
+        self.codec.set(codec).is_ok()
+    }
+
     /// The read path's stage meters (SEAM-18 §3.12.1).
     pub fn meters(&self) -> &ReadMeters {
         &self.path.meters
+    }
+
+    /// Diagnostics only (no decision reads it): the GET lease pool's counters and the read path's free stream slots
+    /// now, for the host's log line when a GET is refused [`GetError::Backpressure`].
+    pub fn backpressure_view(&self) -> (nv_stx_kernel::resources::buffers::PoolStats, usize) {
+        (self.pool.stats(), self.path.free_streams())
+    }
+
+    /// Diagnostics only (no decision reads it): what holds the read path's stream slots now (per-state counts, windows
+    /// in flight, the last acquire and release sites with their ages, the oldest holder), for the host's log line when
+    /// a GET is refused [`GetError::Backpressure`]. One pass over the slots.
+    pub fn stream_holders(&self) -> super::read::StreamHolders {
+        self.path.holders()
     }
 
     /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
@@ -1916,7 +2086,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let scopes: ReadScopes = scopes.into();
         admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, req, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan).await
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -1947,7 +2117,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, req, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan).await
     }
 
     /// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) The sealed records of `req`'s version as this engine's GET
@@ -2045,7 +2215,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         Ok(out)
     }
 
-    fn open_session(
+    async fn open_session(
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
@@ -2185,6 +2355,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         }
         // S4.12b C3: borrowed, so a GET of unencrypted records clones no opener (cloned per sealed window only)
         let opener = self.opener.get();
+        let codec = self.codec.get();
         // S4.12b R1c: the host's repair queue, with the object the GET's copies belong to
         #[cfg(feature = "ec-provisional")]
         let copy_repair = self.repair.get().map(|q| {
@@ -2207,6 +2378,15 @@ impl<M: SnapshotSource> GetEngine<M> {
                 } else {
                     None
                 };
+                // S4.8 task 3: planning marks a record decoded only when the engine holds a codec
+                let codec = match p.decoded {
+                    Some((tag, logical_length)) => Some(Decode {
+                        codec: Arc::clone(codec.ok_or(GetError::Internal)?),
+                        tag,
+                        logical_length,
+                    }),
+                    None => None,
+                };
                 Ok(Window {
                     ctx: Arc::clone(&ctx),
                     store_scope,
@@ -2223,17 +2403,24 @@ impl<M: SnapshotSource> GetEngine<M> {
                     degraded,
                     opener,
                     superseding: p.superseding,
+                    codec,
                     alternates,
                     #[cfg(feature = "ec-provisional")]
                     copy_repair: copy_repair.clone(),
                 })
             })
             .collect::<Result<_, GetError>>()?;
-        // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
-        let stream = self.path.open(plan.meta.generation).map_err(|r| match r {
-            ReadRefused::Backpressure => GetError::Backpressure,
-            _ => GetError::Internal,
-        })?;
+        // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained. s629p: with every
+        // slot taken and one draining (an aborted GET's read still running), the open waits up to `drain_wait` for a
+        // slot to settle instead of answering 503 at once; with none draining it is refused at once, as before
+        let stream = self
+            .path
+            .open_waiting(plan.meta.generation, GET_OPEN_SITE, self.drain_wait)
+            .await
+            .map_err(|r| match r {
+                ReadRefused::Backpressure => GetError::Backpressure,
+                _ => GetError::Internal,
+            })?;
         session.stream = Some(stream);
         if session.windows.len() == 1 {
             session.in_place = Some(Arc::clone(&self.in_place));
@@ -2730,7 +2917,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             // S4.3 PR-B (SEAM-15 §3.7; SEAM-05 INV-IO-28): a sealed record's newest superseding envelope, read in
             // this same snapshot
             let sealed = self.opener.get().is_some()
-                && expected_from_directory(&entry, true).is_ok_and(|e| sealed_repr(&e.facts.repr));
+                && expected_from_directory(&entry, true, false)
+                    .is_ok_and(|e| sealed_repr(&e.facts.repr));
             let superseding = if sealed {
                 newest_superseding(snap, &record).await.map_err(md)?
             } else {
@@ -2775,12 +2963,19 @@ impl<M: SnapshotSource> GetEngine<M> {
         reads: &mut Vec<PlannedRead>,
     ) -> Result<(), GetError> {
         let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
-        let expected = expected_from_directory(entry, self.opener.get().is_some())?;
+        let expected = expected_from_directory(
+            entry,
+            self.opener.get().is_some(),
+            self.codec.get().is_some(),
+        )?;
+        let decoded = compressed_repr(&expected.facts.repr);
         // plan M1: the leaf and the directory agree on the record; for all-none, logical bytes are stored bytes (and for
-        // AES-256-GCM too: the tag travels in AEAD_PARAMS, so the ciphertext is as long as the plaintext)
+        // AES-256-GCM too: the tag travels in AEAD_PARAMS, so the ciphertext is as long as the plaintext). S4.8 task 3:
+        // a compressed record stores fewer bytes than its logical length (one that would not shrink is written raw)
         if expected.facts.record_id != leaf.record_id
             || leaf.record_logical_length != entry.logical_length
-            || entry.logical_length != entry.stored_length
+            || (!decoded && entry.logical_length != entry.stored_length)
+            || (decoded && entry.stored_length >= entry.logical_length)
         {
             return Err(dir());
         }
@@ -2792,7 +2987,11 @@ impl<M: SnapshotSource> GetEngine<M> {
         let len = b.checked_sub(a).ok_or_else(dir)?;
         // nv-stx's option (b), SEAM-04 0.12 §3.17: a record longer than the slot is refused for every GET kind (whole
         // object, record-aligned and sub-record ranges), with one code, before any read or lease
-        if entry.stored_length > self.slot_bytes {
+        if entry.stored_length > self.slot_bytes
+            // S4.8 task 3: a compressed record is decoded whole into a buffer of its directory's logical length, which is
+            // bounded here by one slot (the PUT cuts no longer record), never by the stored stream
+            || (decoded && entry.logical_length > self.slot_bytes)
+        {
             return Err(GetError::Unsupported(Unsupported::RecordLargerThanSlot));
         }
         // Rob q125: every placement is a copy of the record; the first is read, the others are its failover
@@ -2810,6 +3009,35 @@ impl<M: SnapshotSource> GetEngine<M> {
             locator,
             range,
         };
+        // S4.8 task 3 (SEAM-05 OD-IO-21): a compressed record decodes only whole, so any part of it is one whole read,
+        // verified, decoded, then narrowed to the part (logical offsets; never a block window of compressed bytes)
+        if decoded {
+            let tag = entry
+                .representation
+                .as_ref()
+                .and_then(|r| r.compression.as_ref())
+                .and_then(|t| {
+                    Some(nv_stx_types::repr::ReprTag {
+                        code: u16::try_from(t.code).ok()?,
+                        version: u16::try_from(t.version).ok()?,
+                    })
+                })
+                .ok_or_else(dir)?;
+            reads.push(PlannedRead {
+                req: req(None),
+                expected,
+                start,
+                len,
+                whole: None,
+                ec: None,
+                sealed: false,
+                superseding: None,
+                live_generation: entry.live_generation,
+                alternates: alternates.clone(),
+                decoded: Some((tag, entry.logical_length)),
+            });
+            return Ok(());
+        }
         // WP-M0-20 4c slice 2b: a sealed record opens only whole (its tag covers every byte), so any part of it is one
         // whole read, opened, then narrowed to the part (never a block window of ciphertext)
         if sealed_repr(&expected.facts.repr) {
@@ -2824,6 +3052,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 superseding,
                 live_generation: entry.live_generation,
                 alternates: alternates.clone(),
+                decoded: None,
             });
             return Ok(());
         }
@@ -2844,6 +3073,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     superseding: None,
                     live_generation: entry.live_generation,
                     alternates: alternates.clone(),
+                    decoded: None,
                 });
                 return Ok(());
             }
@@ -2870,6 +3100,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     superseding: None,
                     live_generation: entry.live_generation,
                     alternates: alternates.clone(),
+                    decoded: None,
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
             }
@@ -2902,6 +3133,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 superseding: None,
                 live_generation: entry.live_generation,
                 alternates: alternates.clone(),
+                decoded: None,
             });
             s = next;
         }
@@ -3215,6 +3447,14 @@ impl GetSession {
             && !self.ended
             && self.submitted < self.windows.len()
             && self.submitted <= self.handed
+    }
+
+    /// Records `site` as where this GET's holder now is, on its read stream's slot (the engine's stream holders,
+    /// diagnostics only; no decision reads it). One lock: for a holder's per-GET phase changes, never per window.
+    pub fn mark_holder(&self, site: &'static str) {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.mark(site);
+        }
     }
 
     /// (R-E probe) Windows submitted to the read path and not yet handed out: the GET's reads in flight.

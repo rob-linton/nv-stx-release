@@ -22,7 +22,13 @@
 //! - **Once.** [`VerifiedMemberApproval::payload_digest`] (SHA-256 of the signed payload) is what the journal's
 //!   admission record keeps, so one approval is applied once.
 //!
-//! Only [`verify_member_approval`] builds a [`VerifiedMemberApproval`]. Refusals map to existing §6.1 codes
+//! - **At apply (S5.4 P3).** [`verify_member_approval_record`] is every check but the window, with no time input: the
+//!   verifier journal's v2 admission record carries the COSE bytes ([`VerifiedMemberApproval::cose_bytes`]), and every
+//!   member re-verifies them with it under the administrator key the journal pinned at the bootstrap ceremony
+//!   ([`crate::verifier_bootstrap`]), so the same record gives the same answer on every member.
+//!
+//! Only [`verify_member_approval`] and [`verify_member_approval_record`] build a [`VerifiedMemberApproval`]. Refusals
+//! map to existing §6.1 codes
 //! ([`MemberApprovalError::code`]).
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -101,6 +107,8 @@ pub struct MemberApproval {
 pub struct VerifiedMemberApproval {
     approval: MemberApproval,
     payload_digest: [u8; 32],
+    /// (S5.4 P3) The COSE_Sign1 bytes that verified.
+    cose: Vec<u8>,
 }
 
 impl VerifiedMemberApproval {
@@ -112,6 +120,11 @@ impl VerifiedMemberApproval {
     /// approval is applied once.
     pub fn payload_digest(&self) -> [u8; 32] {
         self.payload_digest
+    }
+    /// (S5.4 P3) The COSE_Sign1 bytes that verified: the verifier journal's v2 admission record carries them, so every
+    /// member re-verifies the approval when the record applies.
+    pub fn cose_bytes(&self) -> &[u8] {
+        &self.cose
     }
 }
 
@@ -341,6 +354,30 @@ pub fn verify_member_approval(
     cluster_id: [u8; 16],
     now_ms: u64,
 ) -> Result<VerifiedMemberApproval, MemberApprovalError> {
+    let v = verify_member_approval_record(bytes, admin_key, trust_domain, cluster_id)?;
+    if now_ms < v.approval.issued_at_ms {
+        return Err(MemberApprovalError::NotYetValid);
+    }
+    if now_ms >= v.approval.not_after_ms {
+        return Err(MemberApprovalError::Expired);
+    }
+    Ok(v)
+}
+
+/// (S5.4 P3) Every check of [`verify_member_approval`] except the window: size, COSE object, content type, algorithm
+/// and header, the signature under `admin_key`, the payload schema (the lifetime bound included), trust domain and
+/// cluster. Reads no clock and takes no time, so the same bytes give the same answer on every caller: the verifier
+/// journal runs it when a v2 admission record applies, on every member (the window was the proposer's check, at its
+/// time).
+///
+/// # Errors
+/// As [`verify_member_approval`], never [`MemberApprovalError::NotYetValid`] or [`MemberApprovalError::Expired`].
+pub fn verify_member_approval_record(
+    bytes: &[u8],
+    admin_key: &[u8],
+    trust_domain: &str,
+    cluster_id: [u8; 16],
+) -> Result<VerifiedMemberApproval, MemberApprovalError> {
     if bytes.len() > APPROVAL_CAP {
         return Err(MemberApprovalError::TooLarge);
     }
@@ -384,12 +421,6 @@ pub fn verify_member_approval(
     if approval.trust_domain != trust_domain || approval.cluster_id != cluster_id {
         return Err(MemberApprovalError::TrustDomainMismatch);
     }
-    if now_ms < approval.issued_at_ms {
-        return Err(MemberApprovalError::NotYetValid);
-    }
-    if now_ms >= approval.not_after_ms {
-        return Err(MemberApprovalError::Expired);
-    }
     // verify1 decoded the payload under nvstx-dcbor-v1 (deterministic form only), so re-encoding gives the signed bytes
     let payload = nv_stx_dcbor::encode(&verified.payload)
         .map_err(|_| MemberApprovalError::Malformed("payload not encodable"))?;
@@ -398,6 +429,7 @@ pub fn verify_member_approval(
     Ok(VerifiedMemberApproval {
         approval,
         payload_digest: d,
+        cose: bytes.to_vec(),
     })
 }
 
@@ -509,6 +541,45 @@ mod tests {
         assert_eq!(
             verify_member_approval(&foreign, &pk, TD, CL, NOW),
             Err(MemberApprovalError::WrongContentType)
+        );
+    }
+
+    /// S5.4 P3, the apply-time check. ALLOW: [`verify_member_approval_record`] accepts the administrator's approval at
+    /// any time (before, inside and after its window: apply takes no time), with the same digest and fields as the
+    /// windowed check, and hands back the exact COSE bytes. DENY: another key, a tampered payload, another domain or
+    /// cluster are refused exactly as the windowed check refuses them.
+    #[test]
+    fn s54_p3_the_record_check_skips_only_the_window() {
+        let admin = key();
+        let pk = admin.public_key().as_ref().to_vec();
+        let bytes = signed(&admin, &approval());
+        let windowed = verify_member_approval(&bytes, &pk, TD, CL, NOW).unwrap();
+        let record = verify_member_approval_record(&bytes, &pk, TD, CL).unwrap();
+        assert_eq!(record, windowed);
+        assert_eq!(record.cose_bytes(), bytes.as_slice());
+        // the windowed check refuses outside the window; the record check has no time input
+        let a = approval();
+        for now in [a.issued_at_ms - 1, a.not_after_ms] {
+            assert!(verify_member_approval(&bytes, &pk, TD, CL, now).is_err());
+        }
+        // DENY: another key, another domain or cluster, a tampered payload
+        let other = key();
+        assert_eq!(
+            verify_member_approval_record(&bytes, other.public_key().as_ref(), TD, CL),
+            Err(MemberApprovalError::BadSignature)
+        );
+        for (td, cl) in [("dev-0123456789abcdef", CL), (TD, [0xC2; 16])] {
+            assert_eq!(
+                verify_member_approval_record(&bytes, &pk, td, cl),
+                Err(MemberApprovalError::TrustDomainMismatch)
+            );
+        }
+        let mut tampered = bytes.clone();
+        let at = tampered.windows(2).position(|w| w == [0x06, 0x02]).unwrap();
+        tampered[at + 1] = 0x03;
+        assert_eq!(
+            verify_member_approval_record(&tampered, &pk, TD, CL),
+            Err(MemberApprovalError::BadSignature)
         );
     }
 

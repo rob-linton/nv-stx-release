@@ -5,7 +5,8 @@
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on};
 use crate::exec::put_admit::{
-    complete_pre_publish_resolved, create_upload_resolved, get_admit_resolved, then_put_resolved,
+    complete_pre_publish_resolved, complete_pre_publish_resolved_audited, create_upload_resolved,
+    get_admit_resolved, then_put_resolved, then_put_resolved_audited,
 };
 use crate::exec::resolver::Resolver;
 use crate::exec::resolver::tests::{Answer, Launches, resolver};
@@ -86,6 +87,8 @@ fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) 
             .collect(),
         order: u32::from(n),
         settings: Some(br#"{"mode":"enforce"}"#.to_vec()),
+        output: None,
+        created_by: None,
     }
 }
 
@@ -378,6 +381,7 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
     assert!(
         complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
             .unwrap()
+            .0
             .is_none()
     );
     seed(
@@ -388,6 +392,7 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
     );
     let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
         .unwrap()
+        .0
         .expect("a bound Complete is gated");
     assert_eq!(g.package, release);
     let mem = Mem::default();
@@ -398,8 +403,92 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
         &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
     );
     assert_eq!(
-        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|g| g.is_some()),
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|(g, _)| g.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.7: a refused hook is audited on the resolver path as on the gate path. DENY: the bound worker's put.admit veto
+/// hands one `ext.hook.denied` to the sink (put.admit, the code the caller saw), and so does a Complete whose
+/// pre-publish binding names a missing release (object.pre-publish); the refusals returned are unchanged. ALLOW: an
+/// admitted PUT and a gated Complete hand nothing over.
+#[test]
+fn s37_a_resolver_refusal_is_audited_and_an_admitted_request_is_not() {
+    use crate::exec::hook_denied::{DenialSink, Recorded};
+    let root = scratch("e2e-audit");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    let rec = Recorded::default();
+    let sink: Option<&dyn DenialSink> = Some(&rec);
+    let seen = |rec: &Recorded| -> Vec<(&'static str, &'static str)> {
+        rec.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|d| (d.hook, d.code))
+            .collect()
+    };
+    // ALLOW: a PUT the worker admits (dataset-id) and a gated Complete record nothing
+    let admitted = then_put_resolved_audited(
+        sink,
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(true),
+        |pre| pre.is_some(),
+    );
+    assert_eq!(admitted, Ok(true));
+    assert!(
+        complete_pre_publish_resolved_audited(sink, &r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .0
+            .is_some()
+    );
+    assert_eq!(seen(&rec), vec![]);
+    // DENY: the worker's veto, once, as put.admit with the code returned
+    let denied = then_put_resolved_audited(
+        sink,
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(false),
+        |_| (),
+    );
+    assert_eq!(
+        denied,
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert_eq!(seen(&rec), vec![("put.admit", "EXT_HOOK_DENIED")]);
+    // DENY: a Complete whose binding's release is missing, as object.pre-publish
+    let missing = Mem::default();
+    seed(
+        &missing,
+        &ctx,
+        BUCKET,
+        &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
+    );
+    assert_eq!(
+        complete_pre_publish_resolved_audited(sink, &r, &missing, |f| block_on(f), &ctx)
+            .map(|(g, _)| g.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    assert_eq!(
+        seen(&rec),
+        vec![
+            ("put.admit", "EXT_HOOK_DENIED"),
+            ("object.pre-publish", "EXT_PROVIDER_MISSING")
+        ]
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -488,6 +577,7 @@ fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
     assert!(
         complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
             .unwrap()
+            .0
             .is_none()
     );
     seed(&mem, &ctx, BUCKET, &[]);
@@ -505,8 +595,278 @@ fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
             launches.lock().unwrap().is_empty(),
             "the create launched a worker"
         );
-        let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).unwrap();
+        let (g, _) = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).unwrap();
         assert_eq!(g.map(|g| g.package), gated.then_some(release), "{hooks:?}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Seeds `ctx`'s bucket `bucket` with a limits document whose `plugin_jobs` (`0x0020`) ceiling is `ceiling` (bytes).
+fn seed_jobs_limit(mem: &Mem, ctx: &RequestContext, bucket: u8, ceiling: Vec<u8>) {
+    use nv_stx_metadata::authority::BucketLimitsKey;
+    use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let doc = BucketLimitsDocument {
+        bucket: raw(bucket).to_vec(),
+        limits_generation: 1,
+        entries: vec![BucketLimitEntry {
+            dimension: 0x0020,
+            ceiling,
+            guaranteed: 0,
+            burst: vec![1],
+        }],
+    };
+    let mut body = Vec::new();
+    doc.encode_body(&mut body).unwrap();
+    let k = BucketLimitsKey {
+        bucket: tid(bucket),
+    }
+    .encode(&scope)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(k, (1, body));
+}
+
+/// S3.4 T5 (SEAM-21 INV-ADM-48, CT-ADM-36 unit part). A bound bucket with `plugin_jobs` = 1:
+/// - ALLOW: one PUT passes and holds one slot through its PUT arm;
+/// - DENY: a second PUT while the first is in flight is refused `ADM_RATE_LIMITED` (503 SlowDown) before any worker
+///   call or PUT arm;
+/// - the slot returns on every exit: a pass, a put.admit veto and a PUT arm that panics (a client gone) each leave the
+///   bucket holding 0, and the next PUT passes again.
+#[test]
+fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
+    use nv_stx_admission::LimitValue;
+    let root = scratch("t5-jobs");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(1).to_bytes());
+    let b = tid(BUCKET);
+    let mut inner = None;
+    let first = then_put_resolved(
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(true),
+        |pre| {
+            let mut ran = false;
+            let second = then_put_resolved(
+                &r,
+                &mem,
+                |f| block_on(f),
+                &ctx,
+                &target(true),
+                |_| {
+                    ran = true;
+                },
+            );
+            inner = Some((r.jobs().held(b), second, ran));
+            pre.is_some()
+        },
+    );
+    assert_eq!(first, Ok(true), "under the ceiling the PUT passes");
+    let (held, second, ran) = inner.unwrap();
+    assert_eq!(held, 1, "the PUT holds its slot through the PUT arm");
+    assert_eq!(
+        second,
+        Err((RpcStatus::Failed, nv_stx_errors::adm::ADM_RATE_LIMITED))
+    );
+    assert!(!ran, "a refused PUT never reaches the PUT arm");
+    assert_eq!(
+        launches.lock().unwrap().len(),
+        1,
+        "the refused PUT launched nothing"
+    );
+    assert_eq!(r.jobs().held(b), 0, "the slot returns when the PUT ends");
+
+    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |_| ());
+    assert_eq!(
+        vetoed,
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert_eq!(r.jobs().held(b), 0, "a refused PUT returns its slot");
+
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        then_put_resolved(
+            &r,
+            &mem,
+            |f| block_on(f),
+            &ctx,
+            &target(true),
+            |_| std::panic::resume_unwind(Box::new("the client went away")),
+        )
+    }));
+    assert!(gone.is_err());
+    assert_eq!(r.jobs().held(b), 0, "an aborted PUT returns its slot");
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(true)).map(|p| p.is_some()),
+        Ok(true),
+        "after every exit the next PUT passes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.4 T5: an unbound bucket is never limited: no plan runs, so no slot is taken and no limits read, even at a
+/// `plugin_jobs` ceiling of 0.
+#[test]
+fn s34_t5_an_unbound_bucket_is_never_limited() {
+    use nv_stx_admission::LimitValue;
+    let root = scratch("t5-unbound");
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(0).to_bytes());
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(false)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    assert_eq!(r.jobs().held(tid(BUCKET)), 0);
+    assert!(
+        matches!(
+            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx),
+            Ok((None, None))
+        ),
+        "an unbound Complete takes no slot"
+    );
+    assert!(launches.lock().unwrap().is_empty(), "nothing launched");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.4 T5, review M1 (XO: MAJOR). A bound CompleteMultipartUpload takes a `plugin_jobs` slot at admission exactly
+/// as a PUT does (SEAM-21 INV-ADM-48), with `plugin_jobs` = 1:
+/// - ALLOW: a Complete under the ceiling passes with its pre-publish gate and holds one slot until its caller drops
+///   it; the slot then returns and the next Complete passes again;
+/// - DENY: a Complete while the bucket is at its ceiling is refused `ADM_RATE_LIMITED` (503 SlowDown) and takes no
+///   slot.
+#[test]
+fn s34_t5_a_bound_complete_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
+    use nv_stx_admission::LimitValue;
+    let root = scratch("t5-complete");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PRE], true)],
+    );
+    seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(1).to_bytes());
+    let b = tid(BUCKET);
+    let complete = || complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx);
+
+    let (gate, slot) = complete().expect("under the ceiling the Complete passes");
+    assert_eq!(gate.map(|g| g.package), Some(release));
+    assert!(slot.is_some());
+    assert_eq!(r.jobs().held(b), 1, "the Complete holds its slot");
+
+    assert_eq!(
+        complete().map(|(g, s)| (g.is_some(), s.is_some())),
+        Err((RpcStatus::Failed, nv_stx_errors::adm::ADM_RATE_LIMITED)),
+        "a Complete at the ceiling is refused SlowDown"
+    );
+    assert_eq!(r.jobs().held(b), 1, "the refused Complete took no slot");
+
+    drop(slot);
+    assert_eq!(
+        r.jobs().held(b),
+        0,
+        "the slot returns when the Complete ends"
+    );
+    let (gate, slot) = complete().expect("after the release the next Complete passes");
+    assert!(gate.is_some() && slot.is_some());
+    assert_eq!(r.jobs().held(b), 1);
+    drop(slot);
+    assert_eq!(r.jobs().held(b), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.3 (WP-D2-03 tasks 1-2, SEAM-16 INV-EXT-18/-20). On a resolver with a node, a bound bucket's `object.pre-publish`
+/// gate mints its receipt as the stored binding, at the binding-set generation of the bucket's head row (4 here, so
+/// never a constant), and the kernel releases the candidate on it: the release row records `Released`, one clean ref
+/// naming the binding, and generation 4. The same gate denying records nothing and refuses. A resolver with no node
+/// mints none.
+#[test]
+fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
+    use crate::exec::pre_publish::{Candidate, run_released};
+    use nv_stx_object_io::pipeline::engine::PutMetadata;
+    use nv_stx_types::processing::{EvidenceState, ReleaseState};
+    let root = scratch("s33-receipts");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PRE], true)],
+    );
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 4,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(
+        PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+        (1, head),
+    );
+    let gate = |r: &Resolver| {
+        complete_pre_publish_resolved(r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .0
+            .expect("a bound Complete is gated")
+    };
+    assert!(gate(&r).receipts.is_none(), "no node: no receipts");
+
+    let r = r.with_node(nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap());
+    let g = gate(&r);
+    assert!(g.receipts.is_some());
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let allowed = PutMetadata {
+        user_metadata: vec![(b"dataset-id".to_vec(), b"d1".to_vec())],
+        ..PutMetadata::default()
+    };
+    let c = Candidate {
+        bucket: tid(BUCKET),
+        key: &key,
+        len: 3,
+        metadata: &allowed,
+    };
+    let candidate: InternalGenerationId = tid(BUCKET);
+    let (_, decided) = run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).unwrap();
+    let d = decided.expect("a released bound answer carries its decision");
+    assert_eq!(d.state, ReleaseState::Released);
+    assert_eq!(
+        d.binding_set_generation.get(),
+        4,
+        "the head row's generation"
+    );
+    assert_eq!(d.receipts.len(), 1);
+    assert_eq!(
+        d.receipts[0].binding,
+        BindingId::from_bytes([1; 16]).unwrap()
+    );
+    assert_eq!(d.receipts[0].evidence, EvidenceState::Clean);
+
+    let denied = PutMetadata::default();
+    let c = Candidate {
+        metadata: &denied,
+        ..c
+    };
+    assert_eq!(
+        run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).map(|(_, d)| d.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
