@@ -133,16 +133,19 @@ fn an_empty_record_names_every_requirement_in_key_order() {
     );
 }
 
-// The SEAM-17 view states: nothing is met without a record; a complete record meets all four; each unmet SEAM-19
-// requirement fails exactly the SEAM-17 requirement that covers it.
+// The SEAM-17 view states: none of the first four is met without a record; a complete record meets all four; each
+// unmet SEAM-19 requirement fails exactly the SEAM-17 requirement that covers it, and never the fifth.
 #[test]
 fn the_reentry_states_follow_the_missing_requirements() {
+    let absent = Some(FrontierInspect::Absent);
     assert!(
-        reentry_states(&[RequalificationMissing::NoRecord])
+        reentry_states(&[RequalificationMissing::NoRecord], None)
             .iter()
             .all(|(_, met)| !met)
     );
-    let all_met = reentry_states(&requalification_missing(Some(&complete()), &base()));
+    let no_record = reentry_states(&[RequalificationMissing::NoRecord], absent);
+    assert!(no_record.iter().take(4).all(|(_, met)| !met));
+    let all_met = reentry_states(&requalification_missing(Some(&complete()), &base()), absent);
     assert_eq!(all_met.map(|(n, _)| n), REENTRY_REQUIREMENTS);
     assert!(all_met.iter().all(|(_, met)| *met));
     use RequalificationMissing as M;
@@ -155,9 +158,43 @@ fn the_reentry_states_follow_the_missing_requirements() {
         (M::NoFreshAdmission, 3),
         (M::AdmissionNotFresh, 3),
     ] {
-        let st = reentry_states(&[m]);
+        let st = reentry_states(&[m], absent);
         for (i, (name, met)) in st.iter().enumerate() {
             assert_eq!(*met, i != idx, "{m:?}: {name}");
         }
+    }
+}
+
+// Test-clock slice (a), nv-stx3's ruling (1): the fifth requirement is appended last and the first four keep their
+// order and names; (2) a card that never used the test clock (inspect Absent) meets it at once, as a production frontier
+// does; (3, 5) a test-clock frontier, storage down or an unreadable answer (`None`) leaves it pending.
+#[test]
+fn the_fifth_requirement_is_last_and_met_only_without_a_test_clock_frontier() {
+    assert_eq!(
+        REENTRY_REQUIREMENTS,
+        [
+            "verified_core_restored",
+            "unsigned_artifacts_removed",
+            "credentials_rotated",
+            "fresh_admission",
+            "test_clock_frontiers_discarded",
+        ]
+    );
+    let complete = requalification_missing(Some(&complete()), &base());
+    for (inspect, met) in [
+        (Some(FrontierInspect::Absent), true),
+        (Some(FrontierInspect::Production), true),
+        (Some(FrontierInspect::TestClock { generation: 4 }), false),
+        (None, false),
+    ] {
+        assert_eq!(test_clock_frontiers_discarded(inspect), met, "{inspect:?}");
+        let st = reentry_states(&complete, inspect);
+        assert_eq!(
+            st.last(),
+            Some(&(TEST_CLOCK_FRONTIERS_DISCARDED, met)),
+            "{inspect:?}"
+        );
+        // the first four are unchanged by the frontier
+        assert!(st.iter().take(4).all(|(_, m)| *m), "{inspect:?}");
     }
 }

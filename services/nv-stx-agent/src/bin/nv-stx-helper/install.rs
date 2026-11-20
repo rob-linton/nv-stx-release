@@ -57,6 +57,8 @@
 //!    account it just applied from `/etc/passwd` and `/etc/group` and [`credential_dir`] makes the directory 0700
 //!    owned by that account. This is the first point where the account certainly exists (it comes only with the
 //!    release, §3.4), and a re-run of the same InstallRelease repairs the directory.
+//! 9. (SEAM-19 ruling of 20 November 2026, amendment C) for a `plugin` release, once step 3 or step 6 has the tree
+//!    verified, its withdrawal marker `releases-withdrawn/<hex>` is removed (`withdraw.rs`, `clear_marker`).
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -1086,9 +1088,14 @@ pub(crate) fn install_release(
         leaf: &name,
         shown: format!("releases/{name}"),
     };
-    let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+    let mut detail = install_tree(root, &m, &exp, &dest, o, ports)?;
     if let Some(a) = &account {
         check_fragment(&releases, &name, a)?;
+    }
+    // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, amendment C): a reinstalled plugin release is withdrawn no more,
+    // and only once its tree verified (install_tree's Ok); a crash before this unlink leaves it withdrawn
+    if m.kind() == ArtifactKind::Plugin && crate::withdraw::clear_marker(&state, o, &name)? {
+        detail.push_str("; its withdrawal marker removed");
     }
     Ok(Installed {
         detail,
@@ -1265,7 +1272,7 @@ fn read_link(dir: &OwnedFd, o: &Owners) -> Result<Option<String>, Refusal> {
 }
 
 /// The directory `name` beneath `parent`, created root 0755 when absent, opened with no symlink.
-fn ensure_dir(parent: &OwnedFd, name: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
+pub(crate) fn ensure_dir(parent: &OwnedFd, name: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
     match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
         Ok(()) => {
             let fd =

@@ -1291,6 +1291,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             packages: claim_host.packages.clone(),
             attester: attester.clone(),
         }));
+        // test clock (a): the fifth re-entry requirement reads and discards the test-clock frontier through storage
+        dev.set_test_clock_frontiers(std::sync::Arc::new(
+            crate::devmode::test_clock::SccFrontiers::new(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+        ));
     }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)

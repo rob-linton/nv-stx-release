@@ -941,7 +941,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
 # 0x0007001A-1B are held by open PR branches, 0x0007001C is reserved for nv-stx6's `mgt.namespace.job_requested`,
 # 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below); 0x0007001E-22 are taken or reserved (SEAM-18
-# ledger, nv-stx3, 20 November 2026), 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below);
+# ledger, nv-stx3, 20 November 2026), among them 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock
+# slice (a), below; nv-stx3, 19 November 2026); 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below);
 # 0x00070024 is the next free code.
 [[kind]]
 code           = 0x00070016
@@ -1017,6 +1018,23 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
+
+# Test-clock slice (a) (nv-stx3's SEAM-17/19/18 ruling of 19 November 2026, condition 4; nv-stx5's SEAM-03 condition 4,
+# the release_member form): a production re-entry discarded the stored test-clock TimeFrontier 0x16 (SEAM-06 §3.15.6).
+# Written by CP-019 on the infrastructure T2 stream (partition 0) inside the discard's own transaction, so the delete and
+# its record commit together or not at all; only a Discarded outcome writes it (Kept and Absent write none). Actor the
+# system `nv-stx-agent` (the local agent's re-entry asked over its SCC), target the node, `action` 105
+# `local.development.requalify` (the re-entry it is part of). Details: the discarded frontier's generation and the
+# node, nothing else. Code 0x0007001F (the ruling's assignment; 0x0007001A-1C are held or reserved by the ledger above,
+# 0x0007001D is S5.8 slice 2's and 0x0007001E stays free).
+[[kind]]
+code           = 0x0007001F
+name           = "mgt.devmode.test_clock_frontier_discarded"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1095 (security-relevant events audited); SEAM-06 §3.15.6 (development test clock never a production floor); SEAM-18 §3.7 T2"
 
 # S5.8 slice 9 (WP-D4-08 task 1, delivery half; XO ruling R2 and nv-stx3's SEAM-18 ledger, 20 November 2026): the
 # frontend host's agent read its bound frontend's HAProxy rendering through CP-023's closed internal op
