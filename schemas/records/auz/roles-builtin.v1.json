@@ -10,7 +10,9 @@
       "scope_kind": "namespace",
       "system_only": false,
       "actions": [
-        "mgmt:namespaces.security_profile.update"
+        "mgmt:namespaces.security_profile.update",
+        "mgmt:namespaces.keys.list",
+        "mgmt:namespaces.keys.get"
       ],
       "never_combined_with": [
         "namespace.admin"
@@ -38,7 +40,8 @@
       "system_only": true,
       "actions": [
         "mgmt:system.ingress_groups.read",
-        "mgmt:system.ingress_groups.write"
+        "mgmt:system.ingress_groups.write",
+        "mgmt:system.time_policy.read"
       ],
       "never_combined_with": []
     },
@@ -53,6 +56,8 @@
         "mgmt:tenants.users.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
+        "mgmt:system.time_policy.read",
+        "mgmt:system.time_policy.update",
         "mgmt:tenants.create"
       ],
       "never_combined_with": []

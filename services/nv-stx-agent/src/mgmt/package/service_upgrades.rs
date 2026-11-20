@@ -1378,6 +1378,45 @@ pub(crate) fn resume_meta_rolls(p: &Arc<PackageHost>) {
     resume_where(p, |k, _| k == ArtifactKind::ThirdPartyRuntime);
 }
 
+/// The newest `failed` TiKV member roll of this node, while no third-party-runtime upgrade is unsettled (`running` or
+/// `awaiting_reconciliation`, whose own resume settles the store): the roll whose store
+/// [`super::meta_roll::reconcile_left_scheduler`] may resume. `None` when there is none or the store cannot be read.
+pub(super) fn failed_tikv_roll(p: &PackageHost) -> Option<OperationId> {
+    let found = p.install_txn(|t| {
+        let frames = t.journal.frames();
+        let mut failed = None;
+        // newest first
+        for r in t.ops.newest() {
+            if r.kind != OperationKind::ServiceUpgrade {
+                continue;
+            }
+            let Some(artifact) = digest_of_target(&r.target) else {
+                continue;
+            };
+            if kind_of(t.staged.get(&artifact.0), frames, &artifact)
+                != ArtifactKind::ThirdPartyRuntime
+            {
+                continue;
+            }
+            match r.state {
+                OperationState::Running | OperationState::AwaitingReconciliation => {
+                    return Ok(None);
+                }
+                OperationState::Failed
+                    if failed.is_none()
+                        && roll_safety::roll_target(p, &artifact).ok()
+                            == Some(nv_stx_topology::meta_quorum::MetaRollTarget::Tikv) =>
+                {
+                    failed = Some(r.operation_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(failed)
+    });
+    found.ok().flatten()
+}
+
 /// At agent start, once `role`'s launcher's start has reconciled an interrupted activation of the role (or at once on
 /// a node with no launcher of the role): every data-service service upgrade of a `role` release ([`data_role`]) left
 /// `running` or `awaiting_reconciliation` settles from the journal, or runs again when its activation never began
