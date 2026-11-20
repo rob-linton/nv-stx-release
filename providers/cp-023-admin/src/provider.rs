@@ -229,6 +229,8 @@ pub fn route(
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)
         }
+        // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
+        crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
         // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)

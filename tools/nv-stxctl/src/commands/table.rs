@@ -2857,6 +2857,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "TenantInstallationCreated",
     ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.users.create", "TenantUserCreated"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
