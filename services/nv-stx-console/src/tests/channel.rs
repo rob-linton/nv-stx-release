@@ -5250,3 +5250,122 @@ fn desired_state_receipts_are_signed_sent_and_settled_over_the_live_session() {
         assert_eq!(v["desired_state_revision_seen"], 4, "{v}");
     });
 }
+
+/// S2.11 slice 2b, `GET D/cards/{node_id}/dumps/{capture_id}/core?offset=&length=`. ALLOW: the owner's active
+/// session, for the card it pinned: the console sends `dev.dumps.fetch` (group `dev`, no operation key, key 14 at the
+/// pinned epoch, the read TTL) with the capture, offset and length, and renders the chunk as hex with the recorded
+/// digest. DENY: a length of 0 or above 61440, a missing or reordered query and a bad capture ID are 400 with nothing
+/// sent; a card answer for another offset is a 500, never relayed; a card the session did not pin is the concealed 404.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_dump_fetch_relays_one_chunk_of_the_pinned_cards_core() {
+    use nv_stx_console_proto::envelope::{DEV_DUMPS_FETCH_OP, DevDumpChunk, DevDumpFetch};
+    use nv_stx_types::id::CaptureId;
+    rt().block_on(async {
+        let b = bed("chan-dev-dump-fetch").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x56, g);
+        let other = Card::new(&b.console, 0x57, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let cp = CaptureId::from_bytes([0x0e; 16]).unwrap();
+        let get = |n: String, tail: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/dumps/{tail} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let core = |q: &str| format!("{}/core?{q}", cp.to_text());
+        // ALLOW: offset 0 carries the recorded digest
+        let p = get(node.clone(), core("offset=0&length=61440"));
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_FETCH_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                req.ttl_ms,
+                d.node_id,
+                d.development_epoch.get()
+            ),
+            (ActionGroup::Dev, true, 5_000, card.node, 5)
+        );
+        let BodyDescriptor::Inline(sent) = &req.body else {
+            panic!("an inline body")
+        };
+        let f = DevDumpFetch::decode(sent).unwrap();
+        assert_eq!((f.capture_id, f.offset, f.length), (cp, 0, 61_440));
+        let chunk = DevDumpChunk {
+            offset: 0,
+            data: vec![0xde, 0xad],
+            total: u64::MAX,
+            sha256: Some([0xe3; 32]),
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, chunk.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "offset": "0",
+                "total": "18446744073709551615",
+                "data_hex": "dead",
+                "sha256": "e3".repeat(32),
+            })
+        );
+        // DENY: a bad query or capture ID is malformed, and nothing is sent (the next card request is the one below)
+        for tail in [
+            core("offset=0&length=0"),
+            core("offset=0&length=61441"),
+            core("length=1&offset=0"),
+            core("offset=0"),
+            core("offset=0&length=1&x=1"),
+            "nd_bad/core?offset=0&length=1".to_owned(),
+        ] {
+            let (st, body) = get(node.clone(), tail.clone()).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body)),
+                (400, "ERR_MALFORMED_MESSAGE".to_owned()),
+                "{tail}: {body}"
+            );
+        }
+        // DENY: a card answer for another offset is never relayed
+        let p = get(node.clone(), core("offset=61440&length=10"));
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_FETCH_OP).await;
+        let later = DevDumpChunk {
+            offset: 5,
+            data: vec![0x77],
+            total: 9,
+            sha256: None,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, later.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 500, "{body}");
+        assert!(!body.contains("data_hex"), "{body}");
+        // DENY: a card the session did not pin
+        let (st, body) = get(other.node.to_text(), core("offset=0&length=1")).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}

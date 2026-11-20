@@ -490,7 +490,7 @@ fn dropin_path(b: &Bed) -> PathBuf {
 /// ALLOW: cp-023 in development mode, end to end. The helper reads the MainPID and the unit's `User=` (cp-023's
 /// service account), writes the writer's request file (0640, the account's group), the capture directory (the
 /// account's, 0700) and the account drop-in, reloads, starts the writer (here the real writer over a fake `/proc`),
-/// removes the request file and the drop-in, reloads, seals the capture (directory root:agent 0750, core root 0400,
+/// removes the request file and the drop-in, reloads, seals the capture (directory root:agent 0750, core root:agent 0440,
 /// label root:agent 0440) and reports the core's size and SHA-256 as it reads the file back.
 #[test]
 fn s211_cp023_in_development_is_dumped_end_to_end() {
@@ -558,7 +558,7 @@ fn s211_cp023_in_development_is_dumped_end_to_end() {
     assert_eq!(meta(&lp), (root, 0o440));
     assert_eq!(
         meta(&paths.dumps.join(dd::core_name(capture()))),
-        (root, 0o400)
+        (root, 0o440)
     );
     assert_eq!(meta(&paths.dumps), (root, 0o750));
     assert_eq!(meta(&dumps_below(&b.dir)), (root, 0o751));
@@ -675,6 +675,43 @@ fn s211_a_linked_core_is_refused_at_the_seal() {
     assert_eq!(
         std::fs::metadata(&paths.dumps).unwrap().mode() & 0o7777,
         0o750
+    );
+}
+
+/// DENY (review L1): a label the account rewrote before the seal to name another session is refused at the report,
+/// never reported as this capture.
+#[test]
+fn s211_a_label_naming_another_session_is_refused() {
+    let b = bed();
+    let unit = "nv-stx-provider@cp-023.service";
+    let proc_dir = b.dir.join("proc");
+    fake_proc(&proc_dir, PID, unit, MAPS, &mem());
+    let procfs = ProcRoot::new(&proc_dir);
+    let paths = writer_paths(&b);
+    let mut inner = real_writer(&paths, &procfs);
+    let mut p = Ports {
+        writer: Some(Box::new(|| {
+            inner()?;
+            let lp = paths.dumps.join(dd::label_name(capture()));
+            let mut l = CaptureLabel::parse(&std::fs::read(&lp).unwrap()).unwrap();
+            l.session = nv_stx_types::id::DevSessionId::from_bytes([0x77; 16]).unwrap();
+            std::fs::write(&lp, l.to_json()).unwrap();
+            Ok(())
+        })),
+        ..ports()
+    };
+    let r = serve(
+        &b.host,
+        b.host.root_gid,
+        &request("cp-023"),
+        &mut dev_journal("cp-023"),
+        &mut p,
+    )
+    .unwrap_err();
+    assert!(
+        r.detail.contains("does not name the requested"),
+        "{}",
+        r.detail
     );
 }
 

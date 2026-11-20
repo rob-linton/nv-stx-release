@@ -101,9 +101,13 @@
 //!   their capture labels).
 //! - `POST /dev/v1/sessions/{ds}/cards/{node_id}/dumps` ([`capture_dump`], S2.11 slice 2, WP-D1-11):
 //!   `{"installation_id": "in_…"}`, relayed under the same checks as the card reads to the card's `dev.dumps.capture`
-//!   (a mutation, with a fresh operation key and a 300 s TTL); the card writes the core file and decides, and its
-//!   refusal passes through with its code. The console stores no record of a capture; its console audit record is
-//!   owed until an audit code is assigned.
+//!   (a mutation, with a fresh operation key and an 8.5 s TTL); the card writes the core file and decides, and its
+//!   refusal passes through with its code. The console stores no record of a capture; the card records it
+//!   (`tel.capture.created`, J1) before it answers.
+//! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/dumps/{capture_id}/core?offset=<u64>&length=<1..=61440>`
+//!   ([`fetch_dump`], S2.11 slice 2b): one chunk of a capture's core file, relayed under the same checks as the card
+//!   reads to the card's `dev.dumps.fetch`; the chunk at offset 0 carries the core's SHA-256 from the card's
+//!   `tel.capture.created` record. A read, not audited; the console stores none of it.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -144,17 +148,19 @@ use nv_stx_errors::{ErrorCode, auz, con, err, mgt};
 use nv_stx_mgmt_api::installation::secret_shaped;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{
-    BucketId, DeploymentJobId, DevSessionId, IdEntropy, InstallationId, NamespaceId, NodeId,
+    BucketId, CaptureId, DeploymentJobId, DevSessionId, IdEntropy, InstallationId, NamespaceId,
+    NodeId,
 };
 use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
     self as wire, DEV_BUNDLES_CAPTURE_OP, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
-    DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP,
-    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
-    DevDumpCapture, DevDumpCaptured, DevDumps, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed,
-    DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState,
+    DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
+    DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
+    DevCapabilities, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps,
+    DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses, DevStateSnapshot,
+    DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState, MAX_DEV_DUMP_CHUNK,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -1375,6 +1381,42 @@ pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
         .then_some((ds, node, what))
 }
 
+/// A parsed [`dump_fetch_path`]: `(ds, node_id, capture_id, Some((offset, length)))`.
+pub(crate) type DumpFetchPath<'a> = (&'a str, &'a str, &'a str, Option<(u64, u64)>);
+
+/// `…/{ds}/cards/{node_id}/dumps/{capture_id}/core?offset=<u64>&length=<u64>`: `(ds, node_id, capture_id, query)`,
+/// the query `Some((offset, length))` only when it is exactly those two decimal parameters, in that order.
+pub(crate) fn dump_fetch_path(target: &str) -> Option<DumpFetchPath<'_>> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let rest = path
+        .strip_prefix(DEV_SESSIONS_PATH)?
+        .strip_prefix('/')?
+        .strip_suffix(CORE_SUFFIX)?;
+    let (rest, capture) = rest.rsplit_once(DUMPS_SEGMENT)?;
+    let (ds, node) = rest.split_once(CARDS_SEGMENT)?;
+    let one = |s: &str| !s.is_empty() && !s.contains('/');
+    if !(one(ds) && one(node) && one(capture)) {
+        return None;
+    }
+    let decimal = |s: &str| {
+        (!s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let q = query.split_once('&').and_then(|(o, l)| {
+        Some((
+            decimal(o.strip_prefix("offset=")?)?,
+            decimal(l.strip_prefix("length=")?)?,
+        ))
+    });
+    Some((ds, node, capture, q))
+}
+
+/// The segment before a capture in a dump path.
+const DUMPS_SEGMENT: &str = "/dumps/";
+/// The suffix of `GET D/cards/{node_id}/dumps/{capture_id}/core`.
+const CORE_SUFFIX: &str = "/core";
+
 /// The segment before a card in a session path.
 const CARDS_SEGMENT: &str = "/cards/";
 /// The suffix of `GET D/cards/{node_id}/capabilities`.
@@ -1450,6 +1492,17 @@ struct DumpView {
     truncated_bytes: String,
     unreadable_segments: String,
     development_epoch: String,
+}
+
+/// The JSON of a card's `dev.dumps.fetch` answer: the chunk's offset and the core's size when read (u64s as decimal
+/// strings), the chunk's bytes as lowercase hex, and at offset 0 the core's SHA-256 (64 lowercase hex digits) from the
+/// card's `tel.capture.created` record (`null` at any other offset).
+#[derive(Debug, Serialize)]
+struct DumpChunkView {
+    offset: String,
+    total: String,
+    data_hex: String,
+    sha256: Option<String>,
 }
 
 /// The body of `POST D/cards/{node_id}/dumps`: the installation whose provider process the card dumps.
@@ -1729,7 +1782,7 @@ pub(crate) async fn capture_dump(
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
     let capture_id = x.capture_id.to_text();
-    // the console audit record of a capture is owed until an audit code is assigned for it
+    // the card recorded the capture (`tel.capture.created`, J1) before it answered; the console stores none of it
     tracing::info!(
         f.dev_session_id = %ds,
         f.node_id = %node,
@@ -1745,6 +1798,100 @@ pub(crate) async fn capture_dump(
             size: x.size.to_string(),
             sha256: hex(&x.sha256),
             truncated_bytes: x.truncated_bytes.to_string(),
+        },
+    )
+}
+
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/dumps/{capture_id}/core?offset=&length=` (S2.11 slice 2b): one chunk
+/// of a capture's core file from the card's `dev.dumps.fetch`.
+///
+/// 1. The checks of [`card_read`], in its order: the caller owns the live `active` session that pinned the card (else
+///    the concealed 404).
+/// 2. The capture ID parses and the query is `offset=<u64>&length=<1..=61440>` (else `ERR_MALFORMED_MESSAGE`,
+///    nothing sent).
+/// 3. `dev.dumps.fetch` over the card's live session at the pinned epoch, [`DEV_READ_TTL_MS`]; the card decides
+///    (whose capture, recorded, sealed) and its refusal passes through with its code.
+/// 4. The card's 200 is answered 200 as [`DumpChunkView`]. A read: no C1 record, and nothing stored.
+pub(crate) async fn fetch_dump(
+    ds: &str,
+    node: &str,
+    capture: &str,
+    query: Option<(u64, u64)>,
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| pinned_epoch(x, node))
+    });
+    let epoch = match pinned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let (Ok(capture_id), Some((offset, length))) = (CaptureId::parse_text(capture), query) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if length == 0 || length > MAX_DEV_DUMP_CHUNK {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let Ok(wire_body) = (DevDumpFetch {
+        capture_id,
+        offset,
+        length,
+        critical_keys: Vec::new(),
+    })
+    .encode() else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let call = super::channel::DevCall {
+        op: DEV_DUMPS_FETCH_OP,
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_READ_TTL_MS,
+        body: Some(wire_body),
+        operation_key: None,
+    };
+    let rx = match console.channels.send_dev(node, call) {
+        Ok(rx) => rx,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_READ_TTL_MS + 1_000);
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    };
+    let b = match answer {
+        Ok(b) => b,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    let Ok(x) = DevDumpChunk::decode(&b) else {
+        tracing::warn!(f.node_id = %node, f.op = DEV_DUMPS_FETCH_OP, "console: the card's answer does not decode");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    if x.offset != offset {
+        tracing::warn!(f.node_id = %node, f.op = DEV_DUMPS_FETCH_OP, "console: the card answered another offset");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    }
+    json(
+        200,
+        &DumpChunkView {
+            offset: x.offset.to_string(),
+            total: x.total.to_string(),
+            data_hex: hex(&x.data),
+            sha256: x.sha256.map(|h| hex(&h)),
         },
     )
 }

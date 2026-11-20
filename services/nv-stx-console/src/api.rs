@@ -967,6 +967,7 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_suffix(dev::READINESS_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
+    let dev_dump_fetch = dev::dump_fetch_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
     let dev_fault = dev::fault_path(&head.target);
@@ -1229,6 +1230,11 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", _) if dev_readiness.is_some() => {
             dev::readiness(dev_readiness.unwrap_or_default(), &session, console)
         }
+        // S2.11 slice 2b: GET D/cards/{node_id}/dumps/{capture_id}/core sends dev.dumps.fetch
+        ("GET", _) if dev_dump_fetch.is_some() => match dev_dump_fetch {
+            Some((ds, node, cp, q)) => dev::fetch_dump(ds, node, cp, q, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
