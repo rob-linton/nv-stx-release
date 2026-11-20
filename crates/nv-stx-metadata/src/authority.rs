@@ -4762,7 +4762,9 @@ pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
 /// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
 /// tenant; (S2.7 task 3 slice 1, nv-stx5's SEAM-03 ruling of 14 November 2026) the verified `InstallationAdmin` scope
 /// under its own tenant; and (S4.2-C) a `SystemRoleBindingAdmin` scope, for its own actor only, under the System header
-/// (`01 20 00 0B`). Any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+/// (`01 20 00 0B`); and (S3.6 slice 2, nv-stx's M1 ruling) the grant-built tenant-user `PrincipalAdmin` scope
+/// ([`MetadataScope::for_tenant_user_create`]), for its own actor only, under its own tenant. Any other scope, actor or
+/// header answers `MD_SCOPE_VIOLATION`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminIdempotencyKey {
     pub actor_id: [u8; 16],
@@ -4784,6 +4786,15 @@ impl RecordKey for AdminIdempotencyKey {
             }
             None if crate::admin_audit::is_system_role_binding_admin(scope) && own_actor => {
                 crate::key::AdminScope::System
+            }
+            // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (i)) a grant-built tenant-user PrincipalAdmin scope's
+            // own actor under its own tenant's header; the S3 CreatePrincipal scope (no allow) builds none
+            Some(t)
+                if scope.purpose == ScopePurpose::PrincipalAdmin
+                    && scope.tenant_user_allow().is_some()
+                    && own_actor =>
+            {
+                crate::key::AdminScope::Tenant(*t.as_bytes())
             }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };
