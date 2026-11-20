@@ -108,7 +108,8 @@ void test_process_state() {
   unread.code_read[7] = false;  // fail closed: unread code is never a pass
   CHECK(refused_with(nvstx::pins::check_libc_code_matches_disk(unread), "cannot read libc sbrk"));
 
-  // DENY: a SIGHUP handler installed after the snapshot (what UCX's DEBUG_SIGNO does) is a change.
+  // ALLOW: a SIGHUP handler the process itself installs after ctx_create is neither UCX's nor a change compare()
+  // refuses (XO ruling of 20 Nov 2026 (c): no signal re-check after the NIXL engine opens).
   struct sigaction sa;
   struct sigaction old;
   std::memset(&sa, 0, sizeof sa);
@@ -117,12 +118,9 @@ void test_process_state() {
   CHECK(::sigaction(SIGHUP, &sa, &old) == 0);
   nvstx::pins::Snapshot c;
   CHECK(nvstx::pins::take_snapshot(&c));
-  CHECK(refused_with(nvstx::pins::compare(a, c), "signal disposition changed since ctx_create: SIGHUP"));
+  CHECK(nvstx::pins::compare(a, c).ok);
   CHECK(nvstx::pins::check_handlers_not_ucx(c).ok);  // this executable's handler is not UCX's
   CHECK(::sigaction(SIGHUP, &old, nullptr) == 0);
-  nvstx::pins::Snapshot restored;
-  CHECK(nvstx::pins::take_snapshot(&restored));
-  CHECK(nvstx::pins::compare(a, restored).ok);
 }
 
 void test_verify_entry_points() {
@@ -135,6 +133,16 @@ void test_verify_entry_points() {
   if (!v.ok) std::printf("verify_at_ctx_create: %s\n", v.text);
   CHECK(v.ok);
   CHECK(nvstx::pins::verify_after_nixl_open().ok);
+  {  // ALLOW: a non-UCX handler installed after ctx_create does not refuse the engine open (ruling (c))
+    struct sigaction sa;
+    struct sigaction old;
+    std::memset(&sa, 0, sizeof sa);
+    std::memset(&old, 0, sizeof old);
+    sa.sa_handler = test_hup_handler;
+    CHECK(::sigaction(SIGHUP, &sa, &old) == 0);
+    CHECK(nvstx::pins::verify_after_nixl_open().ok);
+    CHECK(::sigaction(SIGHUP, &old, nullptr) == 0);
+  }
   ::setenv("UCX_HANDLE_ERRORS", "bt", 1);
   CHECK(refused_with(nvstx::pins::verify_after_nixl_open(), "UCX pin differs: UCX_HANDLE_ERRORS"));
   CHECK(refused_with(nvstx::pins::verify_at_ctx_create(), "UCX pin differs: UCX_HANDLE_ERRORS"));

@@ -2427,8 +2427,9 @@ mod step7_vendor_pins {
                 "{n} is pinned"
             );
         }
-        // 52, plus 11 forms of the four NIXL 1.5.2 pins (S0.9 task 4; libnixl.so is both soname and file)
-        assert_eq!(VENDOR_PINNED_NAMES.len(), 63);
+        // 52, plus 39 forms of the 14 NIXL 1.5.2 pins (S0.9 task 4, XO ruling of 20 Nov 2026 (d): every installed
+        // NIXL shared object; a soname equal to its file name counts once)
+        assert_eq!(VENDOR_PINNED_NAMES.len(), 91);
     }
 
     /// The rule covers exactly the core kinds on a generic-host target.

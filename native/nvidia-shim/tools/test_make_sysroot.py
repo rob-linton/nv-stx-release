@@ -39,7 +39,8 @@ OLD = [
 def functions(text: str) -> str:
     out = []
     for name in ("die", "check_index", "index_sha_for", "ucx_has_transports", "check_index_row",
-                 "index_sha_upstream", "check_upstream_row"):
+                 "index_sha_upstream", "check_upstream_row", "check_no_ucx_conf", "check_origin_runpaths",
+                 "replace_line_once"):
         # a one-line definition first (`die() { …; }`), else the body up to the first `}` at column 0
         m = (re.search(r"^" + name + r"\(\) \{[^\n]*\}$", text, re.M)
              or re.search(r"^" + name + r"\(\) \{.*?^\}$", text, re.S | re.M))
@@ -126,6 +127,97 @@ class MakeSysrootChecks(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no INDEX.md row for upstream/x/none.whl", r.stderr)
 
+    # --- S0.9 task 4, XO ruling (c): check_no_ucx_conf (UCX's install-relative ucx.conf) ---
+    def test_check_no_ucx_conf_allow_and_deny(self):
+        prefix = self.td / "opt/ucx"
+        (prefix / "lib").mkdir(parents=True)
+        body = f'check_no_ucx_conf "{prefix}"; echo absent'
+        r = self.bash(SCRIPT.read_text(), body)  # ALLOW: no etc/ucx/ucx.conf
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("absent", r.stdout)
+        conf = prefix / "etc/ucx/ucx.conf"
+        conf.parent.mkdir(parents=True)
+        (prefix / "etc/ucx/other.conf").write_text("x\n")  # another file there is not refused
+        self.assertEqual(self.bash(SCRIPT.read_text(), body).returncode, 0)
+        conf.write_text("[Grace Hopper]\nCPU model=Grace\n")  # DENY: the file UCX's make install writes
+        r = self.bash(SCRIPT.read_text(), body)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ucx.conf exists: UCX would read it", r.stderr)
+        self.assertEqual(r.stdout, "")
+        conf.unlink()
+        conf.symlink_to(self.td / "nowhere")  # DENY: a dangling link too
+        self.assertEqual(self.bash(SCRIPT.read_text(), body).returncode, 1)
+
+    # --- S0.9 task 4, XO ruling (d): check_origin_runpaths (no build path in a NIXL RUNPATH/RPATH) ---
+    def fake_objects(self, dynamic: dict) -> Path:
+        """A tree of fake shared objects whose bytes are the `readelf -dW` text a stub readelf prints back."""
+        root = self.td / "opt/nixl"
+        for rel, entries in dynamic.items():
+            f = root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            lines = [" 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]"]
+            lines += [f" 0x000000000000001d ({tag})            Library {tag.lower()}: [{v}]" for tag, v in entries]
+            f.write_text("\n".join(lines) + "\n")
+        stub = self.td / "bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "readelf").write_text('#!/bin/sh\n[ "$1" = -dW ] || exit 9\nexec cat "$2"\n')
+        (stub / "readelf").chmod(0o755)
+        return root
+
+    def runpaths(self, root: Path) -> subprocess.CompletedProcess:
+        return self.bash(SCRIPT.read_text(), f'PATH="{self.td / "bin"}:$PATH"; check_origin_runpaths "{root}"; echo clean')
+
+    def test_check_origin_runpaths_allow(self):
+        root = self.fake_objects({"lib/libnixl.so": [("RUNPATH", "$ORIGIN")], "lib/libserdes.so": [],
+                                  "lib/libcore.so.1.3.0": [], "lib/plugins/libplugin_UCX.so": [("RUNPATH", "$ORIGIN/..")],
+                                  "lib/plugins/x.so": [("RPATH", "${ORIGIN}/../lib:$ORIGIN")]})
+        r = self.runpaths(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RUNPATH/RPATH: 5 shared objects", r.stdout)
+        self.assertIn("clean", r.stdout)
+
+    def test_check_origin_runpaths_deny(self):
+        build = "/home/ubuntu/nv-stx8/builds/x/sysroot/opt/ucx/lib"
+        for bad, why in ((("RUNPATH", f"$ORIGIN/..:{build}"), build),  # probe B's plugin RUNPATH
+                         (("RUNPATH", "/home/ubuntu/nv-stx8/builds/x/sysroot/opt/nixl/lib"), "opt/nixl/lib"),
+                         (("RPATH", "/opt/nixl/lib"), "/opt/nixl/lib"),  # an absolute install path is refused too
+                         (("RUNPATH", "$ORIGIN:"), "''"),  # an empty entry is the working directory
+                         (("RUNPATH", "$ORIGINAL/lib"), "$ORIGINAL")):
+            with self.subTest(bad=bad):
+                self._td.cleanup()
+                self._td = tempfile.TemporaryDirectory()
+                self.td = Path(self._td.name)
+                root = self.fake_objects({"lib/libnixl.so": [("RUNPATH", "$ORIGIN")],
+                                          "lib/plugins/libplugin_UCX.so": [bad]})
+                r = self.runpaths(root)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("lib/plugins/libplugin_UCX.so RUNPATH/RPATH entry", r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertNotIn("clean", r.stdout)
+        # fail closed: no shared object at all, and a readelf that fails
+        empty = self.td / "empty"
+        empty.mkdir()
+        r = self.runpaths(empty)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no shared object under", r.stderr)
+        (self.td / "bin/readelf").write_text("#!/bin/sh\nexit 1\n")
+        r = self.runpaths(self.td / "opt/nixl")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("readelf failed on", r.stderr)
+
+    def test_replace_line_once(self):
+        f = self.td / "meson.build"
+        f.write_text("a\n  install_rpath: x)\nb\n")
+        r = self.bash(SCRIPT.read_text(), f"replace_line_once \"{f}\" '  install_rpath: x)' \"  install_rpath: '\\$ORIGIN')\"")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_text(), "a\n  install_rpath: '$ORIGIN')\nb\n")
+        for text in ("a\n", "x\nx\n", " x\n"):  # no line, two lines, and only a partial match: refused
+            f.write_text(text)
+            r = self.bash(SCRIPT.read_text(), f'replace_line_once "{f}" x y')
+            self.assertEqual(r.returncode, 1, text)
+            self.assertIn("expected one line 'x'", r.stderr)
+            self.assertEqual(f.read_text(), text)
+
     # --- S8: check_index ---
     def packages(self, f: str, sha: str, repeat: bool) -> Path:
         p = self.td / "Packages"
@@ -206,6 +298,10 @@ class MakeSysrootChecks(unittest.TestCase):
         text = SCRIPT.read_text()
         self.assertIn('want=$(index_sha_for "$REPO/vendor/nvidia/INDEX.md" "$rel")', text)
         self.assertIn('ucx_has_transports "$WORK/ucx-configure.log"', text)
+        self.assertIn('make install conf_files_DATA= >/dev/null', text)
+        self.assertEqual(text.count('check_no_ucx_conf "$OUT/opt/ucx"\n'), 1)
+        self.assertEqual(text.count('check_origin_runpaths "$OUT/opt/nixl"\n'), 1)
+        self.assertEqual(text.count('replace_line_once "$NIXL_SRC/src/'), 2)
         code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         bad = [ln for ln in code if re.search(r"\|\s*head\b|\|\s*grep -q", ln)]
         self.assertEqual(bad, [], "an early-exit reader in a pipe under pipefail")

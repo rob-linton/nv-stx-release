@@ -41,7 +41,8 @@ Verdict check_env(const Pin *pins, size_t n, GetenvFn get) noexcept;
 // (parser.c:1935-1939), so the pins stay in force over any ucx.conf; the other keys a stray file sets would be
 // honoured. Refused here: UCX_CONFIG_DIR set at all, and a ucx.conf in the working directory or in $HOME. The two
 // install-relative files (<sysconfdir>/ucx and <libdir>/../etc/ucx) belong to the pinned UCX build and are not
-// checked here.
+// checked here: make-sysroot.sh installs none and fails the build when one is present (check_no_ucx_conf, XO ruling
+// of 20 Nov 2026 (c)).
 Verdict check_config_files(GetenvFn get, ExistsFn exists) noexcept;
 
 // The process state UCX can change without our code running: three signal dispositions and the first bytes of the
@@ -60,7 +61,8 @@ extern const char *const kSignalNames[kSignals];
 
 // Reads the current state; false only when a sigaction query fails.
 bool take_snapshot(Snapshot *out) noexcept;
-// Any handler, flag or code byte that differs between two snapshots.
+// Any libc code byte that differs between two snapshots. Signal dispositions are not compared (XO ruling of 20 Nov
+// 2026 (c)): they are checked once, at ctx_create (check_handlers_not_ucx).
 Verdict compare(const Snapshot &before, const Snapshot &now) noexcept;
 // No SIGSEGV/SIGBUS/SIGHUP handler lives in libucs or libucm (dladdr of the handler address).
 Verdict check_handlers_not_ucx(const Snapshot &now) noexcept;
@@ -73,7 +75,8 @@ Verdict check_libc_code_matches_disk(const Snapshot &now) noexcept;
 // they are not noexcept: a std::system_error from it becomes a status there, never a terminate).
 // ctx_create: env, config files, then the load-time state (handlers, libc code); stores the snapshot on success.
 Verdict verify_at_ctx_create();
-// After a NIXL engine opened (UCP is initialised then): env again, and nothing changed since the ctx_create snapshot.
+// After a NIXL engine opened (UCP is initialised then): env again, and no libc code changed since the ctx_create
+// snapshot. No signal re-check here (XO ruling of 20 Nov 2026 (c)).
 Verdict verify_after_nixl_open();
 
 }  // namespace nvstx::pins

@@ -286,9 +286,16 @@ mod tests {
             );
         }
         // 61 names less the 9 forms of the three excluded keys (their dashed form is the key itself), plus the
-        // 11 distinct forms of the four NIXL 1.5.2 pins (S0.9 task 4; libnixl.so is both soname and file)
-        assert_eq!(got.len(), 63);
-        for n in ["libnixl.so", "libplugin_UCX.so", "libnixl-common"] {
+        // 39 distinct forms of the 14 NIXL 1.5.2 pins (S0.9 task 4, XO ruling of 20 Nov 2026 (d); a soname equal to
+        // its file name counts once)
+        assert_eq!(got.len(), 91);
+        for n in [
+            "libnixl.so",
+            "libplugin_UCX.so",
+            "libnixl-common",
+            "libserdes.so",
+            "libstream.so",
+        ] {
             assert!(got.iter().any(|g| g == n), "{n} missing from {got:?}");
         }
     }

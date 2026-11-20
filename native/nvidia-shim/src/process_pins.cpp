@@ -147,9 +147,8 @@ bool take_snapshot(Snapshot *out) noexcept {
 }
 
 Verdict compare(const Snapshot &before, const Snapshot &now) noexcept {
-  for (size_t i = 0; i < kSignals; ++i)
-    if (before.handler[i] != now.handler[i] || before.flags[i] != now.flags[i])
-      return refuse("signal disposition changed since ctx_create: ", kSignalNames[i]);
+  // Signal dispositions are not compared (XO ruling of 20 Nov 2026 (c)): UCX installs its handlers from the config it
+  // reads at ctx_create, checked there, and a handler the process itself installs later would be a false refusal.
   for (size_t k = 0; k < kHooked; ++k)
     if (before.code_read[k] != now.code_read[k] || std::memcmp(before.code[k], now.code[k], kCodeBytes) != 0)
       return refuse("libc code changed since ctx_create: ", kHookedNames[k]);
@@ -223,8 +222,7 @@ Verdict verify_after_nixl_open() {
     if (!g_have_snapshot) return refuse("no ctx_create snapshot to compare with", "");
     v = compare(g_snapshot, now);
   }
-  if (!v.ok) return v;
-  return check_handlers_not_ucx(now);
+  return v;
 }
 
 }  // namespace nvstx::pins

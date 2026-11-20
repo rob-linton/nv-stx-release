@@ -574,7 +574,8 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
     // - SEAM-10 OD-FFI-16: the plugin forces UCX_RC_FENCE=none (ucx_utils.cpp:485-489: AMs need only be visible after
     //   earlier PUTs, which RC gives), so no UCX fence backs a NIXL STOP: fence_proof stays qualify-in-M0 (vendor-pins.toml).
 #if defined(NVSTX_UCX_PROCESS_PINS) && NVSTX_UCX_PROCESS_PINS
-    // SEAM-10 INV-FFI-12: UCP initialises inside the NIXL engine; the process must still be as it was at ctx_create.
+    // SEAM-10 INV-FFI-12: UCP initialises inside the NIXL engine; the pins and libc's code must still be as at
+    // ctx_create (signal handlers are checked at ctx_create only, XO ruling of 20 Nov 2026 (c)).
     if (engine_kind == NVSTX_ENGINE_NIXL) {
       const pins::Verdict pv = pins::verify_after_nixl_open();
       if (!pv.ok) {

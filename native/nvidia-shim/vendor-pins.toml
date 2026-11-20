@@ -77,12 +77,26 @@ libucm = { path = "opt/ucx/lib/libucm.so.0", soname = "libucm.so.0", file = "lib
 # (with NIXL's always-built prometheus telemetry exporters), Python bindings left out (no Python headers on the
 # builder). Highest GLIBC_ required by any installed object: 2.34 (<= 2.35). Inputs: the INDEX.md rows of the tarball,
 # its six subprojects and the four tool wheels (recorded per build in opt/nixl/share/nvstx/build-facts.txt). As for
-# UCX, only soname and file are pinned: the libraries carry the build tree in RUNPATH (libnixl.so, libplugin_UCX.so).
-# The shim (NVSTX_UCX_NIXL) needs libnixl.so; its chain also loads libserdes.so and libstream.so (NIXL-internal).
+# UCX, only soname and file are pinned (a source build's bytes are not reproducible across build directories). Every
+# RUNPATH/RPATH entry is $ORIGIN-relative (make-sysroot.sh check_origin_runpaths, XO ruling of 20 Nov 2026 (d): the
+# build-path RUNPATHs probe B found in libnixl.so and libplugin_UCX.so are gone). All 14 installed shared objects are
+# pinned (ruling (d)). The shim (NVSTX_UCX_NIXL) needs libnixl.so; its chain also loads libnixl_build.so,
+# libnixl_common.so, libserdes.so and libstream.so (NIXL-internal); libcore/libpull (prometheus-cpp) serve the
+# telemetry exporter plugins; liburing is NIXL's own subproject build.
 libnixl = { path = "opt/nixl/lib/libnixl.so", soname = "libnixl.so", file = "libnixl.so", sha256 = "not-pinned:built-from-source" }
 libnixl_build = { path = "opt/nixl/lib/libnixl_build.so", soname = "libnixl_build.so", file = "libnixl_build.so", sha256 = "not-pinned:built-from-source" }
 libnixl_common = { path = "opt/nixl/lib/libnixl_common.so", soname = "libnixl_common.so", file = "libnixl_common.so", sha256 = "not-pinned:built-from-source" }
+libnixl_capi = { path = "opt/nixl/lib/libnixl_capi.so", soname = "libnixl_capi.so", file = "libnixl_capi.so", sha256 = "not-pinned:built-from-source" }
+libnixl_test_utils = { path = "opt/nixl/lib/libnixl_test_utils.so", soname = "libnixl_test_utils.so", file = "libnixl_test_utils.so", sha256 = "not-pinned:built-from-source" }
+libserdes = { path = "opt/nixl/lib/libserdes.so", soname = "libserdes.so", file = "libserdes.so", sha256 = "not-pinned:built-from-source" }
+libstream = { path = "opt/nixl/lib/libstream.so", soname = "libstream.so", file = "libstream.so", sha256 = "not-pinned:built-from-source" }
+libfile_utils = { path = "opt/nixl/lib/libfile_utils.so", soname = "libfile_utils.so", file = "libfile_utils.so", sha256 = "not-pinned:built-from-source" }
+libcore = { path = "opt/nixl/lib/libcore.so.1.3", soname = "libcore.so.1.3", file = "libcore.so.1.3.0", sha256 = "not-pinned:built-from-source" }
+libpull = { path = "opt/nixl/lib/libpull.so.1.3", soname = "libpull.so.1.3", file = "libpull.so.1.3.0", sha256 = "not-pinned:built-from-source" }
+liburing = { path = "opt/nixl/lib/liburing.so.2", soname = "liburing.so.2", file = "liburing.so.2.14", sha256 = "not-pinned:built-from-source" }
 libplugin_ucx = { path = "opt/nixl/lib/plugins/libplugin_UCX.so", soname = "libplugin_UCX.so", file = "libplugin_UCX.so", sha256 = "not-pinned:built-from-source" }
+libtelemetry_exporter_prometheus = { path = "opt/nixl/lib/plugins/libtelemetry_exporter_prometheus.so", soname = "libtelemetry_exporter_prometheus.so", file = "libtelemetry_exporter_prometheus.so", sha256 = "not-pinned:built-from-source" }
+libtelemetry_exporter_prometheus_mp = { path = "opt/nixl/lib/plugins/libtelemetry_exporter_prometheus_mp.so", soname = "libtelemetry_exporter_prometheus_mp.so", file = "libtelemetry_exporter_prometheus_mp.so", sha256 = "not-pinned:built-from-source" }
 
 # UCX process-global pins (S0.9 task 4, WP-M0-09; XO rulings of 20 Nov 2026 (a) and (b)). UCX 1.22.0 at its defaults
 # changes process-wide state when libucs/libucm load: a SIGHUP handler (DEBUG_SIGNO) and bistro patches of libc mmap,
@@ -97,7 +111,9 @@ libplugin_ucx = { path = "opt/nixl/lib/plugins/libplugin_UCX.so", soname = "libp
 # (src/ucs/config/parser.c:2001-2039) always reads <sysconfdir>/ucx, <libdir>/../etc/ucx, $HOME, $UCX_CONFIG_DIR (only
 # adds a place) and the working directory; an environment variable outranks a file value (parser.c:1935-1939), so a
 # stray ucx.conf cannot move a pin, and the shim's verifier refuses a ucx.conf in the working directory or $HOME and any
-# UCX_CONFIG_DIR (XO: "verifier refuses" or "pin makes it inert"; here both).
+# UCX_CONFIG_DIR (XO: "verifier refuses" or "pin makes it inert"; here both). The install-relative file: make-sysroot.sh
+# installs UCX without its ucx.conf and fails the build if <prefix>/etc/ucx/ucx.conf exists (XO ruling of 20 Nov 2026
+# (c)). After a NIXL engine opens the verifier re-checks the pins and libc's code, not the signal handlers (ruling (c)).
 [profile.dev-bf3-b3220-doca-3_5_0098.process_env]
 UCX_HANDLE_ERRORS      = "none"
 UCX_ERROR_SIGNALS      = ""

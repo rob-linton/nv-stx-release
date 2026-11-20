@@ -158,6 +158,48 @@ check_upstream_row() {  # check_upstream_row REL_UNDER_UPSTREAM: the file's SHA-
   have=$(sha256sum "$REPO/vendor/nvidia/upstream/$rel" | cut -d' ' -f1)
   [ "$want" = "$have" ] || die "upstream/$rel does not match its INDEX.md row"
 }
+# check_no_ucx_conf UCX_PREFIX: UCX 1.22.0 reads two install-relative config files the process-pin verifier cannot see
+# (src/ucs/config/parser.c:2001-2039): <sysconfdir>/ucx/ucx.conf, compiled in as UCX_CONFIG_DIR, and
+# <libdir>/../etc/ucx/ucx.conf. With --prefix=P both are P/etc/ucx/ucx.conf. Fail the build if the sysroot holds one
+# (a file or any link): the UCX packaged with the shim carries no ucx.conf (XO ruling of 20 Nov 2026 (c)).
+check_no_ucx_conf() {
+  local f="$1/etc/ucx/ucx.conf"
+  if [ -e "$f" ] || [ -L "$f" ]; then die "$f exists: UCX would read it (install-relative ucx.conf)"; fi
+}
+# check_origin_runpaths DIR: every shared object under DIR has only $ORIGIN-relative RUNPATH/RPATH entries, so none
+# names a build or install path of the builder (XO ruling of 20 Nov 2026 (d)). An empty entry (the working directory)
+# is refused too. Fails closed on no shared object and on a readelf error.
+check_origin_runpaths() {
+  local dir=$1 files f d line v e bad=0 n=0
+  files=$(find "$dir" -name '*.so*' -type f | LC_ALL=C sort) || die "cannot list the shared objects under $dir"
+  [ -n "$files" ] || die "no shared object under $dir"
+  while IFS= read -r f; do
+    n=$((n + 1))
+    d=$(readelf -dW "$f") || die "readelf failed on $f"
+    while IFS= read -r line; do
+      case "$line" in *"(RUNPATH)"*|*"(RPATH)"*) ;; *) continue ;; esac
+      v=${line#*\[}
+      v=${v%\]}
+      # one entry per line; an empty entry (leading, trailing or doubled ':') is an empty line and is refused
+      while IFS= read -r e; do
+        case "$e" in '$ORIGIN'|'$ORIGIN/'*|'${ORIGIN}'|'${ORIGIN}/'*) ;;
+          *) echo "make-sysroot: ${f#"$dir"/} RUNPATH/RPATH entry '$e' is not \$ORIGIN-relative" >&2; bad=$((bad + 1)) ;;
+        esac
+      done <<<"${v//:/$'\n'}"
+    done <<<"$d"
+  done <<<"$files"
+  [ "$bad" -eq 0 ] || die "$bad build-path RUNPATH/RPATH entries in the shared objects under $dir"
+  echo "RUNPATH/RPATH: $n shared objects under $dir, every entry \$ORIGIN-relative"
+}
+# replace_line_once FILE OLD NEW: replace the one line of FILE that equals OLD (a scratch copy only); dies unless
+# exactly one line matches.
+replace_line_once() {
+  local file=$1 old=$2 new=$3 n
+  n=$(grep -cxF -- "$old" "$file") || n=0
+  [ "$n" = 1 ] || die "$file: expected one line '$old', found $n"
+  OLD=$old NEW=$new awk '$0 == ENVIRON["OLD"] { print ENVIRON["NEW"]; next } { print }' "$file" > "$file.nvstx" \
+    && mv "$file.nvstx" "$file" || die "$file: edit failed"
+}
 check_index_row "$NIXL_TGZ"
 mkdir -p "$OUT/opt/nixl-src"
 tar -xzf "$UPSTREAM/$NIXL_TGZ" -C "$OUT/opt/nixl-src" --strip-components=1 nixl-1.5.2/src/api/cpp
@@ -180,9 +222,12 @@ if [ "$WITH_UCX" = 1 ]; then
   grep -E '^configure: +(UCT|IB|MLX5|UCM) modules:' "$WORK/ucx-configure.log" || true
   # Fail closed: a UCX without the verbs (ib) and rdmacm transports is not the UCX this profile pins.
   ucx_has_transports "$WORK/ucx-configure.log"
-  ( cd "$WORK/ucx-build" && make -j "$UCX_JOBS" >/dev/null && make install >/dev/null ) 2> "$WORK/ucx-make.err" \
-    || { tail -30 "$WORK/ucx-make.err"; die "UCX build failed"; }
-  echo "built UCX 1.22.0 into $OUT/opt/ucx"
+  # conf_files_DATA= : UCX's config/Makefile.am installs its CPU-tuning ucx.conf into <sysconfdir>/ucx, a file UCX
+  # then reads at every context; the packaged UCX ships none (check_no_ucx_conf below fails the build if one appears).
+  ( cd "$WORK/ucx-build" && make -j "$UCX_JOBS" >/dev/null && make install conf_files_DATA= >/dev/null ) \
+    2> "$WORK/ucx-make.err" || { tail -30 "$WORK/ucx-make.err"; die "UCX build failed"; }
+  check_no_ucx_conf "$OUT/opt/ucx"
+  echo "built UCX 1.22.0 into $OUT/opt/ucx (no install-relative ucx.conf)"
 fi
 
 if [ "$WITH_NIXL" = 1 ]; then
@@ -238,6 +283,18 @@ if [ "$WITH_NIXL" = 1 ]; then
   [ "$n_py" = 1 ] || die "src/bindings/meson.build: expected one subdir('python') line, found $n_py"
   sed -i "s/^subdir('python')\$/# subdir('python')  # nv-stx make-sysroot.sh: no Python headers, bindings unused/" "$PYB"
   echo "NIXL scratch copy: Python bindings left out (src/bindings/meson.build:16)"
+  # NIXL 1.5.2 installs libnixl.so with RUNPATH <prefix>/<libdir> (src/core/meson.build:89) and the UCX plugin with
+  # $ORIGIN/..:<ucx_path>/lib (src/plugins/ucx/meson.build:58): both builder paths here (probe B iteration 2, 20 Nov
+  # 2026), and meson has no option to override a target's install_rpath. Scratch copy only, each line edited exactly
+  # once: libnixl.so finds its siblings at $ORIGIN, the plugin at $ORIGIN/..; libucp/libucs are the shim's own
+  # DT_NEEDED, already loaded when NIXL opens the plugin. check_origin_runpaths below verifies the installed objects.
+  replace_line_once "$NIXL_SRC/src/core/meson.build" \
+    "                   install_rpath: join_paths(get_option('prefix'), get_option('libdir')))" \
+    "                   install_rpath: '\$ORIGIN')"
+  replace_line_once "$NIXL_SRC/src/plugins/ucx/meson.build" \
+    "               install_rpath: get_option('ucx_path') != '' ? '\$ORIGIN/..:' + get_option('ucx_path') + '/lib' : '\$ORIGIN/..')" \
+    "               install_rpath: '\$ORIGIN/..')"
+  echo "NIXL scratch copy: install RUNPATHs \$ORIGIN-relative (src/core/meson.build:89, src/plugins/ucx/meson.build:58)"
 
   # Build tools in a venv. The builder's Python has neither pip nor ensurepip, so the wheels are installed by
   # wheel_install.py (PEP 427 steps, every file checked against the wheel's RECORD sha256); nothing is downloaded.
@@ -264,6 +321,7 @@ if [ "$WITH_NIXL" = 1 ]; then
     || { tail -30 "$WORK/nixl-install.log"; die "NIXL install failed"; }
   [ -f "$OUT/opt/nixl/lib/libnixl.so" ] || die "NIXL installed no lib/libnixl.so"
   [ -f "$OUT/opt/nixl/lib/plugins/libplugin_UCX.so" ] || die "NIXL installed no UCX plugin (lib/plugins/libplugin_UCX.so)"
+  check_origin_runpaths "$OUT/opt/nixl"
 
   # Build facts, kept with the install (the inputs, the tools, the options meson recorded).
   FACTS="$OUT/opt/nixl/share/nvstx"
