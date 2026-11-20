@@ -67,7 +67,9 @@ impl Source {
 pub(super) enum Reason {
     /// Served only to a service (a provider process), never an operator verb.
     ServiceOnly,
-    /// A reserved or planned row: the server answers 501 until its stage.
+    /// A reserved or planned row: the server answers 501 until its stage. No row uses it since slices 10 and 12 removed
+    /// the last ones; it stays as part of the plan's closed set.
+    #[allow(dead_code)]
     ReservedPlanned,
     /// Reachable only through the generic `api call` (a cluster-authority row with `--authority cluster`, S4.21, which
     /// retired the plan's `cluster_not_served`: no row is refused for its authority alone any more).
@@ -139,7 +141,7 @@ const fn dev(op: &'static str, slice: &'static str) -> Allow {
     )
 }
 
-use Reason::{ApiCallOnly, ReservedPlanned, ServiceOnly};
+use Reason::{ApiCallOnly, ServiceOnly};
 use Source::Registry;
 
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
@@ -152,14 +154,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "recovery.control_state.create",
-        ReservedPlanned,
-        Some("slice 12"),
-        "a reserved recovery row (stage D1) on agent.recovery.local; `recovery control-state create` comes with \
-         slice 12",
     ),
     allow(
         Registry,

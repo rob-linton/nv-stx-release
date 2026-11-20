@@ -1384,6 +1384,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::switch("--apply"), TOKEN, OUTPUT, SOCKET],
         "Plans, or with --apply runs, the in-place host-journal rebuild.",
     ),
+    local(
+        RecoveryLocal,
+        "recovery.control-state.create",
+        &["recovery", "control-state", "create"],
+        &[R("recovery.control_state.create")],
+        &[TOKEN, SOCKET],
+        "Creates the recovery control state (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
     // --- S3-served admin operations (SigV4 to the lb) ---
     s3(
         "grant.create",
