@@ -187,6 +187,38 @@ impl<S: SyncFamily, T: Send + 'static> Quarantine<S, T> {
     }
 }
 
+/// The context's fail-stop latch, which is its provider's readiness (S0.9 task 5, CT-FFI-10). It trips when memory
+/// goes to the quarantine without proof of quiescence (a completion without `QUIESCED`, an unproven fence, an engine
+/// dropped with tasks outstanding) and never resets: the memory stays quarantined until the process restarts.
+#[derive(Debug, Default)]
+pub struct FailStop {
+    tripped: std::sync::atomic::AtomicBool,
+}
+
+impl FailStop {
+    /// Trips the latch for the rest of the process; true only for the call that tripped it.
+    pub fn trip(&self) -> bool {
+        !self.tripped.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Nothing has fail-stopped.
+    pub fn ready(&self) -> bool {
+        !self.tripped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether an engine may accept new work.
+    // SEAM-10 INV-FFI-08: refused once that engine or its context has fail-stopped (fail closed until restart).
+    pub fn admits(&self, engine_failed: bool) -> bool {
+        !engine_failed && self.ready()
+    }
+}
+
+/// Whether reaping a completion with `action` fail-stops its engine.
+// SEAM-10 INV-FFI-08: memory quarantined without quiescence proof fail-stops the engine and closes readiness.
+pub fn fail_stops(action: ReapAction) -> bool {
+    action == ReapAction::Quarantine
+}
+
 /// One accepted task: what it pins and what a successful completion must report.
 pub struct InFlight<H> {
     pub holders: H,
@@ -356,6 +388,27 @@ mod tests {
         q.hold(vec![1, 2, 3], 4096);
         q.hold(vec![], 64);
         assert_eq!((q.len(), q.bytes()), (2, 4160));
+    }
+
+    /// CT-FFI-10 (unit half): a completion without `QUIESCED` (the injected fatal vendor error with no fence proof)
+    /// fail-stops; DENY: the latch refuses new work on every engine for good; ALLOW: before it trips, and for a
+    /// QUIESCED failure (which releases its memory), work is admitted.
+    #[test]
+    fn ct_ffi_10_unproven_completion_fail_stops_and_refuses_work() {
+        let f = FailStop::default();
+        // ALLOW: a fresh context is ready and admits work; a QUIESCED device error does not fail-stop.
+        assert!(f.ready() && f.admits(false));
+        let quiesced_error = reap_action(classify(-40, CF_QUIESCED, 0, 8));
+        assert!(!fail_stops(quiesced_error));
+        assert!(!fail_stops(reap_action(classify(0, CF_QUIESCED, 8, 8))));
+        // A failed engine is refused even while the context is still ready.
+        assert!(!f.admits(true));
+        // DENY: a device error without QUIESCED trips the latch once; nothing is admitted afterwards.
+        let unproven = reap_action(classify(-40, 0, 0, 8));
+        assert!(fail_stops(unproven));
+        assert!(f.trip());
+        assert!(!f.trip(), "the latch trips once");
+        assert!(!f.ready() && !f.admits(false) && !f.admits(true));
     }
 
     #[test]

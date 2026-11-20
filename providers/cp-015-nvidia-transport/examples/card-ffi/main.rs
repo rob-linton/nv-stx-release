@@ -2,6 +2,7 @@
 //! (S4.13 slice 4 follow-up, card row 34). Test tooling, not a product binary.
 //!
 //! Usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--block-kib N] [--tasks N] [--rounds N]
+//!        [--ct ffi-10]
 //!
 //! Every region is a [`NativeSlot`] over an nv-stx-transport [`HeapWindow`] (the registrar CP-015 ships; on a node the
 //! window is a kernel `ExposedSlot`), registered with the shim and driven through the DOCA EC engine (the DOCA backend
@@ -23,8 +24,20 @@
 //!   exactly one completion; an `Ok` has `bytes_out` = the block and correct parity; a failure is `Cancelled` with
 //!   QUIESCED, or unproven (QUIESCED absent), which must be quarantined.
 //!
+//! `--ct ffi-10` (S0.9 task 5, WP-M0-09 F43/F87) runs only the CT-FFI-10 checks instead, each line carrying
+//! `"ct":"CT-FFI-10"` and `"fault_declared"` (the plan), the fault checks also `"positive_precheck"`:
+//! - `ct_ffi_10_precheck`: one encode through the engine handle completes `Ok` with oracle parity (the positive
+//!   precheck, CT-WS-30); if it does not pass, the fault checks are NO DATA.
+//! - `ct_ffi_10_quarantine`: the next encode on the same handle and regions gets the injected vendor error
+//!   (`NVSTX_FAULT_PLAN=complete=vendor_error@2`, no fence proof): `DEVICE_ERROR` without `QUIESCED`;
+//!   `quarantined_bytes` grows by exactly the task's regions, which stay pinned and, once dropped, alive and mapped.
+//! - `ct_ffi_10_not_ready`: the context reports not ready, the engine is fenced, and a further submit is refused
+//!   (`FailStopped`) on that engine and on a fresh one.
+//!
 //! Exit 0 when every check passes; 1 on any failure; 2 (NO DATA) when nothing failed but a check could not be shown
-//! (a task never completed within the poll bound, or the device finished before the fence); 3 NOT_AVAILABLE (gate).
+//! (a task never completed within the poll bound, or the device finished before the fence); 3 NOT_AVAILABLE (gate);
+//! 4 refused before any context: `--ct ffi-10` on a shim without `FAULT_INJECTION` or without exactly its plan, or
+//! a fault plan set for a FAULT_INJECTION shim without `--ct ffi-10` (a fault never runs undeclared).
 //! `simulated` in the summary is the runtime's own engine support report (SEAM-10 INV-FFI-28), never the device name.
 
 #[path = "../../../../crates/nv-stx-nvidia/examples/doca-kat/kat.rs"]
@@ -40,7 +53,8 @@ use nv_stx_cp_015_nvidia_transport::native_mem::NativeSlot;
 use nv_stx_nvidia::{
     Access, AdmittedArtifact, Completion, ContextConfig, Device, EC_MATRIX_CAUCHY_GF256, Engine,
     EngineConfig, EngineKind, FenceMode, FenceOutcome, NativeContext, NativeError, NodeMode, Op,
-    OwnerTag, Region, RegistrableMemory, ShimLibrary, ShimStatus, SignatureState, TaskId,
+    OwnerTag, RangeRef, Region, RegistrableMemory, ShimLibrary, ShimStatus, SignatureState, TaskId,
+    build_flags,
 };
 use nv_stx_transport::device::HeapWindow;
 
@@ -169,6 +183,13 @@ struct Check {
     ct: &'static str,
     verdict: &'static str,
     detail: String,
+    /// CT-FFI-10 only: the fault plan the shim ran under (F87: the record declares the fault, so CT-WS-30 applies).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fault_declared: Option<&'static str>,
+    /// CT-FFI-10 only, on a fault check: the check that must pass first on the same engine handle (SEAM-01
+    /// `FaultRecord.positive_precheck`; without it the fault check is NO DATA, never a pass).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positive_precheck: Option<&'static str>,
 }
 
 struct Run {
@@ -192,6 +213,27 @@ impl Run {
             ct,
             verdict,
             detail,
+            fault_declared: None,
+            positive_precheck: None,
+        });
+    }
+
+    /// A CT-FFI-10 line: declares the fault plan and, for a fault check, its positive precheck.
+    fn record_fault(
+        &mut self,
+        id: &'static str,
+        verdict: &'static str,
+        detail: String,
+        positive_precheck: Option<&'static str>,
+    ) {
+        self.checks.push(Check {
+            kind: "check",
+            id,
+            ct: "CT-FFI-10",
+            verdict,
+            detail,
+            fault_declared: Some(FFI10_PLAN),
+            positive_precheck,
         });
     }
 
@@ -208,21 +250,31 @@ impl Run {
         i: usize,
     ) -> Result<(TaskId, u64), Box<dyn Error>> {
         let b = self.block as u64;
+        let data = vec![d.range(0, b).map_err(ne)?, d.range(b, b).map_err(ne)?];
+        let parity = vec![p.range(i as u64 * b, b).map_err(ne)?];
+        self.encode_ranges(e, data, parity).map_err(ne)
+    }
+
+    /// One `k = 2`, `m = 1` encode over the given ranges; the shim's refusal is returned as it is.
+    fn encode_ranges(
+        &mut self,
+        e: &mut Engine,
+        data: Vec<RangeRef<'_>>,
+        parity: Vec<RangeRef<'_>>,
+    ) -> Result<(TaskId, u64), NativeError> {
         let c = self.next();
-        let t = e
-            .submit(
-                OWNER,
-                c,
-                Op::EcEncode {
-                    k: 2,
-                    m: 1,
-                    block_size: self.block as u32,
-                    matrix: EC_MATRIX_CAUCHY_GF256,
-                    data: vec![d.range(0, b).map_err(ne)?, d.range(b, b).map_err(ne)?],
-                    parity: vec![p.range(i as u64 * b, b).map_err(ne)?],
-                },
-            )
-            .map_err(ne)?;
+        let t = e.submit(
+            OWNER,
+            c,
+            Op::EcEncode {
+                k: 2,
+                m: 1,
+                block_size: self.block as u32,
+                matrix: EC_MATRIX_CAUCHY_GF256,
+                data,
+                parity,
+            },
+        )?;
         Ok((t, c))
     }
 }
@@ -535,6 +587,188 @@ fn exactly_once(
     Ok(())
 }
 
+/// The CT-FFI-10 fault plan (SEAM-10 §3.19 grammar): the second task the device completes in this context gets a
+/// vendor error completion. No engine has `fence_proof = "vendor-documented"`, so the shim gives it no `QUIESCED`
+/// (seam 0.3, S30): the `fence_proof = none` case. The first completion is the positive precheck.
+const FFI10_PLAN: &str = "complete=vendor_error@2";
+const FFI10_PRECHECK: &str = "ct_ffi_10_precheck";
+
+/// Data ranges `d0[0, b)`, `d1[0, b)` and parity range `p[0, b)`: one region per range.
+type Ranges<'r> = (Vec<RangeRef<'r>>, Vec<RangeRef<'r>>);
+fn ranges3<'r>(
+    d0: &'r Region,
+    d1: &'r Region,
+    p: &'r Region,
+    b: u64,
+) -> Result<Ranges<'r>, Box<dyn Error>> {
+    Ok((
+        vec![d0.range(0, b).map_err(ne)?, d1.range(0, b).map_err(ne)?],
+        vec![p.range(0, b).map_err(ne)?],
+    ))
+}
+
+/// CT-FFI-10 (S0.9 task 5, F43/F87): one encode through the engine handle succeeds (parity against the oracle), then
+/// the next one on the same handle and the same three regions gets the injected fatal vendor error. Pass: the
+/// completion is `DEVICE_ERROR` without `QUIESCED`; `quarantined_bytes` grows by exactly the task's three regions,
+/// which stay pinned, and once dropped stay alive and mapped (quarantined, never freed); the context is not ready;
+/// the engine is fenced; a further submit is refused on that engine and on a fresh one.
+fn ct_ffi_10(
+    run: &mut Run,
+    dev: &Arc<Device>,
+    e: &mut Engine,
+    ctx: &NativeContext,
+) -> Result<(), Box<dyn Error>> {
+    // One region per range: the in-flight table holds one region reference per range, so the quarantine then holds
+    // each region exactly once.
+    let ((d0s, d0w, d0at), (d1s, d1w, d1at), (ps, pw, pat)) = (slot()?, slot()?, slot()?);
+    let (mut d0, mut d1, mut p) = (register(dev, d0s)?, register(dev, d1s)?, register(dev, ps)?);
+    let region_bytes = d0.len() + d1.len() + p.len();
+    let (block, b) = (run.block, run.block as u64);
+    let fill3 = |d0: &mut Region, d1: &mut Region, round| -> Result<Vec<u8>, Box<dyn Error>> {
+        let (x, y) = (pattern(block, 0, round), pattern(block, 1, round));
+        d0.write(0, &x).map_err(|e| format!("write: {e:?}"))?;
+        d1.write(0, &y).map_err(|e| format!("write: {e:?}"))?;
+        Ok(parity(&x, &y))
+    };
+
+    // The positive precheck on the intended path (CT-WS-30): the same engine handle and regions, intact round trip.
+    let want = fill3(&mut d0, &mut d1, 20)?;
+    let q0 = ctx.quarantined_bytes();
+    let (data, par) = ranges3(&d0, &d1, &p, b)?;
+    let t1 = run.encode_ranges(e, data, par).map_err(ne)?;
+    let done = reap(e, 1)?;
+    let ok = matches!(done.as_deref(), Some([Completion::Ok { task, correlation, bytes_out }])
+        if (*task, *correlation) == t1 && *bytes_out == b);
+    let data_ok = ok && parity_ok(&mut p, block, 0, &want)?;
+    let pre = match &done {
+        None => "NO_DATA",
+        Some(_) if ok && data_ok && ctx.ready() && ctx.quarantined_bytes() == q0 => "PASS",
+        Some(_) => "FAIL",
+    };
+    run.record_fault(
+        FFI10_PRECHECK,
+        pre,
+        format!(
+            "encode through the engine before the fault: completion {done:?}, parity matches the oracle {data_ok}, \
+             ready {}, quarantined bytes {}",
+            ctx.ready(),
+            ctx.quarantined_bytes()
+        ),
+        None,
+    );
+    if pre != "PASS" {
+        let why =
+            format!("no passing positive precheck ({pre}): the fault is not injected (CT-WS-30)");
+        run.record_fault(
+            "ct_ffi_10_quarantine",
+            "NO_DATA",
+            why.clone(),
+            Some(FFI10_PRECHECK),
+        );
+        run.record_fault("ct_ffi_10_not_ready", "NO_DATA", why, Some(FFI10_PRECHECK));
+        return Ok(());
+    }
+
+    // The injection: the same engine handle, the same regions; the plan fails this task's completion.
+    fill3(&mut d0, &mut d1, 21)?;
+    let (data, par) = ranges3(&d0, &d1, &p, b)?;
+    let t2 = run.encode_ranges(e, data, par).map_err(ne)?;
+    let Some(done) = reap(e, 1)? else {
+        let why = "no completion for the faulted task within the bound".to_owned();
+        run.record_fault(
+            "ct_ffi_10_quarantine",
+            "NO_DATA",
+            why.clone(),
+            Some(FFI10_PRECHECK),
+        );
+        run.record_fault("ct_ffi_10_not_ready", "NO_DATA", why, Some(FFI10_PRECHECK));
+        return Ok(());
+    };
+    let fatal = matches!(done.as_slice(), [Completion::Failed { task, correlation, status: ShimStatus::DeviceError,
+        quiesced: false }] if (*task, *correlation) == t2);
+    let grew = ctx.quarantined_bytes() - q0;
+    let pinned = (d0.pinned(), d1.pinned(), p.pinned());
+    // Dropping the Regions (and the slots' own references, already moved into them) frees nothing: the quarantine
+    // holds the registrations and their memory, still mapped.
+    drop((d0, d1, p));
+    let alive = [&d0w, &d1w, &pw].iter().all(|w| w.strong_count() > 0);
+    let still_mapped = [d0at, d1at, pat].into_iter().all(mapped);
+    let quarantined = fatal && grew == region_bytes && pinned == (1, 1, 1) && alive && still_mapped;
+    run.record_fault(
+        "ct_ffi_10_quarantine",
+        if quarantined { "PASS" } else { "FAIL" },
+        format!(
+            "faulted completion {done:?}; quarantined bytes grew by {grew} (the task's regions: {region_bytes}); \
+             pins {pinned:?}; after the Regions were dropped: holders alive {alive}, mapped {still_mapped}"
+        ),
+        Some(FFI10_PRECHECK),
+    );
+
+    // Not ready, fenced, and no new work: on this engine and on a fresh engine of the same context.
+    let ready = ctx.ready();
+    let fence = e.fence(FenceMode::Drain);
+    let fenced = matches!(fence, Ok(FenceOutcome::Fenced | FenceOutcome::Unproven));
+    let (mut x, y) = (register(dev, slot()?.0)?, register(dev, slot()?.0)?);
+    x.write(0, &pattern(block, 0, 22))
+        .map_err(|e| format!("write: {e:?}"))?;
+    let refused =
+        |r: Result<(TaskId, u64), NativeError>| matches!(r, Err(NativeError::FailStopped));
+    let same = refused(run.encode_ranges(
+        e,
+        vec![x.range(0, b).map_err(ne)?, x.range(b, b).map_err(ne)?],
+        vec![y.range(0, b).map_err(ne)?],
+    ));
+    let mut fresh = Engine::open(dev, EngineKind::Ec, EngineConfig::default())
+        .map_err(|e| format!("ec engine (fresh): {e:?}"))?;
+    let other = refused(run.encode_ranges(
+        &mut fresh,
+        vec![x.range(0, b).map_err(ne)?, x.range(b, b).map_err(ne)?],
+        vec![y.range(0, b).map_err(ne)?],
+    ));
+    let verdict = if !ready && fenced && same && other {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    run.record_fault(
+        "ct_ffi_10_not_ready",
+        verdict,
+        format!(
+            "context ready {ready}; DRAIN fence after the fault {fence:?}; a further submit refused (FailStopped) \
+             on the faulted engine {same}, on a fresh engine of the same context {other}"
+        ),
+        Some(FFI10_PRECHECK),
+    );
+    Ok(())
+}
+
+/// Why this run must not start (exit 4), or `None`. CT-FFI-10 needs a `FAULT_INJECTION` shim and exactly its declared
+/// plan, so a production shim is never faulted and the record names the fault that ran; the CT-FFI-08/09 checks
+/// refuse any plan, so a fault never runs undeclared.
+fn fault_refusal(ffi10: bool, fi_build: bool, plan: Option<&str>) -> Option<String> {
+    match (ffi10, plan) {
+        (true, _) if !fi_build => Some(
+            "CT-FFI-10 needs a FAULT_INJECTION shim build (build_flags bit 0x1); this shim cannot be faulted".into(),
+        ),
+        (true, Some(p)) if p == FFI10_PLAN => None,
+        (true, p) => Some(format!(
+            "CT-FFI-10 runs only under NVSTX_FAULT_PLAN={FFI10_PLAN} (found {p:?})"
+        )),
+        (false, Some(p)) if fi_build => Some(format!(
+            "NVSTX_FAULT_PLAN={p:?} is set for a run that declares no fault: unset it, or pass --ct ffi-10"
+        )),
+        (false, _) => None,
+    }
+}
+
+fn refused(device: &str, ffi10: bool, why: &str) -> Result<std::process::ExitCode, Box<dyn Error>> {
+    tracing::warn!(device, reason = %why, "card-ffi: refused, no context or engine opened");
+    let ct = if ffi10 { "CT-FFI-10" } else { "CT-FFI-08/09" };
+    let line = serde_json::json!({"kind": "refused", "ct": ct, "device": device, "reason": why, "exit": 4});
+    writeln!(std::io::stdout().lock(), "{line}")?;
+    Ok(std::process::ExitCode::from(4))
+}
+
 fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<dyn Error>> {
     tracing::warn!(device, reason = %why, "card-ffi: NOT_AVAILABLE, no engine opened");
     let line = serde_json::json!({"kind": "not_available", "device": device, "reason": why});
@@ -544,7 +778,7 @@ fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--block-kib N] [--tasks N] [--rounds N]";
+    let usage = "usage: card-ffi SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--block-kib N] [--tasks N] [--rounds N] [--ct ffi-10]";
     if args.len() < 3 {
         return Err(usage.into());
     }
@@ -557,6 +791,11 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let block = 1024 * opt(&args, "--block-kib").map_or(Ok(1024usize), str::parse)?;
     let tasks: usize = opt(&args, "--tasks").map_or(Ok(8), str::parse)?;
     let rounds: usize = opt(&args, "--rounds").map_or(Ok(20), str::parse)?;
+    let ffi10 = match opt(&args, "--ct") {
+        None => false,
+        Some("ffi-10") => true,
+        Some(_) => return Err(usage.into()),
+    };
     if block == 0 || 2 * block > REGION_BYTES || tasks == 0 || tasks * block > REGION_BYTES {
         return Err(format!(
             "--block-kib and --tasks must fit 2 blocks and tasks x block in {REGION_BYTES} bytes"
@@ -573,6 +812,13 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     };
     let lib =
         ShimLibrary::load(&artifact, NodeMode::Development).map_err(|e| format!("load: {e:?}"))?;
+    // Faults only where declared (F87), and never in a shim that cannot be faulted: checked before the context
+    // (which reads the plan) exists, so nothing is opened on a refusal.
+    let fi_build = lib.build_info().build_flags & build_flags::FAULT_INJECTION != 0;
+    let plan = std::env::var("NVSTX_FAULT_PLAN").ok();
+    if let Some(why) = fault_refusal(ffi10, fi_build, plan.as_deref()) {
+        return refused(device, ffi10, &why);
+    }
     let ctx = NativeContext::create(
         lib,
         ContextConfig {
@@ -605,11 +851,15 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         block,
         tasks,
     };
-    allow_encode(&mut run, &dev, &mut e)?;
-    relabel_busy(&mut run, &dev, &mut e)?;
-    drop_busy(&mut run, &dev, &mut e, &ctx)?;
-    drain_fence(&mut run, &dev, &mut e)?;
-    exactly_once(&mut run, &dev, &mut e, &ctx, rounds)?;
+    if ffi10 {
+        ct_ffi_10(&mut run, &dev, &mut e, &ctx)?;
+    } else {
+        allow_encode(&mut run, &dev, &mut e)?;
+        relabel_busy(&mut run, &dev, &mut e)?;
+        drop_busy(&mut run, &dev, &mut e, &ctx)?;
+        drain_fence(&mut run, &dev, &mut e)?;
+        exactly_once(&mut run, &dev, &mut e, &ctx, rounds)?;
+    }
 
     let out = std::io::stdout();
     let mut out = out.lock();
@@ -637,6 +887,9 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         "fail": count("FAIL"),
         "no_data": count("NO_DATA"),
         "quarantined_bytes": ctx.quarantined_bytes(),
+        "ready": ctx.ready(),
+        "ct": if ffi10 { "CT-FFI-10" } else { "CT-FFI-08/09" },
+        "fault_declared": if ffi10 { Some(FFI10_PLAN) } else { None },
         "exit": exit,
     });
     writeln!(out, "{summary}")?;

@@ -13,7 +13,7 @@ use nv_stx_nvidia_sys::{LoadError, ShimHandle};
 use crate::admit::{AdmissionError, AdmittedArtifact, NodeMode, SignatureState, check_build};
 use crate::device::Device;
 use crate::ffi::{self, CallError};
-use crate::lifecycle::{LifecycleError, Quarantine, StdSync};
+use crate::lifecycle::{FailStop, LifecycleError, Quarantine, StdSync};
 
 /// Errors of this crate's loader surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +39,10 @@ pub enum NativeError {
     LimitExceeded(&'static str),
     /// The shim broke the completion contract (unknown or repeated completion, pin underflow): INV-FFI-10. S16.
     ProtocolViolation(LifecycleError),
+    /// S0.9 task 5 (CT-FFI-10). The engine or its context fail-stopped: memory went to the quarantine without proof
+    /// of quiescence, so the provider is not ready and no new work is accepted until the process restarts
+    /// (INV-FFI-08). Refused in Rust before any native call.
+    FailStopped,
 }
 
 impl From<AdmissionError> for NativeError {
@@ -281,6 +285,22 @@ pub(crate) struct ContextShared {
     /// Address windows `[start, end)` of every live or quarantined registration. A new registration overlapping one
     /// is refused, so CPU access through one `Region` can never race device access through another (S16).
     pub(crate) windows: std::sync::Mutex<Vec<(usize, usize)>>,
+    /// The fail-stop latch: the provider's readiness (S0.9 task 5, CT-FFI-10).
+    pub(crate) fail_stop: FailStop,
+}
+
+impl ContextShared {
+    /// Closes readiness for the rest of the process; logs once, on the trip.
+    pub(crate) fn trip_fail_stop(&self, why: &'static str) {
+        // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof closes readiness until a restart.
+        if self.fail_stop.trip() {
+            tracing::error!(
+                reason = why,
+                quarantined_bytes = self.quarantine.bytes(),
+                "nvidia native context fail-stopped: provider not ready until the process restarts"
+            );
+        }
+    }
 }
 
 impl ContextShared {
@@ -365,6 +385,7 @@ impl NativeContext {
                 handle,
                 quarantine: Quarantine::default(),
                 windows: std::sync::Mutex::new(Vec::new()),
+                fail_stop: FailStop::default(),
             }),
         })
     }
@@ -384,6 +405,13 @@ impl NativeContext {
     /// Bytes of registered memory that may still be reachable by a device and so are never freed (INV-FFI-06).
     pub fn quarantined_bytes(&self) -> u64 {
         self.shared.quarantine.bytes()
+    }
+
+    /// The provider's readiness (S0.9 task 5, CT-FFI-10): false once any engine of this context quarantined memory
+    /// without proof of quiescence, for the rest of the process; every engine then refuses new work
+    /// ([`NativeError::FailStopped`]).
+    pub fn ready(&self) -> bool {
+        self.shared.fail_stop.ready()
     }
 
     /// Discovery over the configured allowlist only (SEAM-10 INV-FFI-14): each allowed, present device is opened,
@@ -577,7 +605,14 @@ mod tests {
             Some(NativeError::InvalidName)
         );
 
-        // Drop destroys the context.
+        // CT-FFI-10 (unit half): a context is ready until its fail-stop latch trips, then never again (paired).
+        assert!(ctx.ready());
+        ctx.shared.trip_fail_stop("unit test");
+        assert!(!ctx.ready());
+        ctx.shared.trip_fail_stop("unit test, again");
+        assert!(!ctx.ready());
+
+        // Drop destroys the context (a fail-stopped one too: its quarantine is empty here).
         let before = mock::CTX_DESTROYED.load(Ordering::SeqCst);
         drop(ctx);
         assert_eq!(mock::CTX_DESTROYED.load(Ordering::SeqCst), before + 1);

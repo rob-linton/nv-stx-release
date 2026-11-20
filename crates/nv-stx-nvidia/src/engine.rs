@@ -7,6 +7,10 @@
 //! SEAM-10 INV-FFI-07: `Completion::Ok` only for status 0, `QUIESCED` and the expected `bytes_out`.
 //! SEAM-10 INV-FFI-10: exactly one completion per accepted submit; anything else is `ProtocolViolation`.
 //! S0.9 task 3: the cuObject server engine (`EngineKind::CuObjServer`, opened with `Engine::open_cuobj_server`).
+//! S0.9 task 5 (CT-FFI-10; SEAM-10 §3.10): memory quarantined without proof of quiescence (a completion without
+//!   `QUIESCED`, such as a vendor error while no engine has `fence_proof = "vendor-documented"`, or an unproven
+//!   fence) fail-stops the engine: it is fenced with STOP, takes no new work, and its context reports not ready
+//!   (`NativeContext::ready`) until the process restarts.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -22,7 +26,9 @@ use nv_stx_nvidia_sys::bindings_v1::{
 use crate::context::NativeError;
 use crate::device::Device;
 use crate::ffi;
-use crate::lifecycle::{InFlight, InFlightTable, LifecycleError, Outcome, ReapAction, reap_action};
+use crate::lifecycle::{
+    InFlight, InFlightTable, LifecycleError, Outcome, ReapAction, fail_stops, reap_action,
+};
 use crate::region::{OwnerTag, RangeRef, RegionInner};
 use crate::status::ShimStatus;
 
@@ -321,6 +327,8 @@ pub struct Engine {
     handle: nvstx_handle_t,
     kind: EngineKind,
     table: InFlightTable<Holders>,
+    /// S0.9 task 5 (CT-FFI-10): this engine fail-stopped (its context's readiness is closed too).
+    failed: bool,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -580,6 +588,7 @@ impl Engine {
             handle,
             kind,
             table: InFlightTable::default(),
+            failed: false,
             _not_sync: PhantomData,
         })
     }
@@ -599,6 +608,10 @@ impl Engine {
         correlation: u64,
         op: Op<'_>,
     ) -> Result<TaskId, NativeError> {
+        // SEAM-10 INV-FFI-08: a fail-stopped engine or context accepts no new work; nothing reaches the shim.
+        if !self.dev.ctx.fail_stop.admits(self.failed) {
+            return Err(NativeError::FailStopped);
+        }
         let b = build(self.kind, &op)?;
         let raw = nvstx_op_t {
             hdr: nvstx_hdr_t {
@@ -636,15 +649,17 @@ impl Engine {
         Ok(TaskId(task.raw))
     }
 
+    /// Reaps one completion: the completion, and whether it fail-stops this engine.
     fn reap(
         &mut self,
         c: &nv_stx_nvidia_sys::bindings_v1::nvstx_completion_t,
-    ) -> Result<Completion, LifecycleError> {
+    ) -> Result<(Completion, bool), LifecycleError> {
         let (f, outcome) = self
             .table
             .complete(c.task.raw, c.status, c.flags, c.bytes_out)?;
         let task = TaskId(c.task.raw);
-        match reap_action(outcome) {
+        let action = reap_action(outcome);
+        match action {
             ReapAction::Release => {
                 let mut err = None;
                 for r in &f.holders {
@@ -667,7 +682,7 @@ impl Engine {
                 self.dev.ctx.quarantine.hold(Box::new(f.holders), bytes);
             }
         }
-        Ok(match outcome {
+        let done = match outcome {
             Outcome::Success { bytes_out } => Completion::Ok {
                 task,
                 correlation: f.correlation,
@@ -679,7 +694,32 @@ impl Engine {
                 status: ShimStatus::from_raw(status),
                 quiesced,
             },
-        })
+        };
+        Ok((done, fail_stops(action)))
+    }
+
+    /// Fail-stops this engine and closes its context's readiness (S0.9 task 5, CT-FFI-10). `stop`: also fence the
+    /// engine with STOP (a fatal completion); false when the caller's own fence already completed every task.
+    fn fail_stop(&mut self, stop: bool, why: &'static str) {
+        // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof: the engine takes no new work, readiness
+        // closes for the process, and the engine is fenced (STOP) so nothing queued reaches the device. What STOP
+        // synthesizes for tasks still in the device arrives through `poll` and is quarantined like this one.
+        self.dev.ctx.trip_fail_stop(why);
+        if self.failed {
+            return;
+        }
+        self.failed = true;
+        if stop {
+            let (r, res) =
+                ffi::engine_fence(self.dev.ctx.table(), self.handle, FenceMode::Stop as u32);
+            let outcome = fence_outcome(FenceMode::Stop, r, res.outcome);
+            tracing::warn!(
+                reason = why,
+                ?outcome,
+                synthesized = res.tasks_synthesized,
+                "nvidia engine fail-stopped and fenced (STOP)"
+            );
+        }
     }
 
     /// Reaps up to `max` completions into `out`; returns how many. A completion the table does not know is a
@@ -689,14 +729,19 @@ impl Engine {
         let raw = ffi::poll(self.dev.ctx.table(), self.handle, cap).map_err(call("poll"))?;
         let mut violation = None;
         let mut n = 0;
+        let mut unproven = false;
         for c in &raw {
             match self.reap(c) {
-                Ok(done) => {
+                Ok((done, stops)) => {
+                    unproven |= stops;
                     out.push(done);
                     n += 1;
                 }
                 Err(e) => violation = Some(e),
             }
+        }
+        if unproven {
+            self.fail_stop(true, "completion without QUIESCED");
         }
         match violation {
             Some(e) => Err(NativeError::ProtocolViolation(e)),
@@ -711,7 +756,12 @@ impl Engine {
 
     pub fn fence(&mut self, mode: FenceMode) -> Result<FenceOutcome, NativeError> {
         let (r, res) = ffi::engine_fence(self.dev.ctx.table(), self.handle, mode as u32);
-        fence_outcome(mode, r, res.outcome)
+        let outcome = fence_outcome(mode, r, res.outcome);
+        if matches!(outcome, Ok(FenceOutcome::Unproven)) {
+            // SEAM-10 INV-FFI-08: a fence without proof fail-stops (the fence itself completed every task).
+            self.fail_stop(false, "fence without proof of quiescence");
+        }
+        outcome
     }
 }
 
@@ -751,6 +801,10 @@ impl Drop for Engine {
             );
             let holders: Vec<Holders> = left.into_iter().map(|f| f.holders).collect();
             self.dev.ctx.quarantine.hold(Box::new(holders), bytes);
+            // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof closes the context's readiness.
+            self.dev
+                .ctx
+                .trip_fail_stop("engine dropped with tasks outstanding");
         }
         if let Err(e) = ffi::engine_close(self.dev.ctx.table(), self.handle) {
             tracing::warn!(status = ?e.status, message_id = e.message_id, "engine_close refused; engine left open");

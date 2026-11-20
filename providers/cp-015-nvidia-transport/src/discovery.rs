@@ -369,6 +369,7 @@ fn native_kind(e: &NativeError) -> &'static str {
         NativeError::InvalidOp(_) => "invalid_op",
         NativeError::LimitExceeded(_) => "limit_exceeded",
         NativeError::ProtocolViolation(_) => "protocol_violation",
+        NativeError::FailStopped => "fail_stopped",
     }
 }
 
