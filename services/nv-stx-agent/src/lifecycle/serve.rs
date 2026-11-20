@@ -778,6 +778,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             p.set_card_facts(std::sync::Arc::clone(c));
         }
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // OQ-D0-17 (B) slice 1: a third-party-runtime member roll's quorum gate reads PD's view from the CP-019 broker
+        // in storage (storage.broker.local, the search's client); the agent holds no meta-plane credential
+        p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
+            &runtime_dir,
+        )));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
