@@ -259,6 +259,9 @@ pub(crate) const ACTION_DEV_BUILDS_CANCEL: u32 = 66;
 pub(crate) const ACTION_DEV_ARTIFACTS_CREATE: u32 = 67;
 /// SEAM-17 audit code 68, `dev.sessions.bundles.create` (nv-stx3's ruling, 9 November 2026).
 pub(crate) const ACTION_DEV_BUNDLES_CREATE: u32 = 68;
+/// SEAM-17 audit code 145, `dev.sessions.bundles.capture`: route none, the settle of a `D/bundles` create (S2.13; XO
+/// ruling (A), 20 November 2026); a second `con.dev_session.operation` (op 6) in the settle's transaction.
+pub(crate) const ACTION_DEV_BUNDLES_CAPTURE: u32 = 145;
 /// SEAM-17 audit code 69, `dev.sessions.core_bootstraps.create` (nv-stx3's ruling, 9 November 2026).
 pub(crate) const ACTION_DEV_CORE_BOOTSTRAPS_CREATE: u32 = 69;
 /// SEAM-17 audit code 70, `console.store.recover`: route none, system-originated, like 19 and 22 (nv-stx3's ruling, 9
@@ -283,7 +286,7 @@ pub(crate) const ACTION_DEV_FAULTS_REMOVE: u32 = 92;
 /// card's route registry also holds must name the same operation there). Names from §3.2's register or the owner's
 /// rulings; 25, 28, 29, 34 and 36 carry the console's own names until §3.2 lists them (owed docs rows).
 #[cfg(test)]
-pub(crate) fn action_operations() -> [(u32, &'static str); 38] {
+pub(crate) fn action_operations() -> [(u32, &'static str); 39] {
     use super::{cache_evict, groups, sources, trust};
     [
         (ACTION_SESSION_CREATE, "auth.sessions.create"),
@@ -345,6 +348,7 @@ pub(crate) fn action_operations() -> [(u32, &'static str); 38] {
         (ACTION_DEV_BUILDS_CANCEL, "dev.sessions.builds.cancel"),
         (ACTION_DEV_ARTIFACTS_CREATE, "dev.sessions.artifacts.create"),
         (ACTION_DEV_BUNDLES_CREATE, "dev.sessions.bundles.create"),
+        (ACTION_DEV_BUNDLES_CAPTURE, "dev.sessions.bundles.capture"),
         (
             ACTION_DEV_CORE_BOOTSTRAPS_CREATE,
             "dev.sessions.core_bootstraps.create",
@@ -607,13 +611,46 @@ pub(crate) fn records(
     now_ms: u64,
     drafts: &[Draft],
 ) -> Result<Vec<Rec>, ErrorCode> {
+    chain(e, console_id, now_ms, drafts, None)
+}
+
+/// The C1 record of `d` (as [`record`]) for an operation that ran and failed with `code`: outcome `Failed` with that
+/// registered code's name, never `Succeeded` (S2.13: a bundle settled `failed`).
+pub(crate) fn record_failed(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    d: &Draft,
+    code: ErrorCode,
+) -> Result<Rec, ErrorCode> {
+    chain(e, console_id, now_ms, std::slice::from_ref(d), Some(code))?
+        .pop()
+        .ok_or(err::ERR_INTERNAL)
+}
+
+/// [`records`], each event's outcome `Failed` with `failed`'s name when given.
+fn chain(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    drafts: &[Draft],
+    failed: Option<ErrorCode>,
+) -> Result<Vec<Rec>, ErrorCode> {
     let occurred =
         i64::try_from(now_ms.saturating_mul(1_000_000)).map_err(|_| err::ERR_INTERNAL)?;
     let (mut index, mut prev) = e.c1_next();
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
         let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
-        let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        let mut ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        if let Some(code) = failed {
+            let name = registry::lookup(code).ok_or(err::ERR_INTERNAL)?.name();
+            ev.outcome = Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Failed(proto::Failed {
+                    error_code: name.into(),
+                })),
+            });
+        }
         let r = C1Record {
             index,
             prev,
@@ -705,7 +742,7 @@ pub(crate) fn admin(session: &nv_stx_auth::session::VerifiedSession) -> Who {
     }
 }
 
-/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71, 72, 89 and 90) of development
+/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71, 72, 89, 90 and 145) of development
 /// session `ds` by `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4
 /// build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel, 10 workspace_reset, 11
 /// workspace_reseed), the record's `seq` when it has one and the artifact digest it names, if any. Target the session;

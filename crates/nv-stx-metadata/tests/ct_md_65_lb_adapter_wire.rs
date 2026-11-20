@@ -16,6 +16,7 @@
 )]
 
 use core::num::NonZeroU64;
+use nv_stx_metadata::lb_adapter::OwnMeterProducerAnswer;
 use nv_stx_metadata::lb_adapter::wire::{
     decode_append_meter_checkpoint, decode_append_meter_checkpoint_answer,
     encode_append_meter_checkpoint, encode_append_meter_checkpoint_answer, pb,
@@ -27,6 +28,10 @@ use nv_stx_metadata::lb_adapter::wire::{
     encode_credential_answer, encode_lb_read_plan, encode_limits_answer, encode_list_buckets,
     encode_list_buckets_answer, encode_lookup_credential, encode_lookup_limits,
     encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
+};
+use nv_stx_metadata::lb_adapter::wire::{
+    decode_own_meter_producer, decode_own_meter_producer_answer, encode_own_meter_producer,
+    encode_own_meter_producer_answer,
 };
 use nv_stx_metadata::lb_adapter::{
     AppendMeterCheckpoint, AppendMeterCheckpointResult, METER_PART_MAX, METER_PARTS_MAX,
@@ -989,6 +994,26 @@ fn run(c: &Case) -> Result<(), String> {
                 c.name
             );
         }
+        // S4.21 5b-2: OwnMeterProducer (C2 method 15)
+        "own-meter-producer" => {
+            decode_own_meter_producer(&c.bytes).map_err(e)?;
+            assert_eq!(encode_own_meter_producer(), c.bytes, "{}", c.name);
+        }
+        "own-meter-producer-answer" => {
+            let v = decode_own_meter_producer_answer(&c.bytes).map_err(e)?;
+            let (index, generation) = match c.name.as_str() {
+                "own-meter-producer-answer" => (0, 1),
+                "own-meter-producer-answer-wide" => (7, (1u64 << 32) + 1),
+                other => panic!("no expected value for {other}"),
+            };
+            let want = OwnMeterProducerAnswer {
+                producer_id: ProducerId::from_bytes([0x4D; 16]).unwrap(),
+                producer_index: index,
+                assignment_generation: NonZeroU64::new(generation).unwrap(),
+            };
+            assert_eq!(v, want, "{}", c.name);
+            assert_eq!(encode_own_meter_producer_answer(&v), c.bytes, "{}", c.name);
+        }
         other => panic!("unknown op {other}"),
     }
     Ok(())
@@ -1108,7 +1133,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
     // answer) and 13 rejects (am-*, ma-*); S4.20 PR2 adds one ok case (append-meter-checkpoint-lb-capture, the lb
     // half's pinned capture)
-    assert_eq!((ok.len(), bad.len()), (57, 240), "case set changed");
+    // S4.21 5b-2 (OwnMeterProducer, C2 method 15) adds three ok cases (the empty request, two answers) and seven
+    // rejects (op-*, opa-*)
+    assert_eq!((ok.len(), bad.len()), (60, 247), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1293,9 +1320,48 @@ fn ct_md_65_lb_adapter_wire_golden() {
         "list-buckets-answer",
         "append-meter-checkpoint",
         "meter-answer",
+        "own-meter-producer",
+        "own-meter-producer-answer",
     ] {
         assert!(ok.iter().any(|c| c.op == op), "{op}: no ok case");
         assert!(bad.iter().any(|c| c.op == op), "{op}: no reject case");
+    }
+}
+
+/// S4.21 5b-2: `OwnMeterProducer` (C2 method 15) against the independent reference.
+/// - ALLOW: the request is the empty message (zero bytes) and both answers round-trip byte for byte (golden above).
+/// - DENY: each answer reject is refused for its own field's reason, so a decoder that read an absent producer, a wide
+///   index or a 0 generation as a default cannot pass on another rule.
+#[test]
+fn s421_own_meter_producer_rejects_name_their_field() {
+    let all = cases();
+    let request = all.iter().find(|c| c.name == "own-meter-producer").unwrap();
+    assert!(request.bytes.is_empty(), "the request is zero bytes");
+    for (name, why) in [
+        ("op-not-protobuf", "not a valid protobuf message"),
+        ("opa-not-protobuf", "not a valid protobuf message"),
+        (
+            "opa-producer-absent",
+            "producer_id is not a 16-byte non-zero id",
+        ),
+        (
+            "opa-producer-zero",
+            "producer_id is not a 16-byte non-zero id",
+        ),
+        (
+            "opa-producer-15",
+            "producer_id is not a 16-byte non-zero id",
+        ),
+        ("opa-index-65536", "producer_index above 65535"),
+        ("opa-generation-0", "assignment_generation absent or 0"),
+    ] {
+        let c = all
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name}: the reject case is missing"));
+        assert!(!c.ok, "{name}");
+        let e = run(c).unwrap_err();
+        assert!(e.contains(why), "{name}: refused for another reason: {e}");
     }
 }
 

@@ -99,8 +99,8 @@ pub(crate) mod complete_sync;
 #[cfg(test)]
 mod complete_sync_tests;
 // q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
-// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so (q150 P3-2) it answers one-sync only as
+// the ClusterMembership record's sole ack-capable member (`bench_ack::OneSyncFallback::of_membership`)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod node_window;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -112,7 +112,8 @@ mod node_window_q4_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod member_clock;
 // S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; M9-1:
-// in a product build too, run only when the ClusterMembership record names this node
+// in a product build too, run whenever product membership is on (every product node unless the record names it
+// Removed, `membership::product_membership_on_retrying`)
 #[cfg(feature = "data-path")]
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -121,7 +122,8 @@ mod writer_lease_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
-// build too, where a node joins only an entry the record already holds (no record created)
+// build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
+// ack-capable members decide whether it answers one-sync
 #[cfg(feature = "data-path")]
 pub(crate) mod membership;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -138,7 +140,9 @@ mod membership_sim;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
-#[cfg(feature = "dev-gate")]
+// WP-D2-05 / S3.5 part (c): the derived-output PublicationSink, in every data-path build (a product binding's pointer is
+// its field 17 `output.destination_grant`; only the bed's `[dev_gate]`/`[dev_worker] output_grant` stays bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod derived;
 // WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
 // `[dev_gate]` table configures one; a product host binds none)
@@ -202,13 +206,18 @@ pub(crate) mod spans;
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
 // SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
+pub(crate) mod hook_denied;
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
 pub(crate) mod quota_cache;
 // WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
-// (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
+// (`data-path`, P3b-2 S4); its gates are set by the `dev-gate` bed's `[dev_gate]` or, on a product start, per PUT by
+// the binding resolver (S2.7 3e)
 #[cfg(feature = "data-path")]
 pub(crate) mod pre_publish;
+// S2.7 3e: the binding resolver, a bound bucket's gates on its binding's own supervised worker (product starts)
+#[cfg(feature = "data-path")]
+pub(crate) mod resolver;
 // WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_inspect;
@@ -245,7 +254,117 @@ pub(crate) mod idle_trim;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use credits::{CreditClass, Decline, GrantFor, GrantSlot, SessionId, WorkerCredits};
+pub(crate) use credits::{
+    CreditClass, CreditMiss, Decline, Declined, GrantFor, GrantSlot, SessionId, WorkerCredits,
+};
+
+/// The events of a WARN site logged in full before [`WarnGate`] thins them out.
+const WARN_FIRST: u64 = 32;
+
+/// One WARN site's rate limit (SEAM-18 §3.4: WARN is never sampled, only rate-limited, with a `suppressed` count): the
+/// first [`WARN_FIRST`] events are logged, then the 64th, 128th, 256th ..., each with the events skipped since the
+/// last logged one, so a refusal storm cannot flood the log. One relaxed add per event; diagnostic only.
+pub(crate) struct WarnGate(AtomicU64);
+
+impl WarnGate {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// `Some((total, suppressed))` when this event is to be logged: its running count at the site, and the events not
+    /// logged since the previous logged one.
+    pub(crate) fn tick(&self) -> Option<(u64, u64)> {
+        let n = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if n <= WARN_FIRST {
+            Some((n, 0))
+        } else if n.is_power_of_two() {
+            Some((n, n - n / 2 - 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// The canonical `rq_` text of a wire request ID (the lb logs the same as `req`), or `invalid` for all-zero bytes.
+pub(crate) fn req_text(request_id: [u8; 16]) -> String {
+    nv_stx_types::id::RequestId::from_bytes(request_id)
+        .map_or_else(|_| "invalid".to_owned(), |r| r.to_text())
+}
+
+/// The credit class's name in a log line.
+fn class_name(c: CreditClass) -> &'static str {
+    match c {
+        CreditClass::Read => "read",
+        CreditClass::Write => "write",
+    }
+}
+
+/// Logs one refused credit (rate-limited per process) at `site`: the rule, the classes, the table's occupancy and the
+/// request. Called only on the refusal path; the answer is unchanged (`DECLINED_OVERLOAD` `ERR_RESERVE_EXHAUSTED`).
+fn warn_credit_refused(
+    site: &'static str,
+    op: Option<TargetKind>,
+    credit: &'static str,
+    grant_id: u64,
+    what: &GrantFor,
+    miss: &CreditMiss,
+) {
+    static GATE: WarnGate = WarnGate::new();
+    if let Some((total, suppressed)) = GATE.tick() {
+        tracing::warn!(
+            site,
+            err.code = "ERR_RESERVE_EXHAUSTED",
+            status = RpcStatus::DeclinedOverload.name(),
+            op = ?op,
+            why = miss.why,
+            credit,
+            grant_id,
+            class = class_name(what.class),
+            grant_class = miss.grant_class.map(class_name),
+            running = miss.running,
+            unused = miss.unused,
+            capacity = miss.capacity,
+            req = %req_text(what.request_id),
+            route_attempt = what.route_attempt,
+            refused_total = total,
+            suppressed,
+            "exec: credit refused (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED)"
+        );
+    }
+}
+
+/// Check e: redeems the `Dispatch`'s grant, or reserves one inline (OD-RPC-15 (b)), as the slot its operation holds.
+/// Every refusal is `DECLINED_OVERLOAD` `ERR_RESERVE_EXHAUSTED` ([`overload`]), logged at `site` with its rule.
+// SEAM-08 INV-RPC-09: the grant is consumed last, with the kind's class
+pub(crate) fn take_credit(
+    credits: &Arc<WorkerCredits>,
+    session: Option<SessionId>,
+    credit: &px::credit_ref::Kind,
+    what: GrantFor,
+    at: Instant,
+    site: &'static str,
+    op: Option<TargetKind>,
+) -> Result<GrantSlot, Refused> {
+    let (kind, grant_id) = match credit {
+        px::credit_ref::Kind::GrantId(g) => ("grant_id", *g),
+        px::credit_ref::Kind::ReserveInline(_) => ("reserve_inline", 0),
+    };
+    let taken = match session {
+        None => Err(credits.miss_now("no_session", at)),
+        Some(session) => match credit {
+            px::credit_ref::Kind::GrantId(g) => GrantSlot::redeem(credits, session, *g, what, at),
+            // OD-RPC-15 (b), bit 12 (`validate_envelope` held it to `required`): reserved here, with the kind's class,
+            // and declined before any execution
+            px::credit_ref::Kind::ReserveInline(_) => {
+                GrantSlot::reserve_inline(credits, session, what, at)
+            }
+        },
+    };
+    taken.map_err(|miss| {
+        warn_credit_refused(site, op, kind, grant_id, &what, &miss);
+        overload(AdmitCheck::Credit)
+    })
+}
 
 /// SEAM-08 `exec.dedupe_entries_per_session` default (L1108). An entry lives admission + `grant_ttl_ms`, so the
 /// table must hold every admission of that window: 16,384 / 2 s ≈ 8.2k admissions/s per session (about 262k/s over the
@@ -663,6 +782,8 @@ impl DedupeTable {
                     .is_none_or(|t| now.saturating_duration_since(t) >= DEDUPE_FULL_NOTE)
                 {
                     tracing::warn!(
+                        site = "exec.dedupe_full",
+                        err.code = "ERR_RESERVE_EXHAUSTED",
                         refused = self.refused,
                         entries = self.entries.len(),
                         max = self.max,
@@ -1008,12 +1129,16 @@ impl ExecSession {
             ));
         }
         let request_id = id16(&ids.request_id).ok_or_else(structure)?;
-        let session = self.session.ok_or_else(|| overload(AdmitCheck::Credit))?;
         let what = GrantFor {
             scope,
             class,
             request_id,
             route_attempt: ids.route_attempt,
+        };
+        let Some(session) = self.session else {
+            let miss = self.credits.miss_now("no_session", now);
+            warn_credit_refused("exec.reserve_credits", None, "reserve", 0, &what, &miss);
+            return Err(overload(AdmitCheck::Credit));
         };
         match self.credits.reserve(session, what, now) {
             Ok(g) => Ok(px::CreditGrant {
@@ -1022,8 +1147,17 @@ impl ExecSession {
                 staging_bytes: 0,
                 ttl_ms: g.ttl_ms,
             }),
-            Err(Decline::Overload) => Err(overload(AdmitCheck::Credit)),
-            Err(Decline::Ineligible) => Err(ineligible()),
+            Err(Declined {
+                decline: Decline::Overload,
+                miss,
+            }) => {
+                warn_credit_refused("exec.reserve_credits", None, "reserve", 0, &what, &miss);
+                Err(overload(AdmitCheck::Credit))
+            }
+            Err(Declined {
+                decline: Decline::Ineligible,
+                ..
+            }) => Err(ineligible()),
         }
     }
 
@@ -1510,9 +1644,22 @@ pub(crate) fn admit(
         }
         DedupeCheck::New => {}
     }
-    let expires = received_at
-        .checked_add(credits::GRANT_TTL)
-        .ok_or_else(|| overload(AdmitCheck::Dedupe))?;
+    let Some(expires) = received_at.checked_add(credits::GRANT_TTL) else {
+        static GATE: WarnGate = WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            tracing::warn!(
+                site = "exec.dedupe_expiry",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::DeclinedOverload.name(),
+                req = %req_text(request_id),
+                route_attempt = ids.route_attempt,
+                refused_total = total,
+                suppressed,
+                "exec: Dispatch refused, the dedupe entry's expiry overflows the clock"
+            );
+        }
+        return Err(overload(AdmitCheck::Dedupe));
+    };
     // w: SEAM-05 W1, a PUT's generation names no version yet. After rows 1, d, d2 and d3, so the read only touches the
     // authorized namespace's bucket; after row 2, so a duplicate of an admitted attempt attaches instead (plan §6.2).
     // W6's expected-absent E2 write stays the authoritative refusal
@@ -1683,22 +1830,28 @@ pub(crate) fn admit(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s.session.and_then(|session| match credit {
-        px::credit_ref::Kind::GrantId(g) => {
-            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
-        }
-        // OD-RPC-15 (b), bit 12 (`validate_envelope` held it to `required`): reserved here, with the kind's class,
-        // and declined before any execution
-        px::credit_ref::Kind::ReserveInline(_) => {
-            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
-        }
-    }) else {
-        return Err(overload(AdmitCheck::Credit));
-    };
+    let grant = take_credit(
+        &s.credits,
+        s.session,
+        credit,
+        what,
+        received_at,
+        "exec.credit",
+        Some(kind),
+    )?;
     // x: the new execution's generation, drawn from the worker-wide counter only now: after the §3.8 checks and the
     // §3.9 dedupe (a refused Dispatch and a duplicate draw nothing), with the insert below and before `Accepted`
     // (nv-stx's ruling, D9-3 plan §21.2). A wrap refuses (the grant is then spent: unreachable in practice, 2^64 draws)
     let Some(execution) = s.executions.draw() else {
+        tracing::warn!(
+            site = "exec.execution_wrap",
+            err.code = "ERR_RESERVE_EXHAUSTED",
+            status = RpcStatus::ResourceExhausted.name(),
+            op = ?kind,
+            req = %req_text(request_id),
+            route_attempt = ids.route_attempt,
+            "exec: Dispatch refused, the worker's execution generation would wrap"
+        );
         return Err(refused(
             AdmitCheck::Execution,
             RpcStatus::ResourceExhausted,

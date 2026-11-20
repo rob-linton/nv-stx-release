@@ -1,0 +1,4 @@
+# SystemRoot (administrative 0x2D), tuple (none)
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 2D

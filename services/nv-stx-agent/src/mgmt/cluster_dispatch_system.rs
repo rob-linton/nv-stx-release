@@ -18,8 +18,9 @@
 //!   ([`evaluate::authorize_system`]); its request carries no path parameter and no query. Only an explicit `ALLOW`
 //!   whose echo matched dispatches. `CONCEALED` is rendered exactly as the tenant-principal deny, the same
 //!   `AUZ_DENIED` 403 problem byte for byte (nv-stx7's addition (b)): the log row keeps the real cause, never the
-//!   client. `STALE` re-resolves the session once and asks once more (a second is 401 `AUZ_TOKEN_INVALID`), as the
-//!   racks route does; `UNAVAILABLE` is its 503.
+//!   client. `STALE` re-resolves the session once and asks once more; a second comes after the re-resolve validated the
+//!   token again, so it is a generation race, not a token fault: 409 `AUZ_POLICY_CHANGED`, and the token stays usable
+//!   (nv-stx7's SEAM-14 owner ruling of 18 November 2026, as #2923's tenant row); `UNAVAILABLE` is its 503.
 //! - **(S4.2-B) The tenant limits change.** `tenants.limits.update` ([`is_system_tenant_row`]) is a tenant row a
 //!   system principal acts on: the outer `DISPATCH` is the tenant row's ([`super::outer_request_acting`]: `If-Match`,
 //!   key, body bound, the chain `[the path's tenant]`, field 9 bound to the system actor), then storage's evaluate for
@@ -27,11 +28,32 @@
 //!   is 409 `AUZ_POLICY_CHANGED` (nv-stx7's ruling F), never the 401; field 14 is the generation the `ALLOW` answered
 //!   for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
 //!   own transaction.
+//! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
+//!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
+//!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
+//!   the session's audience, field 9 bound to the system actor, field 14 the session's generation; a tenant-home
+//!   principal is `AUZ_DENIED` with nothing sent. Storage is NOT asked first: the root's single-use first grant holds no
+//!   binding of the action, so an evaluate would conceal it; CP-019 decides the grant (a super administrator's, or the
+//!   root's first) on the System rows and the first-grant marker it locks in the write's own transaction (nv-stx7's
+//!   SEAM-14 owner ruling of 18 November 2026).
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
+//! - **(S5.8 slice 2) The write.** `system.ingress_groups.update` (`PUT S/ingress-groups/{ingress_group_id}`,
+//!   [`is_system_write_row`]) takes the checks above (no query), then the row's own refusals before storage is asked
+//!   ([`super::outer_request_acting`] with `Acting::SystemRow`): a body over 16384 bytes is 413; no `If-Match` is 428
+//!   `ERR_PRECONDITION_REQUIRED` with nothing sent, `"0"` or `"r0"` is create-only (field 5 `0`), `"r<n>"` replaces at
+//!   record revision `n`, any other tag 412; no `Idempotency-Key` is 400 `ERR_IDEMPOTENCY_KEY_REQUIRED`; field 9 binds the
+//!   system actor, the exact `If-Match` and the body. Then storage's evaluate for `mgmt:system.ingress_groups.write`
+//!   (nv-stx7's ruling (a): `system.infrastructure-admin` only), refused and re-resolved as above, except that a
+//!   second `STALE` is 409 `AUZ_POLICY_CHANGED` (a mutation, as the tenant limits change). The decision is the edge
+//!   gate: storage evaluates again and seals its allow on the granting binding, and CP-019 locks that binding and the
+//!   principal in the write's own transaction. Field 14 is the generation the `ALLOW` answered for.
 
-use nv_stx_auth::catalogue::{ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE};
+use nv_stx_auth::catalogue::{
+    ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+    ACTION_TENANT_LIMITS_UPDATE,
+};
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::id::IngressGroupId;
@@ -44,6 +66,8 @@ pub(crate) const OP_GET: &str = "system.ingress_groups.get";
 /// `GET S/ingress-groups/{ingress_group_id}/frontend-config?frontend=<fe>` (CP-023's
 /// `ingress_groups::OP_FRONTEND_CONFIG`).
 pub(crate) const OP_FRONTEND_CONFIG: &str = "system.ingress_groups.frontend_config";
+/// (S5.8 slice 2) `PUT S/ingress-groups/{ingress_group_id}` (CP-023's `ingress_groups::OP_UPDATE`).
+pub(crate) const OP_UPDATE: &str = "system.ingress_groups.update";
 /// The System rows' one path parameter (CP-023's `PARAM_INGRESS_GROUP_ID`).
 pub(crate) const PARAM_INGRESS_GROUP_ID: &str = "ingress_group_id";
 /// `frontend_config`'s one query parameter (CP-023's `QUERY_FRONTEND`).
@@ -61,7 +85,7 @@ enum QueryRule {
 /// The query rule of a System row, `None` for any other row.
 fn query_rule(operation: &str) -> Option<QueryRule> {
     match operation {
-        OP_GET => Some(QueryRule::Empty),
+        OP_GET | OP_UPDATE => Some(QueryRule::Empty),
         OP_FRONTEND_CONFIG => Some(QueryRule::Frontend),
         _ => None,
     }
@@ -72,12 +96,25 @@ pub(crate) fn is_system_row(row: &RouteSpec) -> bool {
     query_rule(row.operation.0).is_some()
 }
 
+/// (S5.8 slice 2) Whether `row` is a System row that writes (module docs, "The write").
+pub(crate) fn is_system_write_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_UPDATE
+}
+
 /// `PATCH T/limits` (CP-023's `limits::OP_TENANT_UPDATE`): the one tenant row a system principal acts on (S4.2-B).
 pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "tenants.limits.update";
 
 /// Whether `row` is the tenant limits change (module docs, "The tenant limits change").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
     row.operation.0 == OP_TENANT_LIMITS_UPDATE
+}
+
+/// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
+pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
+
+/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
 }
 
 /// What a System request checked before anything is sent.
@@ -182,14 +219,18 @@ impl ClusterDispatch {
         request: &RequestId,
     ) -> Result<Routed, Refused> {
         let call = system_call(session, input)?;
+        if is_system_write_row(input.row) {
+            return self.run_system_write(session, reresolve, input, request, call);
+        }
         let permit = self.system_permit(
             session,
             reresolve,
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             call.cluster,
             request,
-            // a second STALE on a read: the session's 401, as the racks route answers
-            Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID),
+            // SEAM-14 INV-AUZ-22: (nv-stx7's owner ruling, 18 November 2026) a second STALE follows a re-resolve that
+            // validated the token again: a generation race, 409 AUZ_POLICY_CHANGED, never the token's 401
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
         )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),
@@ -238,6 +279,52 @@ impl ClusterDispatch {
 }
 
 impl ClusterDispatch {
+    /// (S5.8 slice 2) A System write row for the verified `session` (module docs, "The write"), after `call`'s checks.
+    ///
+    /// # Errors
+    /// [`Refused`].
+    fn run_system_write(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+        call: SystemCall,
+    ) -> Result<Routed, Refused> {
+        // the row's own refusals (body bound, If-Match, key) before storage is asked
+        let mut outer = outer_request_acting(
+            session,
+            input,
+            request,
+            self.development_epoch(),
+            Acting::SystemRow,
+        )?;
+        let permit = self.system_permit(
+            session,
+            reresolve,
+            ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+            call.cluster,
+            request,
+            // a mutation: the principal moved under the write is 409 AUZ_POLICY_CHANGED, retried fresh
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
+        )?;
+        tracing::debug!(
+            snapshot_ts = permit.snapshot_ts(),
+            "cluster dispatch: storage allowed the system write; dispatching to CP-023"
+        );
+        outer.path_params = call.path_params;
+        outer.query = call.query;
+        // field 14: the generation the ALLOW answered for (the re-resolved session's after a STALE)
+        outer.principal_state_generation = permit.principal_state_generation();
+        if dispatch::check_request(&outer).is_err() {
+            tracing::error!(
+                "cluster dispatch: the system write's dispatch breaks its own schema; refused"
+            );
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        self.send(session, input.row, &outer)
+    }
+
     /// Storage's System decision for `action` over `[System(cluster)]` (module docs, "Authorization"); a second
     /// `STALE` is answered `stale`.
     ///

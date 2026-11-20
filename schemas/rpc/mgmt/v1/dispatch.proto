@@ -15,7 +15,13 @@
 // - `operation` is an OperationName of the handler's ProviderRole (§3.2 spelling: lowercase dot-separated segments,
 //   underscores, no hyphen), at most 128 bytes; an operation the handler does not serve is refused.
 // - `target_chain` lists the parsed path scopes outermost first; `ScopeRef.kind` 0 (unspecified) is refused and `id` is
-//   16 raw bytes, not all zero.
+//   16 raw bytes, not all zero. A chain naming a bucket is exactly [tenant, namespace, bucket].
+// - `path_params` (6): at most 8 entries, each name once; `name` 1-64 bytes of [a-z0-9_] starting with a letter,
+//   `value` 1-128 bytes of printable ASCII (0x21-0x7E) other than '/'.
+// - `query` (7): at most 16 entries; `name` 1-64 bytes, `value` at most 1024 bytes.
+// - A handler refuses a `path_params` or `query` violation as ERR_MALFORMED_MESSAGE (an agent defect), warning the
+//   field and the bound, never a value; only the agent's pre-send check answers MGT_FIELD_INVALID naming the field
+//   (nv-stx3's SEAM-17 rulings, 16 November 2026).
 // - `if_match` is set only when the request carried If-Match (proto3 `optional`: absent and 0 differ).
 // - `body` is the request's JSON bytes, at most the route's request bound (default 1 MiB).
 // - `deadline_unix_ms` is not 0.
@@ -49,6 +55,8 @@ message DispatchRequest {
   string operation = 2;
   AuthorityScope authority = 3;
   PrincipalContext principal = 4;
+  // The authorization resource chain (SEAM-14 INV-AUZ-15): [tenant], [tenant, namespace] or
+  // [tenant, namespace, bucket]. A sub-resource of the bucket is no scope; its ID is a path_params entry.
   repeated ScopeRef target_chain = 5;
   // S4.18 B3a (the first slice to fill field 6): the route's path parameters that target_chain does not carry, in
   // template order (policy_id of POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify). At most 8;
@@ -93,7 +101,8 @@ enum ScopeKind {
   SCOPE_KIND_UNSPECIFIED = 0;
   SCOPE_KIND_TENANT = 1;
   SCOPE_KIND_NAMESPACE = 2;
-  // 3 is SCOPE_KIND_BUCKET (#2394); not declared on this branch. None is ever reused.
+  // A bucket, only as the last entry of [tenant, namespace, bucket] (S2.7 task 3; SEAM-17 owners, 14 Nov 2026).
+  SCOPE_KIND_BUCKET = 3;
   // S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
   // #2394): the cluster's system scope; its id is the cluster ID.
   SCOPE_KIND_SYSTEM = 4;

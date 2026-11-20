@@ -6,6 +6,9 @@
 //! - [`BindingSetHead`] (`0x0319`, R23) is the scope's binding-set head row: the same family, under the all-zero
 //!   `binding_id` and generation 0 ([`crate::authority::PluginBindingKey::head`]). It holds SEAM-16's
 //!   `BindingSetGeneration` for the scope; a scope with no head row is at generation 0, never bound.
+//! - (S3.5 (b), the SEAM-03 owner's ruling of 18 November 2026) field 17 `output` ([`BindingOutput`]) names the
+//!   binding's DestinationGrant; the value header requires `md.binding-output` (0x0008) exactly when it is present
+//!   ([`super::binding_settings::check_output_caps`]), so a binding without it keeps its earlier bytes and header.
 //!
 //! Decoding goes through [`super::publication::decode_body`]: wire decode, the canonical re-encode check (R4), then
 //! [`Body::check`]. Every value is explicit: a zero or unlisted code, a missing pin or a broken coupling is
@@ -14,7 +17,7 @@
 
 use super::publication::{Body, bad, id, required_enum};
 use crate::error::MdCodecError;
-use nv_stx_types::id::{BindingId, BucketId, InstallationId};
+use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId, InstallationId, PrincipalId};
 
 /// `schema_id` of [`PluginBinding`] (§3.6.11).
 pub const PLUGIN_BINDING_SCHEMA_ID: u16 = 0x0318;
@@ -153,7 +156,12 @@ impl Subscription {
         }
     }
 
-    fn check(&self) -> Result<(), MdCodecError> {
+    /// R22's rules for one subscription: a subscribable hook, a mode it offers, and `deadline_ms` in 1..=30000 for a
+    /// timed mode and 0 otherwise (a route checks a request with this before any transaction).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` naming the rule broken.
+    pub fn check(&self) -> Result<(), MdCodecError> {
         let mode = self.hook_mode()?;
         let offered = usize::try_from(self.hook)
             .ok()
@@ -181,6 +189,37 @@ impl Subscription {
             (true, _) => Err(bad("deadline_ms is outside 1..=30000")),
             (false, _) => Err(bad("deadline_ms is set for an untimed mode")),
         }
+    }
+}
+
+/// A binding's derived output (SEAM-16 §3.8 `output`; S3.5 (b)): the DestinationGrant its outputs publish under. Only
+/// `destination_grant` is built; SEAM-16's `output.prefix` stays unbuilt (field 2 reserved, refused by R4).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct BindingOutput {
+    /// `DestinationGrantId` (AUZ 0x00D8, SEAM-14 §3.16), exactly 16 non-zero bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub destination_grant: Vec<u8>,
+}
+
+impl BindingOutput {
+    /// The output of `grant`.
+    #[must_use]
+    pub fn of(grant: DestinationGrantId) -> Self {
+        Self {
+            destination_grant: grant.as_bytes().to_vec(),
+        }
+    }
+
+    /// The destination grant.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` unless it is exactly 16 bytes, not all zero.
+    pub fn grant(&self) -> Result<DestinationGrantId, MdCodecError> {
+        DestinationGrantId::from_bytes(id16(
+            &self.destination_grant,
+            "output destination_grant is not 16 bytes",
+        )?)
+        .map_err(|_| bad("output destination_grant is all zero"))
     }
 }
 
@@ -223,6 +262,15 @@ pub struct PluginBinding {
     /// ≥ 1: the position in the owner-selected order.
     #[prost(uint32, tag = "13")]
     pub order: u32,
+    /// (S3.5 (b), field 17) The binding's derived output, present exactly when the value header requires
+    /// `md.binding-output`; absent: the binding publishes no derived output.
+    #[prost(message, optional, tag = "17")]
+    pub output: Option<BindingOutput>,
+    /// (field 30) The PrincipalId of the verified session that created the binding: set once at create, carried
+    /// unchanged to every later generation, present exactly when the value header requires `md.binding-created-by`;
+    /// absent on a binding created before the field.
+    #[prost(bytes = "vec", optional, tag = "30")]
+    pub created_by: Option<Vec<u8>>,
     /// The binding's settings values (field 32, [`super::binding_settings`]): canonical JSON of one object, present
     /// exactly when the value header requires `md.binding-settings`; absent for a configless binding.
     #[prost(bytes = "vec", optional, tag = "32")]
@@ -245,6 +293,8 @@ impl core::fmt::Debug for PluginBinding {
             .field("reason", &self.reason)
             .field("subscriptions", &self.subscriptions)
             .field("order", &self.order)
+            .field("output", &self.output)
+            .field("created_by", &self.created_by)
             // tenant data: the length only, never the values
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
             .finish()
@@ -252,15 +302,38 @@ impl core::fmt::Debug for PluginBinding {
 }
 
 impl PluginBinding {
-    /// The capability codes this body's value header must name (SEAM-02 §3.12): `md.binding-settings` exactly when
-    /// it carries settings, otherwise none.
+    /// The capability codes this body's value header must name (SEAM-02 §3.12), ascending: `md.binding-settings`
+    /// exactly when it carries settings, `md.binding-output` exactly when it carries an output; otherwise none.
     #[must_use]
     pub fn required_caps(&self) -> Vec<u16> {
+        let mut caps = Vec::new();
         if self.settings.is_some() {
-            vec![super::binding_settings::BINDING_SETTINGS_CAP]
-        } else {
-            Vec::new()
+            caps.push(super::binding_settings::BINDING_SETTINGS_CAP);
         }
+        // SEAM-03 INV-MD-39: S3.5 (b), md.binding-output travels with field 17, so a reader that predates the field
+        // refuses the binding naming the capability it lacks; a binding without output keeps its earlier header
+        if self.output.is_some() {
+            caps.push(super::binding_settings::BINDING_OUTPUT_CAP);
+        }
+        // SEAM-03 INV-MD-39: md.binding-created-by travels with field 30, as md.binding-output with field 17
+        if self.created_by.is_some() {
+            caps.push(super::binding_settings::BINDING_CREATED_BY_CAP);
+        }
+        caps
+    }
+
+    /// (field 30) The principal that created the binding; `None` for a binding created before the field.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when a present `created_by` is not a `PrincipalId`.
+    pub fn creator(&self) -> Result<Option<PrincipalId>, MdCodecError> {
+        self.created_by
+            .as_deref()
+            .map(|b| {
+                PrincipalId::from_bytes(id16(b, "created_by is not 16 bytes")?)
+                    .map_err(|_| bad("created_by is not a PrincipalId"))
+            })
+            .transpose()
     }
 
     /// The binding.
@@ -364,9 +437,12 @@ impl PluginBinding {
         if (effective == EffectiveState::Suspended) != reason.is_some() {
             return Err(bad("reason disagrees with effective_state"));
         }
+        // R22 (#2685 L1, XO MAJOR): a Suspended binding the owner disabled keeps its suspension and reason (desired
+        // Disabled with Drain), so a later enable still finds it suspended; only the host clears a suspension
         let ok = match effective {
-            EffectiveState::Pending | EffectiveState::Active | EffectiveState::Suspended => {
-                desired == DesiredState::Enabled
+            EffectiveState::Pending | EffectiveState::Active => desired == DesiredState::Enabled,
+            EffectiveState::Suspended => {
+                desired == DesiredState::Enabled || mode == Some(DisableMode::Drain)
             }
             EffectiveState::Draining => mode == Some(DisableMode::Drain),
             EffectiveState::Cancelling => mode == Some(DisableMode::Cancel),
@@ -426,6 +502,12 @@ impl Body for PluginBinding {
         if self.order == 0 {
             return Err(bad("order is 0"));
         }
+        if let Some(output) = &self.output {
+            // SEAM-03 INV-MD-38: a present output names one DestinationGrantId, never an empty or zero default
+            output.grant()?;
+        }
+        // SEAM-03 INV-MD-38: a present creator names one PrincipalId, never an empty or zero default
+        self.creator()?;
         if let Some(settings) = &self.settings {
             // SEAM-03 INV-MD-38: a bounded canonical object under a schema that has settings (C2 rule 2)
             super::binding_settings::check_settings(settings, &self.schema_digest)?;

@@ -556,6 +556,60 @@ fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the
     )));
 }
 
+/// S2.13 PR-4, `dev.bundles.capture` through checks 6-9. ALLOW: a negotiated `pdk` binding with `dev` delegated, at
+/// the current epoch, is dispatched to the bundle handler with no operation key (a read, XO ruling OQ2). DENY, each
+/// `CON_ACTION_NOT_DELEGATED`: `dev` not delegated, `channel.dev` not negotiated, a `production` binding; and
+/// `CON_MODE_EPOCH_STALE` in `Production` or at another epoch.
+#[test]
+fn dev_bundles_capture_needs_the_dev_group_on_a_pdk_binding_at_the_current_epoch() {
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+
+    use crate::mgmt::console::dev::Handler;
+    let card = DelegationCard::new("deleg-dev-bundles");
+    let req = |id: u8| {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_BUNDLES_CAPTURE_OP.to_owned());
+        r
+    };
+    // ALLOW
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    assert!(matches!(
+        dev_check(&mut a, &req(1), DEV_NOW),
+        Ok(ConsoleOp::Dev(op)) if op.name == DEV_BUNDLES_CAPTURE_OP && op.read && op.handler == Handler::BundleCapture
+    ));
+    // DENY: checks 6 and 7
+    for (role, negotiated, effective) in [
+        (ConsoleRole::Pdk, true, vec![ActionGroup::Observe]),
+        (
+            ConsoleRole::Pdk,
+            false,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (
+            ConsoleRole::Production,
+            true,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+    ] {
+        let mut d = card.dev_auth(role, negotiated);
+        d.effective = effective.clone();
+        assert_eq!(
+            dev_check(&mut d, &req(2), DEV_NOW),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{role:?} negotiated {negotiated} {effective:?}"
+        );
+    }
+    // DENY: check 8, the mode and epoch
+    assert_eq!(
+        dev_check(&mut a, &req(3), (ModeCode::Production, 4)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &req(4), (ModeCode::Development, 5)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+}
+
 /// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes checks 6-9 in group `dev` (a write
 /// carrying its operation key) and every read is answered 200 (the one write, `dev.faults.arm`, is answered by the
 /// WP-D1-11 tests below on both builds), and `dev.capabilities.get` lists exactly the table's names, sorted; an op not
@@ -589,8 +643,16 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list is answered off the channel's task by `dev::dumps` (its tests: mgmt::dev_dumps's)
-        if op.read && op.handler != crate::mgmt::console::dev::Handler::DumpsList {
+        // dev.dumps.list, dev.dumps.fetch and dev.bundles.capture are answered off the channel's task by `dev::dumps` and
+        // `dev::bundle` (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
+        if op.read
+            && !matches!(
+                op.handler,
+                crate::mgmt::console::dev::Handler::DumpsList
+                    | crate::mgmt::console::dev::Handler::DumpsFetch
+                    | crate::mgmt::console::dev::Handler::BundleCapture
+            )
+        {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
             assert_eq!(
                 (resp.http_status, resp.error.is_none()),
@@ -726,6 +788,7 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
         ]),
     );
     let read = |providers: Option<&ProviderSet>| {
@@ -777,14 +840,22 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
                 up_for_s: Some(up_for),
             },
             none("nvi-06-dts", "not_installed"),
+            none("nvi-11-bmc", "not_installed"),
         ]
     );
     // no provider set: every hosted instance is not_installed
     assert_eq!(
         read(None).processes,
-        ["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts"]
-            .map(|i| none(i, "not_installed"))
-            .to_vec()
+        [
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "cp-023",
+            "nvi-06-dts",
+            "nvi-11-bmc"
+        ]
+        .map(|i| none(i, "not_installed"))
+        .to_vec()
     );
 }
 

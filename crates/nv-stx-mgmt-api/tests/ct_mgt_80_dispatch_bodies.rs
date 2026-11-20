@@ -15,9 +15,11 @@ use std::path::PathBuf;
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
     AuthorityKind, AuthorityScope, DispatchRefusal, DispatchRequest, DispatchResponse,
-    IdempotencyBinding, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
-    MAX_RESPONSE_ENCODED_BYTES, PrincipalContext, PrincipalKind, ScopeKind, ScopeRef,
-    check_request, decode_request, decode_response, is_operation_name, problem_response,
+    IdempotencyBinding, MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS,
+    MAX_PATH_PARAM_VALUE_BYTES, MAX_PATH_PARAMS, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
+    MAX_RESPONSE_ENCODED_BYTES, ParamsBreach, ParamsField, PathParam, PrincipalContext,
+    PrincipalKind, ScopeKind, ScopeRef, check_params, check_request, decode_request,
+    decode_response, is_operation_name, params_breach, problem_response,
 };
 use prost::Message as _;
 
@@ -123,6 +125,16 @@ fn principal(kind: PrincipalKind, home: Vec<u8>) -> PrincipalContext {
     }
 }
 
+/// The reference's `BD_TEXT`: a plugin binding ID's text form, fake.
+const BD_TEXT: &str = "bd_0123456789abcdefghjkmnpqrs";
+
+fn param(name: &str, value: &str) -> PathParam {
+    PathParam {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
 fn binding() -> IdempotencyBinding {
     IdempotencyBinding {
         key_fingerprint: (0xE1u8..=0xE8).collect(),
@@ -222,6 +234,14 @@ fn expected_request(name: &str) -> DispatchRequest {
             idempotency: Some(binding()),
             ..update()
         },
+        "req-path-param" => DispatchRequest {
+            path_params: vec![param("plugin_binding_id", BD_TEXT)],
+            ..update()
+        },
+        "req-query-free-form" => DispatchRequest {
+            query: vec![param("Q-1", ""), param("Q-1", "a b/c")],
+            ..update()
+        },
         other => panic!("no expected request for {other}"),
     }
 }
@@ -253,6 +273,10 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-path-param-name-upper"
         | "req-path-param-value-slash"
         | "req-path-param-empty-value" => DispatchRefusal::PathParams,
+        // S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026): an empty name and the R1 range (no space, no 0x7F)
+        "req-path-param-name-empty" | "req-path-param-value-space" | "req-path-param-value-del" => {
+            DispatchRefusal::PathParams
+        }
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -329,10 +353,10 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    // (S5.8 slice 1: + 3 accepted and 10 refused cases of fields 5-7, the System chain at kind 4; S4.18 B3a: + 1
-    // accepted and 4 refused cases of field 6)
-    assert_eq!(count("request", true), 14);
-    assert_eq!(count("request", false), 47);
+    // (S2.7 task 3: + 2 accepted and 3 refused cases of fields 6 and 7; S5.8 slice 1: + 3 accepted and 10 refused cases
+    // of fields 5-7, the System chain at kind 4; S4.18 B3a: + 1 accepted and 4 refused cases of field 6)
+    assert_eq!(count("request", true), 16);
+    assert_eq!(count("request", false), 50);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -365,6 +389,296 @@ fn ct_mgt_80_golden_fixtures() {
             ),
             (op, _) => panic!("{}: unknown op {op}", c.name),
         }
+    }
+}
+
+fn bucket() -> ScopeRef {
+    ScopeRef {
+        kind: ScopeKind::Bucket as i32,
+        id: (0xa1u8..=0xb0).collect(),
+    }
+}
+
+/// S2.7 task 3 (SEAM-17 owners nv-stx3 and nv-stx, 14 November 2026): `ScopeKind` 3 is a bucket, wire value spelled
+/// here, and a chain naming one is exactly `[tenant, namespace, bucket]`, once each.
+#[test]
+fn ct_mgt_80_bucket_chain() {
+    assert_eq!(ScopeKind::Bucket as i32, 3);
+    // Allow: the one bucket shape decodes
+    let ok = DispatchRequest {
+        target_chain: vec![tenant(), namespace(), bucket()],
+        ..update()
+    };
+    assert_eq!(decode_request(&ok.encode_to_vec()), Ok(ok.clone()));
+    // Deny: a bucket without its namespace right before it, out of order, twice, or with a zero id; an unknown kind
+    let zero = ScopeRef {
+        id: vec![0; 16],
+        ..bucket()
+    };
+    // 4 is System since S5.8 slice 1 and 5 is Cluster since S6.23 M9-2, so the unknown kind is the next undeclared one
+    let unknown = ScopeRef {
+        kind: 6,
+        ..bucket()
+    };
+    for chain in [
+        vec![bucket()],
+        vec![tenant(), bucket()],
+        vec![namespace(), bucket()],
+        vec![tenant(), bucket(), namespace()],
+        vec![tenant(), namespace(), bucket(), bucket()],
+        vec![tenant(), namespace(), namespace(), bucket()],
+        vec![tenant(), tenant(), namespace(), bucket()],
+        vec![tenant(), namespace(), zero],
+        vec![tenant(), namespace(), unknown],
+    ] {
+        let r = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(
+            check_request(&r),
+            Err(DispatchRefusal::TargetChain),
+            "{:?}",
+            r.target_chain
+        );
+    }
+    // a chain with no bucket keeps its earlier rules
+    assert_eq!(check_request(&update()), Ok(()));
+}
+
+/// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): the target chain is the authorization resource
+/// chain and ends at the bucket; a plugin binding is a sub-resource of it, not a scope. DENY: no scope kind follows the
+/// bucket (the first undeclared wire value, 6 since S5.8 declared System = 4 and S6.23 M9-2 Cluster = 5, is unknown
+/// anywhere in a chain). ALLOW: the binding's ID travels as field 6 beside the `[tenant, namespace, bucket]` chain, and
+/// reads back by its name.
+#[test]
+fn ct_mgt_80_a_binding_is_a_path_param_never_a_scope() {
+    let four = |id: Vec<u8>| ScopeRef { kind: 6, id };
+    assert!(ScopeKind::try_from(6).is_err());
+    for chain in [
+        vec![
+            tenant(),
+            namespace(),
+            bucket(),
+            four((0xc1u8..=0xd0).collect()),
+        ],
+        vec![four((0xc1u8..=0xd0).collect())],
+        vec![tenant(), four((0xc1u8..=0xd0).collect())],
+    ] {
+        let r = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(
+            decode_request(&r.encode_to_vec()),
+            Err(DispatchRefusal::TargetChain),
+            "{:?}",
+            r.target_chain
+        );
+    }
+    let ok = DispatchRequest {
+        target_chain: vec![tenant(), namespace(), bucket()],
+        path_params: vec![param("plugin_binding_id", BD_TEXT)],
+        ..update()
+    };
+    let back = decode_request(&ok.encode_to_vec()).unwrap();
+    assert_eq!(back, ok);
+    assert_eq!(back.path_param("plugin_binding_id"), Some(BD_TEXT));
+    assert_eq!(back.path_param("binding_id"), None);
+}
+
+/// nv-stx3's SEAM-17 rulings of 16 November 2026: fields 6 `path_params` and 7 `query` share main's `PathParam` message
+/// (S4.18 B3a) and one refusal, `DispatchRefusal::PathParams`. Field 6 keeps its own bounds (8 entries, unique
+/// `[a-z][a-z0-9_]{0,63}` names, 1-128 bytes in 0x21..=0x7E without `/`); field 7 takes S5.8's (16 entries, 1-64-byte
+/// names, values of at most 1024 bytes, no charset, repeats allowed). DENY: each bound broken, in either field, is
+/// `PathParams`, from the check
+/// and from the decoder; `params_breach` names the field and the bound (never the value), and `check_params` the field.
+/// The tighter field-6 rules do not leak into field 7, nor field 7's looser ones into field 6. ALLOW: each field at its
+/// limits passes all three checks.
+#[test]
+fn ct_mgt_80_params_one_refusal_for_both_fields() {
+    assert_eq!(
+        (
+            MAX_PATH_PARAMS,
+            MAX_PATH_PARAM_VALUE_BYTES,
+            MAX_PARAMS,
+            MAX_PARAM_NAME_BYTES,
+            MAX_PARAM_VALUE_BYTES
+        ),
+        (8, 128, 16, 64, 1024)
+    );
+    let secret = "SECRETVALUE";
+    let with_path = |p: Vec<PathParam>| DispatchRequest {
+        path_params: p,
+        ..update()
+    };
+    let with_query = |q: Vec<PathParam>| DispatchRequest {
+        query: q,
+        ..update()
+    };
+    let (path, query) = (ParamsField::PathParams, ParamsField::Query);
+    let deny: Vec<(ParamsField, &str, DispatchRequest)> = vec![
+        (
+            path,
+            "count",
+            with_path((0..9).map(|i| param(&format!("p{i}"), secret)).collect()),
+        ),
+        (path, "name", with_path(vec![param("", secret)])),
+        (path, "name", with_path(vec![param("1a", secret)])),
+        (path, "name", with_path(vec![param("Binding_id", secret)])),
+        (path, "name", with_path(vec![param("a-b", secret)])),
+        (
+            path,
+            "name",
+            with_path(vec![param(&"a".repeat(65), secret)]),
+        ),
+        (path, "value_length", with_path(vec![param("a", "")])),
+        (
+            path,
+            "value_charset",
+            with_path(vec![param("a", &format!("{secret}/x"))]),
+        ),
+        (
+            path,
+            "value_charset",
+            with_path(vec![param("a", &format!("{secret} x"))]),
+        ),
+        (
+            path,
+            "value_length",
+            with_path(vec![param("a", &format!("{secret}{}", "~".repeat(118)))]),
+        ),
+        (
+            path,
+            "duplicate_name",
+            with_path(vec![param("a", secret), param("a", secret)]),
+        ),
+        // field 7's looser bounds never reach field 6
+        (
+            path,
+            "count",
+            with_path((0..16).map(|i| param(&format!("p{i}"), "v")).collect()),
+        ),
+        (
+            path,
+            "value_length",
+            with_path(vec![param("a", &"~".repeat(1024))]),
+        ),
+        (
+            query,
+            "count",
+            with_query((0..17).map(|i| param(&format!("q{i}"), secret)).collect()),
+        ),
+        (query, "name", with_query(vec![param("", secret)])),
+        (
+            query,
+            "name",
+            with_query(vec![param(&"a".repeat(65), secret)]),
+        ),
+        (
+            query,
+            "value_length",
+            with_query(vec![param("q", &format!("{secret}{}", "x".repeat(1014)))]),
+        ),
+        // both broken: the field named is field 6, checked first
+        (
+            path,
+            "value_length",
+            DispatchRequest {
+                path_params: vec![param("a", "")],
+                query: vec![param("", secret)],
+                ..update()
+            },
+        ),
+    ];
+    for (field, bound, r) in &deny {
+        assert_eq!(check_request(r), Err(DispatchRefusal::PathParams), "{r:?}");
+        let raw = r.encode_to_vec();
+        assert_eq!(
+            decode_request(&raw),
+            Err(DispatchRefusal::PathParams),
+            "{r:?}"
+        );
+        let b = params_breach(&r.path_params, &r.query).unwrap_err();
+        assert_eq!(
+            b,
+            ParamsBreach {
+                field: *field,
+                bound
+            },
+            "{r:?}"
+        );
+        assert_eq!(check_params(&r.path_params, &r.query), Err(*field));
+        // the breach holds only the field and a fixed bound name, never the value
+        assert!(!format!("{b:?}").contains(secret));
+    }
+    assert_eq!(path.path(), "path_params");
+    assert_eq!(query.path(), "query");
+    let allow = [
+        with_path((0..8).map(|i| param(&format!("p{i}"), "v")).collect()),
+        with_path(vec![param(&"a".repeat(64), &"~".repeat(128))]),
+        with_query((0..16).map(|i| param(&format!("q{i}"), "v")).collect()),
+        with_query(vec![param(&"a".repeat(64), &"~".repeat(1024))]),
+        // field 6's charset, non-empty value and uniqueness rules never reach field 7
+        with_query(vec![param("Q-1", ""), param("Q-1", "a b/c")]),
+        DispatchRequest {
+            path_params: (0..8).map(|i| param(&format!("p{i}"), "~")).collect(),
+            query: (0..16).map(|i| param(&format!("q{i}"), "v")).collect(),
+            ..update()
+        },
+    ];
+    for r in &allow {
+        assert_eq!(check_request(r), Ok(()), "{r:?}");
+        assert_eq!(params_breach(&r.path_params, &r.query), Ok(()), "{r:?}");
+        assert_eq!(check_params(&r.path_params, &r.query), Ok(()), "{r:?}");
+        assert_eq!(decode_request(&r.encode_to_vec()).as_ref(), Ok(r));
+    }
+    // a request broken by an earlier rule (here request_id) is refused for that rule, bad parameters or not
+    let other = DispatchRequest {
+        request_id: vec![0; 16],
+        ..with_query(vec![param("", secret)])
+    };
+    assert_eq!(check_request(&other), Err(DispatchRefusal::RequestId));
+    // Debug never prints a query value
+    let d = format!("{:?}", with_query(vec![param("q", secret)]));
+    assert!(!d.contains(secret) && d.contains("<1 parameters>"), "{d}");
+}
+
+/// nv-stx3's R1 (SEAM-17, 16 November 2026; XO "main wins on names"): a `path_params` value is 1-128 bytes in
+/// 0x21..=0x7E. DENY: a value holding a space (0x20), a value of one space, and one holding 0x7F are each refused,
+/// from the check and the decoder, as `DispatchRefusal::PathParams` (bound `value_charset`, field `path_params`).
+/// ALLOW: a value made of the range's two ends, 0x21 and 0x7E, and a 128-byte value of 0x7E pass.
+#[test]
+fn ct_mgt_80_path_param_value_refuses_space_r1() {
+    let req = |v: &str| DispatchRequest {
+        path_params: vec![param("plugin_binding_id", v)],
+        ..update()
+    };
+    for v in ["bd_0123 abc", " ", "bd\u{7f}"] {
+        let r = req(v);
+        assert_eq!(check_request(&r), Err(DispatchRefusal::PathParams), "{v:?}");
+        assert_eq!(
+            decode_request(&r.encode_to_vec()),
+            Err(DispatchRefusal::PathParams),
+            "{v:?}"
+        );
+        assert_eq!(
+            params_breach(&r.path_params, &r.query),
+            Err(ParamsBreach {
+                field: ParamsField::PathParams,
+                bound: "value_charset"
+            }),
+            "{v:?}"
+        );
+    }
+    for v in [
+        "!~".to_owned(),
+        "~".repeat(MAX_PATH_PARAM_VALUE_BYTES),
+        BD_TEXT.to_owned(),
+    ] {
+        let r = req(&v);
+        assert_eq!(check_request(&r), Ok(()), "{v:?}");
+        assert_eq!(decode_request(&r.encode_to_vec()).as_ref(), Ok(&r));
     }
 }
 
@@ -746,7 +1060,7 @@ fn s58_path_params_query_and_the_system_chain() {
     assert_eq!(decode_request(&raw), Ok(ok.clone()));
     // nv-stx3's ruling change (16 November 2026): System = 4; 3 is Bucket's (#2394), never System's
     assert_eq!(ScopeKind::System as i32, 4);
-    assert!(ScopeKind::try_from(3).is_err());
+    assert_eq!(ScopeKind::try_from(3), Ok(ScopeKind::Bucket));
     // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte visible values (`!` and
     // `~`, the range's ends); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
     let long_name = format!("a{}", "_".repeat(MAX_PARAM_NAME_BYTES - 1));
