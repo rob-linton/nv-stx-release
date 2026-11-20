@@ -304,13 +304,20 @@ message AuditDetails {
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
+    MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
+    AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
+    AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
+    MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
+    MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
     IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
+    LkTimePolicyUpdated lk_time_policy_updated = 196615;              // 0x00030007, SEAM-06 (§3.15.5)
     TopMembershipChanged top_membership_changed = 393217;             // 0x00060001, SEAM-11 (S6.23 M6b-1)
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
@@ -490,6 +497,29 @@ message MgtNamespaceLimitsUpdated {
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
 }
 
+// adm.budget_grant.issued (S4.19 T3; SEAM-21 §3.8.2 content; nv-stx3 as SEAM-18 owner, 18 November 2026, code first
+// under pilot): the infrastructure authority issued a namespace's BudgetGrant at its next grant generation, written by
+// CP-019 in the issuing infrastructure transaction of a namespace limits PUT. Envelope: infrastructure T2 (system-scope
+// stream, partition 0), so the tenant and namespace appear only here. Ids only: never a limit value or an amount.
+message AdmBudgetGrantIssued {
+  bytes tenant_id = 1;                          // 16 B, the SEAM-02 TenantId; required, never all zero
+  bytes namespace_id = 2;                       // 16 B, the SEAM-02 NamespaceId; required, never all zero
+  bytes grant_id = 3;                           // 16 B, the SEAM-02 GrantId (0x00B1); required, never all zero
+  uint64 grant_generation = 4;                  // the issued grant's generation; >= 1
+  bytes actor = 5;                              // 16 B, the PUT's PrincipalId; required, never all zero
+}
+
+// mgt.bucket.integrity_updated (q143 PR 3): a bucket's "requires whole SHA-256" setting was set or cleared, committed by
+// CP-019 in the write's own transaction (T1). The bucket is the event's target. The Idempotency-Key's fingerprint,
+// never the key.
+message MgtBucketIntegrityUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // >= 1: the bucket policy generation the write read
+  uint64 to_generation = 3;                     // from_generation + 1, or from_generation when nothing changed
+  bool require_whole_sha256 = 4;                // the asked setting
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint
+}
+
 // auz.principal.created (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
 // its first S3 credential created by CP-019 in the create's own transaction (T1, the namespace the user joins). The
 // IDs and the access key ID only: never the secret, its hash or the sealed blob.
@@ -556,6 +586,52 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// auz.system_read.allowed (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026): a system-role caller's tenant
+// read, recorded by the agent on its J1 node stream before the 200. The actor (field 8) is the caller with its session;
+// the action (field 10) the route's MGT audit_code: 127 tenants.get (tenant_id set, returned absent), 128 tenants.list
+// (tenant_id empty, returned present). (S4.19 T1 slice 6) 129 tenants.namespaces.list (tenant_id set, returned present),
+// 130 namespaces.get (tenant_id the namespace's owner tenant, namespace_id set, returned absent).
+message AuzSystemReadAllowed {
+  MgtCommon common = 1;                         // required
+  bytes binding_id = 2;                         // 16 B: the System-scope RoleBinding that granted the read, never zero
+  bytes tenant_id = 3;                          // the gets and tenants.namespaces.list: 16 B, never zero; tenants.list: empty
+  optional uint32 returned = 4;                 // the lists: the rows answered (0-256); absent on the gets
+  bytes namespace_id = 5;                       // namespaces.get: 16 B, never zero; empty on every other route
+}
+
+enum AuzSystemReadDenial {
+  AUZ_SYSTEM_READ_DENIAL_UNSPECIFIED = 0;
+  AUZ_SYSTEM_READ_DENIAL_NO_GRANT = 1;          // storage's evaluate answered CONCEALED: no Active binding grants it
+  AUZ_SYSTEM_READ_DENIAL_STALE_SESSION = 2;     // the principal moved again after the session was re-resolved
+  AUZ_SYSTEM_READ_DENIAL_RESTRICTED_SESSION = 3; // a restricted session never reaches a product row
+  AUZ_SYSTEM_READ_DENIAL_OTHER_AUDIENCE = 4;    // a session that is not the cluster's (a node-only caller)
+}
+
+// auz.system_read.denied (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny. The
+// outcome (field 11) is denied with the code the client got (AUZ_DENIED); the reason here is internal only.
+message AuzSystemReadDenied {
+  MgtCommon common = 1;                         // required
+  AuzSystemReadDenial reason = 2;               // required (never 0)
+}
+
+// mgt.devmode.test_clock_frontier_discarded (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4):
+// a production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own
+// transaction (T2). The generation and the node only.
+message MgtDevmodeTestClockFrontierDiscarded {
+  uint64 generation = 1;                        // the discarded frontier's generation, at least 1
+  bytes node = 2;                               // 16 B: the node whose storage discarded it, never all zero
+}
+
+// mgt.devmode.test_clock_script_set (test-clock slice (c); owner ruling "(C)" of 19 November 2026): a development
+// session's test-clock script, accepted by the card's storage, written by the agent on its J1 node stream after
+// storage's answer and before the route's. Only what storage confirmed: never the steps themselves.
+message MgtDevmodeTestClockScriptSet {
+  bytes node = 1;                               // 16 B: the node whose storage holds the script, never all zero
+  uint64 epoch = 2;                             // the development epoch storage holds it for, at least 1
+  uint32 step_count = 3;                        // the held script's steps, at most 16
+  int64 offset_ms = 4;                          // the held script's offset from the real clock, ms (0 is a real value)
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -848,6 +924,16 @@ message ConDevSessionFault {
 message LkWriterLockBroken {
   string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
   uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
+}
+
+// lk.time_policy.updated: a super administrator replaced the cluster's trusted-time policy (SEAM-06 §3.15.5; nv-stx3's
+// ruling of 20 November 2026), committed by CP-019 in the policy's own compare-and-swap transaction (T2). The actor is
+// the envelope's; never a source's id, endpoint, trust anchor or operator name.
+message LkTimePolicyUpdated {
+  uint64 old_generation = 1;                    // the stored generation before; 0: no policy was stored
+  uint64 new_generation = 2;                    // old_generation + 1, at least 1
+  uint32 source_count = 3;                      // 1-16, the stored policy's sources
+  uint32 operator_count = 4;                    // 2..=source_count, its distinct operators
 }
 
 // --- SEAM-18 members ---

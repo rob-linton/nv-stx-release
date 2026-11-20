@@ -94,6 +94,8 @@ const DEV_PROFILE_START_LAST: u64 = 3;
 const DEV_PROFILE_STARTED_LAST: u64 = 5;
 /// The `dev.bundles.capture` answer's highest key.
 const DEV_BUNDLE_CONTRIBUTION_LAST: u64 = 6;
+/// The `dev.test_clock.set` request body's and the `dev.test_clock.set|get` answers' highest key.
+const DEV_TEST_CLOCK_LAST: u64 = 3;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -175,6 +177,14 @@ pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
 /// (loaded core, platform facts, installed set, the session's armed faults). A read (XO ruling OQ2: no
 /// `operation_key`, no card audit); no body; its 200 body is [`DevBundleContribution`].
 pub const DEV_BUNDLES_CAPTURE_OP: &str = "dev.bundles.capture";
+/// Test-clock slice (c) of SEAM-06: set the development test clock's script (offset, uncertainty, steps) on this card,
+/// held by its storage for the current development epoch only. A mutation; its body and its 200 body are
+/// [`DevTestClock`]. The card checks the script's bounds (`nv_stx_locks::time::test_clock::Script`) before storage is
+/// asked; this codec checks only the shape.
+pub const DEV_TEST_CLOCK_SET_OP: &str = "dev.test_clock.set";
+/// Test-clock slice (c) of SEAM-06: the development test clock's script the card holds now. A read; no body; its 200
+/// body is [`DevTestClock`]. No script is the card's `ERR_CONCEALED_NOT_FOUND`.
+pub const DEV_TEST_CLOCK_GET_OP: &str = "dev.test_clock.get";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -191,9 +201,11 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_WORKSPACE_RESEED_OP
         | DEV_DUMPS_CAPTURE_OP
         | DEV_DUMPS_LIST_OP
+        | DEV_BUNDLES_CAPTURE_OP
         | DEV_DUMPS_FETCH_OP
         | DEV_PROFILES_START_OP
-        | DEV_BUNDLES_CAPTURE_OP => Some(ActionGroup::Dev),
+        | DEV_TEST_CLOCK_SET_OP
+        | DEV_TEST_CLOCK_GET_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -3686,6 +3698,55 @@ impl DevBundleContribution {
     }
 }
 
+// ---- dev.test_clock.set and dev.test_clock.get (SEAM-06 test-clock slice (c))
+//
+// The body (the set request, and both 200 answers): `{1: offset_ms int, 2: uncertainty_ms uint (u32), 3: steps [* {1:
+// at_ms uint, 2: jump_ms int}]}`, an `int` being a CBOR major type 0 or 1 within i64. `at_ms` is milliseconds after
+// the card's storage installs the script; `jump_ms` moves the reading from then on. The codec checks the shape only:
+// the bounds (step count, order, zero jumps, uncertainty, range) are the card's, through the one script constructor.
+
+/// A signed integer (major type 0 or 1).
+fn int(n: i64) -> DValue {
+    match u64::try_from(n) {
+        Ok(p) => DValue::Uint(p),
+        // -1 - m == n, so m == !n, which is >= 0 for a negative n
+        Err(_) => DValue::Nint(u64::try_from(!n).unwrap_or(0)),
+    }
+}
+
+/// A signed integer within i64.
+fn sint(v: &DValue, what: &'static str) -> Res<i64> {
+    match v {
+        DValue::Uint(n) => i64::try_from(*n).map_err(|_| BodyError::Rule(what)),
+        DValue::Nint(m) => i64::try_from(*m)
+            .map(|m| !m)
+            .map_err(|_| BodyError::Rule(what)),
+        _ => Err(BodyError::Rule(what)),
+    }
+}
+
+/// One step of a [`DevTestClock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevTestClockStep {
+    /// Key 1: when the step takes effect, milliseconds after the script is installed.
+    pub at_ms: u64,
+    /// Key 2: the move, milliseconds (forward when positive, a rollback when negative).
+    pub jump_ms: i64,
+}
+
+/// The `dev.test_clock.set` body and the `dev.test_clock.set|get` 200 body (see the section comment above).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevTestClock {
+    /// Key 1: the reading's offset from the card's boottime before any step, milliseconds.
+    pub offset_ms: i64,
+    /// Key 2: the half-width of every reading, milliseconds.
+    pub uncertainty_ms: u32,
+    /// Key 3: the steps, as sent.
+    pub steps: Vec<DevTestClockStep>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
 // ---- dev.profiles.start (S2.11 slice 3, WP-D1-11)
 //
 // The request: `{1: installation_id bstr(16), 2: seconds uint, 3: hz uint}`, seconds 1..=[`MAX_DEV_PROFILE_SECONDS`],
@@ -3718,6 +3779,67 @@ pub struct DevProfileStart {
     pub hz: u64,
     /// Key 0.
     pub critical_keys: Vec<u64>,
+}
+
+impl DevTestClock {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`; `Malformed` for a body above the CBOR cap.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        let step =
+            |s: &DevTestClockStep| DValue::Map(vec![(u(1), u(s.at_ms)), (u(2), int(s.jump_ms))]);
+        encode_body(
+            vec![
+                (u(1), int(self.offset_ms)),
+                (u(2), u(u64::from(self.uncertainty_ms))),
+                (u(3), DValue::Array(self.steps.iter().map(step).collect())),
+            ],
+            &self.critical_keys,
+            DEV_TEST_CLOCK_LAST,
+        )
+    }
+
+    /// Decode a `dev.test_clock.set` body or a `dev.test_clock.set|get` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in a step),
+    /// `Rule` (a missing key, a wrong type, an integer outside its range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevTestClock, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_TEST_CLOCK_LAST, "the test clock body is not a map")?;
+        let steps = array(
+            b.need(3, "key 3 steps is missing")?,
+            "key 3 steps is not an array",
+        )?
+        .iter()
+        .map(|s| {
+            let e = nested_map(s, "a step is not a map")?;
+            Ok(DevTestClockStep {
+                at_ms: uint(
+                    need(e, 1, "a step has no at_ms")?,
+                    "a step at_ms is not a uint",
+                )?,
+                jump_ms: sint(
+                    need(e, 2, "a step has no jump_ms")?,
+                    "a step jump_ms is not an i64",
+                )?,
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        Ok(DevTestClock {
+            offset_ms: sint(
+                b.need(1, "key 1 offset_ms is missing")?,
+                "key 1 offset_ms is not an i64",
+            )?,
+            uncertainty_ms: u32_of(
+                b.need(2, "key 2 uncertainty_ms is missing")?,
+                "key 2 uncertainty_ms is not a u32",
+            )?,
+            steps,
+            critical_keys: b.critical.clone(),
+        })
+    }
 }
 
 impl DevProfileStart {

@@ -203,11 +203,7 @@ pub async fn fold_in<T: GuardedTxn>(
     if keys.is_empty() {
         return Ok(Folded::default());
     }
-    let zero_key = UsageCounterShardKey {
-        bucket,
-        dimension,
-        shard: 0,
-    };
+    let zero_key = UsageCounterShardKey::bucket(bucket, dimension, 0);
     // SEAM-21 INV-ADM-03: shard 0 first, then the rows, the order every sum-dependent writer locks in
     let zero = txn.get_for_update::<UsageCounterShard>(&zero_key).await?;
     let read = txn.get_many::<UsageDelta>(keys, true).await?;

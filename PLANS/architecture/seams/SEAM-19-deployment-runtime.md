@@ -819,6 +819,10 @@ pub enum HelperAction {
     ResetDevWorkspace { workspace: WorkspaceId },
     /// `launch_debugger`: retired by operator ruling q78 (9 November 2026); refused with `ERR_UNSUPPORTED`; never reused (`RETIRED_VERBS`).
     RemoveRelease { artifact: ArtifactDigest }, // refused while any process maps it (§3.17)
+    /// Plugin release withdraw (§3.17; ruling of 20 November 2026): bound to the `removed` plugin `0x8032` record of the
+    /// last live installation of `artifact`; writes the marker `releases-withdrawn/<hex>` beside `releases/`, never
+    /// inside it (`nv_stx_config::helper`, `HelperAction::WithdrawRelease`).
+    WithdrawRelease { artifact: ArtifactDigest },
 }
 
 /// SEAM-26 §3.8 ownership claim: meaning SEAM-26, Rust declaration and JSON schema this seam. It is built only from L0
@@ -2093,6 +2097,34 @@ it, or any `active` link names it; then it is removed under the staging/cache ca
 never frees an active executable mapping or in-flight transfer [ARCH] (DIST §4 L119). The framework retains no
 obsolete versions for historical data [ARCH] (MKT §16 L718; MVP §20 L1448).
 
+Plugin release withdraw [PROPOSED] (ruling of 20 November 2026, (i)-(iv) with amendments A-C, nv-stx3; as built by
+#3432):
+
+- **The request.** When the agent removes the last live plugin installation of an artifact, it journals a
+  `WithdrawRelease` bound to the `removed` `0x8032` record, as `InstallRelease` is bound to an installed one
+  (`services/nv-stx-agent/src/mgmt/installations.rs:2060`, `:2211`). The helper accepts it only for a `removed`
+  plugin record whose artifact equals the request's (i) (`services/nv-stx-agent/src/bin/nv-stx-helper/withdraw.rs:76`).
+- **(A) The marker.** The helper writes the empty marker `releases-withdrawn/<hex>` beside `releases/`, under the
+  same state directory, and leaves `releases/<hex>/` in place (`withdraw.rs:46`, `:93`). Storage refuses a release
+  with a marker at tenant-installation create and binding (`installations.rs:135`).
+- **(B) Superseded.** The request is a no-op (`Superseded`) when an installed plugin record of the same artifact has a
+  journal seq above the removed record's (`withdraw.rs:87`). The helper drains its requests in journal order.
+- **(C) A reinstall.** A later `InstallRelease` of the artifact unlinks the marker once it has verified the release
+  tree (`services/nv-stx-agent/src/bin/nv-stx-helper/install.rs:61`; `withdraw.rs:141`).
+- **(β) No removal while a same-release install is pending** [PROPOSED] (ruling (β) of 21 November 2026, nv-stx3; as
+  built by #3452). The agent refuses the `DELETE` of a plugin installation with `ERR_FAILED_PREREQUISITE` (retry
+  `after_change`, once it settles) while any other installation of the same artifact digest is install-pending: its
+  record is `installed` and its create operation is still `running` or `awaiting_reconciliation`. After an agent
+  restart, `awaiting_reconciliation` stays pending until the start-time reconcile settles it. A refused `DELETE`
+  journals nothing and queues nothing for the helper (`installations.rs:2539`, `pending_sibling` at `:869`). So at
+  removal time a **live** installation is one that is installed with a settled `succeeded` create, and the agent's count
+  of live installations decides whether `WithdrawRelease` is queued; (B) and (C) are unchanged. Why: a successful plugin
+  `InstallRelease` journals only its operation's `succeeded` rev, and the record keeps the create's seq, while (B)
+  reads only the journal fold; a pending installation's `InstallRelease` drains before a later withdraw, so without (β)
+  a settled, installed installation would have its release withdrawn. The alternative (α), journalling a fresh
+  installed record when `InstallRelease` succeeds, was rejected: it keeps a race between the helper's drain and the
+  agent's journal write.
+
 ### 3.18 Core upgrade
 
 [ARCH] Node-scoped `/v1/system/upgrades` with `artifact_kind=core`, a staged artifact digest, the expected
@@ -2450,10 +2482,11 @@ rerun SEAM-03 conformance [PROPOSED]; the releases themselves are pinned in M0 [
 upgrades, scale-in and slow start work with persistent/multiplexed connections and slow clients [ARCH]
 (MVP §18 L1310).
 
-`third-party-runtime` step (2), the quorum gate, as built [PROPOSED] (OQ-D0-17 (B) slice 1, #3336; the roll itself,
-steps (3)-(8), is not on main):
+`third-party-runtime`, the roll of one TiKV store or PD member, as built [PROPOSED] (OQ-D0-17 (B): slice 1 #3336 the
+step (2) gate at plan, slice 2 #3345 the release and the helper roles, slice 3 #3375 the roll, slice 4 the console
+job, SEAM-23 §3.18.1):
 - **Which member.** A plan `POST` of a staged `third-party-runtime` release reaches the gate, not the kind refusal
-  (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:278`, `tpr_gate`). The member is read from the kept
+  (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:279`, `tpr_gate`). The member is read from the kept
   manifest's `units[]`: exactly one of `nv-stx-pd.service` and `nv-stx-tikv.service`. Neither or both is 422
   `MGT_FIELD_INVALID` on `staged_artifact_digest`, never a guess.
 - **PD's view.** The agent reads PD's view through the CP-019 broker in nv-stx-storage: the scope-free meta-health read
@@ -2463,9 +2496,11 @@ steps (3)-(8), is not on main):
 - **Local identity.** The local member is found by matching each PD member's client-URL host and each store's address
   against this node's own interface addresses: the IPv4 `LOCAL` routes of `/proc/net/fib_trie` and `/proc/net/if_inet6`,
   loopback included. Only IP literals match, and no name is resolved
-  (`services/nv-stx-agent/src/mgmt/package/roll_safety.rs:190`, `assess`).
+  (`services/nv-stx-agent/src/mgmt/package/roll_safety.rs:193`, `assess`).
 - **The verdict.** It is pure, SEAM-11's one-member case of the offline-safety check
-  (`crates/nv-stx-topology/src/meta_quorum.rs:91`, `meta_roll_verdict`).
+  (`crates/nv-stx-topology/src/meta_quorum.rs:97`, `meta_roll_verdict`).
+  - Any evidence of another roll in the cluster (`other_rolls` > 0, read by the roll's gate below) is `Unsafe` for both
+    targets (`meta_quorum.rs:103`). At plan the count is 0.
   - A PD member is `Safe` only when the healthy members other than this one number at least `n/2 + 1` of the `n`
     members.
   - A TiKV store is `Safe` only when all of these hold: PD has a healthy majority now, `max-replicas` ≥ 3, every other
@@ -2473,10 +2508,10 @@ steps (3)-(8), is not on main):
   - The view is `Unknown` when it names no member, reports `max-replicas` 0, or does not have exactly one local member
     (PD target) or store (TiKV target). It is also `Unknown` when there is no broker, socket or answer (no storage, no
     META host, a timeout, a refusal, a malformed answer) or when this node's addresses are unreadable.
-- **The answer.** `Unsafe` and `Unknown` are 409 `DEP_ROLL_QUORUM_UNSAFE`: unknown counts as unsafe, SEAM-11's
-  `SafetyReport` rule. `Safe` is 501 `unsupported_feature` (`ERR_UNSUPPORTED` on `artifact_kind`), because the roll is
-  not on main. Every answer comes after the replay and staged-artifact checks and before any write: no
-  `third-party-runtime` operation is journalled, drained, installed or started.
+- **The plan's answer.** `Unsafe` and `Unknown` are 409 `DEP_ROLL_QUORUM_UNSAFE`: unknown counts as unsafe, SEAM-11's
+  `SafetyReport` rule. The refusal comes after the replay and staged-artifact checks and before any write, so nothing
+  is journalled (`service_upgrades.rs:876`). `Safe` plans the upgrade like every served kind: one batch of the `0x0040`
+  operation (`queued`), its `0x0042` record and `dep.upgrade.planned`, then 201.
 - **Why a 1 PD + 1 TiKV node always refuses.**
   - Taking its only PD member down leaves 0 healthy other members, and 1 is needed (`n` = 1, majority 1), so PD loses
     its quorum.
@@ -2484,9 +2519,101 @@ steps (3)-(8), is not on main):
     left).
   - So dev, the bed and the single card refuse every `third-party-runtime` plan by design. A real pinned 1+1 PD/TiKV
     reads 1 healthy member, 1 `Up` store, `max-replicas` 1 and 0/0 degraded regions, which is `Unsafe` for both targets
-    (`providers/cp-019-tikv-metadata/tests/tikv_authority.rs:574`, `meta_health_on_pinned_tikv_pd`, `--ignored`).
+    (`providers/cp-019-tikv-metadata/tests/tikv_authority.rs:577`, `meta_health_on_pinned_tikv_pd`, `--ignored`).
   - On one host running several members of one kind, every member matches the local addresses, so the gate answers
     `Unknown`.
+- **The release (slice 2).** `cargo xtask package-runtime --nvx --component tikv|pd` packs one unsigned `.nvx` per
+  pinned TiKV/PD v8.5.8 binary, offline, from a supplied TiUP tarball (`tools/xtask/src/runtime_nvx.rs:480`).
+  - Before packing, the tarball's length and SHA-256 and the extracted binary's SHA-256 and ELF machine must match the
+    pins (`RUNTIMES`, `runtime_nvx.rs:116`).
+  - The release has one entrypoint, `bin/tikv-server` or `bin/pd-server`. Its `units[]` names exactly that member's
+    unit, packed byte for byte from `packaging/meta/systemd/`.
+  - `build.records` is empty. The interim OD-DEP-30 upstream build record sits at `share/upstream-build.json`; its
+    `binary_sha256` must be the entrypoint's `files[].sha256` (`crates/nv-stx-package/src/upstream_build.rs:138`).
+  - The units `nv-stx-tikv.service` and `nv-stx-pd.service` run as `nvstx-tikv` in `nvstx-meta.slice`. They carry no
+    budget and no `[Install]`. Their account and directories come from `packaging/meta/sysusers.d/nv-stx-tikv.conf`
+    and `tmpfiles.d/nv-stx-meta.conf`.
+- **The helper's roles.** `ROLE_UNITS` gains `metadata-tikv` and `metadata-pd`
+  (`services/nv-stx-agent/src/bin/nv-stx-helper/unit_control.rs:252`, `:264`), and `ACTIVATED_ROLES` gains
+  `MetadataTikv` and `MetadataPd` (`crates/nv-stx-config/src/role_activation.rs:55`).
+  - `InstallRelease` takes a `third-party-runtime` release only when all of these hold: exactly one of the two units,
+    that row's one entrypoint, and the upstream record matching its listed SHA-256 and bound to the entrypoint. Any
+    other release is refused before any write: a record or binary digest mismatch with `DEP_ARTIFACT_DIGEST_MISMATCH`,
+    anything else with `DEP_HELPER_REFUSED` (`nv-stx-helper/install.rs:480`).
+  - `UnitControl` `Stop` of a member needs the persisted epoch and a `journal_seq` naming the role's current
+    `activating` record, which only the agent's gated roll journals (`unit_control.rs:1376`).
+  - `Start` and `Restart` of a member need its rendered `50-nv-stx-preset.conf` (`unit_control.rs:1400`). `InstallUnit`
+    writes that drop-in for the two units (`nv-stx-helper/preset_dropin.rs:36`).
+- **The start.** A `third-party-runtime` start is refused with `ERR_FAILED_PREREQUISITE` before any journal write in
+  two cases: the kept manifest names no single member, or another `third-party-runtime` upgrade on this node is
+  `running` or `awaiting_reconciliation`, so one roll at a time runs per node (`service_upgrades.rs:1002`). The other
+  start refusals are every kind's. Then one batch writes the `running` rev, its `0x0042` record and
+  `dep.upgrade.started`, the start answers 202, and the roll runs on the service-upgrade worker thread.
+- **The roll** (`services/nv-stx-agent/src/mgmt/package/meta_roll.rs:295`, `run_job`, over the pure
+  `crates/nv-stx-topology/src/meta_roll.rs:439`, `run`). Every PD read and PD action goes through the CP-019 broker
+  (SEAM-03 §3.11 `MetaHealth` and `MetaRoll`), named by the holder, the upgrade's operation ID.
+  1. `InstallRelease` (inert), only when nothing is journalled past `running`. The member is named as PD names it,
+     from PD's view (`roll_safety.rs:238`). No broker, no readable addresses, or not exactly one local member fails the
+     upgrade with `DEP_ROLL_QUORUM_UNSAFE` before any roll call (`meta_roll.rs:327`).
+  2. The gate, immediately before the drain.
+  3. The drain (`topology/src/meta_roll.rs:212`). A store gets PD's evict-leader scheduler, and the roll waits until
+     its leader count is 0. A PD member that leads transfers leadership to the first healthy member by name, and the
+     roll waits until it no longer leads. Each wait is bounded at 120 reads, one per second (`RollLimits::PRODUCT`,
+     `topology/src/meta_roll.rs:143`).
+  4. The boundary: the role's `activating` `RoleActivation` is journalled, then `ActivateGeneration` runs, then
+     `active` or `failed` is journalled (`meta_roll.rs:204`, `:216`).
+  5. The restart (`meta_roll.rs:251`): `InstallUnit` with the admitted preset's drop-in for the unit, else
+     `meta_role_default` (`seam19-dev-start@1`; `crates/nv-stx-config/src/preset/dropin.rs:36`). Then `UnitControl`
+     `Restart` runs with a fresh launch token, bound to the `active` record. The gate runs again immediately before it
+     (`topology/src/meta_roll.rs:376`).
+  6. Readiness, bounded at 300 reads, one per second (not `role_upgrade.health_gate_s`; `topology/src/meta_roll.rs:314`,
+     `ready` `:242`). It needs a healthy PD majority, and then by target:
+     - PD member: the one local member is healthy.
+     - TiKV store: PD first shows a new `start_ts` for the store, and then a view read after that mark shows exactly one
+       local store, every store `up`, and no down-peer or miss-peer region. A store is `up` only when PD's state is `Up`
+       and its `last_heartbeat_ts` falls in a later second than its `start_ts` (SEAM-03 §3.11 "Meta roll").
+  7. The resume (`topology/src/meta_roll.rs:281`): PD's scheduler is removed and this roll's lease is released, with up
+     to 5 attempts.
+- **The gate before the drain and before every restart** (`topology/src/meta_roll.rs:182`). It runs on every path:
+  planned, and resumed from any phase.
+  - It first holds the cluster's one roll lease for this roll: SEAM-03's infrastructure MetaRollLease `0x25` (schema
+    `0x034E`), with expiry from PD's TSO and a 600 s TTL. CP-019 takes or renews it in one optimistic transaction and
+    never over another holder's live lease.
+  - It then reads `other_rolls`: the stores other than this member that PD's evict-leader scheduler lists, plus 1 when
+    another holder's live lease refused this one.
+  - It then gives the verdict on PD's view now with that count.
+  - A lease not held, another roll's evidence, `Unsafe` or `Unknown` all refuse. Nothing is restarted, the resume runs,
+    and the upgrade fails with `DEP_ROLL_QUORUM_UNSAFE`. Each roll writes its evidence before its own check and keeps it
+    until its resume, so of two rolls anywhere in the cluster the later check refuses.
+- **The ends.** Every abort inside the roll runs the resume, and nothing is rolled back (`topology/src/meta_roll.rs:298`).
+  The agent's refusals before the roll runs do not: no single member or a journal phase that is not this upgrade's
+  (`ERR_FAILED_PREREQUISITE`), and no broker, no readable addresses or no single local member after the bounded wait
+  (`DEP_ROLL_QUORUM_UNSAFE`) return without a resume (`services/nv-stx-agent/src/mgmt/package/meta_roll.rs:297-356`),
+  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start.
+  The agent's reconcile removes it with no operator step (#3430; q134): every 60 s for the agent's life
+  (`meta_roll.rs:160`, `:216`, started at `lifecycle/serve.rs:794`), while no roll of this agent runs (it only
+  try-locks the per-host roll guard every roll holds, `meta_roll.rs:175`) and no `third-party-runtime` upgrade is
+  unsettled, it takes the newest TiKV roll that ended `failed` (`service_upgrades.rs:1384`). It reads this node's store
+  through the broker and, when PD still lists it under the scheduler, resumes it as that roll, which also releases the
+  roll's lease (`meta_roll.rs:171`). A broker or PD failure leaves it for the next look, and a roll found clear is not
+  read again. The
+  operation's final rev is one of these, with no outcome audit record, as for every service upgrade
+  (`meta_roll.rs:370`; `service_upgrades.rs:1316`):
+  - `succeeded`, shown `activated`, only after readiness and the resume (`service_upgrades.rs:512`);
+  - `failed` with `DEP_ROLL_QUORUM_UNSAFE` (gate), `DEP_NOT_READY` (drain, readiness or a roll call), `DEP_HELPER_REFUSED`
+    (activation or restart refused), `ERR_INTERNAL` (the boundary was not journalled), the helper's code for a refused
+    `InstallRelease`, or `ERR_FAILED_PREREQUISITE` (no single member, or the role's journal is another release's);
+  - `awaiting_reconciliation` when the outcome of `InstallRelease` or the activation is unknown, or when the member is
+    ready but the resume failed.
+- **After an agent restart.** Once the broker client is attached, every `third-party-runtime` upgrade left `running` or
+  `awaiting_reconciliation` resumes (`service_upgrades.rs:1377`, called from `lifecycle/serve.rs:792`). Its phase comes
+  from the role's `RoleActivation` records journalled after the first `running` rev (`meta_roll.rs:85`, `phase_of`):
+  - none: start again from step 1;
+  - `activating`: `ActivateGeneration` is asked again under the same record;
+  - `active`: the member is restarted again under the gate;
+  - `failed`: only the resume runs.
+
+  A resumed roll waits up to 300 s for the broker. `/cancel` stays a Reserved route.
 
 Platform maintenance (firmware, BFB/BSP, OS) [ARCH] (MVP §3 L212; NVI §4 L146; ADMIN §9.7 L366; NVI §2 NVI-11
 L85, NVI-16 L119): nv-stx never executes it itself. The order is: stop new admissions, check replica/EC/quorum
@@ -3794,7 +3921,7 @@ DEP codes. Fragment: `schemas/errors/dep.v1.toml`
 | `DEP_SUPERVISOR_INCOMPATIBLE` | Supervisor protocol major mismatch | not retryable | Role left running but unmanaged; explicit status |
 | `DEP_APPLY_REQUIRES_RECREATE` | A `creation_only` setting changed on an existing instance | not retryable | Change refused; previous generation stays effective [ARCH] (PCFG §2 L38) |
 | `DEP_GENERATION_CONFLICT` | `ActivateGeneration` or a local configuration commit names a stale expected generation | retry after re-reading state | Refused; nothing changed [ARCH] (ADMIN §1.1 L34) |
-| `DEP_ROLL_QUORUM_UNSAFE` | (1.0, DEP ordinal 29, OQ-D0-17 (B) slice 1) The §3.19 step (2) gate of a `third-party-runtime` plan: restarting this node's PD member or TiKV store would leave PD or TiKV without a quorum, or the quorum could not be read (`Unknown` counts as unsafe) | `insufficient_capacity` / `after_change` (SEAM-20); 409 | Plan refused before any write; effect `none`: nothing journalled, drained or restarted. Add or heal members, then plan again; a 1 PD + 1 TiKV node always refuses (§3.19) [PROPOSED] |
+| `DEP_ROLL_QUORUM_UNSAFE` | (1.0, DEP ordinal 29, OQ-D0-17 (B) slice 1) The §3.19 step (2) gate of a `third-party-runtime` plan: restarting this node's PD member or TiKV store would leave PD or TiKV without a quorum, or the quorum could not be read (`Unknown` counts as unsafe) | `insufficient_capacity` / `after_change` (SEAM-20); 409 | Plan refused before any write; effect `none`: nothing journalled, drained or restarted. Add or heal members, then plan again; a 1 PD + 1 TiKV node always refuses (§3.19) [PROPOSED]. (OQ-D0-17 (B) slice 3) Also the `failed` code of a started roll whose gate refuses before the drain or a restart (lease not held, another roll's evidence, `Unsafe`, `Unknown`): the resume has run and the member was not restarted. Also a started roll that finds no broker, no readable addresses or no single local member, before any roll call (§3.19) |
 
 Crash recovery summary [PROPOSED]: the agent reconciles from the journal at start (§3.12 step 10); the helper
 and updater are idempotent by `request_id`; activation links are atomic (§3.17); the core updater keeps its own
@@ -4394,4 +4521,5 @@ When this seam changes, the following change together in one commit or pull requ
 | 1.0 | 16 November 2026 | Daily docs 20261116b: SEAM-19 co-owner rulings of 16 November 2026 (nv-stx3, S4.22 slice 1b), recorded as rulings; section text follows the code. (R11) `/run/nv-stx/supervisor/lb` becomes `2750 nvstx-lb:nvstx-agent` (setgid, as storage's); `ct_dep_lb_role_unit` asserts 2750. (R14) A running lb survives an agent restart, under the text as written (the per-launch token, and §3 step 8 "adopt running role units ... must not restart running roles"): the agent keeps a 0600 `nvstx-agent` copy of the lb's launch token at `<agent runtime dir>/launch/lb.token` (tmpfs; a reboot means a fresh launch), written before the launch request is queued and removed on a failed or unknown launch; on start it reads the copy, checks read-only that the unit is active, dials Hello and adopts on a HelloAck match; it launches (restarts) only on first launch, upgrade, or a mismatch or failed Hello. The helper's root 0600 env file and drop-in are unchanged. Finding recorded with it: storage and kms launches restart running roles on every agent start, against step 8 (separate fix). No new INV, CT or OD; clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 19 November 2026 | Daily docs 20261119, recorded as built: (1) §3.9 (#2576): on cp-020's Start the helper writes `NVSTX_CP020_FAST_ADDR=<first [management] bind IP>:7446` into its `50-nv-stx.conf` service drop-in from the trusted node.toml; an invalid or untrusted node.toml writes no line and never refuses the Start (`crates/nv-stx-config/src/bootstrap.rs:622`). (2) §3.5 storage sketch gains `MemorySwapMax=0`; INV-DEP-46 and §3.5 as built under SEAM-15 OD-KEY-23 (a) (#2700, XO 15 November 2026): own secrets in the locked `DONTDUMP` arena, aws-lc's heap key state behind `PR_SET_DUMPABLE` = 0 (`kms::hold`), `LimitCORE=0` and no swap, no `mlockall` (`packaging/storage/systemd/nv-stx-storage.service:61`). (3) §3.14/§3.15 step 11 (#2742, R37): build type `.../build/native-cmake/v1`, admitted only for a `native-dependency` (else `DEP_PROVENANCE_INVALID`); `records` empty, `lockfile_sha256` = the vendor-pins SHA-256 (`crates/nv-stx-package/src/verify.rs:1999`). (4) §3.22 profile (#2756, XO 16 November 2026): `core.readiness` is `GET /local/v1/readiness`, `run_as: "root"` required, uid 0 only (`packaging/core/share/supervision-profile.json:7`). (5) §3.6 (#2815, XO q134): storage is activated, helper row `Required` with `adopts_link`; an unjournalled `roles/storage/active` naming a verified release is journalled `active` at agent start (generation from the file, else 1), accepted by the helper only with no generation file after `role_eligible`; never kms (`services/nv-stx-agent/src/bin/nv-stx-helper/unit_control.rs:1322`). (6) §3.19 interim (#2815 and its PR2): service-upgrades activates a data-service only as a first admission, `ERR_FAILED_PREREQUISITE` before any write if the unit is active; no live Drain/Resume (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:51`). (7) §3.6 (#2932, co-owner nv-stx (a)-(e), 17 November 2026): the lb is activated (`nv-stx-lb.service`, `Required`, `adopts_link`, `nvstx-lb`); a data-service goes to the one role its `units[]` names, neither or both refused; namespace metrics dial only an lb whose `HelloAck` returns its launch token (`crates/nv-stx-config/src/role_activation.rs:52`). (8) §3.10 (#2965): `[membership] release_after_ms` in every data-path build, default 600 000, minimum 60 000 (`services/nv-stx-storage/src/config.rs:442`). (9) §3.9 (#3048, R43, nv-stx3, 18 November 2026): `uploads/<upload-id>/progress`, 0600, ≤ 4138 B, durable ranges only, written via `progress.tmp`, fdatasync, rename, dir fsync before a growing chunk's 200 (`services/nv-stx-agent/src/mgmt/package.rs:154`). (10) §3.11 (#3071, XO 18 November 2026; stacked): advisory `audit_spool_unavailable` for an S1 audit spool that did not open, folded by `role_status` into `data.advisories`, never a reason (`crates/nv-stx-config/src/advisory.rs:24`, #3071 head cd53cf731e). No ID or code changed. [PROPOSED] |
 | 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 1 (#3336), recorded as built. (1) §3.19: a `third-party-runtime` plan on `/v1/system/service-upgrades` runs step (2)'s quorum gate (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:278`). The member comes from the kept manifest: exactly one of `nv-stx-pd.service` and `nv-stx-tikv.service`, else 422 `MGT_FIELD_INVALID`. PD's view comes from the CP-019 broker's scope-free meta-health read (SEAM-03 §3.11); the agent holds no meta-plane credential (SEAM-13 INV-ID-25). The local member is matched by IP literal against this node's addresses. SEAM-11's pure verdict (`crates/nv-stx-topology/src/meta_quorum.rs:91`): PD is safe only if the healthy others are ≥ n/2+1; TiKV is safe only if PD has a healthy majority, `max-replicas` ≥ 3, every other store is Up and no region has a down or missing peer; no view or no single local member is `Unknown`. `Unsafe`/`Unknown` give 409 `DEP_ROLL_QUORUM_UNSAFE` and `Safe` gives 501 `unsupported_feature`, because the roll is not on main; nothing is journalled or started. Why a 1 PD + 1 TiKV node refuses every plan: 0 of 1 healthy other PD members < 1 needed, and `max-replicas` 1 < 3 leaves no Up replica. (2) §6 row `DEP_ROLL_QUORUM_UNSAFE` (DEP 29, `insufficient_capacity`, `after_change`, effect `none`). No ID changed. [PROPOSED] |
+| 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slices 2-4 (#3345, #3375, slice 4), recorded as built. (1) §3.19: the "not on main" and 501 text for a quorum-safe `third-party-runtime` plan goes. A safe plan is journalled `queued` (201), and the verdict also counts other rolls (`other_rolls` > 0 is `Unsafe`). (2) The release (slice 2): `cargo xtask package-runtime` packs one pinned TiKV/PD v8.5.8 binary offline with the interim OD-DEP-30 upstream build record. The units `nv-stx-tikv.service` and `nv-stx-pd.service` (`nvstx-tikv`, `nvstx-meta.slice`, no budget, no `[Install]`) come with their sysusers and tmpfiles fragments. The helper gains the `metadata-tikv`/`metadata-pd` `ROLE_UNITS` rows and `ACTIVATED_ROLES` entries. `InstallRelease` rules: one unit, its one entrypoint, the record bound to the binary, else `DEP_ARTIFACT_DIGEST_MISMATCH`/`DEP_HELPER_REFUSED`. A member's `Stop` needs the current `activating` record, and its `Start`/`Restart` the rendered preset drop-in. (3) The start refuses `ERR_FAILED_PREREQUISITE` before any write for no single member, or for another `third-party-runtime` upgrade `running` or `awaiting_reconciliation` on the node. (4) The roll goes through the CP-019 `MetaRoll` broker call: `InstallRelease`, the gate, the drain (evict-leader scheduler or PD leadership transfer, 120 s), the `activating` boundary, `ActivateGeneration`, `active`/`failed`, the gate again, the budget drop-in, the restart, readiness (300 s; for a store a new PD `start_ts`, then every store `up` with a heartbeat since its start, no down/miss peers) and the resume. (5) The gate runs before the drain and before every restart. It holds the cluster roll lease (SEAM-03 infra `0x25` MetaRollLease, schema `0x034E`, PD TSO expiry, 600 s TTL) and reads `other_rolls`. A refusal resumes and fails `DEP_ROLL_QUORUM_UNSAFE`. (6) The ends are `succeeded` (view `activated`), `failed` (`DEP_ROLL_QUORUM_UNSAFE`, `DEP_NOT_READY`, `DEP_HELPER_REFUSED`, `ERR_INTERNAL`, `ERR_FAILED_PREREQUISITE` or the helper's code) and `awaiting_reconciliation`. Every abort inside the roll resumes and nothing is rolled back; the agent's refusals before the roll runs (no single member, a phase not this upgrade's, no broker, addresses or local member) return without a resume. An agent restart resumes from the role's `RoleActivation` records. §6 `DEP_ROLL_QUORUM_UNSAFE` also names the roll's gate refusal. |
 <!-- nv-stx:seam-changelog end -->

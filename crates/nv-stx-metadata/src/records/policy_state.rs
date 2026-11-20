@@ -96,6 +96,14 @@ pub struct BucketRecord {
     /// that never had a folder pays no folder read. Not a BucketContext input.
     #[prost(bool, tag = "11")]
     pub folders_ever: bool,
+    /// q143 PR 3 (SEAM-03 owners nv-stx and nv-stx5, 17 November 2026): every PUT into the bucket gets a SHA-256 permit
+    /// from nv-stx-lb, so storage computes and stores the whole-body SHA-256 even for an `UNSIGNED-PAYLOAD` client.
+    /// Absent is false. Written only when true and cleared by removing the field, never by encoding false (an encoded
+    /// false is non-canonical: R4 refuses it), so a cleared record is byte-identical to one written before the field
+    /// existed. Only CP-019's bucket-integrity stage changes it, bumping `bucket_policy_generation` and every bucket
+    /// PolicyStripe in the same transaction. `ReadPolicyState` answers it (wire field 16). Not a BucketContext input.
+    #[prost(bool, tag = "12")]
+    pub require_whole_sha256: bool,
     /// S4.6 Object Lock slice 2 (owner rulings of nv-stx5 and nv-stx, 10 November 2026): empty (absent), or exactly one
     /// SEAM-02 `ProviderAttachment`, the version-lifecycle provider's Object Lock configuration, which MD never
     /// interprets. Present means the bucket is lock-enabled. Not a BucketContext input (R14's context checks ignore it).

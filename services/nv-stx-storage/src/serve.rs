@@ -1017,8 +1017,8 @@ pub(crate) async fn product_prestart(
                 first_tenant_step(adapter.ports().store.authority(), &own, checked).await?;
             }
             // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
-            // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator
-            // (R-GC)
+            // META host's keeper alone (`product_meta::serve`), which also runs the GC coordinator (S6.29-P2); the
+            // exec server starts neither
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
@@ -1061,11 +1061,14 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
-                .with_keys(keys)
+                .with_keys(keys.clone())
                 // S6.29 q121 (#2545 finding): the PUT size gate `data_direct_min_object_bytes` (absent: the per-arch
                 // engine default), through the one helper the bed start calls too; one INFO line names the effective
                 // limits
                 .with_config_limits(cfg)
+                // S6.29 P5 (q150): the writer-lock acquire switch, as on the bed (`namespace_profiles.writer_lock_acquire`,
+                // off by default); an acquire also needs the trusted time given below (`with_trusted_time`)
+                .with_writer_lock_acquire(cfg.writer_lock_acquire)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1093,8 +1096,9 @@ pub(crate) async fn product_prestart(
                 // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
                 // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
                 // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
-                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
-                // writer-lock acquire (`bench_ack::catalog_fallback`)
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: S6.29 P5's acquire (switch on,
+                // trusted time) changes a lock only while this node's membership gate is Clear
+                // (`exec::serve::writer_lock_peer_gate`), so it never overtakes another member's windowless acks
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
@@ -1216,6 +1220,15 @@ pub(crate) async fn product_prestart(
                     };
                 let resolver = Arc::new(resolver);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S6.29 P5 (q150): the exec host's writer-lock ops read this node's SEAM-06 trusted time, the same
+                // handle the SCC endpoints read (never the host's clock: INV-LK-31)
+                let e = e.with_trusted_time(time.clone());
+                // S4.14: internal.auz.evaluate mints the cluster key routes' KmsAdminAssertion with storage's own svc
+                // leaf, its audience learned from this data-KMS client (none without `[kms]`: no assertion, 503)
+                let kms_minter = start
+                    .identity
+                    .kms_assertion_minter(keys)
+                    .map(std::sync::Arc::new);
                 // S4.23 t5 slice 2 (S3.5, S3.2 output methods): each job's worker may stage one derived output under its
                 // own binding's field 17 `output.destination_grant`, bounded by the sink's inline bound and checked on
                 // the host's grant clock; the feed publishes it through the derived sink, which keys the job principal
@@ -1312,6 +1325,7 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
@@ -1328,7 +1342,7 @@ pub(crate) async fn product_prestart(
                 tracing::info!(
                     instance = %instance.id,
                     "storage: product exec server built over the META host's authority and rings (writes held until \
-                     the crash replay ends; no MVCC GC coordinator, R-GC)"
+                     the crash replay ends; the META host runs the MVCC GC coordinator)"
                 );
                 exec = Some(ProductExec {
                     host: Arc::new(e),
@@ -2024,7 +2038,7 @@ async fn start_and_serve(
     let base = match &product {
         Some(p) if p.serves_exec() => {
             "product nvrpc/1 acceptor; C2 META and EXEC served from the signed catalog (writes refused until the \
-             start's crash replay ends, once the pool is open); no MVCC GC coordinator yet (R-GC)"
+             start's crash replay ends, once the pool is open); MVCC GC coordinator on"
         }
         Some(p) if p.serves_meta() => {
             "product nvrpc/1 acceptor; C2 META served from the signed catalog; no exec server in this build"

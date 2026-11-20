@@ -190,9 +190,36 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
+    // builds it
+    if purpose == ScopePurpose::TenantInventoryRead {
+        return MetadataScope::for_test_tenant_inventory_read(
+            Some(tenant()),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        );
+    }
+    // (S4.19 T1 slice 5, purpose 44) the system inventory read is the System's Administrative scope, no tenant, as its
+    // product constructor builds it
+    if purpose == ScopePurpose::SystemInventoryRead {
+        return MetadataScope::for_test_system_inventory_read(None, deadline());
+    }
     // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
+    }
+    // (SEAM-06 §3.15.5) the time policy's change always carries its grant's facts, as its product constructor does;
+    // harness: its binding is its own (0xB5), never the 0xB6 the other purposes' DENY cases name
+    if purpose == ScopePurpose::TimePolicyWrite {
+        return MetadataScope::for_test_time_policy_write(
+            crate::authority::TimePolicyWriteFacts {
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+                principal_state_generation: 3,
+                binding: nv_stx_types::id::RoleBindingId::from_bytes([0xB5; 16]).unwrap(),
+                binding_revision: 2,
+            },
+            deadline(),
+        );
     }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
@@ -1086,15 +1113,20 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x06, Get | Scan)
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
-                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either; (S4.19 metering-on
-                    // follow-up) UsageDelta 0x64 by range read only
+                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put of 0x03, any delete of either
+                    // (S4.19 T3) and the grant install: GrantInstance 0x62 get and put, a 0x61 put (the key pins of
+                    // `tests_budget_grant.rs` keep it to the scope's own 0x03 shards; a bucket shard put stays refused
+                    // below); still no delete of either. (S4.19 T3 orchestration) the `/limits` read's range read of
+                    // 0x62 (`scan_of` keeps it to a namespace target); (S4.19 metering-on follow-up) UsageDelta 0x64
+                    // by range read only
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
                             | (0x70, Put)
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
-                            | (0x61, Get | Scan)
+                            | (0x61, Get | Put | Scan)
+                            | (0x62, Get | Put | Scan)
                             | (0x64, Scan)
                     ),
                     _ => false,
@@ -1108,8 +1140,9 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    // 12 administrative + 10 namespace (S4.19 metering-on follow-up: + UsageDelta 0x64 range read)
-    assert_eq!(admitted, 22);
+    // 12 administrative + 14 namespace (S4.19 T3: + 0x61 put, 0x62 get/put/scan; S4.19 metering-on follow-up:
+    // + UsageDelta 0x64 range read)
+    assert_eq!(admitted, 26);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1192,11 +1225,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         use crate::records::quota::UsageCounterShard;
         use nv_stx_types::id::BucketId;
         let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
-        let counter = UsageCounterShardKey {
-            bucket,
-            dimension: 0x0004,
-            shard: 0,
-        };
+        let counter = UsageCounterShardKey::bucket(bucket, 0x0004, 0);
         g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
             .unwrap();
         g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
@@ -1414,11 +1443,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     use crate::records::quota::UsageCounterShard;
     let s = scope(ScopePurpose::MeteringReconcile, 2);
     let mut g = ScopeGate::new(&s).unwrap();
-    let shard = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([3; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    };
+    let shard = UsageCounterShardKey::bucket(BucketId::from_bytes([3; 16]).unwrap(), 1, 0);
     let own = shard.encode(&s).unwrap();
     // ALLOW
     g.get::<UsageCounterShard>(&own).unwrap();
@@ -1559,7 +1584,9 @@ every_purpose! {
     BackupPolicyAdmin,
     BackupRead,
     BindingAdmin,
+    BudgetGrantAdmin,
     BucketAdmin,
+    BucketIntegrityAdmin,
     Catalog,
     ClusterAccountLookup,
     ClusterBootstrap,
@@ -1589,7 +1616,10 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantInventoryRead,
+    TimePolicyWrite,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2066,6 +2096,18 @@ mod installation_admin;
 #[path = "tests_retire_census.rs"]
 mod retire_census;
 
+// (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
+#[path = "tests_inventory.rs"]
+mod inventory;
+
+// (S4.19 T1 slice 5, purpose 44) the SystemInventoryRead scope
+#[path = "tests_system_inventory.rs"]
+mod system_inventory;
+
+// (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
+#[path = "tests_limits_scan.rs"]
+mod limits_scan;
+
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
@@ -2086,6 +2128,9 @@ mod role_binding;
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
 
+// (q143 PR 3) the BucketIntegrityAdmin scope (purpose 36)
+#[path = "tests_bucket_integrity.rs"]
+mod bucket_integrity;
 // (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
 #[path = "tests_s58_writes.rs"]
 pub(super) mod s58_writes;
@@ -2150,4 +2195,98 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     }
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
+}
+
+// S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
+#[path = "tests_budget_grant.rs"]
+mod budget_grant;
+
+// S4.19 T3 user grant: the kind-0x02 BudgetGrantAdmin pins, the TenantUser writer and the user install
+#[path = "tests_user_grant.rs"]
+mod user_grant;
+
+/// (SEAM-06 §3.15.5; nv-stx5's condition 4) The `TimePolicyWrite` scope reaches nothing through the gate: every family
+/// of every domain, by every operation, is refused, and so is its marker. Its writer is named only by its own purpose:
+/// ALLOW the product-shaped scope's [`MetadataScope::time_policy_writer`]; DENY every other purpose's (`None`).
+#[test]
+fn ttp_the_time_policy_write_scope_reaches_nothing_through_the_gate_and_only_it_names_a_writer() {
+    for domain in DOMAINS {
+        for family in 0u8..=0xFF {
+            for op in OPS {
+                assert!(
+                    !family_admitted(ScopePurpose::TimePolicyWrite, domain, family, op),
+                    "{domain:?} {family:#04x} {op:?}"
+                );
+            }
+        }
+    }
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    assert_eq!(
+        s.time_policy_writer().map(|p| *p.as_bytes()),
+        Some([0xA1; 16])
+    );
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_writer().is_none(), "{p:?}");
+        others += 1;
+    }
+    // harness: every other purpose was asked
+    assert_eq!(others, EVERY_PURPOSE.len() - 1);
+}
+
+/// (SEAM-06 §3.15.5, XO ruling M1) The `TimePolicyWrite` scope's key encoders name exactly the two rows its change
+/// transaction locks. ALLOW: the grant principal's system-home Principal `0x04` and the granting System RoleBinding
+/// `0x06`, with the grant's facts (state generation, binding revision) carried by the scope. DENY: another principal, the
+/// grant principal under a tenant home, and another binding; every other purpose carries no time-policy facts.
+#[test]
+fn ttp_m1_the_time_policy_write_scope_names_only_its_grant_principal_and_binding() {
+    use crate::authority::{PrincipalKey, RecordKey as _, RoleBindingKey};
+    use nv_stx_types::id::{PrincipalId, RoleBindingId};
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    let f = *s.time_policy_write().unwrap();
+    assert_eq!((f.principal_state_generation, f.binding_revision), (3, 2));
+    let me = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+    let mine = RoleBindingId::from_bytes([0xB5; 16]).unwrap();
+    // ALLOW
+    assert!(
+        PrincipalKey {
+            home: None,
+            principal: me,
+        }
+        .encode(&s)
+        .is_ok()
+    );
+    assert!(RoleBindingKey { binding: mine }.encode(&s).is_ok());
+    // DENY
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    for p in [
+        PrincipalKey {
+            home: None,
+            principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+        },
+        PrincipalKey {
+            home: Some(TenantId::from_bytes([0x71; 16]).unwrap()),
+            principal: me,
+        },
+    ] {
+        assert_eq!(p.encode(&s).unwrap_err().code(), violation, "{p:?}");
+    }
+    assert_eq!(
+        RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_write().is_none(), "{p:?}");
+    }
 }

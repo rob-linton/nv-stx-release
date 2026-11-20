@@ -236,4 +236,12 @@ oneshot, below), at most 4 workers of 64 MiB in a 256 MiB nested slice.
 fragment to its one directory. Not yet: the lb's launcher cap (at most 4 workers; one worker key exists today) and
 storage's 7-worker ceiling with lb gates on (no storage pool ceiling exists in code yet).
 
+## Upgrade order
+
+- Writer-lock multipart (S5.12 step 2b, #3493): upgrade every storage node before any lb. An lb at or after #3493
+  forwards a lock holder's token on CreateMultipartUpload, UploadPart and CompleteMultipartUpload; a storage built before
+  it refuses those steps at admission (`LK_TOKEN_INVALID`), and cannot decode the held writer-fence pin (`0x03`) that
+  a newer storage writes into an upload record (an integrity error on that upload). Both fail closed: nothing is
+  published unguarded, but a lock holder's multipart fails until every storage node is upgraded.
+
 Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `verifier/` added by WP-D4-04; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.

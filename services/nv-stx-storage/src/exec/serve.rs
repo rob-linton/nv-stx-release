@@ -59,7 +59,7 @@ use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, ReadScopes, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
-    complete_upload, complete_upload_gated, create_upload,
+    complete_upload_gated_held, complete_upload_held, create_upload_held,
 };
 use nv_stx_object_io::pipeline::put::{StripeMode, StripePlan};
 use nv_stx_object_io::pipeline::reclaim::version_root;
@@ -846,6 +846,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// P3b-2 S2: the clock of every informational stamp this host writes (the bed's system clock in [`Self::new`]);
     /// with no stamp a request is refused retryable before any metadata write, and a background tick skips.
     stamp: crate::stamp::StampClock,
+    /// S6.29 P5 (q150): this node's SEAM-06 trusted time, the product start's sampler handle
+    /// ([`ExecHost::with_trusted_time`]); read on every writer-lock op ([`writer_lock_trusted`]), never latched. `None`
+    /// (a bed, whose clock stands in, or a host not given one): only [`Self::stamp`] decides.
+    trusted_time: Option<crate::time_sampler::TimeHandle>,
     /// D36 (c): the HELLO's `max_early_windows` each session of this host holds ([`Knobs::early_cap`]).
     early_cap: u32,
     /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
@@ -948,9 +952,11 @@ impl ExecHost<ProductSource> {
     /// P3b-2 S4 (F5): the exec server of a product start (built by `serve::product_prestart`, S5), over the product
     /// META host's one authority `meta` and `source` (the signed catalog and the delivered rings). It reads no
     /// environment variable ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused
-    /// retryable), and has no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It
-    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5), and the
-    /// coordinator is deferred (XO residual R-GC: product MVCC history grows without bound until it lands).
+    /// retryable), and has no SEAM-06 trusted time until the start gives it its sampler
+    /// ([`Self::with_trusted_time`], S6.29 P5): without a `Qualified` reading every writer-lock op is refused
+    /// `ERR_FEATURE_UNQUALIFIED`. It
+    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5) and runs the GC
+    /// coordinator beside it (S6.29-P2, `product_meta::serve`).
     #[allow(clippy::too_many_arguments, reason = "the host's inputs, one each")]
     pub(crate) fn product(
         meta: SharedAuthority,
@@ -1029,6 +1035,15 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.writer_lock_acquire = enabled;
+        self
+    }
+
+    /// S6.29 P5 (q150): the product start's SEAM-06 trusted time (its sampler's handle). A writer-lock op passes the
+    /// time gate only while the handle reads `Qualified` (or a development `TestClock`) at that op; until then (no time
+    /// policy, an unqualified NTS client, too few agreeing sources) every op is refused `ERR_FEATURE_UNQUALIFIED`, as
+    /// before (SEAM-06 INV-LK-31, INV-LK-32: never the host's own clock).
+    pub(crate) fn with_trusted_time(mut self, time: crate::time_sampler::TimeHandle) -> Self {
+        self.trusted_time = Some(time);
         self
     }
 
@@ -1162,6 +1177,7 @@ impl<S: ExecSource> ExecHost<S> {
             writer_lock_acquire: false,
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
+            trusted_time: None,
             early_cap: knobs.early_cap,
             member_lease: (
                 None,
@@ -3262,15 +3278,14 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
 
 /// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
 /// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
-/// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
-/// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
-/// safe point once per `cycle`.
+/// the authority refuses new transactions (fail closed). The other is the GC coordinator
+/// ([`crate::meta_serve::spawn_gc_coordinator`], shared with the product META host).
 fn spawn_gc(meta: SharedAuthority, rt: Handle) {
-    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::GcConfig;
     let cfg = GcConfig::default();
-    let Some(lease) = meta.authority().gc_lease().cloned() else {
+    if meta.authority().gc_lease().is_none() {
         return;
-    };
+    }
     let keeper_meta = meta.clone();
     let keeper_rt = rt.clone();
     let keeper = std::thread::Builder::new()
@@ -3288,30 +3303,7 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
             "exec: the MVCC lease thread did not start; metadata requests stop when the lease lapses"
         );
     }
-    let coordinator = GcCoordinator::new(lease.instance(), cfg);
-    let spawned = std::thread::Builder::new()
-        .name("nvstx-mvcc-gc".into())
-        .spawn(move || {
-            let mut last = None;
-            loop {
-                std::thread::sleep(cfg.coordinator_renew_every);
-                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
-                // a role change is worth one line; a steady state is not
-                let role = std::mem::discriminant(&t);
-                if last != Some(role) {
-                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
-                    last = Some(role);
-                }
-                if let Tick::Advanced { .. } = t {
-                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
-                }
-            }
-        });
-    if spawned.is_err() {
-        tracing::error!(
-            "exec: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
-        );
-    }
+    crate::meta_serve::spawn_gc_coordinator(meta, rt);
 }
 
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
@@ -4544,7 +4536,7 @@ fn warn_get_backpressure(r: &GetRefusal<'_>) {
 /// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
 /// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
 /// last run, whatever `object_meta_one_sync` says now, and a lock committed first would refuse their publication.
-fn writer_lock_switch(
+pub(crate) fn writer_lock_switch(
     op: u32,
     acquire_enabled: bool,
     replayed: bool,
@@ -4567,8 +4559,56 @@ fn writer_lock_switch(
 /// trusted time (`trusted_time`, the host's [`crate::stamp::StampClock::trusted_time`]) every writer-lock op (Acquire,
 /// Heartbeat, Release) is refused FAILED `ERR_FEATURE_UNQUALIFIED` (not retryable), ahead of [`writer_lock_switch`] and
 /// before anything is read or verified: a lease's expiry is a decision, never read from an unauthenticated clock.
-fn writer_lock_time_gate(trusted_time: bool) -> Option<proto::ResponseEnvelope> {
+pub(crate) fn writer_lock_time_gate(trusted_time: bool) -> Option<proto::ResponseEnvelope> {
     (!trusted_time).then(|| code(RpcStatus::Failed, err::ERR_FEATURE_UNQUALIFIED))
+}
+
+/// S6.29 P5 (q150, Rob 18 Nov: the bed-only writer-lock acquire moves into the shipped build): the time gate's input,
+/// read at each writer-lock op. True for the bed's clock (its stand-in, unchanged), or when this node's SEAM-06
+/// trusted time ([`ExecHost::with_trusted_time`], the product start's sampler) reads `Qualified` now; a development
+/// `TestClock` reading counts only where the evaluator admitted the test clock (a development epoch). SEAM-06
+/// INV-LK-31, INV-LK-32: never the host's own clock; an unqualified reading (no policy, one source, a blocked
+/// frontier) keeps the gate shut.
+pub(crate) fn writer_lock_trusted(
+    stamp: &crate::stamp::StampClock,
+    time: Option<&crate::time_sampler::TimeHandle>,
+) -> bool {
+    stamp.trusted_time() || time.is_some_and(|t| t.now().is_ok())
+}
+
+/// S6.29 P5 (pilot review HIGH): a product keeps no NodeWindow, so [`super::writer_lock::lock_change`] runs this node's
+/// local fence and the transaction alone and cannot see another member's answered, unpublished one-sync PUTs: those
+/// are visible only through the membership record (`Member::windowless_acks`), as this node's SKEW-STALE-READ gate
+/// ([`super::membership::PeerGate`]). So on a node with that gate (every product node; a bed has none and keeps its
+/// windows), every writer-lock state change (acquire, release, reconcile, break) is refused retryable
+/// `MD_AUTHORITY_UNAVAILABLE`, before anything is read or written, unless the gate is Clear (no other member declares
+/// windowless acks; this node's own answered PUTs of the key are drained by the local fence). A heartbeat changes no
+/// state and passes (`lock_change`'s own rule). SEAM-06 INV-LK-04: a lock never changes over pendings it cannot see
+/// settle; the gate's Unread and Blocked are both refusals (fail closed).
+pub(crate) fn writer_lock_peer_gate(
+    op: u32,
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+) -> Option<proto::ResponseEnvelope> {
+    if op == px::WRITER_LOCK_OP_HEARTBEAT {
+        return None;
+    }
+    let w = bench.and_then(|b| b.windowless())?;
+    (!w.gate.clear()).then(|| {
+        code(
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        )
+    })
+}
+
+/// S6.29 P5: the writer-lock events' advisory time on a product (SEAM-03 §3.6.11 `time_ns`, SEAM-18 `occurred_unix_ns`
+/// ≥ 1): the lower bound of this node's trusted time now in ns, or the advisory minimum 1 if it reads unqualified
+/// (never a lock decision, SEAM-06 INV-LK-31).
+#[cfg_attr(feature = "bed-file-identity", allow(dead_code))]
+pub(crate) fn writer_lock_event_ns(time: Option<&crate::time_sampler::TimeHandle>) -> i64 {
+    time.and_then(|t| t.now().ok()).map_or(1, |(q, _)| {
+        q.lower().as_millis().saturating_mul(1_000_000).max(1)
+    })
 }
 
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
@@ -4951,6 +4991,7 @@ impl<S: ExecSource> SessionExec<S> {
                 self.host.meta.authority(),
                 |f| rt.block_on(f),
                 &a.ctx,
+                a.binding,
                 view,
             ) {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
@@ -5373,6 +5414,8 @@ impl<S: ExecSource> SessionExec<S> {
                 .put_inspect
                 .or_else(|| self.host.put_inspect.clone()),
             part_ready: self.host.part_ready.clone(),
+            // S3.3 G6: the required earlier gates whose receipts the release needs
+            prior: resolved.prior,
             // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
             hook_audit: self
                 .host
@@ -5783,7 +5826,10 @@ impl<S: ExecSource> SessionExec<S> {
         use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe};
         use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
-        if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
+        if let Some(refused) = writer_lock_time_gate(writer_lock_trusted(
+            &self.host.stamp,
+            self.host.trusted_time.as_ref(),
+        )) {
             tracing::info!(
                 op = t.op,
                 "exec: a writer-lock op refused: no SEAM-06 trusted time on this storage"
@@ -5800,6 +5846,14 @@ impl<S: ExecSource> SessionExec<S> {
                 enabled = self.host.writer_lock_acquire,
                 replayed,
                 "exec: a writer-lock acquire refused: not enabled on this storage, or the start's replay has not finished"
+            );
+            return refused;
+        }
+        if let Some(refused) = writer_lock_peer_gate(t.op, self.host.bench.as_ref()) {
+            tracing::info!(
+                op = t.op,
+                "exec: a writer-lock change refused (retryable): another cluster member may hold windowless one-sync \
+                 acks (this product node's membership gate is not Clear), nothing written"
             );
             return refused;
         }
@@ -5954,10 +6008,10 @@ impl<S: ExecSource> SessionExec<S> {
             occurred_at_ns: i64::try_from(crate::acceptor::bed_system_clock().0)
                 .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
                 .max(1),
-            // no bed clock: unreachable, writer_lock_time_gate refused the op above (no trusted time outside a bed);
-            // the advisory minimum, never a lock decision
+            // S6.29 P5: a product passed writer_lock_time_gate above only on its trusted time, so the events' advisory
+            // time is that reading's lower bound (the advisory minimum 1 if it lapsed since), never a lock decision
             #[cfg(not(feature = "bed-file-identity"))]
-            occurred_at_ns: 1,
+            occurred_at_ns: writer_lock_event_ns(self.host.trusted_time.as_ref()),
             events,
             window: None,
         };
@@ -7359,6 +7413,31 @@ impl<S: ExecSource> SessionExec<S> {
 }
 
 impl<S: ExecSource> SessionExec<S> {
+    /// S4.6 slice 3, the holder's own PUT, and S5.12 step 2b, its multipart Create, part and Complete (SEAM-06 §3.9):
+    /// opens the token admission matched with the capability's io fingerprint (`a.lock`, the only thing that may be
+    /// opened) against the admitted context's namespace, bucket and exact key, and sets `a.writer`, the holding the step
+    /// then runs under (`Guard::WriterLockHeld`). No proof: nothing, the step runs token-less. `Err` is the answer: the
+    /// one `LK_TOKEN_INVALID` whichever open step failed (INV-LK-17), and `ERR_INTERNAL` on a storage with no admitted
+    /// cluster.
+    fn open_writer(&self, a: &mut Admitted) -> Result<(), Box<proto::ResponseEnvelope>> {
+        let Some(proof) = a.lock.take() else {
+            return Ok(());
+        };
+        let Some(cluster) = self.host.cluster else {
+            tracing::error!("exec: a locked step on a storage with no admitted cluster");
+            return Err(Box::new(code(RpcStatus::Internal, err::ERR_INTERNAL)));
+        };
+        let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
+            self.host.source.token_root();
+        let Some(writer) = super::writer_lock::open_put_lock(&proof, &a.ctx, cluster, ring) else {
+            // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
+            let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
+            return Err(Box::new(failure(engine_status(&e), &e)));
+        };
+        a.writer = Some(writer);
+        Ok(())
+    }
+
     /// PILOT multipart: the unary CreateMultipartUpload or AbortMultipartUpload, one object-io transaction each under a
     /// fresh storage-minted `CommitId` (the marker's reconcile identity; no reconcile in the pilot).
     fn upload(
@@ -7413,7 +7492,13 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let md = self.host.meta.authority();
         let done = match op {
-            UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
+            // S5.12 step 2b: the holder's Create (a.writer, its opened token) declares WriterLockHeld and pins its
+            // holding; None is the token-less Create, unchanged
+            UploadOp::Create => {
+                self.host
+                    .rt
+                    .block_on(create_upload_held(md, &req, a.writer.as_ref()))
+            }
             UploadOp::Abort => abort_commit(
                 md,
                 &self.host.rt,
@@ -7506,6 +7591,7 @@ impl<S: ExecSource> SessionExec<S> {
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
                     &a.ctx,
+                    a.binding,
                 ) {
                     Ok(g) => g,
                     Err((status, c)) => {
@@ -7525,10 +7611,12 @@ impl<S: ExecSource> SessionExec<S> {
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
         // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
+        // S5.12 step 2b: so is the lock holder's Complete (its WriterLockHeld guard and held pin are read only in the
+        // two-sync C7 transaction; the one-sync publication carries no token), as a held PUT is never early
         if super::complete_sync::may_try_one_sync(
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
-            expected_head.is_some() || t.if_none_match_any,
+            expected_head.is_some() || t.if_none_match_any || a.writer.is_some(),
         ) && resolved.is_none()
         {
             let tmpl = CompleteRequest {
@@ -7626,14 +7714,17 @@ impl<S: ExecSource> SessionExec<S> {
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
+        // S5.12 step 2b (SEAM-06 §3.9 rows 7-9): the holder's Complete (its opened token) declares WriterLockHeld and
+        // requires the upload's held pin to be this holding; None is the token-less Complete, unchanged
+        let writer = a.writer.as_ref();
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
             super::spans::collect(|| match resolved.as_ref().or(host.pre_publish.as_ref()) {
                 None => host
                     .rt
-                    .block_on(complete_upload(host.meta.authority(), &req)),
-                Some(g) => gated_complete(host, g, &req),
+                    .block_on(complete_upload_held(host.meta.authority(), &req, writer)),
+                Some(g) => gated_complete(host, g, &req, writer),
             })
         })
         .map(super::spans::fold_back);
@@ -8281,6 +8372,7 @@ fn gated_complete<S: ExecSource>(
     host: &ExecHost<S>,
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
+    writer: Option<&nv_stx_object_io::pipeline::publication::HeldWriter>,
 ) -> Result<CompleteOutcome, NvStxError> {
     // S3.7 task 4b: the gate's refusal also goes to the S1 writer as ext.hook.denied, never changing it
     let audit = host
@@ -8288,8 +8380,12 @@ fn gated_complete<S: ExecSource>(
         .as_deref()
         .map(|s| s as &dyn super::hook_denied::DenialSink);
     complete_gated_audited(audit, g, req, |req, gate| {
-        host.rt
-            .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+        host.rt.block_on(complete_upload_gated_held(
+            host.meta.authority(),
+            req,
+            writer,
+            gate,
+        ))
     })
 }
 
@@ -8349,6 +8445,9 @@ pub(super) fn complete_gated_audited<R>(
             // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
+            // a Complete runs no earlier gate here: a bucket bound to put.admit, put.inspect or part-ready refuses the
+            // create (an upload created before such a binding is not covered yet)
+            &[],
         )
         .map_err(|(_, code)| {
             super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
@@ -8787,21 +8886,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // S4.6 slice 3: the holder's own PUT. admit matched the token with the capability's io fingerprint, so
                 // only that proof is opened here, before Accepted; the publication is then guarded by this exact lock
-                if let Some(proof) = admitted.lock.take() {
-                    let Some(cluster) = self.host.cluster else {
-                        tracing::error!("exec: a locked PUT on a storage with no admitted cluster");
-                        return code(RpcStatus::Internal, err::ERR_INTERNAL);
-                    };
-                    let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
-                        self.host.source.token_root();
-                    let Some(writer) =
-                        super::writer_lock::open_put_lock(&proof, &admitted.ctx, cluster, ring)
-                    else {
-                        // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
-                        let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
-                        return failure(engine_status(&e), &e);
-                    };
-                    admitted.writer = Some(writer);
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
                 }
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
@@ -8816,6 +8902,7 @@ impl<S: ExecSource> SessionExec<S> {
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
+                let pinned = admitted.binding;
                 let early = d.early_windows;
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
@@ -8834,6 +8921,7 @@ impl<S: ExecSource> SessionExec<S> {
                         package.map(|_| (list.as_deref(), meta.authority())),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         || self.put(admitted, scope, early, io, Default::default()),
                     ),
@@ -8843,6 +8931,7 @@ impl<S: ExecSource> SessionExec<S> {
                         meta.authority(),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         |gates| self.put(admitted, scope, early, io, gates),
                     ),
@@ -8889,6 +8978,11 @@ impl<S: ExecSource> SessionExec<S> {
             ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
+                // S5.12 step 2b (SEAM-06 §3.9): the holder's part, opened as a PUT's token before Accepted; its part
+                // commit then checks this exact holding (object-io `staged.writer`)
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
                 self.put(admitted, scope, 0, io, Default::default())
             }
@@ -8900,6 +8994,11 @@ impl<S: ExecSource> SessionExec<S> {
                     op,
                 },
             ) => {
+                // S5.12 step 2b (SEAM-06 §3.9): the holder's Create, opened as a PUT's token before anything is stored
+                // (an Abort presents none: nv-stx-rpc refuses one there)
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
                 // S2.7 3e (review M1, the XO's fail-closed ruling): on a resolving host, a CreateMultipartUpload on a
                 // bucket whose put.admit binding runs is refused before the upload is stored (nothing minted here,
                 // nothing written), as is one whose plan refuses or whose records cannot be read: no hook covers the
@@ -8933,16 +9032,25 @@ impl<S: ExecSource> SessionExec<S> {
                     upload_id,
                     expected_head,
                 },
-            ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(
+            ) => {
+                let parts = match collect_parts(t, io) {
+                    Ok(parts) => parts,
+                    Err((status, c)) => return code(status, c),
+                };
+                // S5.12 step 2b (SEAM-06 §3.9 rows 7-9): the holder's Complete, opened as a PUT's token once its part
+                // list is in, before anything is assembled; its publication then requires this exact holding and the
+                // upload's held pin
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
+                self.complete(
                     &admitted,
                     t,
                     &parts,
                     (generation, upload_id, expected_head),
                     io,
-                ),
-                Err((status, c)) => code(status, c),
-            },
+                )
+            }
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
     }
@@ -9146,8 +9254,8 @@ mod tests {
     /// S6.29 q121 (#2545 finding): the limits both starts store ([`limits_at_start`], through
     /// [`ExecHost::with_config_limits`]) from a configuration the real parser read. In a default-features build this is
     /// the product's function. DEFAULT: with neither key set the host keeps `EngineLimits::DEFAULT` whole, the size
-    /// gate at the per-arch default (128 MiB on x86_64, 0 elsewhere, #2259). ALLOW: a configured
-    /// `data_direct_min_object_bytes` (64 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
+    /// gate at the per-arch default (64 MiB on x86_64, 0 elsewhere; q121g). ALLOW: a configured
+    /// `data_direct_min_object_bytes` (32 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
     /// effective gate, every other limit unchanged. Bed builds: a configured `namespace_profiles.inline_max_bytes` is the
     /// effective `inline_max`. Every other build (DENY): `namespace_profiles` is an unknown key, refused at start, so a
     /// product keeps the engine's `inline_max`.
@@ -9165,12 +9273,12 @@ mod tests {
             "neither key set: the engine default"
         );
         let per_arch: u64 = if cfg!(target_arch = "x86_64") {
-            128 << 20
+            64 << 20
         } else {
             0
         };
         assert_eq!(d.direct_min_object_bytes, per_arch);
-        for n in [64u64 << 20, 0, 4 << 20, 5 << 30] {
+        for n in [32u64 << 20, 0, 4 << 20, 5 << 30] {
             let cfg = crate::config::tests::config_with("s629-lim-set", |v| {
                 v[crate::config::DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = serde_json::json!(n);
             })
@@ -9241,6 +9349,116 @@ mod tests {
             2,
             "one call per start"
         );
+    }
+
+    /// S6.29 P5 (q150): the product start serves the writer-lock acquire switch and gives its exec host the node's
+    /// SEAM-06 trusted time. As above (a product `ExecHost` needs a live PD), the product chain is read from
+    /// `src/serve.rs`: its constructor's chain must call `.with_writer_lock_acquire(cfg.writer_lock_acquire)`, and the
+    /// host must be given the sampler's handle, `.with_trusted_time(time.clone())`, right after the sampler is spawned and
+    /// before the host is shared; the bed chain keeps its own switch call. What the two calls let through is
+    /// `time_sampler::tests::s629_p5_a_product_writer_lock_acquire_needs_qualified_time_and_the_switch`.
+    #[test]
+    fn s629_p5_the_product_start_serves_the_switch_over_its_trusted_time() {
+        let start: String = include_str!("../serve.rs")
+            .lines()
+            .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let at = start
+            .find("crate::exec::serve::ExecHost::product(")
+            .expect("the product start");
+        let chain = &start[at..at + start[at..].find(';').unwrap()];
+        assert!(
+            chain.contains(".with_writer_lock_acquire(cfg.writer_lock_acquire)"),
+            "{chain}"
+        );
+        let spawn = "lettime=crate::time_sampler::spawn_product(&authority,&service,time_status);";
+        let s = start
+            .find(spawn)
+            .expect("the product start spawns its sampler");
+        let given = start[s..]
+            .find("lete=e.with_trusted_time(time.clone());")
+            .expect("the product host is given the sampler's handle");
+        let shared = start[s..]
+            .find("host:Arc::new(e)")
+            .expect("the product host is shared");
+        assert!(
+            given < shared,
+            "the handle is given before the host is shared"
+        );
+        assert_eq!(
+            start.matches(".with_writer_lock_acquire(").count(),
+            2,
+            "one per start"
+        );
+        assert_eq!(
+            start.matches(".with_trusted_time(").count(),
+            1,
+            "the product start only"
+        );
+    }
+
+    /// S6.29 P5 (pilot review HIGH): a product node's writer-lock state change never overtakes another member's
+    /// windowless one-sync acks. DENY: with the node's membership gate Unread (no record read yet) or Blocked (another
+    /// member declares windowless acks), acquire, release, reconcile and break are each refused retryable
+    /// AUTHORITY_UNAVAILABLE `MD_AUTHORITY_UNAVAILABLE`, before anything is read. ALLOW: with the gate Clear every op
+    /// passes; a heartbeat (no state change) passes in every state; a host with no gate (a bed, which keeps windows) or
+    /// no `BenchAck` passes as before (PRESERVE).
+    #[test]
+    fn s629_p5_a_product_lock_change_waits_for_a_clear_membership_gate() {
+        use super::super::bench_ack::BenchAck;
+        use super::super::membership::{GateState, PeerGate, Windowless};
+        let changes = [
+            px::WRITER_LOCK_OP_ACQUIRE,
+            px::WRITER_LOCK_OP_RELEASE,
+            px::WRITER_LOCK_OP_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK,
+        ];
+        let bed = Arc::new(BenchAck::default());
+        for op in changes.iter().chain([&px::WRITER_LOCK_OP_HEARTBEAT]) {
+            assert!(
+                writer_lock_peer_gate(*op, None).is_none(),
+                "no BenchAck, op {op}"
+            );
+            assert!(
+                writer_lock_peer_gate(*op, Some(&bed)).is_none(),
+                "no gate (a bed), op {op}"
+            );
+        }
+        let product = Arc::new(BenchAck::default());
+        let w = Arc::new(Windowless {
+            gate: PeerGate::unread(),
+            flaggable: true,
+            settled: Arc::new(|| true),
+        });
+        product.set_windowless(Arc::clone(&w));
+        for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {
+            w.gate.set(state, &[]);
+            assert!(
+                writer_lock_peer_gate(px::WRITER_LOCK_OP_HEARTBEAT, Some(&product)).is_none(),
+                "a heartbeat passes, {state:?}"
+            );
+            for op in changes {
+                let r = writer_lock_peer_gate(op, Some(&product));
+                if state == GateState::Clear {
+                    assert!(r.is_none(), "op {op} passes a Clear gate");
+                } else {
+                    let r = r.expect("refused");
+                    assert_eq!(
+                        r.status,
+                        RpcStatus::AuthorityUnavailable.to_wire(),
+                        "op {op} {state:?}"
+                    );
+                    assert_eq!(
+                        r.error.as_ref().map(|e| e.code),
+                        Some(md::MD_AUTHORITY_UNAVAILABLE.get())
+                    );
+                    assert!(r.body.is_none());
+                }
+            }
+        }
     }
 
     /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused

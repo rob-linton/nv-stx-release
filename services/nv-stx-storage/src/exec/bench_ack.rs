@@ -1162,8 +1162,9 @@ impl OneSyncFallback {
 /// than one holder still keeps versioned buckets on two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
-/// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
-/// writer-lock acquire (no SEAM-06 trusted clock yet), so the bed's `writer_lock_multi_node_fallback` never applies.
+/// has no `holders[]` row and builds no exec server). No writer-lock rule: S6.29 P5 serves a product acquire only on
+/// SEAM-06 trusted time with the switch on, and changes a lock only while this node's membership gate is Clear (no
+/// other member declares windowless acks, `exec::serve::writer_lock_peer_gate`), so no PUT needs to leave one-sync.
 pub(crate) async fn catalog_fallback<F, Fut>(
     one_sync: bool,
     stand_ins: &ProductStandIns,
@@ -1301,6 +1302,16 @@ impl BenchAck {
     /// gate is set (a bed, whose every node keeps a window), else the gate's Clear.
     pub(crate) fn peers_clear(&self) -> bool {
         self.windowless.get().is_none_or(|w| w.gate.clear())
+    }
+
+    /// q162 C: [`Self::peers_clear`] narrowed to `bucket`: always when no gate is set, else the gate serves it (Clear,
+    /// or Listed with `bucket` not listed by another member).
+    pub(crate) fn peers_clear_for(&self, bucket: BucketId) -> bool {
+        self.peers_clear()
+            || self
+                .windowless
+                .get()
+                .is_some_and(|w| w.gate.serves(bucket.as_bytes()))
     }
 
     /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
@@ -2028,9 +2039,10 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
-            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
-            // judged yet): refused as the replay's (retryable), never a stale answer
-            Some(_) if !self.peers_clear() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists in this bucket (q162 C: a listed
+            // bucket, or any while the gate is Blocked or this node's membership is not judged yet): refused as the
+            // replay's (retryable), never a stale answer
+            Some(r) if !self.peers_clear_for(r.bucket()) => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
@@ -2588,9 +2600,10 @@ pub(crate) fn cross_node_barrier_within(
     // S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
     // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
     // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
-    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's. Either alone refuses
-    // (XO ruling 19 Nov: the stricter of the two)
-    if ack.windowless_refuses() || !ack.peers_clear() {
+    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's; q162 C: only for a
+    // bucket another member lists while the gate is Listed. Either alone refuses (XO ruling 19 Nov: the stricter of the
+    // two)
+    if ack.windowless_refuses() || !ack.peers_clear_for(bucket) {
         return false;
     }
     ack.window

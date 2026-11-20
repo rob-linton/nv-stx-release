@@ -130,7 +130,7 @@ fn the_rules_serde_cannot_express_are_enforced() {
     refused(&edited("size = 1048576", ""), "a put needs `size`");
     refused(
         &edited("op  = \"list\"", "op  = \"list\"\nsize = 1"),
-        "`size` is for put only",
+        "`size` is for put and mpu-part only",
     );
     refused(
         &edited("probes = [\"s3-endpoint-reachable\"]", "probes = []"),
@@ -322,6 +322,10 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
     assert!(
         found.contains(&"lk/single-member-race".to_owned()),
         "the writer-lock race scenario was not discovered: {found:?}"
+    );
+    assert!(
+        found.contains(&"lk/single-member-mpu".to_owned()),
+        "the writer-lock multipart scenario was not discovered: {found:?}"
     );
     assert!(
         found.contains(&"io/storage-restart-read-back".to_owned()),
@@ -842,7 +846,7 @@ fn mgmt_step_rules_are_enforced() {
             "op              = \"mgmt\"",
             "op              = \"mgmt\"\nsize = 1",
         ),
-        "`size` is for put only, not mgmt",
+        "`size` is for put and mpu-part only, not mgmt",
     );
     refused(
         &mgmt_edited(
