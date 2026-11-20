@@ -9,6 +9,7 @@
 //! every shipped resource preset, must be at least `HASH_PERMITS x DEFAULT.m` plus headroom for the rest of the agent,
 //! and below its `MemoryMax`. The two hash figures come from the code, never from literals here, so a later rise in
 //! either moves this floor with it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 use nv_stx_auth::local::{password::PasswordPolicy, HASH_PERMITS};
 use std::path::{Path, PathBuf};
 
