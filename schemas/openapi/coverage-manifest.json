@@ -196,6 +196,9 @@
         "Node-local accounts (S0.7 WP-M0-07 task 7): node.admin creates (node.operator and/or node.read-only only), lists and disables them through /v1/system/accounts and nv-stxctl accounts;",
         "deny tests: the restricted session, read-only and operator accounts creating, node.admin/kms-officer/unknown roles, a disabled account's session;",
         "allow: both accounts read their node, the operator its footprint.",
+        "Tenant users (S3.6 slice 2, EN-D2-07): POST /v1/tenants/{tenant_id}/users creates a user and its first S3 key in a namespace of the tenant, for a system-home super administrator only (the tenant administrator's grant is deferred); the secret once, a replay with secret null;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, no binding, another tenant's namespace, an inactive one, no sealing key, initial_s3_credential not true;",
+        "allow: the created key resolves through LookupCredential, and the replay.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -206,7 +209,8 @@
         "me.get",
         "system.accounts.create",
         "system.accounts.disable",
-        "system.accounts.list"
+        "system.accounts.list",
+        "tenants.users.create"
       ],
       "owner": {
         "provider": null,
