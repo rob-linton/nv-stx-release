@@ -10,7 +10,9 @@
 //! S0.9 task 5 (CT-FFI-10; SEAM-10 §3.10): memory quarantined without proof of quiescence (a completion without
 //!   `QUIESCED`, such as a vendor error while no engine has `fence_proof = "vendor-documented"`, or an unproven
 //!   fence) fail-stops the engine: it is fenced with STOP, takes no new work, and its context reports not ready
-//!   (`NativeContext::ready`) until the process restarts.
+//!   (`NativeContext::ready`) until the process restarts. Under the context's `FailStopPolicy::ExitProcess` (the
+//!   product policy) the trip then ends the process for a supervised restart, and such a context refuses every submit
+//!   (`NativeError::DataPathUnbudgeted`) until a quarantine-budget path exists.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -612,6 +614,12 @@ impl Engine {
         if !self.dev.ctx.fail_stop.admits(self.failed) {
             return Err(NativeError::FailStopped);
         }
+        // SEAM-10 INV-FFI-08: a context whose fail-stop ends the process runs no data path until the quarantine-budget
+        // path exists, so no client-controlled input (rkey, offset, length) can end storage; the first PR that wires a
+        // product data path through Engine must bring the budget path with it. Nothing reaches the shim.
+        if !self.dev.ctx.on_fail_stop.admits_data_path() {
+            return Err(NativeError::DataPathUnbudgeted);
+        }
         let b = build(self.kind, &op)?;
         let raw = nvstx_op_t {
             hdr: nvstx_hdr_t {
@@ -704,21 +712,25 @@ impl Engine {
         // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof: the engine takes no new work, readiness
         // closes for the process, and the engine is fenced (STOP) so nothing queued reaches the device. What STOP
         // synthesizes for tasks still in the device arrives through `poll` and is quarantined like this one.
-        self.dev.ctx.trip_fail_stop(why);
-        if self.failed {
-            return;
+        // Readiness closes first (every engine refuses from here); the policy runs after the STOP fence, so an
+        // exiting process has stopped this engine's queue before it goes.
+        let tripped = self.dev.ctx.fail_stop.trip();
+        if !self.failed {
+            self.failed = true;
+            if stop {
+                let (r, res) =
+                    ffi::engine_fence(self.dev.ctx.table(), self.handle, FenceMode::Stop as u32);
+                let outcome = fence_outcome(FenceMode::Stop, r, res.outcome);
+                tracing::warn!(
+                    reason = why,
+                    ?outcome,
+                    synthesized = res.tasks_synthesized,
+                    "nvidia engine fail-stopped and fenced (STOP)"
+                );
+            }
         }
-        self.failed = true;
-        if stop {
-            let (r, res) =
-                ffi::engine_fence(self.dev.ctx.table(), self.handle, FenceMode::Stop as u32);
-            let outcome = fence_outcome(FenceMode::Stop, r, res.outcome);
-            tracing::warn!(
-                reason = why,
-                ?outcome,
-                synthesized = res.tasks_synthesized,
-                "nvidia engine fail-stopped and fenced (STOP)"
-            );
+        if tripped {
+            self.dev.ctx.fail_stopped(why, self.kind);
         }
     }
 
@@ -804,7 +816,7 @@ impl Drop for Engine {
             // SEAM-10 INV-FFI-08: memory quarantined without quiescence proof closes the context's readiness.
             self.dev
                 .ctx
-                .trip_fail_stop("engine dropped with tasks outstanding");
+                .trip_fail_stop("engine dropped with tasks outstanding", self.kind);
         }
         if let Err(e) = ffi::engine_close(self.dev.ctx.table(), self.handle) {
             tracing::warn!(status = ?e.status, message_id = e.message_id, "engine_close refused; engine left open");
@@ -815,6 +827,264 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::Write as _;
+    use std::sync::PoisonError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nv_stx_nvidia_sys::ShimHandle;
+
+    use crate::admit::{NodeMode, SignatureState};
+    use crate::context::{ContextConfig, NativeContext, ShimLibrary};
+    use crate::ffi::{OwnedBuffer, RegistrableMemory, mock};
+    use crate::lifecycle::{FAIL_STOP_EXIT_STATUS, FailStopPolicy};
+    use crate::region::{Access, Region};
+
+    /// Counts ERROR events; with `stderr`, also writes each one's fields as one line to stderr, the product sink (the
+    /// child's report to its parent, since the child cannot return).
+    struct ErrorLines {
+        errors: Arc<AtomicUsize>,
+        stderr: bool,
+    }
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={:?} ", f.name(), v);
+        }
+    }
+
+    impl tracing::Subscriber for ErrorLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            if *e.metadata().level() != tracing::Level::ERROR {
+                return;
+            }
+            self.errors.fetch_add(1, Ordering::SeqCst);
+            if self.stderr {
+                let mut f = Fields(String::new());
+                e.record(&mut f);
+                f.0.push('\n');
+                let _ = std::io::stderr().write_all(f.0.as_bytes());
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A context over the mock's engine half, with `policy`.
+    fn context(policy: FailStopPolicy) -> NativeContext {
+        let lib = ShimLibrary::from_handle(
+            ShimHandle::from_table(mock::table_engines()),
+            SignatureState::UnsignedDevelopment,
+            &[7; 32],
+            NodeMode::Development,
+        )
+        .expect("mock library");
+        NativeContext::create(
+            lib,
+            ContextConfig {
+                development_mode: true,
+                on_fail_stop: policy,
+                ..ContextConfig::default()
+            },
+        )
+        .expect("context")
+    }
+
+    /// Two registered 4 KiB regions on `dev`.
+    fn regions(dev: &Arc<Device>) -> (Region, Region) {
+        let reg = || {
+            let mem: Arc<dyn RegistrableMemory> = Arc::new(OwnedBuffer::new(4096).expect("buf"));
+            Region::register(dev, mem, Access::LOCAL_RW, OwnerTag(9)).expect("region")
+        };
+        (reg(), reg())
+    }
+
+    /// A DMA copy of `MOCK_TASK_BYTES` from `a` to `b`.
+    fn copy<'r>(a: &'r Region, b: &'r Region) -> Op<'r> {
+        Op::DmaCopy {
+            src: a.range(0, mock::MOCK_TASK_BYTES).expect("src"),
+            dst: b.range(0, mock::MOCK_TASK_BYTES).expect("dst"),
+        }
+    }
+
+    /// Whether engine `e` ever handed a task to the shim.
+    fn sent(e: &Engine) -> bool {
+        mock::SENT_BY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&e.handle.raw)
+    }
+
+    const CHILD_ENV: &str = "NVSTX_TEST_FAIL_STOP_CHILD";
+    const CHILD_TEST: &str = "engine::tests::ct_ffi_10_exit_process_ends_the_process_with_its_status_and_a_fresh_one_works";
+
+    /// CT-FFI-10 / S0.9 task 5, the product policy end to end over the mock shim, in two processes:
+    /// - the child (this test re-run with `CHILD_ENV`): a context with `ExitProcess(FAIL_STOP_EXIT_STATUS)` is ready;
+    ///   its submit is refused with `DataPathUnbudgeted` and reaches nothing (DENY); an unproven STOP fence trips the
+    ///   latch, which writes one audit line and ends the process with exactly the status;
+    /// - the parent: reads that status and the one line, then a fresh context in this other process is ready, discovers,
+    ///   and (Latch, the harness policy) submits and reaps a task (ALLOW).
+    #[test]
+    fn ct_ffi_10_exit_process_ends_the_process_with_its_status_and_a_fresh_one_works() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let errors = Arc::new(AtomicUsize::new(0));
+            let sub = ErrorLines {
+                errors,
+                stderr: true,
+            };
+            tracing::subscriber::with_default(sub, || {
+                let ctx = context(FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS));
+                assert!(ctx.ready());
+                let dev = ctx.open_device("mock0").expect("device");
+                let mut e =
+                    Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+                let (a, b) = regions(&dev);
+                assert_eq!(
+                    e.submit(OwnerTag(9), 1, copy(&a, &b)).err(),
+                    Some(NativeError::DataPathUnbudgeted)
+                );
+                assert!(!sent(&e), "a refused submit reaches nothing");
+                assert!(ctx.ready(), "a refusal is not a fail-stop");
+                // The trip: never returns under ExitProcess.
+                let _ = e.fence(FenceMode::Stop);
+                panic!("ExitProcess returned from the fail-stop");
+            });
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run the child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(FAIL_STOP_EXIT_STATUS)),
+            "child: {:?}\nstderr:\n{stderr}",
+            out.status
+        );
+        let audit: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("fail-stopped"))
+            .collect();
+        assert_eq!(audit.len(), 1, "exactly one audit line:\n{stderr}");
+        for field in [
+            "reason=\"fence without proof of quiescence\"",
+            "quarantined_bytes=0",
+            "engine_kind=Dma",
+            "action=\"exit_process\"",
+            &format!("exit_status={FAIL_STOP_EXIT_STATUS}"),
+        ] {
+            assert!(audit[0].contains(field), "{field} in {}", audit[0]);
+        }
+
+        // A fresh process (this one): the restarted product context is ready and discovers ...
+        let product = context(FailStopPolicy::default());
+        assert!(product.ready());
+        assert_eq!(product.discover(&["mock0"]).expect("discover").len(), 1);
+        // ... and a fresh context submits and reaps successfully (Latch: the policy that admits a data path today).
+        let ctx = context(FailStopPolicy::Latch);
+        let dev = ctx.open_device("mock0").expect("device");
+        let mut e = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+        let (a, b) = regions(&dev);
+        let t = e.submit(OwnerTag(9), 7, copy(&a, &b)).expect("submit");
+        assert!(sent(&e));
+        let mut done = Vec::new();
+        assert_eq!(e.poll(&mut done, 4).expect("poll"), 1);
+        assert_eq!(
+            done,
+            [Completion::Ok {
+                task: t,
+                correlation: 7,
+                bytes_out: mock::MOCK_TASK_BYTES
+            }]
+        );
+        assert!(ctx.ready());
+    }
+
+    /// S0.9 task 5: the Latch policy never exits. A successful call through the engine first (ALLOW), then an unproven
+    /// STOP trips the latch: the process carries on, exactly one audit line is written, readiness is closed and every
+    /// submit is refused with `FailStopped` (DENY); a second unproven fence writes no second line.
+    #[test]
+    fn ct_ffi_10_latch_policy_never_exits() {
+        let errors = Arc::new(AtomicUsize::new(0));
+        let sub = ErrorLines {
+            errors: errors.clone(),
+            stderr: false,
+        };
+        tracing::subscriber::with_default(sub, || {
+            let ctx = context(FailStopPolicy::Latch);
+            let dev = ctx.open_device("mock0").expect("device");
+            let mut e =
+                Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+            let (a, b) = regions(&dev);
+            e.submit(OwnerTag(9), 1, copy(&a, &b)).expect("submit");
+            let mut done = Vec::new();
+            assert_eq!(e.poll(&mut done, 4).expect("poll"), 1);
+            assert_eq!(
+                e.fence(FenceMode::Stop).expect("fence"),
+                FenceOutcome::Unproven
+            );
+            // Still running: Latch did not exit.
+            assert!(!ctx.ready());
+            assert_eq!(errors.load(Ordering::SeqCst), 1, "one audit line");
+            assert_eq!(
+                e.submit(OwnerTag(9), 2, copy(&a, &b)).err(),
+                Some(NativeError::FailStopped)
+            );
+            let mut e2 =
+                Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine 2");
+            assert_eq!(
+                e2.submit(OwnerTag(9), 3, copy(&a, &b)).err(),
+                Some(NativeError::FailStopped)
+            );
+            assert!(!sent(&e2));
+            let _ = e2.fence(FenceMode::Stop);
+            assert_eq!(errors.load(Ordering::SeqCst), 1, "the latch logs once");
+        });
+    }
+
+    /// S0.9 task 5 (XO, review MED-2): a product-policy context takes no data-path work until a quarantine budget
+    /// exists. DENY: its submit is refused with `DataPathUnbudgeted`, nothing reaches the shim, nothing trips, the
+    /// process carries on; ALLOW: a Latch context on the same shim submits.
+    #[test]
+    fn ct_ffi_10_product_policy_refuses_submit_without_a_budget() {
+        let ctx = context(FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS));
+        let dev = ctx.open_device("mock0").expect("device");
+        let mut e = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+        let (a, b) = regions(&dev);
+        for c in 0..3 {
+            assert_eq!(
+                e.submit(OwnerTag(9), c, copy(&a, &b)).err(),
+                Some(NativeError::DataPathUnbudgeted)
+            );
+        }
+        assert!(!sent(&e));
+        assert_eq!(e.in_flight(), 0);
+        assert!(ctx.ready());
+        drop((e, a, b));
+
+        let latch = context(FailStopPolicy::Latch);
+        let dev = latch.open_device("mock0").expect("device");
+        let mut e = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+        let (a, b) = regions(&dev);
+        e.submit(OwnerTag(9), 1, copy(&a, &b)).expect("submit");
+        assert!(sent(&e));
+        let mut done = Vec::new();
+        assert_eq!(e.poll(&mut done, 4).expect("poll"), 1);
+    }
 
     fn err(status: ShimStatus) -> Result<(), ffi::CallError> {
         Err(ffi::CallError {

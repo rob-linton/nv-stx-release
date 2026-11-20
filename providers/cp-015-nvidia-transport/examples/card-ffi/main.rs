@@ -823,6 +823,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         lib,
         ContextConfig {
             development_mode: true,
+            // the harness observes the latched state (CT-FFI-10), so it never takes the product's exit policy
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch,
             ..ContextConfig::default()
         },
     )

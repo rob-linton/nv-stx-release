@@ -219,6 +219,43 @@ pub fn fail_stops(action: ReapAction) -> bool {
     action == ReapAction::Quarantine
 }
 
+/// The process exit status of a fail-stop under [`FailStopPolicy::ExitProcess`] (S0.9 task 5, CT-FFI-10), the one
+/// definition. One dedicated status, so the journal and the supervisor tell a native fail-stop from every other exit:
+/// 150 opens the LSB range reserved for application use (150-199). It is outside sysexits (64-78, the service statuses
+/// of `nv_stx_runtime::exit`, whose 64, 69 and 78 are never restarted) and below systemd's own 200-243, and no other
+/// nv-stx process exits with it. It is a plain exit, never a signal: systemd logs `code=exited, status=150`.
+pub const FAIL_STOP_EXIT_STATUS: u8 = 150;
+
+/// What a context does when its fail-stop latch trips (S0.9 task 5, CT-FFI-10).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FailStopPolicy {
+    /// Close readiness and refuse new work for the rest of the process, which carries on. For harnesses and tests
+    /// that observe the latched state (card-ffi, doca-kat, the live tests); chosen explicitly, never the default.
+    Latch,
+    /// Close readiness, write the one audit line, then end the process at once with this status so that its
+    /// supervisor restarts it. The product policy and the default. Such a context runs no data path yet
+    /// ([`FailStopPolicy::admits_data_path`]).
+    ExitProcess(u8),
+}
+
+impl Default for FailStopPolicy {
+    /// The product choice: a context nobody configured fails closed (no data path) and never needs an operator to
+    /// recover from a fail-stop.
+    fn default() -> Self {
+        Self::ExitProcess(FAIL_STOP_EXIT_STATUS)
+    }
+}
+
+impl FailStopPolicy {
+    /// Whether an engine of a context with this policy may submit work: only under [`FailStopPolicy::Latch`].
+    // SEAM-10 INV-FFI-08: an exiting context refuses every submit until the quarantine-budget path exists, so nothing
+    // a client controls (rkey, offset, length) can end the process; the first PR that wires a product data path
+    // through Engine must bring that budget path with it (client-attributable errors fail one request only).
+    pub fn admits_data_path(self) -> bool {
+        matches!(self, Self::Latch)
+    }
+}
+
 /// One accepted task: what it pins and what a successful completion must report.
 pub struct InFlight<H> {
     pub holders: H,
@@ -409,6 +446,20 @@ mod tests {
         assert!(f.trip());
         assert!(!f.trip(), "the latch trips once");
         assert!(!f.ready() && !f.admits(false) && !f.admits(true));
+    }
+
+    /// S0.9 task 5: the product policy is the default and exits with the dedicated status; DENY: it admits no data
+    /// path (no quarantine budget yet); ALLOW: the harness's Latch does.
+    #[test]
+    fn ct_ffi_10_product_policy_is_the_default_and_admits_no_data_path() {
+        assert_eq!(
+            FailStopPolicy::default(),
+            FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS)
+        );
+        assert!(![0, 64, 69, 78].contains(&FAIL_STOP_EXIT_STATUS));
+        assert!(!FailStopPolicy::default().admits_data_path());
+        assert!(!FailStopPolicy::ExitProcess(1).admits_data_path());
+        assert!(FailStopPolicy::Latch.admits_data_path());
     }
 
     #[test]
