@@ -138,6 +138,7 @@ pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
 /// `mgt.namespace.key_rewrap_step` (owner SEAM-17).
 pub const MGT_NAMESPACE_KEY_REWRAP_STEP: u32 = 0x0007_001E;
+
 /// `mgt.frontend_config.internal_read` (owner SEAM-12).
 pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
 
