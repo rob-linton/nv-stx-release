@@ -2422,9 +2422,9 @@ fn q163_b_a_dead_members_buckets_serve_again_after_the_timeout_with_one_record_a
 }
 
 /// q163 = B: a member that returns before the timeout resolves as before and no loss is recorded. X's new process
-/// (lease generation 2: a new lease row, as its rejoin writes) rejoins Joining with its list carried, so Y keeps refusing
-/// B; once X's start settled, its demotion clears its flag and list itself, and B serves. Y's later passes, long past
-/// the timeout, find no Fenced listing member: no LIST_EXPIRED record, no WARN, no report.
+/// (lease generation 2: a new lease row, as its rejoin writes; its start replay settled) rejoins Joining over its Fenced
+/// entry beside Y, so the same pass demotes it and clears its flag and list itself, and B serves on Y. Y's later passes,
+/// long past the timeout, find no Fenced listing member: no LIST_EXPIRED record, no WARN, no report.
 #[test]
 fn q163_b_a_member_that_returns_before_the_timeout_resolves_with_no_loss_record() {
     use super::bench_ack::{BenchAck, cross_node_barrier};
@@ -2455,24 +2455,17 @@ fn q163_b_a_member_that_returns_before_the_timeout_resolves_with_no_loss_record(
     // its start replay left nothing pending: it may rejoin over its Fenced entry (as `serve.rs` sets it)
     xl.allow_rejoin(super::bench_replay::FinalCounts::default());
     let xr = GenRows::at(2);
-    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let (renewal, events) = super::tests::captured(|| renew_and_join(&xl, &xr, Some(&xj)));
     let back = own_of(&map, x);
-    assert_eq!(back.member_state(), MemberState::Joining);
     assert_eq!(
-        back.pending_buckets,
-        vec![b.as_bytes().to_vec()],
-        "the join carries the list"
+        back.member_state(),
+        MemberState::Joining,
+        "X's return did not join: {renewal:?} joined={} {events}",
+        xl.joined()
     );
-    let _ = renew_and_join(&yl, &yr, Some(&yj));
-    assert!(
-        !cross_node_barrier(&ya, &scope, b),
-        "B served while X reconciles"
-    );
-    // X settles: its demotion, then the flag and list clear (its own CAS)
-    for _ in 0..3 {
-        let _ = renew_and_join(&xl, &xr, Some(&xj));
-    }
-    let resolved = own_of(&map, x);
+    // X's start settled (nothing pending), and it joined beside Y: the same pass demotes it and clears its own flag
+    // and list (its own CAS), so the list is resolved by the member itself
+    let resolved = back;
     assert!(
         !resolved.windowless_acks && !resolved.lists_pending(),
         "{resolved:?}"
