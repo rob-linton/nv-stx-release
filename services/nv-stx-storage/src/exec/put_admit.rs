@@ -84,18 +84,33 @@ fn worker_of(
 }
 
 /// (S2.7 3e) The `object.pre-publish` gate one plan installs on a PUT or a Complete: the binding's worker, a required
-/// gate (`deny`), named by its release on each `ext.hook` span. It mints no receipts: the worker's answer decides,
-/// rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
+/// gate (`deny`), named by its release on each `ext.hook` span. S3.3 (WP-D2-03 tasks 1-2): on a resolver with a node,
+/// each answer mints a receipt authored by the stored binding at the bucket's binding-set generation, the kernel's
+/// release decision needs it clean for this exact candidate, and the version release row records it
+/// ([`ReceiptBook::for_binding`](super::receipts::ReceiptBook::for_binding)). A resolver with no node mints none: the
+/// worker's answer decides alone, rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
 fn pre_publish_of(
     resolver: &Resolver,
     plan: (Plan, Option<Bound>),
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    Ok(worker_of(resolver, plan)?.map(|(w, b)| PrePublishGate {
-        gate: Arc::new(w),
-        package: b.release,
-        optional: false,
-        receipts: None,
-    }))
+    worker_of(resolver, plan)?
+        .map(|(w, b)| {
+            let receipts = match resolver.node() {
+                None => None,
+                // SEAM-16 INV-EXT-18: a bound gate whose receipts cannot be authored is refused, never run receiptless
+                Some(node) => Some(Arc::new(
+                    super::receipts::ReceiptBook::for_binding(node, &b)
+                        .ok_or((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))?,
+                )),
+            };
+            Ok(PrePublishGate {
+                gate: Arc::new(w),
+                package: b.release,
+                optional: false,
+                receipts,
+            })
+        })
+        .transpose()
 }
 
 /// S3.4 T5 (SEAM-21 INV-ADM-48): each bound bucket's `plugin_jobs` held by this process's PUTs in flight. A PUT whose
@@ -504,50 +519,17 @@ pub(crate) fn supervised(
 pub(crate) fn grants(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver>> {
-    use nv_stx_extension::broker::egress::{
-        Egress, EgressNet, WebhookDestination, WebhookDestinations, WebhookEgress, webhook_files,
-    };
+    use nv_stx_extension::broker::egress::{Egress, WebhookEgress};
     use nv_stx_extension::sandbox::unit_launch::HostGrant;
     use nv_stx_extension::supervisor::WorkerKey;
-    use nv_stx_types::generation::ConfigGeneration;
     use nv_stx_types::id::{BindingId, NamespaceId};
+    const DEV_WORKER_TABLE: &str = "dev_worker";
     if w.capabilities.is_empty() {
         return Ok(None);
     }
-    // the rule broken and the destination's name, never the key or the URL
-    let invalid = |what: &str, why: &dyn std::fmt::Display| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("[dev_worker] {what}: {why}"),
-        )
-    };
     let reach = match &w.webhooks {
         None => None,
-        Some(h) => {
-            let mut items = Vec::with_capacity(h.destinations.len());
-            for d in &h.destinations {
-                let what = format!("webhook_destination {:?}", d.name);
-                let key =
-                    webhook_files::read_key_file(&d.key_file).map_err(|e| invalid(&what, &e))?;
-                let ns = NamespaceId::from_bytes(d.namespace)
-                    .map_err(|_| invalid(&what, &"namespace is not an ns_ ID"))?;
-                items.push(
-                    WebhookDestination::new(&d.name, ns, &d.url, key)
-                        .map_err(|e| invalid(&what, &e))?,
-                );
-            }
-            // one configuration generation for the process's lifetime: read once, before any launch
-            let generation = ConfigGeneration::new(1)
-                .ok_or_else(|| invalid("webhook_destination", &"configuration generation 1"))?;
-            let set = WebhookDestinations::new(generation, items)
-                .map_err(|e| invalid("webhook_destination", &e))?;
-            let pem =
-                webhook_files::read_bounded_file(&h.trust_anchors, webhook_files::MAX_ANCHOR_FILE)
-                    .map_err(|e| invalid("webhook_trust_anchors", &e))?;
-            let net = EgressNet::production_from_pem(&pem)
-                .map_err(|e| invalid("webhook_trust_anchors", &e))?;
-            Some((Arc::new(set), net))
-        }
+        Some(h) => Some(super::resolver::webhook_reach(DEV_WORKER_TABLE, h)?),
     };
     let capabilities = w.capabilities.clone();
     Ok(Some(Arc::new(move |key: &WorkerKey| {

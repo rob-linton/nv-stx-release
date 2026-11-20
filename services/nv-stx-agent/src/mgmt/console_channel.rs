@@ -1413,9 +1413,15 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
-                                    // S2.11 slice 2: the dump ops wait on the helper, off this task
+                                    // S2.11 slices 2 and 3: the dump and profile ops wait on the helper, off this task
                                     Ok(ConsoleOp::Dev(op))
-                                        if matches!(op.handler, dev::Handler::DumpsCapture | dev::Handler::DumpsList) =>
+                                        if matches!(
+                                            op.handler,
+                                            dev::Handler::DumpsCapture
+                                                | dev::Handler::DumpsList
+                                                | dev::Handler::DumpsFetch
+                                                | dev::Handler::ProfilesStart
+                                        ) =>
                                     {
                                         dev::dumps(op, &req, tt.binding_id, self.packages.as_ref()).await
                                     }

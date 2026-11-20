@@ -884,6 +884,9 @@ pub(crate) struct ProductHandler {
     /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
     /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
     releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of a release's declared `config.validate` callback (the binding resolver on a product start),
+    /// or `None`: a binding create under such a release is refused `MGT_VALIDATION_UNAVAILABLE`.
+    callback: Option<Arc<dyn descriptor::SettingsCallback>>,
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
@@ -897,6 +900,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
+    /// only; `SessionResolveDeps::system_root`).
+    system_root: crate::first_tenant::SystemRootCache,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1351,12 +1357,14 @@ impl ProductHandler {
             staged_release: None,
             staged_descriptor: None,
             releases: None,
+            callback: None,
             backup_development: false,
             #[cfg(feature = "dev-gate")]
             repository: None,
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            system_root: crate::first_tenant::SystemRootCache::default(),
         }
     }
 
@@ -1402,6 +1410,15 @@ impl ProductHandler {
         self.staged_descriptor
             .as_deref()
             .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.8) This handler with `callback` as the runner of declared `config.validate` callbacks.
+    pub(crate) fn with_callback(
+        mut self,
+        callback: Option<Arc<dyn descriptor::SettingsCallback>>,
+    ) -> Self {
+        self.callback = callback;
+        self
     }
 
     /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
@@ -1652,6 +1669,26 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
+        // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names
+        // the root; no statement, no record, another statement's or a failed read is None (fail closed), and only a
+        // positive answer is cached (the record is insert-only and never deleted)
+        self.system_root
+            .get_or_read(self.statement_digest, |digest| {
+                let live = session_live(&self.own, self.local);
+                let deadline = nv_stx_errors::Deadline::after(
+                    std::time::Instant::now(),
+                    crate::first_tenant::SYSTEM_ROOT_READ_BUDGET,
+                );
+                self.rt.block_on(crate::first_tenant::read_system_root_now(
+                    self.authority.authority(),
+                    &live,
+                    &self.local,
+                    digest,
+                    deadline,
+                ))
+            })
+    }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
         // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
@@ -1874,6 +1911,7 @@ pub(crate) fn start(
             .with_staged_release(staged.release)
             .with_staged_descriptor(staged.descriptor)
             .with_releases(staged.releases)
+            .with_callback(staged.callback)
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
@@ -1917,6 +1955,8 @@ pub(crate) struct Staged {
     pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
     /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
     pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    /// (S2.8) The runner of declared `config.validate` callbacks; `None` refuses every settings write under one.
+    pub(crate) callback: Option<Arc<dyn descriptor::SettingsCallback>>,
 }
 
 /// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
@@ -1972,7 +2012,7 @@ mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.2-C: the System super-admin grant
-mod system_role_binding;
+pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

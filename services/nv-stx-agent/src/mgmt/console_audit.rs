@@ -635,6 +635,213 @@ pub(crate) fn storage_fault_decoded(
     decode(&bytes).map_err(CoreAuditError::Codec)
 }
 
+/// `action` of `tel.capture.created`: the card op `dev.dumps.capture` (nv-stx3 as SEAM-18 owner, 18 November 2026).
+pub(crate) const ACTION_DEV_DUMPS_CAPTURE: u32 = 121;
+
+/// What the card's J1 `tel.capture.created` record (0x000C0004; S2.11 slice 2b) of one development core dump records:
+/// ids, digests, sizes and counts only, never memory bytes, a path, a symbol or an environment.
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureCreated {
+    /// The binding's console delegate (the actor).
+    pub(crate) principal: [u8; 16],
+    pub(crate) capture_id: [u8; 16],
+    pub(crate) installation_id: [u8; 16],
+    pub(crate) instance: String,
+    /// The development session (the target).
+    pub(crate) dev_session: [u8; 16],
+    pub(crate) development_epoch: std::num::NonZeroU64,
+    pub(crate) journal_seq: u64,
+    pub(crate) release: [u8; 32],
+    pub(crate) core_size: u64,
+    pub(crate) core_sha256: [u8; 32],
+    pub(crate) truncated_bytes: u64,
+    pub(crate) unreadable_segments: u64,
+}
+
+/// The `tel.capture.created` event of `c`, unencoded: the card's J1 node stream, actor the delegate, target the
+/// development session, action 121, mode stamp `Development` at the capture's epoch.
+pub(crate) fn capture_created_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    c: &CaptureCreated,
+) -> AuditEvent {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        nv_stx_telemetry::audit::kinds::TEL_CAPTURE_CREATED,
+        c.dev_session,
+        Some(Details::TelCaptureCreated(proto::TelCaptureCreated {
+            common: Some(proto::MgtCommon {
+                origin: proto::MgtOrigin::ConsoleChannel as i32,
+                operation_name: "dev.dumps.capture".into(),
+                route_registry_version: 1,
+                accepted_async: false,
+            }),
+            capture_id: c.capture_id.to_vec(),
+            installation_id: c.installation_id.to_vec(),
+            instance: c.instance.clone(),
+            dev_session_id: c.dev_session.to_vec(),
+            development_epoch: c.development_epoch.get(),
+            journal_seq: c.journal_seq,
+            release_sha256: hex(&c.release),
+            core_size: c.core_size,
+            core_sha256: hex(&c.core_sha256),
+            truncated_bytes: c.truncated_bytes,
+            unreadable_segments: c.unreadable_segments,
+            may_contain_secrets: true,
+            class: "dev-capture".into(),
+        })),
+    );
+    ev.action = ACTION_DEV_DUMPS_CAPTURE;
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::Principal(proto::PrincipalActor {
+            principal_id: c.principal.to_vec(),
+            realm: REALM.into(),
+            ..Default::default()
+        })),
+    });
+    if let Some(t) = ev.target.as_mut() {
+        t.resource_kind = "development_session".into();
+    }
+    ev.mode = Some(proto::ModeStamp {
+        mode: Some(Mode::Development(proto::Development {
+            epoch: c.development_epoch.get(),
+            signature_policy: proto::SignaturePolicy::Bypassed as i32,
+        })),
+    });
+    ev
+}
+
+/// [`capture_created_event`] under a fresh event ID, encoded and decoded (validated) for the journal's audit-only door.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn capture_created_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    c: &CaptureCreated,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes = encode(&capture_created_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        c,
+    ))
+    .map_err(CoreAuditError::Codec)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
+/// `action` of `tel.profile.created`: the card op `dev.profiles.start` (nv-stx3 as SEAM-18 owner, 18 November 2026).
+pub(crate) const ACTION_DEV_PROFILES_START: u32 = 123;
+
+/// What the card's J1 `tel.profile.created` record (0x000C0005; S2.11 slice 3) of one development CPU profile records:
+/// ids, digests, sizes and the parameters actually used only, never samples, a path, a symbol or an environment.
+#[derive(Debug, Clone)]
+pub(crate) struct ProfileCreated {
+    /// The binding's console delegate (the actor).
+    pub(crate) principal: [u8; 16],
+    pub(crate) capture_id: [u8; 16],
+    pub(crate) installation_id: [u8; 16],
+    pub(crate) instance: String,
+    /// The development session (the target).
+    pub(crate) dev_session: [u8; 16],
+    pub(crate) development_epoch: std::num::NonZeroU64,
+    pub(crate) journal_seq: u64,
+    pub(crate) release: [u8; 32],
+    pub(crate) profile_size: u64,
+    pub(crate) profile_sha256: [u8; 32],
+    /// The seconds the helper actually recorded (1-5).
+    pub(crate) seconds: u64,
+    /// The sampling frequency the helper actually used (1-999).
+    pub(crate) frequency_hz: u64,
+    /// Samples perf reported lost; `None` when not read (never 0 for unknown).
+    pub(crate) samples_lost: Option<u64>,
+}
+
+/// The `tel.profile.created` event of `p`, unencoded: the card's J1 node stream, actor the delegate, target the
+/// development session, action 123, mode stamp `Development` at the profile's epoch.
+pub(crate) fn profile_created_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    p: &ProfileCreated,
+) -> AuditEvent {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        nv_stx_telemetry::audit::kinds::TEL_PROFILE_CREATED,
+        p.dev_session,
+        Some(Details::TelProfileCreated(proto::TelProfileCreated {
+            common: Some(proto::MgtCommon {
+                origin: proto::MgtOrigin::ConsoleChannel as i32,
+                operation_name: "dev.profiles.start".into(),
+                route_registry_version: 1,
+                accepted_async: false,
+            }),
+            capture_id: p.capture_id.to_vec(),
+            installation_id: p.installation_id.to_vec(),
+            instance: p.instance.clone(),
+            dev_session_id: p.dev_session.to_vec(),
+            development_epoch: p.development_epoch.get(),
+            journal_seq: p.journal_seq,
+            release_sha256: hex(&p.release),
+            profile_size: p.profile_size,
+            profile_sha256: hex(&p.profile_sha256),
+            seconds: p.seconds,
+            frequency_hz: p.frequency_hz,
+            samples_lost: p.samples_lost,
+            may_contain_secrets: true,
+            class: "dev-profile".into(),
+        })),
+    );
+    ev.action = ACTION_DEV_PROFILES_START;
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::Principal(proto::PrincipalActor {
+            principal_id: p.principal.to_vec(),
+            realm: REALM.into(),
+            ..Default::default()
+        })),
+    });
+    if let Some(t) = ev.target.as_mut() {
+        t.resource_kind = "development_session".into();
+    }
+    ev.mode = Some(proto::ModeStamp {
+        mode: Some(Mode::Development(proto::Development {
+            epoch: p.development_epoch.get(),
+            signature_policy: proto::SignaturePolicy::Bypassed as i32,
+        })),
+    });
+    ev
+}
+
+/// [`profile_created_event`] under a fresh event ID, encoded and decoded (validated) for the journal's audit-only door.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn profile_created_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    p: &ProfileCreated,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes = encode(&profile_created_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        p,
+    ))
+    .map_err(CoreAuditError::Codec)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
 /// `action` of the card's `mgt.devmode.test_clock_script_set` record: SEAM-17 MGT audit_code 143,
 /// `dev.sessions.cards.test_clock.set` (test-clock slice (c); the console's `PUT D/cards/{node_id}/test-clock`).
 pub(crate) const ACTION_DEV_TEST_CLOCK_SET: u32 = 143;
@@ -1110,6 +1317,99 @@ mod tests {
                 }
             ),
             Err(CoreAuditError::Codec(_))
+        ));
+    }
+
+    fn profile() -> ProfileCreated {
+        let mut sha = [0u8; 32];
+        for (c, b) in sha.chunks_mut(8).zip(std::iter::repeat([
+            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ])) {
+            c.copy_from_slice(&b);
+        }
+        ProfileCreated {
+            principal: id(*b"pr", 7),
+            capture_id: id(*b"cp", 0x31),
+            installation_id: id(*b"in", 0x17),
+            instance: "cp-023".to_owned(),
+            dev_session: id(*b"ds", 0x15),
+            development_epoch: std::num::NonZeroU64::new(3).unwrap(),
+            journal_seq: 11,
+            release: [0xab; 32],
+            profile_size: 262_144,
+            profile_sha256: sha,
+            seconds: 5,
+            frequency_hz: 99,
+            samples_lost: Some(0),
+        }
+    }
+
+    /// S2.11 slice 3: the `tel.profile.created` event (0x000C0005) is byte-identical to the reference golden built from
+    /// the same inputs (`samples_lost` present as 0, which the optional field writes).
+    #[test]
+    fn the_profile_created_event_matches_the_reference_golden() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        let ev = profile_created_event(eid(85), id(*b"nd", 1), T0 + 85, &profile());
+        assert_eq!(encode(&ev).unwrap(), vector("kind-tel-profile-created"));
+    }
+
+    /// ALLOW: the built profile record decodes and validates as 0x000C0005, action 123, a secret-bearing dev-profile,
+    /// with `samples_lost` absent when not read. DENY: the same event with class `dev-capture`, with
+    /// `may_contain_secrets` false, or with seconds 6 is refused by the envelope decode (bytes built past the encoder).
+    #[test]
+    fn the_profile_record_is_a_secret_bearing_dev_profile() {
+        let node = id(*b"nd", 1);
+        let d = profile_created_decoded(node, 5, &profile()).unwrap();
+        let ev = d.event();
+        assert_eq!(
+            ev.kind_code,
+            nv_stx_telemetry::audit::kinds::TEL_PROFILE_CREATED
+        );
+        assert_eq!(ev.kind_code, 0x000C_0005);
+        assert_eq!(ev.action, ACTION_DEV_PROFILES_START);
+        let Some(Details::TelProfileCreated(m)) =
+            ev.details.as_ref().and_then(|x| x.details.as_ref())
+        else {
+            panic!("not a tel.profile.created member");
+        };
+        assert_eq!(m.class, "dev-profile");
+        assert!(m.may_contain_secrets);
+        assert_eq!(m.samples_lost, Some(0));
+        let unread = profile_created_decoded(
+            node,
+            5,
+            &ProfileCreated {
+                samples_lost: None,
+                ..profile()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            unread.event().details.as_ref().and_then(|x| x.details.as_ref()),
+            Some(Details::TelProfileCreated(m)) if m.samples_lost.is_none()
+        ));
+        // DENY: tampered members, encoded with prost directly so only the decode's validation stands between them
+        let tamper = |f: &dyn Fn(&mut proto::TelProfileCreated)| {
+            let mut ev = profile_created_event(eid(85), node, 5, &profile());
+            if let Some(Details::TelProfileCreated(m)) =
+                ev.details.as_mut().and_then(|x| x.details.as_mut())
+            {
+                f(m);
+            }
+            assert!(encode(&ev).is_err(), "the encoder admits a tampered member");
+            decode(&prost::Message::encode_to_vec(&ev))
+        };
+        assert!(matches!(
+            tamper(&|m| m.class = "dev-capture".into()),
+            Err(AuditCodecError::Invalid("details.class"))
+        ));
+        assert!(matches!(
+            tamper(&|m| m.may_contain_secrets = false),
+            Err(AuditCodecError::Invalid("details.may_contain_secrets"))
+        ));
+        assert!(matches!(
+            tamper(&|m| m.seconds = 6),
+            Err(AuditCodecError::Invalid("details.seconds"))
         ));
     }
 }

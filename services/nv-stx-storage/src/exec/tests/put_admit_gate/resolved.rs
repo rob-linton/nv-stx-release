@@ -87,6 +87,8 @@ fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) 
             .collect(),
         order: u32::from(n),
         settings: Some(br#"{"mode":"enforce"}"#.to_vec()),
+        output: None,
+        created_by: None,
     }
 }
 
@@ -784,5 +786,87 @@ fn s34_t5_a_bound_complete_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceilin
     assert_eq!(r.jobs().held(b), 1);
     drop(slot);
     assert_eq!(r.jobs().held(b), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.3 (WP-D2-03 tasks 1-2, SEAM-16 INV-EXT-18/-20). On a resolver with a node, a bound bucket's `object.pre-publish`
+/// gate mints its receipt as the stored binding, at the binding-set generation of the bucket's head row (4 here, so
+/// never a constant), and the kernel releases the candidate on it: the release row records `Released`, one clean ref
+/// naming the binding, and generation 4. The same gate denying records nothing and refuses. A resolver with no node
+/// mints none.
+#[test]
+fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
+    use crate::exec::pre_publish::{Candidate, run_released};
+    use nv_stx_object_io::pipeline::engine::PutMetadata;
+    use nv_stx_types::processing::{EvidenceState, ReleaseState};
+    let root = scratch("s33-receipts");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PRE], true)],
+    );
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 4,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(
+        PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+        (1, head),
+    );
+    let gate = |r: &Resolver| {
+        complete_pre_publish_resolved(r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .0
+            .expect("a bound Complete is gated")
+    };
+    assert!(gate(&r).receipts.is_none(), "no node: no receipts");
+
+    let r = r.with_node(nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap());
+    let g = gate(&r);
+    assert!(g.receipts.is_some());
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let allowed = PutMetadata {
+        user_metadata: vec![(b"dataset-id".to_vec(), b"d1".to_vec())],
+        ..PutMetadata::default()
+    };
+    let c = Candidate {
+        bucket: tid(BUCKET),
+        key: &key,
+        len: 3,
+        metadata: &allowed,
+    };
+    let candidate: InternalGenerationId = tid(BUCKET);
+    let (_, decided) = run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).unwrap();
+    let d = decided.expect("a released bound answer carries its decision");
+    assert_eq!(d.state, ReleaseState::Released);
+    assert_eq!(
+        d.binding_set_generation.get(),
+        4,
+        "the head row's generation"
+    );
+    assert_eq!(d.receipts.len(), 1);
+    assert_eq!(
+        d.receipts[0].binding,
+        BindingId::from_bytes([1; 16]).unwrap()
+    );
+    assert_eq!(d.receipts[0].evidence, EvidenceState::Clean);
+
+    let denied = PutMetadata::default();
+    let c = Candidate {
+        metadata: &denied,
+        ..c
+    };
+    assert_eq!(
+        run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).map(|(_, d)| d.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

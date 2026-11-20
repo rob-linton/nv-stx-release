@@ -451,7 +451,7 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 14
+    // /dev/v1: 13
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
     dev("dev.sessions.cards.test_clock.get", "a later slice"),
     dev("dev.sessions.cards.test_clock.set", "a later slice"),
@@ -461,7 +461,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     dev("dev.sessions.checkpoints.restore", "slice 7"),
     dev("dev.sessions.checkpoints.export", "slice 7"),
     dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.bundles.export", "slice 7"),
     dev("dev.sessions.requests.explanation.get", "slice 7"),
     dev("dev.sessions.jobs.explanation.get", "slice 7"),
     dev("dev.sessions.traces.query", "slice 7"),
