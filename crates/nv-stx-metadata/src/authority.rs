@@ -38,6 +38,7 @@ use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
+use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -391,6 +392,17 @@ pub enum ScopePurpose {
     /// [`MetadataScope::for_admin_audit`], [`GuardedTxn::join_admin_audit`]). Every other family, key, range read,
     /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     IngressGroupsWrite = 46,
+    /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; 54: 47-53
+    /// are held by open branches on 20 November 2026; 54 confirmed by nv-stx5 the same day) CP-023's TimePolicy change under
+    /// a kernel-minted [`TimePolicyWriteGrant`] ([`MetadataScope::for_time_policy_write`]), minted only on the storage
+    /// path that has already decided `mgmt:system.time_policy.update`. It is the authority of CP-019's
+    /// `time_state::update_time_policy` (a CP-019-internal raw-key transaction on infrastructure `0x0F` and the
+    /// infrastructure audit stream, nv-stx's ruling (b) of 10 November 2026), which refuses every other purpose before any
+    /// transaction. Through the scope gate it reaches nothing: every family, key, range read, write, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its key encoders name exactly two administrative rows (XO ruling
+    /// M1): the grant principal's system-home `0x04` and the granting System `0x06`, which that transaction locks and
+    /// re-checks ([`MetadataScope::time_policy_write`]).
+    TimePolicyWrite = 54,
     /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
     /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
     /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
@@ -634,7 +646,16 @@ pub struct MetadataScope {
     /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
     /// scope (the S3 CreatePrincipal's included).
     system_allow: Option<IngressWriteFacts>,
+    /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
+    /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
+    time_policy_write: Option<TimePolicyWriteFacts>,
 }
+
+/// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) What a `TimePolicyWrite` scope carries from its kernel-minted
+/// grant: the same four facts as [`IngressWriteFacts`] (the principal, its state generation, the granting System
+/// binding and that row's record revision). CP-019's `update_time_policy` locks exactly that principal's system-home
+/// `0x04` and that `0x06` row in its one transaction and writes nothing unless both still stand as evaluated.
+pub type TimePolicyWriteFacts = IngressWriteFacts;
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
 /// its kernel-minted grant: the principal the System evaluation allowed, its state generation, and the System
@@ -1152,6 +1173,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1270,6 +1292,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1395,6 +1418,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1427,6 +1451,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1645,6 +1670,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1786,6 +1812,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1899,6 +1926,60 @@ impl MetadataScope {
             system_allow: Some(facts),
             ..Self::cluster_session_read(deadline)
         }
+    }
+
+    /// (SEAM-06 §3.15.5; nv-stx5's SEAM-03 ruling of 20 November 2026, condition 4) The `TimePolicyWrite` scope of a
+    /// kernel-minted [`TimePolicyWriteGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant or
+    /// namespace, the grant's principal as the change's actor ([`MetadataScope::time_policy_writer`]), the grant's
+    /// evaluated facts (principal, state generation, binding and its record revision; XO ruling M1) that the change's
+    /// transaction locks and re-checks ([`MetadataScope::time_policy_write`]) and the grant's deadline. CP-019's
+    /// `update_time_policy` takes it; the scope gate admits nothing under it.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_time_policy_write(grant: TimePolicyWriteGrant) -> Self {
+        Self::time_policy_write_of(
+            TimePolicyWriteFacts {
+                principal: grant.principal(),
+                principal_state_generation: grant.principal_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
+            grant.deadline(),
+        )
+    }
+
+    /// A test `TimePolicyWrite` scope that no kernel minted, as [`MetadataScope::for_time_policy_write`] builds one.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_time_policy_write(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self::time_policy_write_of(facts, deadline)
+    }
+
+    fn time_policy_write_of(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::TimePolicyWrite,
+            binding_subject: Some(facts.principal),
+            time_policy_write: Some(facts),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (SEAM-06 §3.15.5) A `TimePolicyWrite` scope's actor, the principal whose System write was allowed: `Some` only for
+    /// an infrastructure `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other
+    /// scope.
+    pub fn time_policy_writer(&self) -> Option<PrincipalId> {
+        self.time_policy_write().map(|f| f.principal)
+    }
+
+    /// (SEAM-06 §3.15.5, XO ruling M1) A `TimePolicyWrite` scope's evaluated facts: `Some` only for an infrastructure
+    /// `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other scope.
+    pub fn time_policy_write(&self) -> Option<&TimePolicyWriteFacts> {
+        let ok = self.purpose == ScopePurpose::TimePolicyWrite
+            && self.domain == DomainClass::Infrastructure
+            && self.tenant.is_none()
+            && self.namespace.is_none();
+        self.time_policy_write.as_ref().filter(|_| ok)
     }
 
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (B), "the first wired mutator") The product `AdminAudit` scope of the
@@ -2057,6 +2138,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2212,6 +2294,7 @@ impl MetadataScope {
             limits_namespace: namespace,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -4158,6 +4241,12 @@ impl RecordKey for PrincipalKey {
             && scope
                 .tenant_user_allow()
                 .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, XO ruling M1) a TimePolicyWrite scope names exactly its grant principal's
+        // row at the system home, the one 0x04 CP-019's change transaction locks: never another principal or home
+        let time_policy_principal = self.home.is_none()
+            && scope
+                .time_policy_write()
+                .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home
         let system_grant = self.home.is_none()
@@ -4175,6 +4264,7 @@ impl RecordKey for PrincipalKey {
             && !limits_actor_system
             && !ingress_write_principal
             && !tenant_user_actor
+            && !time_policy_principal
             && !system_grant
         {
             cluster_session_scope(scope)?;

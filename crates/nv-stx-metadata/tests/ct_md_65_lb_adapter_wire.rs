@@ -292,6 +292,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         evaluated_selection: None,
         evaluated_delete_marker: false,
         bucket_requires_whole_sha256: false,
+        binding_set_generation: 0,
     }
 }
 
@@ -351,6 +352,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         evaluated_selection: None,
         evaluated_delete_marker: false,
         bucket_requires_whole_sha256: false,
+        binding_set_generation: 0,
     }
 }
 
@@ -671,6 +673,18 @@ fn run(c: &Case) -> Result<(), String> {
                         ),
                     }),
                     namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
+                // S3.3 task 6: field 16, the answered bucket's binding-set head generation (3)
+                "policy-state-answer-binding-set-generation" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    binding_set_generation: 3,
                     ..policy_answer(Some(bucket_context(false)))
                 },
                 "policy-state-answer-namespace-owner" => PolicyStateAnswer {
@@ -1143,14 +1157,16 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // rejects (rp-container-*, pa-container-*)
     // S4.7 folder ACL, the SEAM-14 owner's ruling (answer field 15 evaluated_delete_marker) adds one ok case (a pinned
     // delete marker) and two rejects (pa-delmarker-*)
-    // q143 PR 3 (answer field 16 bucket_requires_whole_sha256) adds one ok case (the flag beside the bucket) and two
+    // q143 PR 3 (answer field 17 bucket_requires_whole_sha256) adds one ok case (the flag beside the bucket) and two
     // rejects (pa-whole-sha256-false, pa-whole-sha256-no-bucket)
     // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
     // answer) and 13 rejects (am-*, ma-*); S4.20 PR2 adds one ok case (append-meter-checkpoint-lb-capture, the lb
     // half's pinned capture)
-    // S4.21 5b-2 (OwnMeterProducer, C2 method 15) adds three ok cases (the empty request, two answers) and seven
-    // rejects (op-*, opa-*); q143 PR 3 one ok case and two rejects
-    assert_eq!((ok.len(), bad.len()), (61, 249), "case set changed");
+    // S3.3 task 6 (answer field 16 binding_set_generation) adds one ok case (an answered bucket at head generation 3)
+    // and two rejects (pa-binding-gen-zero, pa-binding-gen-without-bucket); S4.21 5b-2 (OwnMeterProducer, C2 method
+    // 15) adds three ok cases (the empty request, two answers) and seven rejects (op-*, opa-*); q143 PR 3 (field 17,
+    // renumbered from 16 at the merge with S3.3 task 6) one ok case and two rejects
+    assert_eq!((ok.len(), bad.len()), (62, 251), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each

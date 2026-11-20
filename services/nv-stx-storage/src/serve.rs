@@ -1061,7 +1061,7 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
-                .with_keys(keys)
+                .with_keys(keys.clone())
                 // S6.29 q121 (#2545 finding): the PUT size gate `data_direct_min_object_bytes` (absent: the per-arch
                 // engine default), through the one helper the bed start calls too; one INFO line names the effective
                 // limits
@@ -1216,6 +1216,12 @@ pub(crate) async fn product_prestart(
                     };
                 let resolver = Arc::new(resolver);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.14: internal.auz.evaluate mints the cluster key routes' KmsAdminAssertion with storage's own svc
+                // leaf, its audience learned from this data-KMS client (none without `[kms]`: no assertion, 503)
+                let kms_minter = start
+                    .identity
+                    .kms_assertion_minter(keys)
+                    .map(std::sync::Arc::new);
                 // S4.23 t5 slice 2 (S3.5, S3.2 output methods): each job's worker may stage one derived output under its
                 // own binding's field 17 `output.destination_grant`, bounded by the sink's inline bound and checked on
                 // the host's grant clock; the feed publishes it through the derived sink, which keys the job principal
@@ -1312,6 +1318,7 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(

@@ -299,7 +299,7 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
                         versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None, evaluated=None,
-                        evaluated_none=None, delete_marker=None, whole_sha=None):
+                        evaluated_none=None, delete_marker=None, binding_gen=None, whole_sha=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
@@ -318,7 +318,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     S4.7 folder ACL (the SEAM-14 owner's ruling): `delete_marker` is field 15 (`bool evaluated_delete_marker`, the
     version field 13 names is a delete marker): None: no field 15; True or False: that value (proto3 omits a false
     bool, so False writes nothing).
-    q143 PR 3: `whole_sha` is field 16 (`optional bool bucket_requires_whole_sha256`): None: no field 16; True or
+    S3.3 task 6: `binding_gen` is field 16 (`optional uint64 binding_set_generation`, the answered bucket's
+    BindingSetHead generation): None: no field 16; int: that value, written even when 0 (explicit presence; the
+    decoder refuses 0, and refuses the field without field 2).
+    q143 PR 3: `whole_sha` is field 17 (`optional bool bucket_requires_whole_sha256`): None: no field 17; True or
     False: that value, written even when False (explicit presence; the decoder refuses False)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
@@ -342,9 +345,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     eg = b"" if evaluated is None else f_present(13, evaluated)
     en = b"" if evaluated_none is None else key(14, 0) + varint(1 if evaluated_none else 0)
     dm = b"" if delete_marker is None else f_varint(15, 1 if delete_marker else 0)
-    ws = b"" if whole_sha is None else key(16, 0) + varint(1 if whole_sha else 0)
+    bg = b"" if binding_gen is None else key(16, 0) + varint(binding_gen)
+    ws = b"" if whole_sha is None else key(17, 0) + varint(1 if whole_sha else 0)
     return (f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en + dm
-            + ws)
+            + bg + ws)
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -651,7 +655,7 @@ def cases():
         # S4.6 slice 2: field 7, the bucket's versioning (1 Unversioned is every bucket answer above)
         ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
         ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
-        # q143 PR 3: field 16, the answered bucket requires the whole SHA-256 (absent: every bucket answer above)
+        # q143 PR 3: field 17, the answered bucket requires the whole SHA-256 (absent: every bucket answer above)
         ("policy-state-answer-whole-sha256", PA, "read-policy-state", "bucket_requires_whole_sha256 true beside the bucket (q143 PR 3)", policy_state_answer(bucket_ctx=bucket_context(), whole_sha=True)),
         # S4.7: the folder half (request field 6; answer fields 8-10)
         ("read-policy-state-folders", RP, "-", "a key's two candidate ancestors, shortest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
@@ -672,6 +676,7 @@ def cases():
         ("policy-state-answer-folders-owner-none", PA, "read-policy-state-folders", "no object: field 12 false and field 14 evaluated_none, the head selected nothing (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True)),
         ("resolve-read-pinned-none", RR, "-", "the current version pinned to nothing: field 9 expected_none (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=True)),
         ("policy-state-answer-folders-owner-pinned-marker", PA, "read-policy-state-folders", "the current version is a delete marker: field 12 true, field 13 and field 15 evaluated_delete_marker (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN, delete_marker=True)),
+        ("policy-state-answer-binding-set-generation", PA, "read-policy-state", "the answered bucket's binding-set head generation, field 16 (S3.3 task 6)", policy_state_answer(bucket_ctx=bucket_context(), ns_owner=NAMESPACE_OWNER, binding_gen=3)),
         ("resolve-read-pinned-null", RR, "-", "the null version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(version=sel_null(), expected=EVAL_GEN)),
         # S4.7 folder ACL slice C: request field 9 (container), the listed prefix's own chain including itself
         ("read-policy-state-container", RP, "-", "a listed prefix's container chain, the prefix itself included: field 9 (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=CONTAINER_LENGTHS, container=True)),
@@ -785,6 +790,8 @@ def cases():
         ("pa-whole-sha256-false", PA, "read-policy-state", "bucket_requires_whole_sha256 written false: absent is false (q143 PR 3)", policy_state_answer(bucket_ctx=bucket_context(), whole_sha=False)),
         ("pa-whole-sha256-no-bucket", PA, "read-policy-state", "bucket_requires_whole_sha256 true with no answered bucket (q143 PR 3)", policy_state_answer(whole_sha=True)),
         ("pa-delmarker-beside-evalnone", PA, "read-policy-state-folders", "evaluated_delete_marker beside field 14 evaluated_none (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True, delete_marker=True)),
+        ("pa-binding-gen-zero", PA, "read-policy-state", "field 16 binding_set_generation present as 0 (S3.3 task 6: a stored head row is never 0)", policy_state_answer(bucket_ctx=bucket_context(), ns_owner=NAMESPACE_OWNER, binding_gen=0)),
+        ("pa-binding-gen-without-bucket", PA, "read-policy-state", "field 16 binding_set_generation without field 2 bucket_context (S3.3 task 6)", policy_state_answer(ns_owner=NAMESPACE_OWNER, binding_gen=3)),
         ("rr-expected-none-false", RR, "-", "expected_none written false (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=False)),
         ("rr-expected-none-with-id", RR, "-", "expected_none beside a named version (S4.7 task 3, the existence-oracle fix)", resolve_read(version=sel_id(), expected_none=True)),
         ("rr-expected-15", RR, "-", "expected_generation of 15 bytes (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN[:15])),
