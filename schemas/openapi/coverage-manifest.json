@@ -2077,15 +2077,47 @@
       "title": "Representations/lineage"
     },
     {
+      "cli_commands": [
+        "nv-stxctl job reprocess"
+      ],
       "feature_id": "API-P04",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/jobs (namespaces.jobs.create, S3.9 slice 5): ProductDispatch(ProductAdmin) (CP-023) at cluster authority only.",
+        "CP-023 forwards metadata.namespace_job.create to storage, which answers a source the caller cannot read (s3:GetObjectVersion on the exact version) with the same 404 as a missing one, then 403 without a covering job.requested binding,",
+        "and writes the idempotency record, the mgt.namespace.job_requested T1 audit row and one job.requested outbox event in one transaction; the requested feed queues the job.",
+        "Off unless storage's [jobs] requested_events is on.",
+        "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
+        "the served document omits it).",
+        "Planned: workflows, schedules, job list and get."
+      ],
+      "operations": [
+        "namespaces.jobs.create"
+      ],
       "requirement_refs": [
         "COV API-P04"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "s39_5_allow_a_request_forwards_the_body_unchanged_and_answers_201_queued",
+        "s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_writes_nothing",
+        "s39_5_allow_the_owner_with_read_passes_for_the_versioned_and_the_null_version",
+        "s39_5_deny_a_201_without_its_audit_reference_or_job_is_outcome_unknown",
+        "s39_5_deny_a_body_outside_the_shape_forwards_nothing",
+        "s39_5_deny_a_foreign_tenant_is_the_concealed_not_found_and_forwards_nothing",
+        "s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing",
+        "s39_5_deny_every_hidden_source_is_one_byte_identical_404",
+        "s39_5_deny_no_covering_binding_is_capability_denied_and_writes_nothing",
+        "s39_5_deny_the_acceptance_refuses_a_decision_that_is_not_this_requests",
+        "s39_5_the_403_needs_this_release_and_a_covering_grant",
+        "s39_5_the_job_reprocess_verb_parses_and_sends_its_target",
+        "s39_5_the_job_request_row_dispatches_with_its_key_under_the_sessions_tenant",
+        "s39_5_the_switch_off_refuses_before_the_request_is_read",
+        "s39_5b_a_job_whose_request_event_was_trimmed_is_refused_never_run",
+        "s39_5b_a_request_is_acked_at_enqueue_and_its_job_delivered_from_its_row",
+        "s39_5b_a_second_job_row_reaching_a_used_event_is_refused"
+      ],
       "title": "Workflows/schedules/replay"
     },
     {

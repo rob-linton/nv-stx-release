@@ -485,6 +485,31 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/namespaces/{namespace_id}/jobs` (`namespaces.jobs.create`, S3.9 slice 5) with a JSON body
+    /// (a [`crate::jobs::JobCreate`]) of `len` bytes, under `idempotency_key`; the body follows it. `namespace_id` is a
+    /// checked SEAM-02 ID text.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn job_create_head(
+        &self,
+        namespace_id: &str,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            &crate::jobs::jobs_target(namespace_id),
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
     /// The head of `POST /v1/system/kms/unseal-shares` (`system.kms.unseal_shares.create`, WP-D3-14 task 5) with a
     /// share body of `len` bytes (`application/octet-stream`); the share follows it, sent by the caller from its own
     /// zeroizing buffer, so this head never holds a share byte. No Idempotency-Key: the row's is not applicable.

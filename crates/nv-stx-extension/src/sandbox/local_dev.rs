@@ -329,6 +329,17 @@ impl LocalDevWorker {
         self.session.set_egress(egress);
     }
 
+    /// (S3.9) Gives the worker's session a supervised host's grant, as the worker unit route does (S4.23 piece B):
+    /// its capabilities, already cut to [`super::unit_launch::UNIT_PLATFORM_CAPABILITIES`] by
+    /// [`super::unit_launch::HostGrant::of`], and its egress. Each invocation's allowlist is then computed for its own
+    /// hook (the hook mask applies).
+    pub fn set_host_grant(&mut self, grant: super::unit_launch::HostGrant) {
+        self.session.set_host_capabilities(grant.capabilities);
+        if let Some(e) = grant.egress {
+            self.session.set_egress(e);
+        }
+    }
+
     /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates (`invoke`, `pre_publish`) are
     /// for: they send its correlation, and their state calls on that key reach its context (SEAM-16 §3.11). Storage's
     /// supervised gate sets it; a `dev` run never does.
@@ -675,7 +686,8 @@ pub fn serve_dev_gate(
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
         let answered = match hook.name() {
-            "object.committed" => serve_committed(worker, hook, body),
+            // (S3.9 slice 5a) a job.requested job carries the pinned version as a CommittedInput, as object.committed's
+            "object.committed" | "job.requested" => serve_committed(worker, hook, body),
             "object.pre-publish" => serve_pre_publish(worker, hook, body),
             "put.inspect" => serve_inspect(worker, hook, body),
             "multipart.part-ready" => serve_part(worker, hook, body),
@@ -766,6 +778,9 @@ fn serve_committed(
         // S3.2: the broker session issues the Source handle when the invocation may call describe
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
+        version_seq: 0,
+        version_kind: 0,
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),

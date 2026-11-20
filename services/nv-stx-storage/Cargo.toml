@@ -98,8 +98,9 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint", "nv-stx-net/nts"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
-# check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
-dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "nv-stx-kernel/backup-read-mint"]
+# check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host. (S3.9 slice
+# 5b B2) It also enables the kernel's job-source-mint: the requested feed's source-context mint
+dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "nv-stx-kernel/backup-read-mint", "nv-stx-kernel/job-source-mint"]
 # WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
 # (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
 # Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows

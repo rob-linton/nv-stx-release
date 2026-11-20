@@ -185,6 +185,9 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             namespace: *c.scope().namespace.as_bytes(),
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
+            // (S3.9 slice 2) no version row: the event's own sequence, kind unknown
+            version_seq: 1,
+            version_kind: 0,
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -2317,6 +2320,546 @@ mod jobs {
             "a failed pass is never caught up"
         );
     }
+
+    /// The cursor `consumer` holds at partition [`P`].
+    fn acked_by(mem: &Mem, c: &RequestContext, consumer: &str) -> u64 {
+        mem.get::<OutboxConsumer>(
+            &scope(c),
+            &OutboxConsumerKey {
+                consumer_id: consumer.into(),
+                partition: P,
+            },
+        )
+        .map_or(0, |r| r.acked_order)
+    }
+
+    /// An event of `class` at `order` carrying the `object.committed` data of `key`'s version `generation`, committed
+    /// (or, for `job.requested`, requested) by the commit `commit`.
+    fn shaped(mem: &Mem, order: u64, class: EventClass, key: &[u8], generation: u8, commit: u8) {
+        let c = Committed {
+            generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            ..committed(key, commit, 5)
+        };
+        let data = if class == EventClass::JobRequested {
+            requested_data(c)
+        } else {
+            c.encode().unwrap()
+        };
+        emitted(mem, P, order, class, data);
+    }
+
+    /// (S3.9 slice 5) A `job.requested` event's data: the source `c` and a POST decision's binding.
+    pub(super) fn requested_data(c: Committed) -> Vec<u8> {
+        crate::exec::requested_event::RequestedEvent {
+            source: c,
+            binding: crate::exec::requested_event::JobBinding {
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+                policy_generation: 1,
+                target_digest: [0x0D; 32],
+                action: "s3:GetObjectVersion".into(),
+                audit_event_id: [0xAE; 16],
+                credential_id: nv_stx_types::id::CredentialId::from_bytes([0xCE; 16]).unwrap(),
+                credential_generation: 1,
+                principal_state_generation: 1,
+                namespace_epoch: 1,
+                null_version: false,
+                grant: nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap(),
+            },
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// (S3.9 slice 5; nv-stx7's SEAM-14 condition 2) DENY: a `job.requested` event whose data carries no valid binding
+    /// (the source alone, as an `object.committed` payload) is never delivered: no job, no hook call. ALLOW: the same
+    /// source with its binding is delivered once.
+    #[test]
+    fn s39_5_a_requested_event_without_its_binding_is_never_delivered() {
+        static NOW: AtomicU64 = AtomicU64::new(96_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        let plain = Committed {
+            generation: InternalGenerationId::from_bytes([0x38; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0x48; 16]).unwrap(),
+            ..committed(b"k8", 0x28, 5)
+        };
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::JobRequested,
+            plain.encode().unwrap(),
+        );
+        shaped(&mem, 2, EventClass::JobRequested, b"k9", 0x39, 0x49);
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder([0xA8; 16], now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert_eq!(keys(&s), vec![b"k9".to_vec()]);
+        assert_eq!(enqueued(&f).len(), 1);
+    }
+
+    /// (S3.9 slice 5a, the SEAM-03 owner's condition 2) DENY both ways: over one outbox holding both classes in the
+    /// same data shape, the `object.committed` feed never delivers a `job.requested` event and the `job.requested` feed
+    /// never delivers an `object.committed` one. Each passes the other's events unseen under its own cursor (both reach
+    /// the end), and each job carries its own feed's hook. The class is checked before the shared shape is decoded
+    /// (`of_class`), so this holds even for a read that did not filter.
+    #[test]
+    fn s39_5a_each_feed_delivers_only_its_own_class_under_its_own_cursor_and_hook() {
+        static NOW: AtomicU64 = AtomicU64::new(95_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::JobRequested, b"k2", 0x32, 0x22);
+        shaped(&mem, 3, EventClass::ObjectCommitted, b"k3", 0x33, 0x23);
+        shaped(&mem, 4, EventClass::AuditRequired, b"k4", 0x34, 0x24);
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        let run = block_on(fc.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (2, 0, 0));
+        let run = block_on(fr.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert_eq!(keys(&sc), vec![b"k1".to_vec(), b"k3".to_vec()]);
+        assert_eq!(keys(&sr), vec![b"k2".to_vec()]);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/object.committed"), 4);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 4);
+        for j in enqueued(&fc) {
+            assert_eq!(job(&mem, &c, j).hook, "object.committed");
+        }
+        let jr = enqueued(&fr);
+        assert_eq!(jr.len(), 1);
+        let j = job(&mem, &c, jr[0]);
+        assert_eq!(
+            (j.hook.as_str(), j.input_order, j.job_state()),
+            ("job.requested", 2, Some(JobState::Succeeded))
+        );
+        // the planted audit-class event (order 4) is this test's fixture, never a feed write: `only_feed_records` decodes
+        // every audit event it finds as the feed's own ext.job.* record
+        mem.outbox.lock().unwrap().remove(&(P, 4));
+        only_feed_records(&mem);
+        // the class check before decode, without the filtered read
+        let ev = |class| OutboxEvent {
+            r#type: event_type(class),
+            ..OutboxEvent::default()
+        };
+        assert!(of_class(
+            &ev(EventClass::JobRequested),
+            EventClass::JobRequested
+        ));
+        assert!(!of_class(
+            &ev(EventClass::ObjectCommitted),
+            EventClass::JobRequested
+        ));
+        assert!(!of_class(
+            &ev(EventClass::JobRequested),
+            EventClass::ObjectCommitted
+        ));
+        let unknown = OutboxEvent {
+            r#type: "nvstx.some-later-class.v1".into(),
+            ..OutboxEvent::default()
+        };
+        assert!(!of_class(&unknown, EventClass::ObjectCommitted));
+    }
+
+    /// (S3.9 slice 5a, SEAM-03 owner ruling (ii) point 2) DENY: a row of a class this binary does not register (here in
+    /// the very data shape both feeds decode) is delivered by neither feed, and neither feed stalls on it: each passes it
+    /// unseen and its cursor reaches the end.
+    #[test]
+    fn s39_5a_an_unknown_class_row_is_delivered_by_neither_feed() {
+        static NOW: AtomicU64 = AtomicU64::new(97_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::ObjectCommitted, b"k2", 0x32, 0x22);
+        shaped(&mem, 3, EventClass::JobRequested, b"k3", 0x33, 0x23);
+        mem.outbox
+            .lock()
+            .unwrap()
+            .get_mut(&(P, 2))
+            .unwrap()
+            .1
+            .r#type = "nvstx.some-later-class.v1".into();
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        assert_eq!(block_on(fc.run_once(&mem)).delivered, 1);
+        assert_eq!(block_on(fr.run_once(&mem)).delivered, 1);
+        assert_eq!(keys(&sc), vec![b"k1".to_vec()]);
+        assert_eq!(keys(&sr), vec![b"k3".to_vec()]);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/object.committed"), 3);
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 3);
+    }
+
+    /// (S3.9 slice 5a) A request is its own job: a `job.requested` event of a version whose `object.committed` job
+    /// already ran is a second job (its key the request's, never the version's), so its rerun is delivered, never
+    /// deduped to the original; a second request of the same version is a third; the same request event met again
+    /// resolves to its own job and is not delivered twice. Keys by the §3.18.3 encoding (`jobs::idempotency_key` with
+    /// literal inputs): the action is the hook and the processing revision the low 64 bits of the request's commit ID.
+    #[test]
+    fn s39_5a_a_request_is_its_own_job_never_the_versions_committed_job() {
+        static NOW: AtomicU64 = AtomicU64::new(96_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        // one version (generation 0x31), committed by 0x21, then requested by 0x41, by 0x42, and 0x41's event again
+        shaped(&mem, 1, EventClass::ObjectCommitted, b"k1", 0x31, 0x21);
+        shaped(&mem, 2, EventClass::JobRequested, b"k1", 0x31, 0x41);
+        shaped(&mem, 3, EventClass::JobRequested, b"k1", 0x31, 0x42);
+        shaped(&mem, 4, EventClass::JobRequested, b"k1", 0x31, 0x41);
+        let (fc, sc) = feed();
+        let fc = fc.with_jobs(Jobs::with_holder(A, now));
+        let (fr, sr) = feed();
+        let fr = fr
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder(B, now));
+        fc.committed(&c, bucket(), P);
+        fr.committed(&c, bucket(), P);
+        assert_eq!(block_on(fc.run_once(&mem)).delivered, 1);
+        let run = block_on(fr.run_once(&mem));
+        assert_eq!((run.retried, run.failed), (0, 0));
+        assert_eq!(sc.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            sr.seen.lock().unwrap().len(),
+            2,
+            "two requests, two deliveries; the repeated event is not delivered again"
+        );
+        let committed_job = job(&mem, &c, enqueued(&fc)[0]);
+        let mut requested = Vec::new();
+        for j in enqueued(&fr) {
+            if !requested.contains(&j) {
+                requested.push(j);
+            }
+        }
+        assert_eq!(requested.len(), 2);
+        let keys: Vec<Vec<u8>> = requested
+            .iter()
+            .map(|j| job(&mem, &c, *j).idempotency_key)
+            .collect();
+        let ns = ns_of(&c).1;
+        let key = |rev: u64, action: &str| {
+            crate::exec::jobs::idempotency_key(&ns, None, Some(&[0x31; 16]), rev, action)
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(committed_job.idempotency_key, key(0, "object.committed"));
+        for want in [
+            key(0x4141_4141_4141_4141, "job.requested"),
+            key(0x4242_4242_4242_4242, "job.requested"),
+        ] {
+            assert!(keys.contains(&want), "{want:02x?} in {keys:02x?}");
+        }
+        assert!(!keys.contains(&committed_job.idempotency_key));
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 4);
+    }
+
+    /// The request's own CommitId as the JobId the POST answered (`shaped(.., commit)`).
+    fn request_job(commit: u8) -> nv_stx_types::id::JobId {
+        nv_stx_types::id::JobId::from_bytes([commit; 16]).unwrap()
+    }
+
+    fn requested_feed(holder: [u8; 16], now: fn() -> u64) -> (CommittedFeed, Arc<Script>) {
+        let (f, s) = feed();
+        (
+            f.with_kind(FeedKind::REQUESTED)
+                .with_requested_mint(RequestedMint::Pass)
+                .with_jobs(Jobs::with_holder(holder, now)),
+            s,
+        )
+    }
+
+    /// (S3.9 slice 5b B2) DENY: a `job.requested` feed with no source mint (`RequestedMint::Off`, the default) enqueues
+    /// and acknowledges the request but never delivers its job: no hook call, the job stays queued and owed. ALLOW (the
+    /// harness mint): the same store and feed delivers it.
+    #[test]
+    fn s39b2_a_requested_job_is_never_delivered_without_its_source_mint() {
+        static NOW: AtomicU64 = AtomicU64::new(181_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x52);
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.enqueued, run.delivered), (1, 0));
+        assert!(keys(&s).is_empty(), "no hook call");
+        assert_eq!(
+            job(&mem, &c, request_job(0x52)).job_state(),
+            Some(JobState::Queued)
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), Some(request_job(0x52)));
+        let f = f.with_requested_mint(RequestedMint::Pass);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 1);
+        assert_eq!(keys(&s), vec![b"k1".to_vec()]);
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 2, nv-stx's ruling: the job ID is the request's CommitId) The
+    /// `job.requested` feed acknowledges a request once its job row is committed, NOT when the job ends: a delivery that
+    /// fails leaves the cursor past the event (acked) and the job `retryable`. ALLOW: the job, whose ID is the request's
+    /// CommitId, is delivered from its row on a later pass once its backoff passed, and succeeds; no second job.
+    #[test]
+    fn s39_5b_a_request_is_acked_at_enqueue_and_its_job_delivered_from_its_row() {
+        static NOW: AtomicU64 = AtomicU64::new(180_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x51);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(
+            (run.enqueued, run.delivered, run.retried),
+            (1, 0, 1),
+            "enqueued and acknowledged; the delivery failed"
+        );
+        assert_eq!(
+            acked_by(&mem, &c, "dev-gate/job.requested"),
+            1,
+            "acked at enqueue, not at the job's end"
+        );
+        assert_eq!(enqueued(&f), vec![request_job(0x51)]);
+        let j = job(&mem, &c, request_job(0x51));
+        assert_eq!(j.job_state(), Some(JobState::Retryable));
+        assert_eq!(
+            (j.input_order, j.input_commit_id.as_slice(), j.hook.as_str()),
+            (1, &[0x51; 16][..], "job.requested")
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), Some(request_job(0x51)));
+        // the backoff passes: delivered from its row (the page reads nothing new)
+        NOW.store(j.next_due_ms, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.enqueued, run.delivered, run.retried), (0, 1, 0));
+        assert_eq!(keys(&s), vec![b"k1".to_vec(); 2]);
+        assert_eq!(
+            job(&mem, &c, request_job(0x51)).job_state(),
+            Some(JobState::Succeeded)
+        );
+        assert_eq!(enqueued(&f).len(), 1, "no second job");
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None, "settled, forgotten");
+        only_feed_records(&mem);
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 2 trim test) DENY: while the feed runs, an unacknowledged request
+    /// event past the retention window is not trimmed: its consumer holds the trim of its class. ALLOW: once its job row
+    /// is committed and the event acked (the job itself still failing), the trim passes it.
+    #[test]
+    fn s39_5b_an_unacked_request_survives_the_trim_and_after_its_enqueue_the_trim_passes_it() {
+        use nv_stx_object_io::pipeline::reclaim::{OUTBOX_RETENTION_NS, trim_outbox};
+        static NOW: AtomicU64 = AtomicU64::new(190_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x52);
+        // every mandatory consumer (here one standing in for them) has passed the event
+        set_cursor(&mem, &c, 1);
+        let held = [crate::exec::reclaim::REQUESTED_HELD];
+        let trim = |mem: &Mem| {
+            block_on(trim_outbox(
+                mem,
+                &scope(&c),
+                P,
+                &[CONSUMER],
+                &held,
+                bucket(),
+                OUTBOX_RETENTION_NS * 4,
+                || {
+                    mint_bytes::<CommitKind>()
+                        .and_then(|b| CommitId::from_bytes(b).map_err(|_| internal("mint")))
+                },
+            ))
+            .unwrap()
+        };
+        let t = trim(&mem);
+        assert_eq!(t.trimmed, 0, "unacked: held");
+        assert_eq!(t.held_by.as_deref(), Some("dev-gate/job.requested"));
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        assert_eq!(block_on(f.run_once(&mem)).enqueued, 1);
+        assert_eq!(
+            job(&mem, &c, request_job(0x52)).job_state(),
+            Some(JobState::Retryable)
+        );
+        let t = trim(&mem);
+        assert_eq!(
+            (t.trimmed, t.held_by),
+            (1, None),
+            "acked at enqueue: trimmed"
+        );
+    }
+
+    /// (S3.9 slice 5b; SEAM-14 nv-stx7's condition 5, SEAM-03 nv-stx5's condition 3) DENY: a job whose request event
+    /// was trimmed after its enqueue is never run without it: its next delivery refuses it for good (dead-letter
+    /// `MD_FEED_GAP`, not exhausted, so never replayed automatically), and the observer is not called again.
+    #[test]
+    fn s39_5b_a_job_whose_request_event_was_trimmed_is_refused_never_run() {
+        static NOW: AtomicU64 = AtomicU64::new(200_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x53);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+        // the retention trim removes the acked event while the job waits out its backoff
+        mem.outbox.lock().unwrap().remove(&(P, 1));
+        NOW.store(
+            job(&mem, &c, request_job(0x53)).next_due_ms,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 0, 1));
+        assert_eq!(keys(&s).len(), 1, "never called again");
+        let j = job(&mem, &c, request_job(0x53));
+        assert_eq!(
+            (j.job_state(), j.outcome.as_str(), j.exhausted),
+            (Some(JobState::DeadLetter), "MD_FEED_GAP", false)
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
+    }
+
+    /// (S3.9 slice 5b; SEAM-14 nv-stx7's condition 3: one event backs at most one job) DENY: a job row of another ID
+    /// that names a request event's position (here a fresh-ID job a restarted coordinator resumes) is refused for good
+    /// (`EXT_CAPABILITY_DENIED`) and never delivered: the event's job is only the one whose ID is its request CommitId.
+    #[test]
+    fn s39_5b_a_second_job_row_reaching_a_used_event_is_refused() {
+        static NOW: AtomicU64 = AtomicU64::new(210_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x54);
+        let jobs = Jobs::with_holder(B, now);
+        let forged = block_on(jobs.enqueue(
+            &mem,
+            &scope(&c),
+            bucket(),
+            JobInput {
+                binding: None,
+                hook: "job.requested",
+                partition: P,
+                order: 1,
+                commit_id: Some([0x54; 16]),
+                idempotency: [0x77; 32],
+            },
+        ))
+        .unwrap();
+        assert_ne!(forged, request_job(0x54));
+        let (f, s) = requested_feed(A, now);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.recorded, 1, "the forged row is refused");
+        let j = job(&mem, &c, forged);
+        assert_eq!(
+            (j.job_state(), j.outcome.as_str()),
+            (Some(JobState::DeadLetter), "EXT_CAPABILITY_DENIED")
+        );
+        assert!(keys(&s).is_empty(), "never delivered under the forged row");
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 3) The replay of a dead-lettered request job. DENY: once its request
+    /// event was trimmed, the replay fails explicitly (`MD_FEED_GAP`, counted, one WARN naming the job): the job stays
+    /// dead-letter, nothing is rebuilt and the observer is not called; a later look does not try it again. ALLOW: a
+    /// replay whose event is still retained queues the job again (no cursor moves back: it was acked at enqueue) and it
+    /// is delivered once.
+    #[test]
+    fn s39_5b_a_requested_replay_after_its_event_was_trimmed_fails_explicitly() {
+        static NOW: AtomicU64 = AtomicU64::new(220_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let dead_letter = |mem: &Mem, c: &RequestContext, f: &CommittedFeed, j| {
+            for _ in 1..=5u32 {
+                let r = block_on(f.run_once(mem));
+                assert_eq!(r.retried + r.recorded, 1);
+                NOW.store(job(mem, c, j).next_due_ms, Ordering::SeqCst);
+            }
+            let row = job(mem, c, j);
+            assert_eq!(
+                (row.job_state(), row.exhausted),
+                (Some(JobState::DeadLetter), true)
+            );
+            row.next_due_ms
+        };
+        // ALLOW first: the event is retained
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x55);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        let dead_at = dead_letter(&mem, &c, &f, request_job(0x55));
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (1, 0));
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 1, "no rewind");
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 1);
+        assert_eq!(keys(&s).len(), 6);
+        // DENY: the same, its event trimmed before the replay
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x56);
+        let (f, s) = requested_feed(B, now);
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        let dead_at = dead_letter(&mem, &c, &f, request_job(0x56));
+        mem.outbox.lock().unwrap().remove(&(P, 1));
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (0, 1));
+        let row = job(&mem, &c, request_job(0x56));
+        assert_eq!(
+            (row.job_state(), row.replays),
+            (Some(JobState::DeadLetter), 0),
+            "never replayed"
+        );
+        NOW.fetch_add(crate::exec::jobs::REVIVE_BASE_MS * 4, Ordering::SeqCst);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (0, 0), "not tried again");
+        assert_eq!(keys(&s).len(), 5);
+    }
 }
 
 /// WP-D2-05 slice 1: the feed's half of a derived output (SEAM-16 §3.15), over a stub sink; the publication itself is
@@ -2559,6 +3102,75 @@ mod derived_output {
         assert_eq!(run.delivered, 1);
         assert_eq!(keys(&s), vec![b".nvstx-derived/y.txt".to_vec()]);
         assert_eq!(acked(&mem, &c), 2);
+    }
+
+    /// (S3.9 slice 5a, with the XO's lineage-on check) ALLOW: a `job.requested` job's output is proposed for exactly
+    /// the pinned version the request names (its bucket, key and generation), under that job's own lease and the
+    /// request's own idempotency key (never the version's `object.committed` key, so the sink publishes a new output
+    /// version). With `[dev_gate] lineage` on, the DerivedSink's [`crate::exec::derived::lineage_of`] builds the
+    /// output's DerivedArtifact from that proposal: its one source is the pinned generation. (The real-TiKV half,
+    /// field 24 and the `0x17` row written in the publication, is `lineage_e2e_tests`.)
+    #[cfg(feature = "dev-gate")]
+    #[test]
+    fn s39_5a_a_requested_output_names_the_pinned_generation_and_its_lineage_records_it() {
+        let (mem, c) = (Mem::default(), ctx());
+        let request = Committed {
+            generation: InternalGenerationId::from_bytes([0x37; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0x47; 16]).unwrap(),
+            ..committed(b"k7", 0x27, 5)
+        };
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::JobRequested,
+            super::jobs::requested_data(request),
+        );
+        let sink = Arc::new(Sink::default());
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
+            .with_jobs(Jobs::with_holder([0xA7; 16], now))
+            .with_sink(sink.clone());
+        s.outputs.lock().unwrap().push_back(output());
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 0));
+        let seen = sink.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let (_, p) = &seen[0];
+        assert_eq!(
+            (p.bucket, p.source_key.as_slice(), p.source_generation),
+            (bucket(), &b"k7"[..], [0x37; 16])
+        );
+        let j = job_of(&mem, &c, p);
+        assert_eq!(j.hook, "job.requested");
+        assert_eq!(j.idempotency_key, p.idempotency.to_vec());
+        let ns = *c.scope().namespace.as_bytes();
+        let committed_key =
+            crate::exec::jobs::idempotency_key(&ns, None, Some(&[0x37; 16]), 0, "object.committed")
+                .unwrap();
+        assert_ne!(p.idempotency, committed_key);
+        let lineage = crate::exec::derived::tests::lineage_on_for(
+            p.bucket,
+            &p.source_key,
+            p.source_generation,
+        );
+        assert_eq!(lineage.sources.len(), 1);
+        let src = &lineage.sources[0];
+        assert_eq!(
+            (
+                src.bucket_id.as_slice(),
+                src.key.as_slice(),
+                src.generation.as_slice()
+            ),
+            (
+                bucket().as_bytes().as_slice(),
+                &b"k7"[..],
+                &[0x37u8; 16][..]
+            )
+        );
     }
 
     // ---- S3.5 part (c): a product build's derived output, its grant pointer from the job's PluginBinding ------------
@@ -3282,6 +3894,149 @@ mod job_lease {
         );
         assert_eq!(acked(&mem, &c), 0);
     }
+
+    /// (S4.24 slice 2, #3174 review M1) A catalog host whose page 1 ends past its last row: row `a`, resume key `m`;
+    /// after `m`, row `x` and the end.
+    struct Resuming {
+        mem: Mem,
+        /// Each page's cursor, and how long its context was minted to live.
+        asked: Mutex<Vec<(Option<Vec<u8>>, std::time::Duration)>>,
+    }
+
+    impl CatalogRead for Resuming {
+        fn page<'a>(
+            &'a self,
+            _source: Option<&'a RequestContext>,
+            _bucket: BucketId,
+            _at: Option<nv_stx_metadata::authority::ReadTs>,
+            after: Option<&'a [u8]>,
+            bound: PageBound,
+        ) -> core::pin::Pin<
+            Box<
+                dyn core::future::Future<
+                        Output = Result<
+                            (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                            CatalogReadError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            use nv_stx_metadata::authority::ReadSnapshot as _;
+            Box::pin(async move {
+                let live = bound
+                    .until
+                    .saturating_duration_since(std::time::Instant::now());
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push((after.map(<[u8]>::to_vec), live));
+                let scope = MetadataScope::from_verified(
+                    &ctx(),
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .map_err(|_| CatalogReadError::Refused)?;
+                let at = self
+                    .mem
+                    .read_snapshot(&scope, None)
+                    .await
+                    .map_err(|_| CatalogReadError::Retry)?
+                    .read_ts();
+                let row = |k: &str| nv_stx_extension::broker::job::CatalogRow {
+                    key: k.as_bytes().to_vec(),
+                    logical_length: 1,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                };
+                let page = match after {
+                    None => CatalogPage {
+                        rows: vec![row("a")],
+                        done: false,
+                        resume: Some(b"m".to_vec()),
+                    },
+                    Some(_) => CatalogPage {
+                        rows: vec![row("x")],
+                        done: true,
+                        resume: None,
+                    },
+                };
+                Ok((at, page))
+            })
+        }
+    }
+
+    /// (S4.24 slice 2, #3174 review M1) The real feed keeps a page's resume key as its snapshot's cursor, through the
+    /// job's lease port as the broker calls it. ALLOW: the next scan after the resume key `m` is served (row `x`, the
+    /// end). DENY: a scan naming page 1's last row `a` (no longer the cursor) is `EXT_HANDLE_INVALID` and reads
+    /// nothing. And each page's context lives for the snapshot's lease (min(hold, the job's lease): 55 s here), not the
+    /// 10 s publication bound, so the snapshot's first timestamp is held as long as the worker was told.
+    #[test]
+    fn s424_a_resume_key_is_the_feeds_next_cursor() {
+        static NOW: AtomicU64 = AtomicU64::new(230_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let s = Arc::new(JobScript::default());
+        let cat = Arc::new(Resuming {
+            mem: Mem::default(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let f = Arc::new(
+            CommittedFeed::new(
+                Box::new(JobPort(s.clone())),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(A, now))
+            .with_catalog(cat.clone()),
+        );
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        {
+            let pages = pages.clone();
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let mut r = vec![lease.catalog_open().map(|_| ())];
+                let mut scan = |after: Option<&[u8]>| {
+                    let p = lease.catalog_scan(after, 256, 64 * 1024);
+                    r.push(p.as_ref().map(|_| ()).map_err(|e| *e));
+                    if let Ok(p) = p {
+                        pages.lock().unwrap().push(p);
+                    }
+                };
+                scan(None);
+                scan(Some(b"a"));
+                scan(Some(b"m"));
+                lease.catalog_close();
+                r
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        assert_eq!(
+            *s.answered.lock().unwrap(),
+            vec![Ok(()), Ok(()), Err(ExtError::HandleInvalid), Ok(())],
+            "open; page 1; DENY the last row as a cursor; ALLOW the resume key"
+        );
+        let pages = pages.lock().unwrap();
+        assert_eq!(pages[0].resume.as_deref(), Some(&b"m"[..]));
+        assert_eq!(pages[1].rows[0].key, b"x".to_vec());
+        assert!(pages[1].done);
+        let asked = cat.asked.lock().unwrap();
+        assert_eq!(
+            asked.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>(),
+            vec![None, Some(b"m".to_vec())],
+            "the refused scan read nothing; the next page was asked after the resume key"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|(_, live)| *live > std::time::Duration::from_secs(50)),
+            "each page's context lives for the snapshot's lease (55 s), not 10 s: {asked:?}"
+        );
+    }
 }
 
 /// S3.2 output methods: the worker port's `OutputLease`, the output port of the SEAM-16 owner's rulings of 16 November
@@ -3347,12 +4102,19 @@ mod s32_output_port {
     }
 
     /// The feed's lease double: counts what reached it and answers grant reads from a script of records, one per
-    /// read (the last repeated), so a test can revoke or reissue the grant between begin and finish.
+    /// read (the last repeated), so a test can revoke or reissue the grant between begin and finish. (S3.9 slice 3) It
+    /// answers source reads from `body` (`None`: `EXT_UNSUPPORTED`, as the trait's default) and counts them, the
+    /// stand-in for the feed's GET of the event's committed generation.
     #[derive(Default)]
     struct Feed {
         steps: Mutex<Vec<String>>,
         grants: Mutex<VecDeque<Option<DestinationGrant>>>,
         reads: AtomicU64,
+        body: Option<Vec<u8>>,
+        source_reads: AtomicU64,
+        /// (S4.24 slice 1) The job's bucket's current objects a catalog snapshot answers (`None`: `EXT_UNSUPPORTED`).
+        catalog: Option<Vec<nv_stx_extension::broker::job::CatalogRow>>,
+        catalog_reads: AtomicU64,
     }
 
     impl Feed {
@@ -3365,6 +4127,10 @@ mod s32_output_port {
 
         fn reads(&self) -> u64 {
             self.reads.load(Ordering::SeqCst)
+        }
+
+        fn source_reads(&self) -> u64 {
+            self.source_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -3379,6 +4145,52 @@ mod s32_output_port {
                 .unwrap()
                 .push(format!("checkpoint {}", String::from_utf8_lossy(p)));
             Ok(())
+        }
+        fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+            self.source_reads.fetch_add(1, Ordering::SeqCst);
+            let body = self.body.as_ref().ok_or(ExtError::Unsupported)?;
+            let start = usize::try_from(offset).unwrap();
+            let end = start + usize::try_from(len).unwrap();
+            body.get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(ExtError::DependencyUnavailable)
+        }
+        fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+            self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
+            self.steps.lock().unwrap().push("catalog open".to_owned());
+            Ok(super::snapshot_ttl())
+        }
+        fn catalog_scan(
+            &self,
+            after: Option<&[u8]>,
+            limit: u32,
+            max_bytes: usize,
+        ) -> Result<nv_stx_extension::broker::job::CatalogPage, ExtError> {
+            let rows = self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
+            self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            let mut page = Vec::new();
+            let mut bytes = 0;
+            let mut rest = rows
+                .iter()
+                .filter(|r| after.is_none_or(|a| r.key.as_slice() > a))
+                .peekable();
+            while let Some(r) = rest.peek() {
+                if page.len() == limit as usize || bytes + r.size() > max_bytes {
+                    break;
+                }
+                bytes += r.size();
+                page.push((*r).clone());
+                rest.next();
+            }
+            let done = rest.peek().is_none();
+            Ok(nv_stx_extension::broker::job::CatalogPage {
+                rows: page,
+                done,
+                resume: None,
+            })
+        }
+        fn catalog_close(&self) {
+            self.steps.lock().unwrap().push("catalog close".to_owned());
         }
     }
 
@@ -3479,6 +4291,9 @@ mod s32_output_port {
             namespace: [0x41; 16],
             // (S4.7) no version row in the double: no invoking principal
             invoker: None,
+            // (S3.9 slice 2) the second version of a versioned key
+            version_seq: 2,
+            version_kind: 2,
         }
     }
 
@@ -3867,5 +4682,478 @@ mod s32_output_port {
                 .expect("the job row");
             assert_eq!(j.job_state(), Some(JobState::Succeeded));
         }
+    }
+
+    /// (S3.9 slice 3) A source that answers a job's first chunk and fails the second with `fail`: a store failure part-way
+    /// through the read.
+    struct MidStream {
+        fail: SourceReadError,
+        calls: Mutex<u32>,
+    }
+
+    impl SourceRead for MidStream {
+        fn read<'a>(
+            &'a self,
+            _: Option<&'a RequestContext>,
+            _: &'a CommittedEvent,
+            _: u64,
+            len: u32,
+        ) -> core::pin::Pin<
+            Box<dyn core::future::Future<Output = Result<Vec<u8>, SourceReadError>> + Send + 'a>,
+        > {
+            let n = {
+                let mut c = self.calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let fail = self.fail;
+            Box::pin(async move {
+                if n == 1 {
+                    Ok(vec![0xAB; len as usize])
+                } else {
+                    Err(fail)
+                }
+            })
+        }
+    }
+
+    /// A job worker that reads its source in two chunks, as CP-008 does, and answers an author error (no output) when a
+    /// read fails.
+    struct TwoChunks;
+
+    impl Observe for TwoChunks {
+        fn observe(
+            &self,
+            _: HookId,
+            _: ObservedObject<'_>,
+            _: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            let l = lease.ok_or(ExtError::HookError)?;
+            l.read_source(0, 4).map_err(|_| ExtError::HookError)?;
+            l.read_source(4, 4).map_err(|_| ExtError::HookError)?;
+            Ok(())
+        }
+        fn observe_bound(
+            &self,
+            _: &WorkerKey,
+            _: &BindingConfigOffer,
+            _: &nv_stx_extension::supervisor::InvocationCharge,
+            hook: HookId,
+            object: ObservedObject<'_>,
+            deadline: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            self.observe(hook, object, deadline, lease)
+        }
+    }
+
+    /// (S3.9 slice 3; #2987 pilot review M2, XO MAJOR) Through the real feed and its job coordinator: a store failure
+    /// part-way through a job's source read never ends the job `succeeded` with its summary missing. A transient failure
+    /// leaves it `retryable` (delivered again); a permanent one dead-letters it. Either way the source was read part-way
+    /// (two reads) and nothing was proposed to the sink.
+    #[test]
+    fn s39_a_store_failure_mid_read_never_ends_the_job_succeeded_without_its_summary() {
+        for (fail, want) in [
+            (SourceReadError::Retry, JobState::Retryable),
+            (SourceReadError::Refused, JobState::DeadLetter),
+        ] {
+            let (mem, c) = (Arc::new(Mem::default()), ctx());
+            put_grant(&mem, &c, &live(1));
+            emitted(
+                &mem,
+                P,
+                1,
+                EventClass::ObjectCommitted,
+                committed(b"k1", 0x21, 5).encode().unwrap(),
+            );
+            let sink = Arc::new(Sink::default());
+            let src = Arc::new(MidStream {
+                fail,
+                calls: Mutex::new(0),
+            });
+            let as_sink: Arc<dyn PublicationSink> = sink.clone();
+            let worker: Arc<dyn Observe> = Arc::new(TwoChunks);
+            let f = CommittedFeed::new(
+                Box::new(
+                    WorkerDeliver::new(worker, DEV)
+                        .unwrap()
+                        .with_output(Some(terms(128 * 1024))),
+                ),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(HOLDER, job_now))
+            .with_sink(as_sink)
+            .with_source(src.clone());
+            f.committed(&c, bucket(), P);
+            let _ = block_on(f.run_once(&*mem));
+            assert_eq!(
+                *src.calls.lock().unwrap(),
+                2,
+                "{fail:?}: read part-way, then the store failed"
+            );
+            assert!(
+                sink.seen.lock().unwrap().is_empty(),
+                "{fail:?}: no summary written"
+            );
+            let jid = f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0];
+            let j = mem
+                .get::<Job>(&scope(&c), &JobKey { job: jid })
+                .expect("the job row");
+            assert_ne!(j.job_state(), Some(JobState::Succeeded), "{fail:?}");
+            assert_eq!(j.job_state(), Some(want), "{fail:?}");
+        }
+    }
+
+    /// WP-D2-09 slice 1 (S3.9): the reference plugin CP-008, built from the checked-in `plugins/cp-008-derived-output`
+    /// (`--offline --locked`) and run as storage's own supervised `[dev_worker]` (the local launch), stages its JSON
+    /// summary of a committed object as the job's one derived output, under the grant the host names
+    /// (`CommittedInput.output_grant`); the feed then publishes the answered output through its sink
+    /// (`an_output_is_published_under_the_jobs_lease_and_its_job_succeeds`).
+    /// - ALLOW: with `derived.create` and `source.read` granted and the port's grant live, the output is the canonical
+    ///   summary byte for byte (written here by hand from the CP-008 summary format, not computed by the plugin), at
+    ///   `.nvstx-derived/cp-008/k1/v2.summary.json` with `application/json`, and the grant's record is read at begin
+    ///   and at finish. (Slice 2) the older version 1 (null), delivered after version 2, gets its own key
+    ///   `…/k1/v1.summary.json` and its own members: out-of-order delivery never overwrites the newer summary.
+    ///   (Slice 3) the summary's `sha256` is the source body's hash as aws-lc computes it here (an oracle independent
+    ///   of the plugin SDK's digest), the body read through the job's lease in two sequential reads (1 MiB and the
+    ///   rest).
+    /// - DENY (SEAM-16 INV-EXT-14): the same worker without `derived.create` is refused at `begin_output`
+    ///   (`EXT_CAPABILITY_DENIED`), answers an author error and stages nothing; with no output grant on the port the
+    ///   worker is named none and stages nothing, and no grant is read. (Slice 2) an event naming no committed version
+    ///   (`version_seq` 0) is an author error that stages nothing. (Slice 3, the XO's condition) without `source.read`
+    ///   the worker gets no Source handle, answers an author error and stages nothing, and the lease's source read (the
+    ///   feed's GET) is never asked: count 0; a lease whose source read fails stages nothing either.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s3_9_cp008_stages_its_summary_under_the_jobs_grant() {
+        const SIZE: u64 = (1 << 20) + 4096;
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-008-derived-output", "s3-9-cp008");
+        let ev = event(SIZE);
+        // a body no chunk of which repeats another
+        let body: Vec<u8> = (0..SIZE)
+            .map(|i| u8::try_from((i * 7 + i / 251) % 256).unwrap())
+            .collect();
+        let oracle: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
+        let expected = |kind: &str, seq: u64| {
+            format!(
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v4\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
+            )
+        };
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run_with = |tag: &str,
+                        ev: &CommittedEvent,
+                        capabilities: Vec<String>,
+                        output: Option<OutputPort>,
+                        body: Option<Vec<u8>>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s3-9-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(
+                &crate::config::DevWorkerConfig {
+                    exe: exe.clone(),
+                    scratch: scratch.clone(),
+                    release_digest: digest,
+                    slot: None,
+                    committed: true,
+                    output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                    capabilities,
+                    webhooks: None,
+                    pre_publish: false,
+                    get_admit: false,
+                    put_inspect: false,
+                },
+                None,
+            )
+            .unwrap();
+            let feed = Feed {
+                body,
+                ..Feed::with([Some(grant.clone())])
+            };
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .with_output(output)
+                .deliver_job(ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            (got, feed.reads(), feed.source_reads())
+        };
+        let run = |tag: &str,
+                   ev: &CommittedEvent,
+                   capabilities: Vec<String>,
+                   output: Option<OutputPort>| {
+            run_with(tag, ev, capabilities, output, Some(body.clone()))
+        };
+        let allowed = || vec!["derived.create".to_owned(), "source.read".to_owned()];
+        // ALLOW: version 2 (versioned), its sha256 the body's, read in two sequential chunks (1 MiB, then the rest)
+        let ((d, o, out), reads, sourced) = run("allow", &ev, allowed(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let v2 = out.expect("the summary is staged");
+        assert_eq!(v2.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
+        assert_eq!(v2.content_type, b"application/json");
+        assert_eq!(
+            String::from_utf8(v2.body).unwrap(),
+            expected("versioned", 2)
+        );
+        assert_eq!(reads, 2, "read at begin and once more at finish");
+        assert_eq!(sourced, 2, "the source read through the job's lease");
+        // ALLOW: the older version 1 (null) delivered after it gets its own key and members
+        let older = CommittedEvent {
+            version_seq: 1,
+            version_kind: 1,
+            ..event(SIZE)
+        };
+        let ((d, o, out), _, _) = run("older", &older, allowed(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let v1 = out.expect("the older version's summary is staged");
+        assert_eq!(v1.key, b".nvstx-derived/cp-008/k1/v1.summary.json");
+        assert_ne!(v1.key, v2.key, "out of order never overwrites");
+        assert_eq!(String::from_utf8(v1.body).unwrap(), expected("null", 1));
+        // DENY: no derived.create, so begin_output is refused (after the hash) and nothing is staged
+        let ((d, o, out), reads, _) = run(
+            "nocap",
+            &ev,
+            vec!["source.read".to_owned()],
+            Some(terms(128 * 1024)),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no capability: no output");
+        assert_eq!(reads, 0, "refused before the grant is read");
+        // DENY (slice 3, the XO's condition): no source.read, so no Source handle, an author error, nothing staged,
+        // and the lease's source read (the feed's GET) is never asked
+        let ((d, o, out), reads, sourced) = run(
+            "nosource",
+            &ev,
+            vec!["derived.create".to_owned()],
+            Some(terms(128 * 1024)),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no source.read: no summary");
+        assert_eq!(sourced, 0, "no source read is asked without source.read");
+        assert_eq!(reads, 0, "nothing begun");
+        // DENY (slice 3): a source read the host refuses (here: no bytes for the job) stages nothing, never a summary
+        // without its hash
+        let ((d, o, out), reads, sourced) = run_with(
+            "noread",
+            &ev,
+            allowed(),
+            Some(terms(128 * 1024)),
+            Some(Vec::new()),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "a refused read: no summary");
+        assert_eq!((reads, sourced), (0, 1));
+        // DENY: no output grant on the port, so the worker is named none
+        let ((d, o, out), reads, sourced) = run("nogrant", &ev, allowed(), None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no grant: no output");
+        assert_eq!((reads, sourced), (0, 0));
+        // DENY: an event naming no committed version has no per-version key
+        let unknown = CommittedEvent {
+            version_seq: 0,
+            version_kind: 0,
+            ..event(SIZE)
+        };
+        let ((d, o, out), reads, sourced) =
+            run("nover", &unknown, allowed(), Some(terms(128 * 1024)));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no version: no output");
+        assert_eq!((reads, sourced), (0, 0));
+    }
+
+    /// (S4.24 slice 1) The real CP-002 worker answers a `job.requested` job with its bucket's inventory: one snapshot
+    /// paged to its end through 0x0010 (300 objects: two pages of at most 256), written as the job's one JSON Lines
+    /// output under the job's grant, the snapshot closed.
+    /// - ALLOW: the staged output is exactly one line per object in key order (an oracle built here, not by the worker).
+    /// - DENY (SEAM-16 INV-EXT-14): without `catalog.snapshot` the job reads no catalog, answers an author error and
+    ///   stages nothing; without `derived.create` it stages nothing.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s424_cp002_writes_the_buckets_inventory_from_one_snapshot() {
+        use nv_stx_extension::broker::job::CatalogRow;
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-002-inventory", "s424-cp002");
+        let rows: Vec<CatalogRow> = (0..300u64)
+            .map(|i| CatalogRow {
+                key: format!("obj-{i:03}").into_bytes(),
+                logical_length: i * 10,
+                // the stored S3 ETag text (`put::etag_of`): `"` + 32 lower-case hex + `"`
+                etag: format!("\"{i:032x}\"").into_bytes(),
+                last_modified_ns: 1_700_000_000_000_000_000 + i64::try_from(i).unwrap(),
+                storage_class: 0,
+            })
+            .collect();
+        let oracle: String = (0..300u64)
+            .map(|i| {
+                format!(
+                    "{{\"etag\":\"{i:032x}\",\"key\":\"obj-{i:03}\",\"last_modified_ns\":{},\"size\":{},\"storage_class\":0}}\n",
+                    1_700_000_000_000_000_000i64 + i64::try_from(i).unwrap(),
+                    i * 10
+                )
+            })
+            .collect();
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        // the request's source version is 64 KiB: the output's bound is min(1 MiB, max_output_ratio × its length)
+        // (SEAM-16 ruling Q4), above this inventory's ~33 KB
+        let ev = event(64 * 1024);
+        let run = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s424-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(
+                &crate::config::DevWorkerConfig {
+                    exe: exe.clone(),
+                    scratch: scratch.clone(),
+                    release_digest: digest,
+                    slot: None,
+                    committed: true,
+                    output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                    capabilities,
+                    webhooks: None,
+                    pre_publish: false,
+                    get_admit: false,
+                    put_inspect: false,
+                },
+                None,
+            )
+            .unwrap();
+            let feed = Feed {
+                catalog: Some(rows.clone()),
+                ..Feed::with([Some(grant.clone())])
+            };
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(1024 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            let steps = feed.steps.lock().unwrap().clone();
+            (got, feed.catalog_reads.load(Ordering::SeqCst), steps)
+        };
+        // ALLOW
+        let ((d, o, out), reads, steps) = run(
+            "allow",
+            vec!["catalog.snapshot".to_owned(), "derived.create".to_owned()],
+        );
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let inv = out.expect("the inventory is staged");
+        assert_eq!(inv.key, b".nvstx-derived/cp-002/k1/v2.inventory.jsonl");
+        assert_eq!(String::from_utf8(inv.body).unwrap(), oracle);
+        assert!(reads >= 2, "paged: {reads} reads");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.starts_with("catalog"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["catalog open", "catalog close"]
+        );
+        // DENY: no catalog.snapshot
+        let ((d, o, out), reads, _) = run("nocat", vec!["derived.create".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no catalog: no inventory");
+        assert_eq!(reads, 0, "no catalog read without the capability");
+        // DENY: no derived.create
+        let ((d, o, out), _, _) = run("noout", vec!["catalog.snapshot".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no output capability: nothing staged");
+    }
+
+    /// (S3.9 slice 5a) The real CP-008 worker answers a `job.requested` job (hook 0x0016) with the same summary of the
+    /// pinned version, under the job's grant, its hash read through the job's lease.
+    /// - ALLOW: version 2's v4 summary is staged at its per-version key.
+    /// - DENY (SEAM-16 INV-EXT-14): without `derived.create` the request's job is refused at `begin_output`, answers an
+    ///   author error and stages nothing.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s39_5a_cp008_answers_a_job_requested_job_under_the_jobs_grant() {
+        const SIZE: u64 = 8192;
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_plugin(
+            "cp-008-derived-output",
+            "s39-5a-cp008",
+        );
+        let ev = event(SIZE);
+        let body: Vec<u8> = (0..SIZE)
+            .map(|i| u8::try_from((i * 13 + i / 7) % 256).unwrap())
+            .collect();
+        let oracle: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s39-5a-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(
+                &crate::config::DevWorkerConfig {
+                    exe: exe.clone(),
+                    scratch: scratch.clone(),
+                    release_digest: digest,
+                    slot: None,
+                    committed: true,
+                    output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                    capabilities,
+                    webhooks: None,
+                    pre_publish: false,
+                    get_admit: false,
+                    put_inspect: false,
+                },
+                None,
+            )
+            .unwrap();
+            let feed = Feed {
+                body: Some(body.clone()),
+                ..Feed::with([Some(grant.clone())])
+            };
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(128 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            (got, feed.source_reads())
+        };
+        // ALLOW
+        let ((d, o, out), sourced) = run(
+            "allow",
+            vec!["derived.create".to_owned(), "source.read".to_owned()],
+        );
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let v2 = out.expect("the request's summary is staged");
+        assert_eq!(v2.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
+        assert_eq!(
+            String::from_utf8(v2.body).unwrap(),
+            format!(
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v4\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"versioned\",\"version_seq\":2}}"
+            )
+        );
+        assert_eq!(sourced, 1, "the source read through the job's lease");
+        // DENY: no derived.create
+        let ((d, o, out), _) = run("nocap", vec!["source.read".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no capability: no output");
     }
 }

@@ -394,6 +394,25 @@ pub enum ScopePurpose {
     /// append's rows (as [`ScopePurpose::AdminAudit`]); the deadline is checked at every call. Every other family,
     /// tenant, actor or operation is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     InstallationAdmin = 22,
+    /// (S3.9 slice 5; nv-stx5's SEAM-03 option (a) of 18 November 2026, purpose 43) One forwarded job request
+    /// (`metadata.namespace_job.create`) under a kernel-minted [`NamespaceProfileGrant`]
+    /// ([`MetadataScope::for_job_request_admin`]): its actor's Idempotency `0x0B` rows (point get, insert-if-absent),
+    /// outbox partition 0 (events inserted, the head moved by compare-and-set) and exact point gets of its tenant's
+    /// `0x01` and its actor's `0x04`. It is the only purpose that may append an outbox event of class `job.requested`
+    /// (nv-stx7's condition 2); every delete, overwrite and other family is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]).
+    JobRequestAdmin = 43,
+    /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling of 18 November 2026, purpose 45; 44 is SystemInventoryRead) The mint
+    /// of one `job.requested` job's source context, built only by [`MetadataScope::for_job_requested_mint`] from the
+    /// requested feed's own page scope and the pins of the event that page revalidated ([`JobMintPins`]). Exact point gets
+    /// only, every key pinned at construction: the event's OutboxEvent `0x70` row, its Job `0x82` row, the
+    /// DestinationGrant `0x44` row the event names, its requester's Principal `0x04` and its tenant's TenantRecord `0x01`
+    /// (the owner check's exact keys, as `LimitsAdmin`'s), and the Session `0x28` row of the requester's credential. Its
+    /// one write is the mint's audit: an `audit.required` event inserted in outbox partition 0 (head moved by
+    /// compare-and-set) and its dedupe marker, an Idempotency `0x0B` row inserted if absent under a key derived from the
+    /// event ([`job_mint_marker_key`]). No range read, no delete, no other write, family or key: `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]). Its commit is self-marked.
+    JobRequestedMint = 45,
     LbAdapter = 2,
     /// (WP-D3-19 task 2, S4.19 slice (b)) One forwarded tenant or namespace limits read or write under a kernel-minted
     /// [`LimitsAdminGrant`] ([`MetadataScope::for_limits_admin`]): an administrative scope of the grant's tenant that
@@ -648,6 +667,9 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
+    /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope. Boxed, so every other
+    /// scope (and every future holding one) stays its size.
+    job_mint: Option<Box<JobMintPins>>,
     /// The facts only one purpose carries: (S5.8 slice 2) an `IngressGroupsWrite` scope's evaluated facts, the two
     /// administrative rows it reaches and the values its transaction re-checks, and (S3.6 slice 2, the M2 re-check) a
     /// grant-built tenant-user `PrincipalAdmin` scope's System allow with the same meaning (each read only through its
@@ -668,6 +690,73 @@ enum PurposeFacts {
     None,
     IngressWrite(IngressWriteFacts),
     ProviderOwnedRecords(Box<OwnedFamilies>),
+}
+
+/// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
+/// from the event the requested feed's page revalidated (never a caller's choice): the event's own outbox key, the job
+/// it backs (its ID is the request's CommitId), the requester and the requester's credential the event's binding
+/// names, and the DestinationGrant it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobMintPins {
+    /// The `job.requested` event's exact outbox key.
+    pub event: OutboxEventKey,
+    /// The job the event backs.
+    pub job: nv_stx_types::id::JobId,
+    /// The requester (the POST's verified principal), homed in the scope's tenant.
+    pub principal: PrincipalId,
+    /// The requester's credential: for a cluster session the session ID (its Session `0x28` row, system scope).
+    pub session: CredentialId,
+    /// The DestinationGrant the event's binding names.
+    pub grant: nv_stx_types::id::DestinationGrantId,
+}
+
+/// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling 2 of 19 November 2026) The key fingerprint of a mint's dedupe marker:
+/// one marker per event, keyed by the event alone (its actor is the event's own ID), never by the outcome.
+pub const JOB_MINT_FINGERPRINT: [u8; 8] = *b"jobmint1";
+/// The `operation` prefix a mint's dedupe marker records; the outcome follows it ([`job_mint_operation`]).
+pub const JOB_MINT_OPERATION: &str = "ext.job.requested_mint";
+
+/// (S3.9 slice 5b B2) What a mint's dedupe marker records: the outcome the first attempt committed. A retry that finds
+/// the marker answers this and writes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobMintRecorded {
+    /// The context was minted.
+    Minted,
+    /// The mint was refused, for this SEAM-18 `ExtJobMintRefusal` code (never 0).
+    Refused(u8),
+}
+
+/// The marker's `operation` for `outcome`: `ext.job.requested_mint.minted` or `ext.job.requested_mint.refused.<code>`.
+#[must_use]
+pub fn job_mint_operation(outcome: JobMintRecorded) -> String {
+    match outcome {
+        JobMintRecorded::Minted => format!("{JOB_MINT_OPERATION}.minted"),
+        JobMintRecorded::Refused(code) => format!("{JOB_MINT_OPERATION}.refused.{code}"),
+    }
+}
+
+/// The outcome a marker's `operation` records (`None`: not a mint marker's, or a refusal code of 0).
+#[must_use]
+pub fn job_mint_recorded(operation: &str) -> Option<JobMintRecorded> {
+    let rest = operation
+        .strip_prefix(JOB_MINT_OPERATION)?
+        .strip_prefix('.')?;
+    if rest == "minted" {
+        return Some(JobMintRecorded::Minted);
+    }
+    let code: u8 = rest.strip_prefix("refused.")?.parse().ok()?;
+    (code != 0).then_some(JobMintRecorded::Refused(code))
+}
+
+/// (S3.9 slice 5b B2; nv-stx5's rulings (3) and 2: insert-if-absent under one deterministic key derived from the event
+/// alone, so a retried mint never writes a second audit record) The Idempotency `0x0B` key of `pins`' event's dedupe
+/// marker: `(event_id, hex(JOB_MINT_FINGERPRINT))`.
+#[must_use]
+pub fn job_mint_marker_key(pins: &JobMintPins) -> IdempotencyRecordKey {
+    IdempotencyRecordKey {
+        actor_id: *pins.event.event.as_bytes(),
+        idem_key: crate::records::idempotency::idem_key_of(&JOB_MINT_FINGERPRINT),
+    }
 }
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
@@ -1039,6 +1128,7 @@ impl MetadataScope {
             && self.namespace_epoch == other.namespace_epoch
             && self.operation == other.operation
             && self.self_marked == other.self_marked
+            && self.job_mint == other.job_mint
             && self.facts == other.facts
     }
 
@@ -1193,6 +1283,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -1311,6 +1402,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -1436,6 +1528,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -1468,6 +1561,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -1686,6 +1780,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -1733,6 +1828,98 @@ impl MetadataScope {
         s.purpose = ScopePurpose::RoleBindingAdmin;
         s.binding_subject = subject;
         s
+    }
+
+    /// (S3.9 slice 5; nv-stx5's SEAM-03 option (a) of 18 November 2026) The `JobRequestAdmin` scope (purpose 43) of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_role_binding_admin`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked; the request's own CommitId, which the `job.requested` event
+    /// carries), `actor` the dispatch's principal.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_job_request_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: a grant for another namespace-admin operation never appends a job request
+        if grant.op() != NamespaceAdminOp::JobRequest {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::JobRequestAdmin;
+        Ok(scope)
+    }
+
+    /// (S3.9 slice 5) A test `JobRequestAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_job_request_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_job_request_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::JobRequestAdmin;
+        s
+    }
+
+    /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling of 18 November 2026, purpose 45) The `JobRequestedMint` scope of one
+    /// `job.requested` mint: built only from the requested feed's own page scope `page` (its `FeedDelivery` scope under an
+    /// outbox grant, or the maintenance scope of a kernel-minted context), whose tenant, namespace, epoch, policy
+    /// generation and deadline it takes, and from `pins`, the keys of the event that page revalidated. `commit` is its
+    /// reconcile identity (self-marked). The store admits under it only what [`ScopePurpose::JobRequestedMint`] names
+    /// ([`crate::scope_gate`]); check-layers pins its one product caller to the requested feed's mint module.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when `page` is not a namespace feed page scope (any other purpose, domain or a scope with no
+    /// tenant or namespace), or when the event key is not in outbox partition 0 (the requests' partition).
+    // SEAM-03 INV-MD-02: built only from the feed's verified page scope and the revalidated event, never a request field
+    pub fn for_job_requested_mint(
+        page: &MetadataScope,
+        pins: JobMintPins,
+        commit: CommitId,
+    ) -> Result<Self, MdError> {
+        let violation = || NvStxError::builder(md::MD_SCOPE_VIOLATION).build();
+        // SEAM-03 INV-MD-02: (nv-stx5's ruling) the feed path only: a page scope of the requested feed, never a request's
+        if !matches!(
+            page.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::GcPlanning
+        ) || page.domain != DomainClass::Namespace
+            || pins.event.partition != 0
+        {
+            return Err(violation());
+        }
+        let (Some(tenant), Some(namespace)) = (page.tenant, page.namespace) else {
+            return Err(violation());
+        };
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: page.policy_generation,
+                namespace_epoch: page.namespace_epoch,
+                deadline: page.deadline,
+            },
+            ScopePurpose::JobRequestedMint,
+            None,
+        );
+        s.self_marked = Some(commit);
+        // the owner check's exact keys (TenantRecord 0x01, the requester's Principal 0x04) name this principal
+        s.profile_actor = Some(pins.principal);
+        s.job_mint = Some(Box::new(pins));
+        Ok(s)
+    }
+
+    /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope.
+    pub fn job_mint(&self) -> Option<&JobMintPins> {
+        self.job_mint.as_deref()
     }
 
     /// (S4.21 evaluate; nv-stx5's SEAM-03 ruling of 14 November 2026, item 1) The read-only `NamespaceAuthzRead` scope
@@ -1788,6 +1975,7 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -2062,6 +2250,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -2447,6 +2636,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
+            job_mint: None,
             facts: PurposeFacts::None,
         }
     }
@@ -4056,10 +4246,19 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 /// keys. (WP-D3-19 task 2) A `LimitsAdmin` scope of either target runs the same owner check.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
     let shape = match scope.purpose {
+        // (S3.9 slice 5b review HIGH, nv-stx5's ruling of 19 November 2026) and a job request's owner check
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
-        | ScopePurpose::BackupPolicyAdmin => {
+        | ScopePurpose::BackupPolicyAdmin
+        | ScopePurpose::JobRequestAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
+        }
+        // (S3.9 slice 5b B2, nv-stx5's ruling (1)) a job.requested mint reads the same two exact rows: its tenant's and
+        // its requester's (the scope's actor), by the same mechanism
+        ScopePurpose::JobRequestedMint => {
+            scope.domain == DomainClass::Namespace
+                && scope.namespace.is_some()
+                && scope.job_mint.is_some()
         }
         // (S2.7 task 3 slice 1, nv-stx5's ruling) the tenant installation create's owner check reads the same two rows
         ScopePurpose::InstallationAdmin => {
@@ -4301,7 +4500,16 @@ pub struct ClusterSessionKey {
 
 impl RecordKey for ClusterSessionKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        session_row_scope(scope)?;
+        // SEAM-03 INV-MD-02: (S3.9 slice 5b B2) a job.requested mint names exactly its pinned session, the requester's
+        // credential the event's binding records; any other session is refused
+        let mint_session = scope.purpose == ScopePurpose::JobRequestedMint
+            && scope
+                .job_mint
+                .as_ref()
+                .is_some_and(|p| p.session == self.session_id);
+        if !mint_session {
+            session_row_scope(scope)?;
+        }
         let mut k = KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SESSION)?;
         k.id(self.session_id.as_bytes())?;
         Ok(k.finish()?)

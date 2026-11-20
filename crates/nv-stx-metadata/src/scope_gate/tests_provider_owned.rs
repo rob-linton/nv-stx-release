@@ -219,7 +219,7 @@ fn p1b1_its_own_cursor_moves_forward_only() {
 }
 
 /// A System allow's facts, as the kernel sets them from a decision.
-fn system_allow() -> crate::authority::IngressWriteFacts {
+fn allow_facts() -> crate::authority::IngressWriteFacts {
     crate::authority::IngressWriteFacts {
         principal: nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
         principal_state_generation: 3,
@@ -233,7 +233,7 @@ fn system_allow() -> crate::authority::IngressWriteFacts {
 // SEAM-03 INV-MD-02: the families are read only through the purpose-checked accessor
 #[test]
 fn s420_purpose_facts_other_purposes_answer_no_families() {
-    let allow = system_allow();
+    let allow = allow_facts();
     let ingress = MetadataScope::for_test_ingress_groups_write(
         allow,
         CommitId::from_bytes([0xC9; 16]).unwrap(),
@@ -277,7 +277,7 @@ fn s420_purpose_facts_other_purposes_answer_no_families() {
 
 /// (#3148, one `PurposeFacts`) DENY: a provider's scope, write or read, answers no System allow through either accessor.
 #[test]
-fn s420_purpose_facts_provider_scopes_answer_no_system_allow() {
+fn s420_purpose_facts_provider_scopes_answer_no_ingress_or_user_allow() {
     for p in [
         ScopePurpose::ProviderOwnedRecords,
         ScopePurpose::ProviderOwnedRead,

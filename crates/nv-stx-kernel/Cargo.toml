@@ -85,6 +85,12 @@ backup-policy-mint = []
 # `[kernel-features]`, enabled only by its `dev-gate` feature; check-layers refuses any other enabler and any other call
 # site (INV-WS-40)
 backup-read-mint = ["dep:nv-stx-auth"]
+# S3.9 slice 5b B2 (nv-stx7's SEAM-14 conditions B1-B5 and rulings of 18 and 19 November 2026; nv-stx5's SEAM-03 purpose
+# 45): `authority::mint_requested_job_source_context`, the read-only context one `job.requested` job's source is read
+# under, re-checked against the POST's recorded binding. No new edge. Granted to nv-stx-storage alone in SEAM-01
+# `[kernel-features]`, enabled only by its `dev-gate` feature; check-layers refuses any other enabler and any other call
+# site (INV-WS-40)
+job-source-mint = []
 # S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026): `authority::mint_retire_census_grant`,
 # the sealed read-only grant a key-retirement census reads one namespace's RecordDirectory 0x22, StagingLease 0x24 and
 # SupersedingEnvelope 0x26 rows under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; its enabler

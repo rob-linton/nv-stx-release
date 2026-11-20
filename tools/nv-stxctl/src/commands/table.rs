@@ -638,6 +638,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A bucket's version counts.",
     ),
+    // S3.9 slice 5 (API-P04): one job.requested job of one exact version; the tenant is the session's
+    cluster(
+        "job.reprocess",
+        &["job", "reprocess"],
+        &[R("namespaces.jobs.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--object-key", "object_key"),
+            Arg::req("--version-id", "version_id"),
+            KEY,
+        ],
+        "Queues one job.requested job that reprocesses the exact object version (null: the null version, never the \
+         latest); a version you cannot read answers as missing.",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -2557,6 +2573,11 @@ pub(crate) const VALUES: &[Value] = &[
         "node.read-only",
     ),
     v(
+        "object_key",
+        "an exact object key, 1 to 1024 bytes (never truncated)",
+        "docs/report.pdf",
+    ),
+    v(
         "op_id",
         "an operation ID (op_…)",
         "op_00000000000000000000000001",
@@ -2723,6 +2744,11 @@ pub(crate) const VALUES: &[Value] = &[
         "not_required_development",
     ),
     v(
+        "version_id",
+        "a public version ID, or null for the null version (never the latest)",
+        "null",
+    ),
+    v(
         "wait_seconds",
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
         "30",
@@ -2863,6 +2889,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.jobs.create", "JobView"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
     (
         "namespaces.backup_policies.verify",

@@ -343,6 +343,9 @@ pub(crate) struct Reclaimer {
     open_holds: Mutex<HashMap<NamespaceKey, (u64, Instant)>>,
     /// S4.12b part (b): [`SCRUB_OPEN_HOLD`] (tests shorten it).
     open_hold: Mutex<Duration>,
+    /// (S3.9 slice 5b) Whether this process runs the `job.requested` feed ([`Reclaimer::hold_requested`]): only then is
+    /// its consumer one of the trim's holders ([`Reclaimer::held_consumers`]).
+    requested_held: core::sync::atomic::AtomicBool,
     /// S4.4 task 5b: where a rebalance may move data, and the bytes one pass may move ([`Reclaimer::set_rebalance`]);
     /// none, no rebalance.
     rebalance: std::sync::OnceLock<(Arc<dyn Rebalance>, u64)>,
@@ -366,6 +369,16 @@ pub(crate) struct PassBudget {
     pub(crate) left: u64,
     pub(crate) moved: u64,
 }
+
+/// (S3.9 slice 5b; SEAM-03 owner nv-stx5's condition 1 of 18 November 2026) The `job.requested` feed's consumer as a
+/// trim holder of its one class: an unacknowledged request event (and so everything after it in its partition) waits
+/// for it, as `cp023.metering` holds `metering.evidence`. Class-held, never in [`MANDATORY_CONSUMERS`]: a mandatory
+/// consumer with no cursor row holds its partition at order 0 (object-io `trim_outbox`), so every namespace this feed
+/// never drained would stop trimming; a class-held one with no row holds only from its class's first event.
+pub(crate) const REQUESTED_HELD: (&str, nv_stx_metadata::outbox::EventClass) = (
+    super::committed_feed::FeedKind::REQUESTED.consumer,
+    nv_stx_metadata::outbox::EventClass::JobRequested,
+);
 
 /// S4.12b part (b) (nv-stx7's R2): after a `RATE_LIMITED` or `UNAVAILABLE` answer to a scrub's unwrap, the namespace's
 /// scrub opens wait for the next full pass and at least this long.
@@ -520,7 +533,30 @@ impl Reclaimer {
             passes: core::sync::atomic::AtomicU64::new(0),
             open_holds: Mutex::new(HashMap::new()),
             open_hold: Mutex::new(SCRUB_OPEN_HOLD),
+            requested_held: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// (S3.9 slice 5b) This process runs the `job.requested` feed (`[jobs] requested_events` on): from now on its
+    /// consumer holds the trim of its class ([`REQUESTED_HELD`]). Never called with the switch off, so then the consumer
+    /// is neither registered nor counted.
+    pub(crate) fn hold_requested(&self) {
+        self.requested_held
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The trim's class-held consumers: `cp023.metering` always, and the `job.requested` feed's while it runs.
+    pub(crate) fn held_consumers(
+        &self,
+    ) -> Vec<(&'static str, nv_stx_metadata::outbox::EventClass)> {
+        let mut held = super::metering_consumer::HELD.to_vec();
+        if self
+            .requested_held
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            held.push(REQUESTED_HELD);
+        }
+        held
     }
 
     /// S4.12b part (b): the record opener the scrub verifies a sealed stripe's lost data member with (the GET engine's,
@@ -1726,6 +1762,7 @@ impl Reclaimer {
         }
         let mut trimmed = 0;
         let mut held = None;
+        let class_held = self.held_consumers();
         for p in 0..OUTBOX_PARTITIONS {
             for _ in 0..PAGES_PER_PASS {
                 let scope = MetadataScope::for_maintenance(
@@ -1737,7 +1774,7 @@ impl Reclaimer {
                     &scope,
                     p,
                     &MANDATORY_CONSUMERS,
-                    &super::metering_consumer::HELD,
+                    &class_held,
                     bucket,
                     now_ns,
                     mint,
