@@ -338,6 +338,7 @@ impl Cluster {
         PdRaw {
             endpoints: self.pd_endpoints.clone(),
             http: Arc::clone(&self.clients.health),
+            stale: Arc::default(),
         }
     }
 
@@ -830,6 +831,8 @@ impl Ports<'_> {
 struct PdRaw {
     endpoints: Vec<String>,
     http: Arc<rustls::ClientConfig>,
+    /// (store address, PD start before the harness started it again by hand) ([`PdRaw::expect_restart`]).
+    stale: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl PdRaw {
@@ -875,10 +878,52 @@ impl PdRaw {
                         ));
                     }
                 }
+                // a store the harness started again by hand: PD has not seen the new process while it shows the
+                // start it had before (run 7: whole 260 ms after the spawn, PD still showing the old start)
+                let addr = s["store"]["address"].as_str().unwrap_or_default();
+                let stale = self
+                    .stale
+                    .lock()
+                    .map_err(|_| "stale starts: poisoned".to_owned())?
+                    .iter()
+                    .any(|(a, st)| a == addr && st == start);
+                if stale {
+                    return Err(format!(
+                        "store {id}: PD still shows the start from before the harness's restart ({start:?})"
+                    ));
+                }
             }
             return Ok(());
         }
         Err(format!("PD stores: no member answered: {why:?}"))
+    }
+
+    /// PD's `start_ts` for the store at `addr` now, or `None` when no member answers or lists it.
+    fn start_of(&self, addr: &str) -> Option<String> {
+        self.endpoints.iter().find_map(|e| {
+            let b = probe::tls_http_get_why(
+                e.parse().ok()?,
+                "/pd/api/v1/stores",
+                Arc::clone(&self.http),
+            )
+            .ok()?;
+            let v: serde_json::Value = serde_json::from_str(&b).ok()?;
+            v["stores"]
+                .as_array()?
+                .iter()
+                .find(|s| s["store"]["address"].as_str() == Some(addr))
+                .and_then(|s| s["status"]["start_ts"].as_str().map(str::to_owned))
+        })
+    }
+
+    /// Before the harness starts the store at `addr` again by hand: its PD start now, which the harness's "whole"
+    /// refuses until PD shows another.
+    fn expect_restart(&self, addr: &str) {
+        let start = self.start_of(addr);
+        tracing::info!(target: "oqd017b", addr, start = ?start, "harness restart: PD's start before it");
+        if let (Some(st), Ok(mut v)) = (start, self.stale.lock()) {
+            v.push((addr.to_owned(), st));
+        }
     }
 
     /// PD's own `/pd/api/v1/stores`, one entry per store (id, address, state, last heartbeat, start), from the first
@@ -995,9 +1040,11 @@ impl RollPorts for Ports<'_> {
                 .iter()
                 .map(|s| format!("{} up={}", s.address, s.up))
                 .collect();
+            // PD's own store list beside it (start and last heartbeat): whether the roll's readiness comes before the
+            // restarted store's first heartbeat (the XO's question (a), 20 November 2026)
             tracing::info!(target: "oqd017b", member = ?self.member, target_kind = ?self.target, members = ?members, stores = ?stores,
                 down_peer = h.down_peer_regions, miss_peer = h.miss_peer_regions,
-                verdict = ?nv_stx_topology::meta_roll::ready(self.target, &view), "roll: readiness read");
+                verdict = ?nv_stx_topology::meta_roll::ready(self.target, &view), pd_stores = ?self.pd.stores(), "roll: readiness read");
         }
         Ok(view)
     }
@@ -1242,7 +1289,19 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     let pd = cl.pd_raw();
     let settle = |what: &str| {
         let t = Instant::now();
-        if wait_until(Duration::from_secs(180), || whole(&reader, &pd).is_ok()).is_none() {
+        // each new reason the cluster is not whole yet, once (the time it took a restarted store to heartbeat)
+        let mut last = String::new();
+        let mut not_whole = || match whole(&reader, &pd) {
+            Ok(_) => true,
+            Err(e) => {
+                if e != last {
+                    tracing::info!(target: "oqd017b", after = what, waited = ?t.elapsed(), why = %e, "settle: not whole yet");
+                    last = e;
+                }
+                false
+            }
+        };
+        if wait_until(Duration::from_secs(180), &mut not_whole).is_none() {
             panic!(
                 "PRODUCT FAILURE: the cluster is not whole after {what}: {:?}",
                 whole(&reader, &pd).err()
@@ -1354,6 +1413,7 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     // the restart actor: the roll stopped the store and left it down; the harness starts it again by hand
     tracing::info!(target: "oqd017b", end = ?end, store = sid, pd_stores = ?cl.pd_raw().stores(),
         "step 5: the roll ended; the harness starts store 0 again by hand");
+    pd.expect_restart(&cl.tikvs[0].addr);
     cl.tikvs[0].spawn();
     settle("store 0's failed roll and its manual restart");
     steps.insert(
