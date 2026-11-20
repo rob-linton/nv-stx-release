@@ -1196,7 +1196,209 @@ fn storage_token_rows_pin_kms_and_storage_required() {
             ExecutionClass::DataService
         )
     );
-    assert_eq!(ROLE_UNITS.len(), 3);
+    // OQ-D0-17 (B) slice 2: the TiKV and PD rows, spelled out, and each resolved by its unit and by its role
+    for (unit, role, entrypoint, env_file, service_role) in [
+        (
+            "nv-stx-tikv.service",
+            "metadata-tikv",
+            "tikv-server",
+            "nv-stx-tikv.service.env",
+            ServiceRole::MetadataTikv,
+        ),
+        (
+            "nv-stx-pd.service",
+            "metadata-pd",
+            "pd-server",
+            "nv-stx-pd.service.env",
+            ServiceRole::MetadataPd,
+        ),
+    ] {
+        let row = role_unit(unit).unwrap_or_else(|| panic!("{unit} resolves to no row"));
+        assert_eq!(role_row(service_role), Some(row), "{unit}");
+        assert_eq!(row.activation, Activation::Required);
+        assert!(!row.adopts_link, "{unit}: no hand-laid link to adopt");
+        assert_eq!(
+            (
+                row.role,
+                row.entrypoint,
+                row.account,
+                row.env_file,
+                row.kind,
+                row.class
+            ),
+            (
+                role,
+                entrypoint,
+                "nvstx-tikv",
+                env_file,
+                ArtifactKind::ThirdPartyRuntime,
+                ExecutionClass::ThirdPartyRuntime
+            )
+        );
+        // the role is the activation target's wire name (the one `ActivateGeneration {target: {role}}` carries)
+        assert_eq!(nv_stx_config::helper::role_target_name(service_role), role);
+    }
+    assert_eq!(ROLE_UNITS.len(), 5);
+}
+
+/// OQ-D0-17 (B) slice 2: the shipped TiKV and PD units (packaging/meta, read byte for byte) run the compiled row's
+/// account and exec the row's entrypoint below `roles/<role>/active`, the release the helper admits.
+#[test]
+fn tpr_rows_match_the_shipped_meta_units() {
+    for (unit, text) in [
+        (
+            "nv-stx-tikv.service",
+            include_str!("../../../../../packaging/meta/systemd/nv-stx-tikv.service"),
+        ),
+        (
+            "nv-stx-pd.service",
+            include_str!("../../../../../packaging/meta/systemd/nv-stx-pd.service"),
+        ),
+    ] {
+        let row = role_unit(unit).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        assert!(
+            lines.contains(&format!("User={}", row.account).as_str()),
+            "{unit}"
+        );
+        let exec: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("ExecStart="))
+            .collect();
+        let [exec] = exec.as_slice() else {
+            panic!("{unit}: one ExecStart=");
+        };
+        assert!(
+            exec.starts_with(&format!(
+                "ExecStart=/var/lib/nv-stx/roles/{}/active/bin/{} ",
+                row.role, row.entrypoint
+            )),
+            "{unit}: {exec}"
+        );
+    }
+}
+
+/// A bed laid out as a TiKV store: the release `D` also carries `bin/tikv-server` (0555), `roles/metadata-tikv/active
+/// -> ../../releases/<D>` with `generation` 1, and `/etc/passwd` holds `nvstx-tikv`.
+fn tikv_bed() -> Bed {
+    let b = bed();
+    let state = b.dir.join("var/lib/nv-stx");
+    let exe = state.join(format!("releases/{D}/bin/tikv-server"));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let dir = state.join("roles/metadata-tikv");
+    std::fs::create_dir_all(&dir).unwrap();
+    mode(&dir, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), dir.join("active")).unwrap();
+    std::fs::write(dir.join("generation"), b"1\n").unwrap();
+    mode(&dir.join("generation"), 0o444);
+    write_passwd(
+        &b,
+        &["nvstx-tikv:x:993:993:nv-stx metadata store:/var/lib/nv-stx/tikv:/usr/sbin/nologin"],
+    );
+    b
+}
+
+/// A `RoleActivation` record of the TiKV member, encoded by the one codec.
+fn tikv_activation(release: &str, generation: u64, state: ActivationState) -> Vec<u8> {
+    role_activation::encode(&role_activation::RoleActivation {
+        role: ServiceRole::MetadataTikv,
+        artifact: release.parse().unwrap(),
+        generation: std::num::NonZeroU64::new(generation).unwrap(),
+        state,
+    })
+    .unwrap()
+}
+
+/// OQ-D0-17 (B) slice 2: `UnitControl` accepts `nv-stx-tikv.service` as a role unit. ALLOW: a restart with a token,
+/// the admitted release and the persisted epoch, bound to the member's current `active` record, runs exactly
+/// `[daemon-reload, restart nv-stx-tikv.service]` with the token's drop-in in place (the recording systemd runs
+/// nothing). DENY: the same restart over a journal with no `active` record of the member (only kms's) is refused with
+/// no systemctl call: another role's record never binds it.
+#[test]
+fn tpr_unit_control_takes_the_tikv_unit_under_its_active_record() {
+    const ENV: &str = "run/nv-stx/helper/launch/nv-stx-tikv.service.env";
+    const DROPIN: &str = "run/systemd/system/nv-stx-tikv.service.d/60-nv-stx-instance-token.conf";
+    let tikv = role_unit("nv-stx-tikv.service").unwrap();
+    let tok = InstanceToken::generate().unwrap().env_value();
+    let b = tikv_bed();
+    put(
+        &b,
+        &request(
+            OP1,
+            "nv-stx-tikv.service",
+            "restart",
+            &release(),
+            EPOCH,
+            Some(&tok),
+        ),
+    );
+    let mut r = Rec {
+        calls: Vec::new(),
+        fail: None,
+        env: b.dir.join(ENV),
+        dropin: b.dir.join(DROPIN),
+        at_launch: Vec::new(),
+    };
+    let journal = vec![(
+        ACTIVE_SEQ,
+        tikv_activation(&release(), 1, ActivationState::Active),
+    )];
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Journal(journal)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(r.calls, [Call::DaemonReload, Call::RestartRole(tikv)]);
+    assert_eq!(
+        argvs(&r)[1],
+        ["/usr/bin/systemctl", "restart", "nv-stx-tikv.service"]
+    );
+    assert_eq!(
+        r.at_launch,
+        [(
+            Some(format!("NVSTX_INSTANCE_TOKEN={tok}\n").into_bytes()),
+            Some(0o600),
+            Some(
+                "[Service]\nEnvironmentFile=/run/nv-stx/helper/launch/nv-stx-tikv.service.env\n"
+                    .to_owned()
+            )
+        )]
+    );
+    // DENY: no active record of the member
+    let b = tikv_bed();
+    put(
+        &b,
+        &request(
+            OP2,
+            "nv-stx-tikv.service",
+            "restart",
+            &release(),
+            EPOCH,
+            Some(&tok),
+        ),
+    );
+    let mut r = rec(&b);
+    let e = drain_queue(
+        &b.host,
+        &mut r,
+        &mut Journal(vec![(
+            ACTIVE_SEQ,
+            activation(&release(), 1, ActivationState::Active),
+        )]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains("role metadata-tikv was never activated"),
+        "{}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    assert!(!b.dir.join(ENV).exists(), "a token file was left");
 }
 
 /// DENY (pins `Required`): a kms start or restart over a journal with no current `active` `0x0084` record is still
