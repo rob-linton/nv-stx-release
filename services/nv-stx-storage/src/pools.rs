@@ -957,7 +957,7 @@ impl<
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
         #[cfg(feature = "data-path")]
         if let Some(sink) = &self.sink {
-            sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
+            Arc::clone(sink).hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
             // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines (the bed's)
             #[cfg(feature = "bed-config-source")]
             if let Some(mount) = self.spool_mount.as_deref() {

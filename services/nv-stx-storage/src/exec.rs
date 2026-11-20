@@ -90,7 +90,7 @@ mod bench_ack_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
-mod bench_replay_tests;
+pub(crate) mod bench_replay_tests;
 // q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
 // its publication); data-path with the rest of option (A) (P3b-2 S4)
 #[cfg(feature = "data-path")]
@@ -129,6 +129,9 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
+// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
+#[cfg(feature = "data-path")]
+pub(crate) mod held_keys;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
 // build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
 // ack-capable members decide whether it answers one-sync
