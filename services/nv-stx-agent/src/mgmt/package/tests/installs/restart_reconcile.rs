@@ -781,3 +781,86 @@ fn a_plugin_create_left_unsettled_is_settled_at_start_and_unblocks_the_node() {
     // a second start finds nothing left to reconcile
     assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
 }
+
+/// Field row 43r3 (SEAM-19 INV-DEP-62): a newer core journalled installations of `nvi-99`, a provider this core does
+/// not host (an `activating` one and an `active` one), beside this core's own create left in flight. DENY: neither is
+/// ever reconciled, activated, listed or viewed (the concealed 404), and the helper is asked only this core's
+/// `InstallRelease`; their records stay in the journal unchanged. ALLOW: the store stays readable (before the fix one
+/// such record made it `ERR_DEPENDENCY_UNAVAILABLE`), so the known installation is reconciled to `failed`
+/// `DEP_UPGRADE_INTERRUPTED`, listed alone, and the node unblocked (its DELETE served, a later create accepted).
+#[test]
+fn s19_a_newer_cores_provider_record_is_skipped_and_the_rest_reconciles() {
+    let d = bed("rr-unknown-instance");
+    stage(&d.0);
+    let (id, op) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let ids = interrupted(&d.0, &h, &admin, &provider(), "0", Crash::BeforeAnyEffect);
+        journal_unknown(
+            &h,
+            &provider(),
+            &[
+                (0x71, InstallationState::Activating, 1),
+                (0x72, InstallationState::Active, 1),
+            ],
+        );
+        ids
+    };
+    let unknown_ids = [0x71u8, 0x72].map(|b| InstallationId::from_bytes([b; 16]).unwrap());
+    let unknown_frames = |h: &Arc<ClaimHost>| -> Vec<Vec<u8>> {
+        journal_frames(h)
+            .into_iter()
+            .filter(|f| {
+                f.record_type == irec::RECORD_TYPE
+                    && matches!(
+                        irec::decode_classified(&f.payload, f.payload_version),
+                        Ok(irec::Decoded::UnknownInstance(_))
+                    )
+            })
+            .map(|f| f.payload)
+            .collect()
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let before = unknown_frames(&h);
+    assert_eq!(before.len(), 2);
+    let helper = FakeHelper::start(&d.0, executes);
+    // ALLOW: the known in-flight installation is reconciled, and only it
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    assert_eq!(
+        history(&h, &id),
+        [
+            (InstallationState::Activating, 1, None),
+            (
+                InstallationState::Failed,
+                1,
+                Some("DEP_UPGRADE_INTERRUPTED".to_owned())
+            )
+        ]
+    );
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    // DENY: never an activation or a start, of either record
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(helper.verbs(), ["install_release"]);
+    assert_eq!(unknown_frames(&h), before, "kept unread and unchanged");
+    // DENY: the list offers only the known installation; the view conceals the unknown ones
+    let (s, _, r) = ask(
+        &h,
+        request("GET", INSTALLATIONS_PATH, Some(&admin), "", b""),
+    );
+    assert_eq!(s, 200, "{r}");
+    let listed: Vec<String> = json(&r)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["installation_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, std::slice::from_ref(&id), "{r}");
+    for u in &unknown_ids {
+        let (s, _, r) = super::updates::view(&h, &admin, &u.to_text());
+        assert_eq!(s, 404, "{r}");
+    }
+    drop(helper);
+    // ALLOW: the node is unblocked
+    unblocked(&h, &admin, &d.0, &id, "0");
+}

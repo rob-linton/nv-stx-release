@@ -105,6 +105,16 @@ name = "provision-identity"
 required-features = ["bed-files", "endpoint"]
 test = true
 
+# Card row 47 (SEAM-13 CT-ID-12, lab tooling): provisions a loopback verifier bed from a development `nv-stx-verifier serve`
+# (its development root, the card's MK, the device decision and the lb/storage service admissions, the signers file).
+# Never packaged and never a product path. `bed-files` for `decision::signers` only (the verifier signs every decision;
+# this tool signs none). Its unit tests run under `cargo test --all-features`; the end-to-end run against a real `serve`
+# is nv-stx-verifier's tests/dev_verifier_provision_e2e.rs.
+[[example]]
+name = "dev-verifier-provision"
+required-features = ["bed-files"]
+test = true
+
 [lints]
 workspace = true
 

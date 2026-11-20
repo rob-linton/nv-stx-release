@@ -358,6 +358,8 @@ message AuditDetails {
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
+    TelCaptureCreated tel_capture_created = 786436;                   // 0x000C0004, SEAM-18 (S2.11 slice 2b)
+    TelProfileCreated tel_profile_created = 786437;                   // 0x000C0005, SEAM-18 (S2.11 slice 3)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
     KmsUnsealShareSubmitted kms_unseal_share_submitted = 262146;      // 0x00040002, SEAM-22 (WP-D3-14 task 5)
   }
@@ -929,6 +931,48 @@ message TelObservabilityConfigChanged {
   string document_sha256 = 4;                   // 64 lowercase hex: SHA-256 of the new document's exact JSON bytes
   uint32 sink_count = 5;                        // 0..=16
   uint32 audit_sink_count = 6;                  // the sinks carrying the audit plane, <= sink_count
+}
+
+// tel.capture.created (S2.11 slice 2b, WP-D1-11): one controlled development core dump the card's helper wrote of one
+// hosted provider process. Ids, digests, sizes and counts only: never memory bytes, a path, a symbol name or an
+// environment. The node is the envelope's scope, the principal its actor, the development session its target.
+message TelCaptureCreated {
+  MgtCommon common = 1;                         // required; origin CONSOLE_CHANNEL, operation dev.dumps.capture
+  bytes capture_id = 2;                         // 16 B, SEAM-02 CaptureId (0x00A8); required
+  bytes installation_id = 3;                    // 16 B, the dumped provider's installation; required
+  string instance = 4;                          // 1-32 B, the hosted provider instance (e.g. cp-023)
+  bytes dev_session_id = 5;                     // 16 B, the development session; required
+  uint64 development_epoch = 6;                 // >= 1
+  uint64 journal_seq = 7;                       // >= 1, the 0x8032 deciding record the dump was bound to
+  string release_sha256 = 8;                    // 64 lowercase hex: the installation's release artifact digest
+  uint64 core_size = 9;                         // the core file's size in bytes, >= 64 (one ELF header)
+  string core_sha256 = 10;                      // 64 lowercase hex: SHA-256 of the core file
+  uint64 truncated_bytes = 11;                  // readable bytes the size cap left out
+  uint64 unreadable_segments = 12;              // mappings that could not be read
+  bool may_contain_secrets = 13;                // always true (a process image)
+  string class = 14;                            // always "dev-capture"
+}
+
+// tel.profile.created (S2.11 slice 3, WP-D1-11): one controlled development CPU profile (perf.data) the card's helper
+// recorded of one hosted provider process. Ids, digests, sizes and the parameters actually used only: never samples, a
+// path, a symbol name or an environment. The node is the envelope's scope, the principal its actor, the development
+// session its target.
+message TelProfileCreated {
+  MgtCommon common = 1;                         // required; origin CONSOLE_CHANNEL, operation dev.profiles.start
+  bytes capture_id = 2;                         // 16 B, SEAM-02 CaptureId (0x00A8); required
+  bytes installation_id = 3;                    // 16 B, the profiled provider's installation; required
+  string instance = 4;                          // 1-32 B, the hosted provider instance (e.g. cp-023)
+  bytes dev_session_id = 5;                     // 16 B, the development session; required
+  uint64 development_epoch = 6;                 // >= 1
+  uint64 journal_seq = 7;                       // >= 1, the deciding record the profile was bound to
+  string release_sha256 = 8;                    // 64 lowercase hex: the installation's release artifact digest
+  uint64 profile_size = 9;                      // the perf.data file's size in bytes, >= 1 (never empty)
+  string profile_sha256 = 10;                   // 64 lowercase hex: SHA-256 of the perf.data file
+  uint64 seconds = 11;                          // 1-5, the seconds the helper actually recorded
+  uint64 frequency_hz = 12;                     // 1-999, the sampling frequency the helper actually used
+  optional uint64 samples_lost = 13;            // samples perf reported lost; absent = not read (never 0 for unknown)
+  bool may_contain_secrets = 14;                // always true (stacks of a process may name its data)
+  string class = 15;                            // always "dev-profile"
 }
 
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
