@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458781, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -705,6 +705,9 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
+        #[prost(message, tag = "458779")]
+        AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
         /// 0x00010005 `auz.system_read.allowed` (SEAM-14; S4.19 T1 slice 5).
         #[prost(message, tag = "65541")]
         AuzSystemReadAllowed(super::AuzSystemReadAllowed),
@@ -2105,6 +2108,28 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+}
+
+/// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
+/// BudgetGrant, on the infrastructure T2 stream, committed in the issuing transaction of a namespace limits PUT. Ids
+/// only: never a limit value or an amount.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdmBudgetGrantIssued {
+    /// 16 bytes, the grant's `TenantId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes, the grant's `NamespaceId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes, the `GrantId`; required.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
+    /// The issued grant's generation; at least 1.
+    #[prost(uint64, tag = "4")]
+    pub grant_generation: u64,
+    /// 16 bytes, the PUT's `PrincipalId`; required.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

@@ -40,6 +40,10 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
+pub mod budget_grant;
+/// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
+pub mod budget_grant_audit;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
@@ -158,6 +162,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.19 T3 user grant: a tenant user's per-namespace grants (SEAM-21 PrincipalNamespaceGrant 0x02 under its
+/// PrincipalEnvelope 0x04), `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+pub mod user_limits;
 /// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
 pub mod value_seal;
 

@@ -171,6 +171,13 @@ pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
 /// grant, which CP-019 opens in the write's own transaction only while the SystemFirstGrant marker is absent.
 pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.create";
 
+/// (S4.19 T3 user grant; nv-stx7's SEAM-14 owner ruling and nv-stx3's SEAM-17 route ruling of 18 November 2026) A
+/// tenant user's per-namespace grants, `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: `mgmt:` + SEAM-17
+/// `tenants.users.limits.update`. Scope Tenant, not system-only. Held by the built-in `tenant.admin` alone (the tenant's
+/// root holds it implicitly; `namespace.admin` never does). Never self (INV-AUZ-59). Tenant-scope bindings do not
+/// resolve on this base yet, so today the route decides root-only.
+pub const ACTION_TENANT_USERS_LIMITS_UPDATE: &str = "mgmt:tenants.users.limits.update";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -344,6 +351,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.19 T3 user grant) the request names its target tenant and user
+    ActionRow {
+        id: ACTION_TENANT_USERS_LIMITS_UPDATE,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     ActionRow {
         id: ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
         scope_kind: ScopeKind::Tenant,
@@ -471,6 +488,11 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
+/// (S4.19 T3 user grant) The reserved RoleId of the built-in `tenant.admin`, row 7 of the SEAM-14 §3.9 built-in role
+/// table: fourteen zero bytes, then `01 07` (the ordinal convention of `0x0101`, `0x0103`, `0x010B`, `0x010D`). It holds
+/// catalogue actions only, never a wildcard: today `mgmt:tenants.users.limits.update`.
+pub const ROLE_TENANT_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x07];
+
 /// (S4.19 T1 slice 5; SEAM-14 owner nv-stx7's yes of 18 November 2026) The reserved RoleId of the built-in
 /// `system.read-only`, row 5 of the SEAM-14 §3.9 built-in role table: fourteen zero bytes, then `01 05` (the table-row
 /// convention of `0x0101` and `0x0103`). It holds catalogue reads only, never a wildcard and never a write: today the
@@ -575,6 +597,16 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_SYSTEM_TIME_POLICY_READ,
             ACTION_SYSTEM_TIME_POLICY_UPDATE,
         ],
+        never_combined_with: &[],
+    },
+    // (S4.19 T3 user grant) the tenant user limits change only, for now; the role's other §3.9 areas join route by
+    // route. Management only: no data action (§3.9: management roles imply no data rights)
+    BuiltinRole {
+        id: ROLE_TENANT_ADMIN,
+        name: "tenant.admin",
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        actions: &[ACTION_TENANT_USERS_LIMITS_UPDATE],
         never_combined_with: &[],
     },
     // (S4.19 T1 slice 5; nv-stx7's yes of 18 November 2026) reads only: the tenant reads, for now; its other §3.9

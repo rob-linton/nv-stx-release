@@ -325,6 +325,8 @@
         "tenants.namespaces.list",
         "tenants.usage.get",
         "tenants.users.get",
+        "tenants.users.limits.get",
+        "tenants.users.limits.update",
         "tenants.users.list"
       ],
       "requirement_refs": [

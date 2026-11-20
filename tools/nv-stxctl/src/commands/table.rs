@@ -3053,6 +3053,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.namespaces.list", "NamespaceList"),
     ("namespaces.get", "NamespaceView"),
     ("tenants.users.create", "TenantUserCreated"),
+    ("tenants.users.limits.get", "UserLimitsView"),
+    ("tenants.users.limits.update", "UserLimitsWritten"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

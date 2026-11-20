@@ -186,6 +186,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_LIMITS_GET,
         ),
+        // S4.19 T3 user grant: a tenant user's per-namespace grants, read and changed (CP-019 decides the caller in the
+        // writer scope: the tenant's root, or the user reading its own)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::user::OP_USER_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::user::OP_USER_LIMITS_UPDATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -1939,6 +1951,9 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
+            // S4.19 T3 user grant: admitted for CP-023 only (`allowed`); CP-019 decides the caller
+            limits::user::OP_USER_LIMITS_GET => self.user_limits_get(&id, request),
+            limits::user::OP_USER_LIMITS_UPDATE => self.user_limits_update(&id, request),
             // (S4.2-C) admitted for CP-023 only (`allowed`); the grant is CP-019's in-transaction decision
             system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
                 self.system_role_binding_create(&id, request)

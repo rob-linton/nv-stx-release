@@ -145,6 +145,9 @@ pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 /// `mgt.system.role_binding_created` (owner SEAM-17).
 pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
+/// `adm.budget_grant.issued` (owner SEAM-21).
+pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
+
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
@@ -798,6 +801,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#MgtSystemRoleBindingCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: ADM_BUDGET_GRANT_ISSUED,
+        name: "adm.budget_grant.issued",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AdmBudgetGrantIssued",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-21",
     },
     KindRow {
         code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,

@@ -2,8 +2,13 @@
 //! behind the same supervisor-channel checks and allowlist as the profile update ([`super::allowed`]).
 //!
 //! - `metadata.tenant_limits.get` (`target_chain` `[tenant]`) and `metadata.namespace_limits.get` (`[tenant,
-//!   namespace]`): the configured document's `/limits` view (SEAM-21 §3.20; `enforced_generation` `"0"`, `apply_state`
-//!   `"pending"`, OD-ADM-10) with its generation as the ETag revision.
+//!   namespace]`): the configured document's `/limits` view (SEAM-21 §3.20; S4.19 T3: `enforced_generation` the
+//!   namespace's accepted grant's generation, `"0"` with none and for a tenant, `apply_state` `"pending"`) with its
+//!   generation as the ETag revision.
+//! - (S4.19 T3, SEAM-21 §3.8.3) the update is applied enforced-first: this handler mints the issue and accept
+//!   `BudgetGrantAdminGrant`s, a fresh CommitId per step, two fresh GrantIds and the issue record's AuditEventId
+//!   (`enforce_steps`); CP-019 issues the grant, installs it with the document in the doc write's one transaction, then
+//!   accepts it (`nv_stx_cp_019_tikv_metadata::budget_grant`). No reconciler issues or widens a grant.
 //! - `metadata.namespace_limits.update` (`[tenant, namespace]`, `If-Match` required, fields 4, 9 and 14 required): the
 //!   body is the PATCH JSON (`nv_stx_admission::bucket::LimitsPatch::from_json`). It names no role: CP-019 decides it,
 //!   by the security-profile route's owner check in the write's own transaction (only the tenant's Active root, at the
@@ -27,6 +32,7 @@
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
 use nv_stx_admission::scope::{LimitsScope, OwnerLevel, scope_view, usage_view};
+use nv_stx_cp_019_tikv_metadata::budget_grant::{EnforceFirst, IssueAuditContext};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
     NamespaceLimitsWritten, PutScopeLimitsRequest, TenantLimitsWritten, put_namespace_limits,
@@ -112,6 +118,31 @@ impl nv_stx_kernel::authority::LiveAuthority for TenantLive {
         _: nv_stx_types::id::BucketId,
     ) -> Option<nv_stx_types::context::BucketContext> {
         None
+    }
+}
+
+/// S4.19 T3: the owned scopes and identities of a namespace limits change's enforced-first steps.
+struct EnforceSteps {
+    issue: nv_stx_metadata::authority::MetadataScope,
+    accept: nv_stx_metadata::authority::MetadataScope,
+    grant_id: nv_stx_types::id::GrantId,
+    envelope_id: nv_stx_types::id::GrantId,
+    limits_event_id: nv_stx_types::id::OutboxEventId,
+    policy_generation: u64,
+    audit: IssueAuditContext,
+}
+
+impl EnforceSteps {
+    fn enforce(&self) -> EnforceFirst<'_> {
+        EnforceFirst {
+            issue_scope: &self.issue,
+            accept_scope: &self.accept,
+            grant_id: self.grant_id,
+            envelope_id: self.envelope_id,
+            limits_event_id: self.limits_event_id,
+            policy_generation: self.policy_generation,
+            audit: self.audit,
+        }
     }
 }
 
@@ -286,6 +317,8 @@ impl ProductHandler {
             &DimensionRegistry::production(),
             limits.generation,
             &limits.configured,
+            limits.enforced_generation,
+            limits.apply_state,
         ) {
             Ok(body) => DispatchResponse {
                 status: 200,
@@ -510,6 +543,13 @@ impl ProductHandler {
             commit,
             input.caller.principal,
         );
+        // S4.19 T3 (SEAM-21 §3.8.3 enforced-first): the issue and accept steps' scopes and identities (the install runs
+        // in the doc write's own transaction and scope)
+        let steps =
+            match self.enforce_steps(scope, &input, id, request.deadline_unix_ms, boot_epoch) {
+                Ok(s) => s,
+                Err(code) => return problem(code, id),
+            };
         let idem = ProfileIdempotency {
             actor: input.caller.principal,
             key_fingerprint: input.caller.fingerprint,
@@ -530,9 +570,105 @@ impl ProductHandler {
                 registry: &registry,
                 idem: &idem,
             },
+            &steps.enforce(),
             move |from, to| event.draft(from, to),
         ));
         limits_answer(result, scope, id, commit)
+    }
+
+    /// S4.19 T3: the enforced-first steps of a namespace limits change (SEAM-21 §3.8.3): two kernel-minted
+    /// `BudgetGrantAdminGrant`s (issue, accept), each scope with its own fresh CommitId, a fresh GrantId for a first grant and another for a first envelope (storage pilot mint), and the issue
+    /// record's facts as the T1 draft takes them (a fresh AuditEventId, this node, boot, the dispatch's request ID and
+    /// actor key digest).
+    fn enforce_steps(
+        &self,
+        scope: nv_stx_types::NamespaceScope,
+        input: &UpdateInput,
+        id: &[u8; 16],
+        deadline_unix_ms: u64,
+        boot_epoch: u32,
+    ) -> Result<EnforceSteps, ErrorCode> {
+        let deadline = deadline_of(deadline_unix_ms, nv_stx_kernel_clock::read())?;
+        let live = self.live(scope)?;
+        // SEAM-03 INV-MD-02: every step's scope comes from the kernel's grant over the live view
+        let budget = || match nv_stx_kernel::authority::mint_budget_grant_admin_grant(
+            &live,
+            &self.local,
+            scope.tenant,
+            scope.namespace,
+            nv_stx_metadata::records::budget_grant::GRANT_KIND_NAMESPACE,
+            None,
+            deadline,
+        ) {
+            Ok(g) => Ok(g),
+            Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
+            Err(e) => {
+                tracing::warn!(refusal = ?e, "SCC limits: budget grant refused");
+                Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+            }
+        };
+        let issue_grant = budget()?;
+        let accept_grant = budget()?;
+        // the install's limits.changed carries the namespace's policy generation as the live view holds it (the doc
+        // write's audit reads the same source)
+        let policy_generation = live
+            .namespace
+            .as_ref()
+            .map_or(0, |n| n.policy_generation.get());
+        // CommitId (0x0013), GrantId (0x00B1), AuditEventId (0x00A3) and OutboxEventId (0x0022) are the storage kernel's
+        // to mint (SEAM-02)
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let mut commit = || {
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
+                &mut entropy,
+            )
+            .map_err(|_| err::ERR_INTERNAL)
+        };
+        let (issue_commit, accept_commit) = (commit()?, commit()?);
+        let ids = (
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::GrantKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::GrantKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<
+                nv_stx_kernel::ids::Storage,
+                nv_stx_types::id::OutboxEventKind,
+            >(&mut entropy),
+        );
+        let (Ok(grant_id), Ok(envelope_id), Ok(event_id), Ok(limits_event_id)) = ids else {
+            tracing::error!("SCC limits update: no GrantId, AuditEventId or OutboxEventId drawn");
+            return Err(err::ERR_INTERNAL);
+        };
+        let actor = input.caller.principal;
+        Ok(EnforceSteps {
+            issue: nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(
+                issue_grant,
+                actor,
+                issue_commit,
+            ),
+            accept: nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(
+                accept_grant,
+                actor,
+                accept_commit,
+            ),
+            grant_id,
+            envelope_id,
+            limits_event_id,
+            policy_generation,
+            audit: IssueAuditContext {
+                event_id,
+                occurred_ns: crate::exec::audit_s1::wall_ns(),
+                node: *self.local.issuer.node.as_bytes(),
+                boot_epoch,
+                request_id: *id,
+                idempotency_digest: input.caller.actor_key_digest,
+            },
+        })
     }
 
     /// (S4.2-B) `metadata.tenant_limits.update` (module docs): a super administrator's change of a tenant's limits.
@@ -1166,6 +1302,9 @@ fn limits_answer(
         }
     }
 }
+
+/// (S4.19 T3 user grant) A tenant user's per-namespace grants.
+pub(super) mod user;
 
 #[cfg(test)]
 mod tests;
