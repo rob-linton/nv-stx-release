@@ -235,11 +235,10 @@ def rows(exact=True):
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
     # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
-    # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 152 with the pending
-    # administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1); 154 with
-    # the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20 P2-2); 155 with the pending
-    # administrative UsageCorrection 0x1B (S4.20 P2-5). --check-lead lets the document lead: more rows there than in
-    # the code is not an error.
+    # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 152 with the pending administrative IntakeCursor 0x14, UsageBatch
+    # 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1); 154 with the pending administrative IntervalStatus 0x17
+    # and LevelCarry 0x18 (S4.20 P2-2); 155 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5).
+    # --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
         assert len(out) == 155, f"expected 155 families, found {len(out)}"
     return out
