@@ -1472,6 +1472,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
             metering_event_id: None,
             release: None,
+            held_marker: false,
         };
         let publisher = MdPublisher(
             self.meta.authority(),

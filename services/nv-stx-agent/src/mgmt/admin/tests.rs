@@ -344,7 +344,8 @@ fn core_update_is_root_only_and_needs_the_packages_store() {
 
 /// S5.5 (WP-D4-05): `POST /local/v1/development/requalify` on this socket.
 /// DENY: a non-root peer is 403 `MGT_LOCAL_ONLY_OPERATION` before its body, audited with action 105; node-root on a
-/// node awaiting requalification with nothing restored (no live facts: the card of a handler test) is 409
+/// node awaiting requalification with nothing restored (no live facts and no test-clock frontier source: the card of a
+/// handler test) is 409
 /// `MGT_MODE_ENTRY_REJECTED` naming every unmet requirement, and nothing but the refusal's audit record is written. A
 /// body field that would carry a requirement is refused as malformed: every requirement is the agent's live reading.
 #[test]
@@ -380,7 +381,9 @@ fn requalify_is_root_only_and_names_what_is_missing() {
             "core_not_restored",
             "providers_or_config_not_restored",
             "credentials_not_rotated",
-            "no_fresh_admission"
+            "no_fresh_admission",
+            // test clock (a): no frontier source on a handler test's card, so the fifth requirement is pending too
+            "test_clock_frontiers_discarded"
         ])
     );
     assert_eq!(refused_actions(&c), vec![105, 105]);

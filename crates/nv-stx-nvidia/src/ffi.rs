@@ -432,6 +432,24 @@ pub(crate) fn engine_fence(
     (check(st, &d), r)
 }
 
+/// Ends the process now with `status` (S0.9 task 5, `FailStopPolicy::ExitProcess`): `_exit(2)`, the `exit_group`
+/// system call, never `exit(3)`. `exit(3)` (and `std::process::exit`, which calls it) runs the atexit handlers and C++
+/// static destructors of every loaded library, the dlopen'ed shim and the vendor libraries included, on this thread
+/// while the process's other threads keep running. Such a destructor may free, unmap or deregister buffers that a
+/// device may still be writing, and it races every thread still inside the shim. `_exit` runs no user-space teardown:
+/// the kernel stops every thread, then the driver releases the device contexts, then the address space goes. So
+/// quarantined memory is unmapped only after the process is gone (SEAM-10 §3.9, quarantine release by process exit
+/// plus driver cleanup). The caller writes its log line first: stderr is unbuffered, and stdout is flushed here.
+pub(crate) fn exit_process(status: u8) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ownership: no Rust value is used after the call, which never returns; bounds: a status of 0..=255, as
+    // the kernel takes; aliasing: none, no pointer is passed; lifetime: every mapping, quarantined ones included, lives
+    // until the kernel tears the address space down after all threads are stopped.
+    unsafe { libc::_exit(i32::from(status)) }
+}
+
 /// `CLOCK_MONOTONIC` in nanoseconds (task 2a part ii, plan R3: `CapabilityReport::observed_monotonic_ns`). An error,
 /// never a made-up zero, if the clock cannot be read.
 pub(crate) fn monotonic_ns() -> Result<u64, std::io::Error> {
@@ -460,7 +478,10 @@ pub(crate) fn monotonic_ns() -> Result<u64, std::io::Error> {
 pub(crate) mod mock {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
-    use nv_stx_nvidia_sys::bindings_v1::{nvstx_counter_t, nvstx_detail_t, nvstx_status_t};
+    use nv_stx_nvidia_sys::bindings_v1::{
+        NVSTX_CF_QUIESCED, nvstx_completion_t, nvstx_counter_t, nvstx_detail_t,
+        nvstx_engine_config_t, nvstx_fence_result_t, nvstx_op_t, nvstx_status_t,
+    };
 
     pub(crate) static ABI_MAJOR: AtomicU32 = AtomicU32::new(1);
     pub(crate) static FLAGS: AtomicU32 = AtomicU32::new(2); // NULL_BACKEND
@@ -598,6 +619,158 @@ pub(crate) mod mock {
         t.dev_open = Some(dev_open);
         t.dev_capabilities = Some(dev_capabilities);
         t.dev_close = Some(dev_close);
+        t
+    }
+
+    // S0.9 task 5: the engine half of the mock (open, region, submit, poll, fence, close), for the fail-stop policy
+    // tests. Every accepted submit is recorded with its engine handle; poll answers it QUIESCED with MOCK_TASK_BYTES;
+    // a STOP fence has no proof (FENCE_UNPROVEN), a DRAIN fence is proven.
+    pub(crate) static NEXT_HANDLE: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(1);
+    /// `(engine, task)` of every accepted submit, in order; poll takes an engine's out again.
+    pub(crate) static SUBMITTED: std::sync::Mutex<Vec<(u64, u64)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// Every engine that ever submitted (never drained): the "nothing was sent" oracle.
+    pub(crate) static SENT_BY: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    /// The `bytes_out` the mock reports for every task.
+    pub(crate) const MOCK_TASK_BYTES: u64 = 64;
+
+    fn next(kind: u64) -> u64 {
+        (kind << 56) | NEXT_HANDLE.fetch_add(1, Ordering::SeqCst)
+    }
+    unsafe extern "C" fn region_register(
+        _dev: nvstx_handle_t,
+        _a: *mut core::ffi::c_void,
+        _l: u64,
+        _acc: u32,
+        _o: u64,
+        out: *mut nvstx_handle_t,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        // SAFETY: ownership: caller's local handle; bounds: one handle; aliasing: unique; lifetime: this call.
+        unsafe { (*out).raw = next(3) };
+        0
+    }
+    unsafe extern "C" fn ok_handle(_h: nvstx_handle_t, _d: *mut nvstx_detail_t) -> nvstx_status_t {
+        0
+    }
+    /// `dev_open` that leaves OPEN_DEVICES alone (the admission test asserts on it while these tests run).
+    unsafe extern "C" fn dev_open_quiet(
+        _c: nvstx_handle_t,
+        _n: *const nvstx_name_t,
+        _f: u64,
+        out: *mut nvstx_handle_t,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        // SAFETY: ownership: caller's local handle; bounds: one handle; aliasing: unique; lifetime: this call.
+        unsafe { (*out).raw = next(2) };
+        0
+    }
+    unsafe extern "C" fn engine_open(
+        _dev: nvstx_handle_t,
+        _k: u32,
+        _c: *const nvstx_engine_config_t,
+        out: *mut nvstx_handle_t,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        // SAFETY: ownership: caller's local handle; bounds: one handle; aliasing: unique; lifetime: this call.
+        unsafe { (*out).raw = next(4) };
+        0
+    }
+    unsafe extern "C" fn submit(
+        e: nvstx_handle_t,
+        _op: *const nvstx_op_t,
+        out: *mut nvstx_handle_t,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        let task = next(5);
+        SUBMITTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((e.raw, task));
+        SENT_BY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(e.raw);
+        // SAFETY: ownership: caller's local handle; bounds: one handle; aliasing: unique; lifetime: this call.
+        unsafe { (*out).raw = task };
+        0
+    }
+    unsafe extern "C" fn poll(
+        e: nvstx_handle_t,
+        out: *mut nvstx_completion_t,
+        cap: u32,
+        n_out: *mut u32,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        let mut s = SUBMITTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut n = 0u32;
+        // SAFETY: ownership: caller's vector of `cap` entries; bounds: at most `cap` written; aliasing: unique;
+        // lifetime: this call.
+        let o = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
+        while n < cap {
+            let Some(i) = s.iter().position(|&(eng, _)| eng == e.raw) else {
+                break;
+            };
+            let (_, task) = s.remove(i);
+            let c = &mut o[n as usize];
+            c.task.raw = task;
+            c.status = 0;
+            c.flags = NVSTX_CF_QUIESCED;
+            c.bytes_out = MOCK_TASK_BYTES;
+            n += 1;
+        }
+        // SAFETY: ownership: caller's counter; bounds: one u32; aliasing: unique; lifetime: this call.
+        unsafe { *n_out = n };
+        0
+    }
+    unsafe extern "C" fn engine_fence(
+        _e: nvstx_handle_t,
+        mode: u32,
+        r: *mut nvstx_fence_result_t,
+        _d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        let stop = mode == 2;
+        // SAFETY: ownership: caller's local result; bounds: one struct; aliasing: unique; lifetime: this call.
+        unsafe { (*r).outcome = if stop { 2 } else { 1 } };
+        if stop { -51 } else { 0 } // NVSTX_E_FENCE_UNPROVEN
+    }
+
+    /// `build_info` with fixed answers (ABI 1, NULL_BACKEND, pins byte 7), so the engine tests never see the
+    /// admission test's temporary ABI_MAJOR or FLAGS changes.
+    unsafe extern "C" fn build_info_fixed(
+        out: *mut nvstx_build_info_t,
+        d: *mut nvstx_detail_t,
+    ) -> nvstx_status_t {
+        // SAFETY: ownership: the caller's pointers, forwarded unchanged (as build_info); bounds: as build_info;
+        // aliasing: as build_info; lifetime: this call.
+        let st = unsafe { build_info(out, d) };
+        // SAFETY: ownership: the caller's local (ffi::build_info); bounds: one struct; aliasing: unique &mut, the call
+        // above has returned; lifetime: this call only.
+        let o = unsafe { &mut *out };
+        o.abi_major = 1;
+        o.build_flags = 2;
+        o.vendor_pins_digest = [7; 32];
+        st
+    }
+
+    /// [`table`] plus the engine half: regions, engines, submit, poll and fences. Its build info, device open and
+    /// close and context destroy touch none of the admission test's counters.
+    pub(crate) fn table_engines() -> nvstx_api_v1_t {
+        let mut t = table();
+        t.build_info = Some(build_info_fixed);
+        t.ctx_destroy = Some(ok_handle);
+        t.dev_open = Some(dev_open_quiet);
+        t.dev_close = Some(ok_handle);
+        t.region_register = Some(region_register);
+        t.region_deregister = Some(ok_handle);
+        t.engine_open = Some(engine_open);
+        t.engine_close = Some(ok_handle);
+        t.submit = Some(submit);
+        t.poll = Some(poll);
+        t.engine_fence = Some(engine_fence);
         t
     }
 
