@@ -976,6 +976,45 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--namespace", "namespace_id")],
         "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
     ),
+    // S2.19 slice 11: the namespace's security profile and role bindings, cluster authority only (CP-023 judges each)
+    cluster(
+        "namespace.security-profile.set",
+        &["namespace", "security-profile", "set"],
+        &[R("namespaces.security_profile.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "profile_revision"),
+            KEY,
+        ],
+        "Replaces a namespace's encryption and compression defaults with the file's document, at the profile's revision.",
+    ),
+    cluster(
+        "namespace.role-bindings.grant",
+        &["namespace", "role-bindings", "grant"],
+        &[R("namespaces.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "namespace_role"),
+            KEY,
+        ],
+        "Grants a principal a built-in namespace role (the tenant root only).",
+    ),
+    cluster(
+        "namespace.role-bindings.revoke",
+        &["namespace", "role-bindings", "revoke"],
+        &[R("namespaces.role_bindings.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("role_binding_id"),
+            KEY,
+        ],
+        "Revokes one of a namespace's role bindings (the tenant root only).",
+    ),
     node(
         "logout",
         &["logout"],
@@ -2573,6 +2612,11 @@ pub(crate) const VALUES: &[Value] = &[
         "ns_00000000000000000000000001",
     ),
     v(
+        "namespace_role",
+        "a built-in namespace role: namespace.admin or namespace.key-admin",
+        "namespace.admin",
+    ),
+    v(
         "new_file",
         "a path that does not exist yet; the file is created with mode 0600",
         "/var/tmp/nv-stxctl-example.out",
@@ -2649,11 +2693,21 @@ pub(crate) const VALUES: &[Value] = &[
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(
+        "profile_revision",
+        "a namespace security profile's revision (its ETag r<n> without the r), a decimal, at least 1",
+        "2",
+    ),
+    v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
         "rq_0123456789abcdefghijklmnop",
     ),
     v("revision", "a console revision, 3 or r3", "3"),
+    v(
+        "role_binding_id",
+        "a role binding ID (rb_…)",
+        "rb_00000000000000000000000001",
+    ),
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),

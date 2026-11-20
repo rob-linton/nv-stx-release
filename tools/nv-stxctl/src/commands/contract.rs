@@ -189,30 +189,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         None,
         "a chunk body served only to CP-023's provider process (KmsAdmin, OD-MGT-08); never an operator verb",
     ),
-    allow(
-        Registry,
-        "namespaces.security_profile.update",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "namespaces.role_bindings.create",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "namespaces.role_bindings.revoke",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
     // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03), reachable
     // through `api call --authority cluster` (#2591/#2764) until S2.19 slice 11 adds their verbs
     allow(
