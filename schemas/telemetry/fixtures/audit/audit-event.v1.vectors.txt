@@ -4723,6 +4723,85 @@ details.mgt_tenant_created.common.route_registry_version=1
 details.mgt_tenant_created.tenant_id=746e0000000000000000000000000002
 details.mgt_tenant_created.root_principal_id=7271000000000000000000000000000d
 
+== kind-mgt-frontend-config-internal-read
+hex: 08011210a078000000000000000000000000007818a3801c22180a14080212106e6400000000000000000000000000011004288d9b89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a370a14080212106e640000000000000000000000000001
+hex: 120d696e67726573735f67726f75701a106967000000000000000000000000002650015a020a0082010408011002980103aa01020a00
+kind=mgt.frontend_config.internal_read
+reencode=identical
+schema_version=1
+event_id=a0780000000000000000000000000078
+kind_code=458787
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456909
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=ingress_group
+target.resource_id=69670000000000000000000000000026
+action=1
+outcome={}
+outcome.succeeded={}
+revisions={}
+revisions.old_revision=1
+revisions.new_revision=2
+claim_class=3
+mode={}
+mode.production={}
+
+== mgt-frontend-config-internal-read-refused
+hex: 08011210a079000000000000000000000000007918a3801c22180a14080212106e6400000000000000000000000000011004288e9b89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a370a14080212106e640000000000000000000000000001
+hex: 120d696e67726573735f67726f75701a106967000000000000000000000000002650015a1f1a1d0a1b4e45545f46524f4e54454e445f52454e4445525f494e56
+hex: 414c4944980103aa01020a00
+kind=mgt.frontend_config.internal_read
+reencode=identical
+schema_version=1
+event_id=a0790000000000000000000000000079
+kind_code=458787
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456910
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=ingress_group
+target.resource_id=69670000000000000000000000000026
+action=1
+outcome={}
+outcome.failed={}
+outcome.failed.error_code=NET_FRONTEND_RENDER_INVALID
+claim_class=3
+mode={}
+mode.production={}
+
 == kind-auz-principal-created
 hex: 08011210a059000000000000000000000000005918878004222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
 hex: 000310011a02000028ee9a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f72616765180242140a120a10707200

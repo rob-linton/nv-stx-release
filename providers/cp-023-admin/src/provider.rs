@@ -10,11 +10,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, METHOD_METADATA_DISPATCH, METHOD_ROUTE};
+use nv_stx_mgmt_api::dispatch::{
+    self, DispatchRequest, METHOD_FRONTEND_CONFIG_INTERNAL, METHOD_METADATA_DISPATCH, METHOD_ROUTE,
+    OPERATION_FRONTEND_CONFIG_INTERNAL,
+};
 use nv_stx_provider_sdk::nvpv::{
     self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd,
 };
 
+use crate::ingress_groups::FrontendBinding;
 use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
 
 /// The one family CP-023 offers in slice 1: `(id, major, minor)` (nv-stx6's ruling 1; SEAM-16 §3.19.5, CT-EXT-80).
@@ -28,6 +32,13 @@ pub const ENV_RELEASE_DIGEST: &str = "NVSTX_PROVIDER_RELEASE_DIGEST";
 
 /// The agent's uid, decimal: the only account whose sessions are served (`SO_PEERCRED`).
 pub const ENV_HOST_UID: &str = "NVSTX_PROVIDER_HOST_UID";
+
+/// (S5.8 slice 9) This node's `[frontend] ingress_group`, which the helper writes from the root-owned node.toml
+/// (`nv_stx_config::bootstrap::CP023_ENV_FRONTEND_INGRESS_GROUP`; the literal is pinned to it by a test).
+pub const ENV_FRONTEND_INGRESS_GROUP: &str = "NVSTX_CP023_FRONTEND_INGRESS_GROUP";
+
+/// (S5.8 slice 9) This node's `[frontend] frontend`, as [`ENV_FRONTEND_INGRESS_GROUP`].
+pub const ENV_FRONTEND_ID: &str = "NVSTX_CP023_FRONTEND_ID";
 
 /// The `FileDescriptorName=` of the provider's `nvpv/1` socket.
 pub const FD_NAME: &str = "nvpv";
@@ -74,14 +85,21 @@ pub struct ProviderConfig {
     pub release_digest: [u8; 32],
     /// The agent's uid; a session from any other account is refused.
     pub host_uid: u32,
+    /// (S5.8 slice 9) This node's frontend binding, the only scope the closed internal frontend-config op renders;
+    /// `None` when the drop-in carries none (the op then refuses, fail closed).
+    pub frontend: Option<FrontendBinding>,
 }
 
 impl ProviderConfig {
     /// Reads [`ENV_RELEASE_DIGEST`] and [`ENV_HOST_UID`] through `get` (the process environment in `main`).
     ///
+    /// (S5.8 slice 9) Also [`ENV_FRONTEND_INGRESS_GROUP`] and [`ENV_FRONTEND_ID`]: both absent is no binding; both set
+    /// is the binding.
+    ///
     /// # Errors
     /// [`EnvError`] naming the variable: absent, a digest that is not 64 lowercase hex characters or is all zero, or
-    /// a uid that is not a decimal `u32`.
+    /// a uid that is not a decimal `u32`; one frontend variable without the other, a group that is not a canonical
+    /// `ig_` ID or a frontend that is not a SEAM-12 token.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, EnvError> {
         let digest =
             get(ENV_RELEASE_DIGEST).ok_or_else(|| env_err(ENV_RELEASE_DIGEST, "is not set"))?;
@@ -91,9 +109,11 @@ impl ProviderConfig {
         let host_uid = parse_decimal(&uid)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| env_err(ENV_HOST_UID, "must be a decimal u32"))?;
+        let frontend = frontend_binding(get(ENV_FRONTEND_INGRESS_GROUP), get(ENV_FRONTEND_ID))?;
         Ok(Self {
             release_digest,
             host_uid,
+            frontend,
         })
     }
 
@@ -107,6 +127,28 @@ impl ProviderConfig {
             service_identity_ref: String::new(),
         }
     }
+}
+
+/// (S5.8 slice 9) The binding from the two variables' values: none when both are absent.
+fn frontend_binding(
+    group: Option<String>,
+    frontend: Option<String>,
+) -> Result<Option<FrontendBinding>, EnvError> {
+    use nv_stx_net::haproxy::Token;
+    use nv_stx_types::id::IngressGroupId;
+    let (group, frontend) = match (group, frontend) {
+        (None, None) => return Ok(None),
+        (Some(g), Some(f)) => (g, f),
+        (None, Some(_)) => return Err(env_err(ENV_FRONTEND_INGRESS_GROUP, "is not set")),
+        (Some(_), None) => return Err(env_err(ENV_FRONTEND_ID, "is not set")),
+    };
+    let group = IngressGroupId::parse_text(&group)
+        .ok()
+        .filter(|g| g.to_text() == group)
+        .ok_or_else(|| env_err(ENV_FRONTEND_INGRESS_GROUP, "must be a canonical ig_ ID"))?;
+    let frontend =
+        Token::new(&frontend).ok_or_else(|| env_err(ENV_FRONTEND_ID, "must be a SEAM-12 token"))?;
+    Ok(Some(FrontendBinding { group, frontend }))
 }
 
 /// 64 lowercase hex characters, not all zero.
@@ -168,6 +210,24 @@ pub fn route(
     body: &[u8],
     forward: &dyn MetadataForward,
 ) -> HandlerResult {
+    route_bound(family, method, body, forward, None)
+}
+
+/// [`route`] on a session whose process holds `binding` (S5.8 slice 9): also the closed internal op on
+/// [`METHOD_FRONTEND_CONFIG_INTERNAL`] ([`internal`]).
+///
+/// # Errors
+/// As [`route`]; and [`internal`]'s.
+pub fn route_bound(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    binding: Option<&FrontendBinding>,
+) -> HandlerResult {
+    if method == METHOD_FRONTEND_CONFIG_INTERNAL {
+        return internal(body, forward, binding);
+    }
     if method != METHOD_ROUTE {
         return handle(family, method, body);
     }
@@ -189,6 +249,12 @@ pub fn route(
             return Err("ERR_MALFORMED_MESSAGE");
         }
     };
+    // SEAM-14 INV-AUZ-15: the internal op is never routed (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+    // option b)): on the routed path it is any unserved operation
+    if request.operation == OPERATION_FRONTEND_CONFIG_INTERNAL {
+        tracing::warn!("cp-023: the internal frontend-config op on the routed path; refused");
+        return handle(family, method, body);
+    }
     // S6.23 M9-2: the cluster-membership routes (system principals only)
     if crate::membership::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::membership::route(
@@ -256,6 +322,31 @@ pub fn route(
     Ok(prost::Message::encode_to_vec(&answer))
 }
 
+/// The closed internal path ([`METHOD_FRONTEND_CONFIG_INTERNAL`], S5.8 slice 9): exactly one operation,
+/// [`OPERATION_FRONTEND_CONFIG_INTERNAL`], answered by [`crate::ingress_groups::frontend_config_internal`] for
+/// `binding`. The session's peer is the agent (`SO_PEERCRED`, checked before `HELLO` by
+/// [`nvpv::serve_session`]); no principal arrives here, so every other operation is refused.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` for a body that does not decode; `ERR_UNSUPPORTED` for any other operation.
+fn internal(
+    body: &[u8],
+    forward: &dyn MetadataForward,
+    binding: Option<&FrontendBinding>,
+) -> HandlerResult {
+    let Ok(request) = dispatch::decode_request(body) else {
+        return Err("ERR_MALFORMED_MESSAGE");
+    };
+    // SEAM-14 INV-AUZ-15: one closed, read-only operation on this path; nothing else without a principal
+    if request.operation != OPERATION_FRONTEND_CONFIG_INTERNAL {
+        tracing::warn!("cp-023: another operation on the internal path; refused");
+        return Err("ERR_UNSUPPORTED");
+    }
+    Ok(prost::Message::encode_to_vec(
+        &crate::ingress_groups::frontend_config_internal(&request, binding, forward),
+    ))
+}
+
 /// The forward of the inner request over this session: the agent's host method `0x0101` `metadata.dispatch`, nested
 /// in the open `DISPATCH`. The agent answers `""` with CP-019's encoded `DispatchResponse`; a status it gives without
 /// sending anything (`ERR_DEPENDENCY_UNAVAILABLE`, `ERR_UNSUPPORTED`, `ERR_LIMIT_EXCEEDED`), or a request that never
@@ -298,13 +389,25 @@ const NOT_SENT: [&str; 3] = [
 #[derive(Debug)]
 pub struct RouteSession {
     requester: Requester,
+    /// (S5.8 slice 9) The process's frontend binding, for the closed internal op.
+    frontend: Option<FrontendBinding>,
 }
 
 impl RouteSession {
     /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves).
     #[must_use]
     pub const fn new(requester: Requester) -> Self {
-        Self { requester }
+        Self {
+            requester,
+            frontend: None,
+        }
+    }
+
+    /// The same session, holding `frontend` for the closed internal op (S5.8 slice 9).
+    #[must_use]
+    pub fn with_frontend(mut self, frontend: Option<FrontendBinding>) -> Self {
+        self.frontend = frontend;
+        self
     }
 }
 
@@ -314,7 +417,7 @@ impl nvpv::Session for RouteSession {
             requester: &self.requester,
             family,
         };
-        route(family, method, body, &forward)
+        route_bound(family, method, body, &forward, self.frontend.as_ref())
     }
 
     fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
@@ -359,7 +462,7 @@ pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // ruling 5) and refuses another account before sending anything
     // KMS 2e (ii-a2): routed requests, with the host method the security-profile route forwards through
     let requester = Requester::new();
-    let mut session = RouteSession::new(requester.clone());
+    let mut session = RouteSession::new(requester.clone()).with_frontend(cfg.frontend.clone());
     match nvpv::serve_session(
         stream,
         &cfg.hello(),

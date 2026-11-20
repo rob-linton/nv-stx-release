@@ -523,6 +523,7 @@ fn bootstrap_registry(values: &BTreeMap<KeyPath, ConfigValue>) -> Registry {
                         "time",
                         "providers",
                         "bmc",
+                        "frontend",
                     ]
                     .contains(&path.as_str())
                 {
