@@ -136,6 +136,9 @@ pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
+/// `mgt.namespace.key_rewrap_step` (owner SEAM-17).
+pub const MGT_NAMESPACE_KEY_REWRAP_STEP: u32 = 0x0007_001E;
+
 /// `mgt.devmode.test_clock_frontier_discarded` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
 
@@ -754,6 +757,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtSystemIngressGroupUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_NAMESPACE_KEY_REWRAP_STEP,
+        name: "mgt.namespace.key_rewrap_step",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceKeyRewrapStep",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },
