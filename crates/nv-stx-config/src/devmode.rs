@@ -202,24 +202,62 @@ pub fn requalification_missing(
     missing
 }
 
-/// The SEAM-17 §3.18.3 `reentry_requirements` wire names, in the view's order. SEAM-17 owns the names; each one's state
-/// is derived from the SEAM-19 requirements by [`reentry_states`].
-pub const REENTRY_REQUIREMENTS: [&str; 4] = [
+/// The SEAM-17 §3.18.3 `reentry_requirements` wire names, in the view's order. SEAM-17 owns the names; the first four
+/// states are derived from the SEAM-19 requirements by [`reentry_states`], the fifth from storage's test-clock frontier
+/// inspect ([`TEST_CLOCK_FRONTIERS_DISCARDED`]).
+pub const REENTRY_REQUIREMENTS: [&str; 5] = [
     "verified_core_restored",
     "unsigned_artifacts_removed",
     "credentials_rotated",
     "fresh_admission",
+    TEST_CLOCK_FRONTIERS_DISCARDED,
 ];
 
+/// The fifth re-entry requirement (test-clock slice (a); nv-stx3's SEAM-17/19 ruling of 19 November 2026: appended
+/// last, the existing `met`/`pending` vocabulary): no TimeFrontier with `test_clock: true` is left, so a production
+/// node never takes a development test clock's frontier as its rollback floor (SEAM-06 §3.15.6).
+pub const TEST_CLOCK_FRONTIERS_DISCARDED: &str = "test_clock_frontiers_discarded";
+
+/// Storage's answer to the test-clock frontier inspect (`system.time.test_clock_frontier`, verb `inspect`): the stored
+/// TimeFrontier `0x16`, read only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontierInspect {
+    /// No TimeFrontier is stored (a card whose test clock was never used).
+    Absent,
+    /// The stored TimeFrontier is a production one (`test_clock: false`).
+    Production,
+    /// The stored TimeFrontier is a test-clock one, at this generation.
+    TestClock {
+        /// Its `generation`, the `expected_generation` of the discard.
+        generation: u64,
+    },
+}
+
+/// Whether `test_clock_frontiers_discarded` is met for the inspect answer `inspect` (`None`: storage unreachable, an
+/// op error or an unreadable answer). Fail closed (nv-stx3's conditions 3 and 5): only `Absent` or `Production` meet it,
+/// so a card that never used the test clock meets it at once.
+#[must_use]
+pub fn test_clock_frontiers_discarded(inspect: Option<FrontierInspect>) -> bool {
+    matches!(
+        inspect,
+        Some(FrontierInspect::Absent | FrontierInspect::Production)
+    )
+}
+
 /// Each SEAM-17 re-entry requirement with whether it is met, given the unmet SEAM-19 requirements `missing` (from
-/// [`requalification_missing`]). A requirement is met only when none of the SEAM-19 requirements it covers is missing,
-/// and nothing is met without a record:
+/// [`requalification_missing`]) and storage's frontier inspect `frontiers`. One of the first four is met only when none
+/// of the SEAM-19 requirements it covers is missing, and none of them is met without a record:
 /// - `verified_core_restored`: keys 5.2 and 5.3 (signed core, and signed providers and configuration);
 /// - `unsigned_artifacts_removed`: keys 5.1 and 5.4 (development artifacts removed, state sanitized);
 /// - `credentials_rotated`: key 5.5;
-/// - `fresh_admission`: key 5.6, present and issued after the disable.
+/// - `fresh_admission`: key 5.6, present and issued after the disable;
+/// - `test_clock_frontiers_discarded` (last): [`test_clock_frontiers_discarded`] of `frontiers`, which no record key
+///   covers.
 #[must_use]
-pub fn reentry_states(missing: &[RequalificationMissing]) -> [(&'static str, bool); 4] {
+pub fn reentry_states(
+    missing: &[RequalificationMissing],
+    frontiers: Option<FrontierInspect>,
+) -> [(&'static str, bool); 5] {
     use RequalificationMissing as M;
     let covered: [&[M]; 4] = [
         &[M::CoreNotRestored, M::ProvidersOrConfigNotRestored],
@@ -231,6 +269,9 @@ pub fn reentry_states(missing: &[RequalificationMissing]) -> [(&'static str, boo
     let mut out = REENTRY_REQUIREMENTS.map(|name| (name, false));
     for ((_, met), cov) in out.iter_mut().zip(covered) {
         *met = !no_record && !cov.iter().any(|m| missing.contains(m));
+    }
+    if let Some((_, met)) = out.last_mut() {
+        *met = test_clock_frontiers_discarded(frontiers);
     }
     out
 }

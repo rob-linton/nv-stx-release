@@ -22,6 +22,7 @@ fn cluster(n: usize, r: u64) -> MetaQuorumView {
         max_replicas: r,
         down_peer_regions: 0,
         miss_peer_regions: 0,
+        other_rolls: 0,
     }
 }
 
@@ -157,4 +158,20 @@ fn any_other_store_not_up_is_unsafe_for_tikv_before_pd_reports_a_down_peer() {
     let verdict = meta_roll_verdict(MetaRollTarget::Tikv, &v);
     assert!(is_unsafe(&verdict) && !verdict.is_safe(), "{verdict:?}");
     assert!(meta_roll_verdict(MetaRollTarget::Tikv, &cluster(4, 3)).is_safe());
+}
+
+/// DENY (pilot review HIGH-2): a whole, healthy 3+3 cluster with another roll's evidence (another store under PD's
+/// evict-leader scheduler, or another roll's lease) is unsafe for a TiKV and a PD member alike: PD's health fields lag
+/// a member another roll is restarting. ALLOW: the same view with no other roll is safe.
+#[test]
+fn another_roll_in_progress_is_unsafe_for_both_members() {
+    let mut v = cluster(3, 3);
+    v.other_rolls = 1;
+    for target in [MetaRollTarget::Tikv, MetaRollTarget::Pd] {
+        let verdict = meta_roll_verdict(target, &v);
+        assert!(is_unsafe(&verdict), "{target:?}: {verdict:?}");
+    }
+    v.other_rolls = 0;
+    assert!(meta_roll_verdict(MetaRollTarget::Tikv, &v).is_safe());
+    assert!(meta_roll_verdict(MetaRollTarget::Pd, &v).is_safe());
 }

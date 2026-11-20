@@ -229,10 +229,27 @@ pub(crate) const ROUTE_DEADLINE: std::time::Duration = std::time::Duration::from
 ///
 /// # Errors
 /// [`RouteFailure`].
+#[cfg_attr(not(test), allow(dead_code))] // production callers name their method (dispatch_on_method)
 pub(crate) fn dispatch_on(
     s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
     digest: &[u8; 32],
     role: ProviderRole,
+    request: &DispatchRequest,
+    relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+) -> Result<DispatchResponse, RouteFailure> {
+    dispatch_on_method(s, digest, role, dispatch::METHOD_ROUTE, request, relay)
+}
+
+/// [`dispatch_on`] on `method` of the family: [`dispatch::METHOD_ROUTE`] for a routed request, or (S5.8 slice 9) the
+/// closed internal [`dispatch::METHOD_FRONTEND_CONFIG_INTERNAL`] of the agent's own frontend reconciler.
+///
+/// # Errors
+/// [`RouteFailure`].
+pub(crate) fn dispatch_on_method(
+    s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
+    digest: &[u8; 32],
+    role: ProviderRole,
+    method: u16,
     request: &DispatchRequest,
     relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
 ) -> Result<DispatchResponse, RouteFailure> {
@@ -261,7 +278,7 @@ pub(crate) fn dispatch_on(
     };
     match s.dispatch_serving(
         family,
-        dispatch::METHOD_ROUTE,
+        method,
         &request.encode_to_vec(),
         ROUTE_DEADLINE,
         &ids,

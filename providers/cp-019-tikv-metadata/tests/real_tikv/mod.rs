@@ -495,6 +495,18 @@ pub(crate) fn start(base: &Path, prefix: &str) -> RealTikv {
     }
 
     // 1. the pinned artifacts: nothing runs unless every check holds
+    let artifacts = fetch_pinned(platform, &dl, &bin);
+    start_from(run, tag, &bin, &data, &cfg, mem_available_b, artifacts)
+}
+
+/// The pinned PD and TiKV of `platform` downloaded into `dl` and extracted into `bin`: each tarball's length and sha256,
+/// then each binary's sha256 and ELF facts, checked before anything executes (a mismatch panics `REFUSED`, a failed
+/// download or extraction `NO DATA`). The evidence rows, one per component.
+pub(crate) fn fetch_pinned(
+    platform: &'static verify::Platform,
+    dl: &Path,
+    bin: &Path,
+) -> Vec<serde_json::Value> {
     let mut artifacts = Vec::new();
     for pin in verify::PINS {
         let pp = pin.on(platform).expect("an amd64 pin per component");
@@ -528,7 +540,7 @@ pub(crate) fn start(base: &Path, prefix: &str) -> RealTikv {
             .arg("-xzf")
             .arg(&tar_path)
             .arg("-C")
-            .arg(&bin)
+            .arg(bin)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -548,7 +560,19 @@ pub(crate) fn start(base: &Path, prefix: &str) -> RealTikv {
         );
         let _ = std::fs::remove_file(&tar_path);
     }
+    artifacts
+}
 
+/// [`start`] after its artifacts: ports, PKI, configuration and the gated start of the 1+1.
+fn start_from(
+    run: RunDir,
+    tag: String,
+    bin: &Path,
+    data: &Path,
+    cfg: &Path,
+    mem_available_b: u64,
+    artifacts: Vec<serde_json::Value>,
+) -> RealTikv {
     // 2. preconditions on a shared builder (other lanes' copies may run beside this one; memory was checked before
     // the download): this run's own claimed ports, released only after the children have stopped
     let ephemeral = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap_or_else(|e| no_data(e));

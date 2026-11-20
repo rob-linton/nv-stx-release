@@ -187,6 +187,75 @@ impl<S: SyncFamily, T: Send + 'static> Quarantine<S, T> {
     }
 }
 
+/// The context's fail-stop latch, which is its provider's readiness (S0.9 task 5, CT-FFI-10). It trips when memory
+/// goes to the quarantine without proof of quiescence (a completion without `QUIESCED`, an unproven fence, an engine
+/// dropped with tasks outstanding) and never resets: the memory stays quarantined until the process restarts.
+#[derive(Debug, Default)]
+pub struct FailStop {
+    tripped: std::sync::atomic::AtomicBool,
+}
+
+impl FailStop {
+    /// Trips the latch for the rest of the process; true only for the call that tripped it.
+    pub fn trip(&self) -> bool {
+        !self.tripped.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Nothing has fail-stopped.
+    pub fn ready(&self) -> bool {
+        !self.tripped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether an engine may accept new work.
+    // SEAM-10 INV-FFI-08: refused once that engine or its context has fail-stopped (fail closed until restart).
+    pub fn admits(&self, engine_failed: bool) -> bool {
+        !engine_failed && self.ready()
+    }
+}
+
+/// Whether reaping a completion with `action` fail-stops its engine.
+// SEAM-10 INV-FFI-08: memory quarantined without quiescence proof fail-stops the engine and closes readiness.
+pub fn fail_stops(action: ReapAction) -> bool {
+    action == ReapAction::Quarantine
+}
+
+/// The process exit status of a fail-stop under [`FailStopPolicy::ExitProcess`] (S0.9 task 5, CT-FFI-10), the one
+/// definition. One dedicated status, so the journal and the supervisor tell a native fail-stop from every other exit:
+/// 150 opens the LSB range reserved for application use (150-199). It is outside sysexits (64-78, the service statuses
+/// of `nv_stx_runtime::exit`, whose 64, 69 and 78 are never restarted) and below systemd's own 200-243, and no other
+/// nv-stx process exits with it. It is a plain exit, never a signal: systemd logs `code=exited, status=150`.
+pub const FAIL_STOP_EXIT_STATUS: u8 = 150;
+
+/// What a context does when its fail-stop latch trips (S0.9 task 5, CT-FFI-10).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FailStopPolicy {
+    /// Close readiness and refuse new work for the rest of the process, which carries on. For harnesses and tests
+    /// that observe the latched state (card-ffi, doca-kat, the live tests); chosen explicitly, never the default.
+    Latch,
+    /// Close readiness, write the one audit line, then end the process at once with this status so that its
+    /// supervisor restarts it. The product policy and the default. Such a context runs no data path yet
+    /// ([`FailStopPolicy::admits_data_path`]).
+    ExitProcess(u8),
+}
+
+impl Default for FailStopPolicy {
+    /// The product choice: a context nobody configured fails closed (no data path) and never needs an operator to
+    /// recover from a fail-stop.
+    fn default() -> Self {
+        Self::ExitProcess(FAIL_STOP_EXIT_STATUS)
+    }
+}
+
+impl FailStopPolicy {
+    /// Whether an engine of a context with this policy may submit work: only under [`FailStopPolicy::Latch`].
+    // SEAM-10 INV-FFI-08: an exiting context refuses every submit until the quarantine-budget path exists, so nothing
+    // a client controls (rkey, offset, length) can end the process; the first PR that wires a product data path
+    // through Engine must bring that budget path with it (client-attributable errors fail one request only).
+    pub fn admits_data_path(self) -> bool {
+        matches!(self, Self::Latch)
+    }
+}
+
 /// One accepted task: what it pins and what a successful completion must report.
 pub struct InFlight<H> {
     pub holders: H,
@@ -356,6 +425,41 @@ mod tests {
         q.hold(vec![1, 2, 3], 4096);
         q.hold(vec![], 64);
         assert_eq!((q.len(), q.bytes()), (2, 4160));
+    }
+
+    /// CT-FFI-10 (unit half): a completion without `QUIESCED` (the injected fatal vendor error with no fence proof)
+    /// fail-stops; DENY: the latch refuses new work on every engine for good; ALLOW: before it trips, and for a
+    /// QUIESCED failure (which releases its memory), work is admitted.
+    #[test]
+    fn ct_ffi_10_unproven_completion_fail_stops_and_refuses_work() {
+        let f = FailStop::default();
+        // ALLOW: a fresh context is ready and admits work; a QUIESCED device error does not fail-stop.
+        assert!(f.ready() && f.admits(false));
+        let quiesced_error = reap_action(classify(-40, CF_QUIESCED, 0, 8));
+        assert!(!fail_stops(quiesced_error));
+        assert!(!fail_stops(reap_action(classify(0, CF_QUIESCED, 8, 8))));
+        // A failed engine is refused even while the context is still ready.
+        assert!(!f.admits(true));
+        // DENY: a device error without QUIESCED trips the latch once; nothing is admitted afterwards.
+        let unproven = reap_action(classify(-40, 0, 0, 8));
+        assert!(fail_stops(unproven));
+        assert!(f.trip());
+        assert!(!f.trip(), "the latch trips once");
+        assert!(!f.ready() && !f.admits(false) && !f.admits(true));
+    }
+
+    /// S0.9 task 5: the product policy is the default and exits with the dedicated status; DENY: it admits no data
+    /// path (no quarantine budget yet); ALLOW: the harness's Latch does.
+    #[test]
+    fn ct_ffi_10_product_policy_is_the_default_and_admits_no_data_path() {
+        assert_eq!(
+            FailStopPolicy::default(),
+            FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS)
+        );
+        assert!(![0, 64, 69, 78].contains(&FAIL_STOP_EXIT_STATUS));
+        assert!(!FailStopPolicy::default().admits_data_path());
+        assert!(!FailStopPolicy::ExitProcess(1).admits_data_path());
+        assert!(FailStopPolicy::Latch.admits_data_path());
     }
 
     #[test]
