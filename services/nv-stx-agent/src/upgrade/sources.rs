@@ -603,6 +603,54 @@ pub(crate) mod tests {
         assert!(matches!(s.generations(&i), Err(Check::Fail(c, _)) if c == dep::DEP_NOT_READY));
     }
 
+    /// `generations` on a node with an applied desired config (row 26r3 attempt 5: fsp01-bf3 at config generation 5
+    /// since row 55zp, every console plan refused `ERR_REVISION_CONFLICT`): the node's config generation is its last
+    /// applied `0x8081` generation, the one `GET /v1/system/config` serves. ALLOW: a plan expecting (0, 5). DENY: one
+    /// expecting config 0 or 6; a damaged `0x8081` history (a repeated generation) fails closed.
+    #[test]
+    fn generations_read_the_applied_desired_config_generation() {
+        use nv_stx_config::desired_config as cfg;
+        let d = tmp("src-gen-cfg");
+        let s = card_sources(
+            card_facts(),
+            d.0.join("staged"),
+            d.0.clone(),
+            Systemd::Fails,
+        );
+        let applied = |seq, generation| nv_stx_journal::frame::Frame {
+            seq,
+            record_type: cfg::RECORD_TYPE,
+            payload_version: cfg::PAYLOAD_VERSION,
+            flags: 0,
+            payload: cfg::encode(&cfg::DesiredRecord {
+                document: br#"{"services":[]}"#.to_vec(),
+                generation,
+                issuer_principal: [0x70, 0x72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07],
+            })
+            .unwrap(),
+        };
+        let frames = [applied(1, 4), applied(2, 5)];
+        let i = PlanInputs {
+            frames: &frames,
+            manifest: None,
+        };
+        assert_eq!(s.generations(&i), Ok((0, 5)));
+        assert_eq!(start::generations_match(0, 5, &s, &i), Ok(()));
+        for config in [0, 6] {
+            assert_eq!(
+                start::generations_match(0, config, &s, &i),
+                Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
+                "expected config {config}"
+            );
+        }
+        let damaged = [applied(1, 5), applied(2, 5)];
+        let i = PlanInputs {
+            frames: &damaged,
+            manifest: None,
+        };
+        assert!(matches!(s.generations(&i), Err(Check::Fail(c, _)) if c == dep::DEP_NOT_READY));
+    }
+
     /// `resources`. ALLOW: a core that fits the state filesystem's free space passes. DENY: one larger than any
     /// filesystem, a state path `statvfs` cannot read and no kept manifest fail.
     #[test]
