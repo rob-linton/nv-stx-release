@@ -508,6 +508,8 @@ message MgtNamespaceJobRequested {
   bytes bucket_id = 3;                          // 16 B BucketId, never all zero
   string source_version_id = 4;                 // the source's public versionId: "null" or 27 characters
   bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
 // adm.budget_grant.issued (S4.19 T3; SEAM-21 §3.8.2 content; nv-stx3 as SEAM-18 owner, 18 November 2026, code first
 // under pilot): the infrastructure authority issued a namespace's BudgetGrant at its next grant generation, written by
 // CP-019 in the issuing infrastructure transaction of a namespace limits PUT. Envelope: infrastructure T2 (system-scope
