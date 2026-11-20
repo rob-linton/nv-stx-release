@@ -151,6 +151,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
     // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
     (123, "dev.profiles.start"),
+    // S3.9 slice 5 (the XO's number, 18 November 2026): POST /v1/namespaces/{namespace_id}/jobs, the action of its
+    // mgt.namespace.job_requested record. 116-123 are held by other lanes.
+    (124, "namespaces.jobs.create"),
     // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
     // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
     (131, "ext.job.finished"),

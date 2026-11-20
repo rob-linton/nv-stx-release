@@ -1257,9 +1257,11 @@ pub(crate) async fn product_prestart(
                     );
                 // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
                 // final seal
-                let e = e
-                    .with_resolver(Arc::clone(&resolver))
-                    .with_committed(Box::new(committed), Some(sink));
+                let e = e.with_resolver(Arc::clone(&resolver)).with_committed(
+                    Box::new(committed),
+                    Some(sink),
+                    None,
+                );
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
@@ -1324,6 +1326,24 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S3.9 slice 5) the job request: the switch, and the release and output grant of the worker
+                        // whose requested feed runs the job (none: every request is 403)
+                        #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+                        let h = h.with_jobs(crate::scc_metadata::job_request::JobsPort {
+                            requested_events: cfg.requested_events,
+                            #[cfg(feature = "dev-worker")]
+                            package: cfg
+                                .dev_worker
+                                .as_ref()
+                                .filter(|w| w.committed)
+                                .map(|w| w.release_digest),
+                            #[cfg(not(feature = "dev-worker"))]
+                            package: None,
+                            #[cfg(feature = "dev-worker")]
+                            grant: cfg.dev_worker.as_ref().and_then(|w| w.output_grant),
+                            #[cfg(not(feature = "dev-worker"))]
+                            grant: None,
+                        });
                         h
                     },
                 );
@@ -1930,8 +1950,9 @@ async fn start_and_serve(
                         // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
+                    // (S3.9 slice 3) the gate's deliveries are not jobs, so its observer reads no source bytes
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink), None),
                         None => host,
                     }
                 }
@@ -1986,6 +2007,17 @@ async fn start_and_serve(
                         // output_grant`, the job's one staged derived output is published through a sink built exactly
                         // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
                         // output, as before
+                        let ext = crate::exec::derived::ExtensionRef {
+                            release_digest: w.release_digest,
+                            // the account the worker runs as: its slot's uid under the systemd unit route (`User=<slot
+                            // uid>`), else the local-development launch's, which is this process's real uid (the broker
+                            // requires that peer uid of the worker)
+                            provider_uid: w.slot.map_or_else(
+                                || rustix::process::getuid().as_raw(),
+                                nv_stx_config::worker_slots::SlotUid::get,
+                            ),
+                            binding: [0u8; 16],
+                        };
                         let sink = w.output_grant.map(|grant| {
                             // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
                             // admitted cp-018 release, and the folder window from the bed's qualified time
@@ -1997,17 +2029,7 @@ async fn start_and_serve(
                             let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
                                 host.derived_sink(
                                     Some(grant),
-                                    crate::exec::derived::ExtensionRef {
-                                        release_digest: w.release_digest,
-                                        // the account the worker runs as: its slot's uid under the systemd unit
-                                        // route (`User=<slot uid>`), else the local-development launch's, which is
-                                        // this process's real uid (the broker requires that peer uid of the worker)
-                                        provider_uid: w.slot.map_or_else(
-                                            || rustix::process::getuid().as_raw(),
-                                            nv_stx_config::worker_slots::SlotUid::get,
-                                        ),
-                                        binding: [0u8; 16],
-                                    },
+                                    ext,
                                     // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
                                     None,
                                     Arc::new(move || {
@@ -2028,12 +2050,51 @@ async fn start_and_serve(
                                 crate::exec::derived::bed_now_ms,
                             )
                         });
+                        // (S3.9 slice 5a) the same worker also takes job.requested jobs, through a second feed
+                        // with its own cursor and the same grant, sink and source reader; (S3.9 slice 5b, review M2
+                        // of #3006) only with `[jobs] requested_events` on: off, no feed, no idle re-read loop and no
+                        // trim holder
+                        let requested = cfg
+                            .requested_events
+                            .then(|| {
+                                crate::exec::committed_feed::WorkerDeliver::new(
+                                    s.observe.clone(),
+                                    w.release_digest,
+                                )
+                            })
+                            .flatten()
+                            .and_then(|d| {
+                                d.for_kind(crate::exec::committed_feed::FeedKind::REQUESTED)
+                            });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
                             Some(d) if w.committed => {
-                                host.with_committed(Box::new(d.with_output(output)), sink)
+                                // (S3.9 slice 3) a job's read_range reads the committed generation its event names,
+                                // as the job's own kernel-minted context; the broker serves it only to a worker whose
+                                // grant holds `source.read`
+                                let source = host.source_reader(ext);
+                                let host = host.with_committed(
+                                    Box::new(d.with_output(output)),
+                                    sink.clone(),
+                                    Some(source.clone()),
+                                );
+                                match requested {
+                                    Some(r) => {
+                                        // (S4.24 slice 1) a job's catalog_snapshot reads its own bucket, as the
+                                        // job's own kernel-minted context; the broker serves it only to a worker
+                                        // whose grant holds `catalog.snapshot`
+                                        let catalog = host.catalog_reader(ext);
+                                        host.with_requested(
+                                            Box::new(r.with_output(output)),
+                                            sink,
+                                            Some(source),
+                                            Some(catalog),
+                                        )
+                                    }
+                                    None => host,
+                                }
                             }
                             _ => host,
                         }

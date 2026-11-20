@@ -1850,6 +1850,53 @@ fn s47_5_a_row_without_a_revision_rule_dispatches_without_if_match() {
     );
 }
 
+/// S3.9 slice 5: `POST /v1/namespaces/{namespace_id}/jobs` is a cluster ProductAdmin row. ALLOW: it dispatches
+/// `namespaces.jobs.create` with the body unchanged, the idempotency binding and the chain `[session's tenant,
+/// namespace]` (the tenant is never the caller's to name). DENY: without an Idempotency-Key it is refused before any
+/// dispatch, and a system principal (no tenant) is refused.
+#[test]
+fn s39_5_the_job_request_row_dispatches_with_its_key_under_the_sessions_tenant() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/jobs";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.operation.0, "namespaces.jobs.create");
+    assert!(matches!(
+        row.class,
+        RouteClass::ProductDispatch {
+            role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
+        }
+    ));
+    let body = br#"{"bucket_id":"bk_01h00000000000000000000037","key":"a/b","version_id":"null"}"#;
+    let at = |key| RouteInput {
+        row,
+        path,
+        params: &p,
+        if_match: Ok(None),
+        idempotency_key: key,
+        body,
+        query: None,
+    };
+    let o = outer_request(&session(), &at(Ok(Some(KEY))), &rid(), 0).unwrap();
+    assert_eq!(o.operation, "namespaces.jobs.create");
+    assert_eq!(o.body, body.to_vec());
+    assert_eq!(o.if_match, None);
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(
+        o.target_chain.first().map(|s| s.id.clone()),
+        Some(TENANT.to_vec())
+    );
+    assert_eq!(
+        outer_request(&session(), &at(Ok(None)), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    assert_eq!(
+        outer_request(&system, &at(Ok(Some(KEY))), &rid(), 0).unwrap_err(),
+        Refused::Code(auz::AUZ_DENIED)
+    );
+}
+
 /// WP-D3-19 task 2: the `/limits` route of `method` at `path`, with `if_match` and `key` as sent.
 fn limits_run(
     method: &str,

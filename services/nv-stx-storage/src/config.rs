@@ -110,6 +110,12 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// (S3.9 slice 5) `[jobs]` ([`JobsValues`]): the user-callable `job.requested` entry. Only a `dev-gate` build
+    /// accepts it (the route's source-read acceptance is behind that feature); every other build refuses it as an
+    /// unknown key (exit 78).
+    #[cfg(feature = "dev-gate")]
+    #[serde(default)]
+    jobs: Option<JobsValues>,
     /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
     /// accepts it; every other build refuses it as an unknown key (exit 78).
     #[cfg(feature = "dev-worker")]
@@ -997,6 +1003,19 @@ fn kms_config(v: Option<&KmsValues>) -> Result<Option<KmsConfig>, StorageConfigE
     }))
 }
 
+/// (S3.9 slice 5) `[jobs]` (`dev-gate` builds only).
+#[cfg(feature = "dev-gate")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobsValues {
+    /// `requested_events`: `POST /v1/namespaces/{namespace_id}/jobs` writes its `job.requested` event and the requested
+    /// feed runs, its consumer mandatory in the outbox trim. OFF when absent: the route answers `ERR_FEATURE_DISABLED`
+    /// with nothing written, and the feed neither starts nor holds the trim floor. Turn it on only after every
+    /// outbox-reading node runs a release that decodes the class (an older node refuses it at decode and stalls).
+    #[serde(default)]
+    pub(crate) requested_events: bool,
+}
+
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
 /// failing peer refuses the PUT (SEAM-16 INV-EXT-18).
@@ -1266,10 +1285,11 @@ struct DevWorkerValues {
     /// and the worker's output calls answer `EXT_UNSUPPORTED`.
     #[serde(default)]
     output_grant: Option<String>,
-    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
-    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; (S3.8) without one the local route grants the
-    /// rest as far as local development implements them. Absent or empty: no grant, so every host call is denied.
+    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one a supervised worker's
+    /// session implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `derived.create`, since S3.9 slice 3 `source.read`, since S4.24 slice 1 `catalog.snapshot` and since S3.8
+    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; both launch routes apply the rest (the local
+    /// launch since S3.9). Absent or empty: no grant, so every host call is denied, as before.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1447,9 +1467,10 @@ fn dev_worker(
     }))
 }
 
-/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. DENY (exit 78): a capability the worker unit does
-/// not implement, a grant without a slot (only the unit route applies one), a destination without trust anchors, a
-/// relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. Both launch routes apply the grant (the local
+/// launch since S3.9). DENY (exit 78): a capability a supervised worker's session does not implement, a destination
+/// without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two destinations of one name; (S3.8)
+/// the webhook egress without a slot (only the unit route has it).
 #[cfg(feature = "dev-worker")]
 fn dev_worker_grant(
     v: &DevWorkerValues,
@@ -1462,8 +1483,8 @@ fn dev_worker_grant(
     {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1, state.private)",
+            "capabilities: each must be one a supervised worker implements (log.emit, metric.emit, \
+             egress:https-webhook-v1, derived.create, source.read, catalog.snapshot, state.private)",
         ));
     }
     // S3.8: the local route applies a grant too (as far as local development implements it); the webhook egress is the
@@ -2334,6 +2355,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
+    /// (S3.9 slice 5) `[jobs] requested_events` ([`JobsValues`]); off when absent.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) requested_events: bool,
     /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_put_inspect: bool,
@@ -3052,6 +3076,8 @@ fn parse_inner(
         dev_gate_descriptor: dev_gate_descriptor(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        requested_events: v.jobs.as_ref().is_some_and(|j| j.requested_events),
         #[cfg(feature = "dev-gate")]
         dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
         #[cfg(feature = "dev-gate")]

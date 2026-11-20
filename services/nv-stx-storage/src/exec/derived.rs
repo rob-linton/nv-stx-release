@@ -1180,6 +1180,20 @@ fn admit_job(
     fresh: JobAuthorityRead,
     request_id: nv_stx_types::id::RequestId,
 ) -> Result<Arc<RequestContext>, PublishFailure> {
+    let deadline = Deadline::after(Instant::now(), PUBLISH_DEADLINE);
+    admit_job_until(service, source, ext, keys, fresh, request_id, deadline)
+}
+
+/// [`admit_job`], with the context ending at `deadline` (S4.24 slice 2: a catalog page's, the snapshot's own end).
+fn admit_job_until(
+    service: &LocalService,
+    source: &RequestContext,
+    ext: &ExtensionRef,
+    keys: &KeyProviderHandle,
+    fresh: JobAuthorityRead,
+    request_id: nv_stx_types::id::RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, PublishFailure> {
     let scope = *source.scope();
     let principal = job_principal(&scope, ext).ok_or(refused(err::ERR_INTERNAL))?;
     let ctx = mint_job_context(
@@ -1188,7 +1202,7 @@ fn admit_job(
         ExtensionJobPrincipal { principal },
         fresh,
         request_id,
-        Deadline::after(Instant::now(), PUBLISH_DEADLINE),
+        deadline,
     )
     .map_err(mint_refused)?;
     // SEAM-15 INV-KEY-01: a selected encryption with no key consumer refuses, as a PUT's route does; never plaintext
@@ -1202,6 +1216,52 @@ fn admit_job(
         return Err(refused(err::ERR_FEATURE_NOT_INSTALLED));
     }
     Ok(ctx)
+}
+
+/// (S3.9 slice 3) The context a job reads its source version under, minted as [`admit_job`] mints a publication's: the
+/// kernel's job context from `source`'s tenant, namespace and epoch only and a fresh read of the event's `bucket`
+/// (refused unless that bucket is `source`'s namespace's own and Active), under the extension's own principal, then
+/// the key admit. Never `source` itself, which may name another bucket of the namespace. Nothing is written.
+///
+/// # Errors
+/// As [`admit_job`]; a failed fresh read is retried (`MD_AUTHORITY_UNAVAILABLE`).
+pub(crate) async fn job_read_context<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    service: &LocalService,
+    ext: &ExtensionRef,
+    keys: &KeyProviderHandle,
+    source: &RequestContext,
+    bucket: BucketId,
+) -> Result<Arc<RequestContext>, PublishFailure> {
+    let deadline = Deadline::after(Instant::now(), PUBLISH_DEADLINE);
+    job_read_context_until(reads, service, ext, keys, source, bucket, deadline).await
+}
+
+/// (S4.24 slice 2) [`job_read_context`], with the context ending at `deadline` rather than after the publication bound:
+/// a catalog page's context ends with its snapshot, so the snapshot's first timestamp is held (SEAM-03 `ReadTs`, the
+/// earlier of the scope's deadline and `MAX_SNAPSHOT_HOLD`) exactly as long as the worker was told.
+///
+/// # Errors
+/// As [`job_read_context`].
+pub(crate) async fn job_read_context_until<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    service: &LocalService,
+    ext: &ExtensionRef,
+    keys: &KeyProviderHandle,
+    source: &RequestContext,
+    bucket: BucketId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, PublishFailure> {
+    let scope = *source.scope();
+    // no output and no invoker: the facts only (no product or folder decision is asked for a read)
+    let (facts, _, _) = reads
+        .job_facts(None, &scope, bucket, None)
+        .await
+        .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
+    let fresh = authority_read(&scope, bucket, facts)?;
+    let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
+    let request_id = ids::mint::<Storage, RequestKind>(&mut OsEntropy::new()).map_err(mint)?;
+    admit_job_until(service, source, ext, keys, fresh, request_id, deadline)
 }
 
 /// SEAM-21 INV-ADM-02: a derived output's limits read fails closed. A retryable failure is retried and any other refuses
@@ -1521,4 +1581,4 @@ impl<G: GuardStandIns + Send + Sync + 'static> PublicationSink for DerivedSink<G
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

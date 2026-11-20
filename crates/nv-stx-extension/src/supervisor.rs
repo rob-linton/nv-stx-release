@@ -181,6 +181,10 @@ pub struct ObservedObject<'a> {
     pub content_type: &'a [u8],
     /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
     pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+    /// (S3.9 slice 2) The version's place in its key's version order (`ObjectVersion.version_seq`, >= 1); 0: unknown.
+    pub version_seq: u64,
+    /// (S3.9 slice 2) The version's `PublicVersionKind` (1 null, 2 versioned); 0: unknown.
+    pub version_kind: u32,
 }
 
 /// A running worker process with its checked session.
@@ -1080,10 +1084,17 @@ fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
     launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+    grants: Option<LocalGrantResolver>,
     /// (S3.8) The capabilities each worker is granted, as far as local development implements them
     /// (`LocalDevWorker::grant_requested`); empty: none, every host call denied.
     capabilities: Vec<String>,
 }
+
+/// (S3.9) Each launch's host grant, by the launch's key; `None`: no grant (every host call denied).
+#[cfg(feature = "local-launch")]
+pub type LocalGrantResolver = std::sync::Arc<
+    dyn Fn(&WorkerKey) -> Option<crate::sandbox::unit_launch::HostGrant> + Send + Sync,
+>;
 
 #[cfg(feature = "local-launch")]
 type LaunchJob = (
@@ -1118,8 +1129,17 @@ impl LocalDevLauncher {
             })?;
         Ok(LocalDevLauncher {
             launches: Mutex::new(tx),
+            grants: None,
             capabilities: Vec::new(),
         })
+    }
+
+    /// (S3.9) This launcher with each worker's host grant from `grants`, applied before the worker's first invocation,
+    /// as `SystemdLauncher::with_grants` does for the unit route; without it, none.
+    #[must_use]
+    pub fn with_grants(mut self, grants: LocalGrantResolver) -> Self {
+        self.grants = Some(grants);
+        self
     }
 
     /// (S3.8) Grants every worker `capabilities` (the operator's `[dev_worker] capabilities`, as the unit launcher's
@@ -1150,6 +1170,10 @@ impl WorkerLauncher for LocalDevLauncher {
             .map_err(|_| ExtError::ProviderUnavailable)?;
         if !self.capabilities.is_empty() {
             w.grant_requested(&self.capabilities);
+        }
+        // S3.9: the binding's grant before any invocation (it supersedes the capability list's cut)
+        if let Some(g) = self.grants.as_ref().and_then(|g| g(key)) {
+            w.set_host_grant(g);
         }
         Ok(Box::new(w))
     }
@@ -1260,6 +1284,9 @@ fn committed_input(
         // the broker session issues the handles (S3.2, S3.4)
         source_handle: Vec::new(),
         job_handle: Vec::new(),
+        output_grant: Vec::new(),
+        version_seq: object.version_seq,
+        version_kind: object.version_kind,
     })
 }
 

@@ -93,6 +93,16 @@ pub(crate) trait GrantLive: Send + Sync {
     fn local(&self) -> LocalService;
     /// A fresh live view of `scope`, read now.
     fn live(&self, scope: NamespaceScope) -> LiveFuture<'_>;
+    /// (S3.9 slice 5b B2) A fresh live view of `scope` that also answers `bucket`, read now (the requested job mint's
+    /// source bucket). A view that reads no bucket answers none, so the mint refuses rather than guesses.
+    fn live_bucket(
+        &self,
+        scope: NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> LiveFuture<'_> {
+        let _ = bucket;
+        self.live(scope)
+    }
 }
 
 /// What [`mint_grants`] answered for one namespace.

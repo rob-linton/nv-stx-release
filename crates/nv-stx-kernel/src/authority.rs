@@ -1005,6 +1005,17 @@ pub use backup_read::{
     mint_backup_read_context,
 };
 
+/// (S3.9 slice 5b B2) The requested job's source-context mint: the read-only context a `job.requested` job's source is
+/// read under (kernel feature `job-source-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "job-source-mint")]
+mod job_source;
+#[cfg(feature = "job-source-mint")]
+pub use job_source::{
+    JobMintError, JobMintRefusal, RequestedBinding, RequestedGrantRow, RequestedJobFacts,
+    RequestedJobRow, RequestedPrincipalRow, RequestedSessionRow, RequestedSource,
+    mint_requested_job_source_context,
+};
+
 #[cfg(test)]
 mod s3_input_tests;
 
@@ -1482,6 +1493,7 @@ pub fn mint_scrub_open_context(
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",
     feature = "backup-read-mint",
+    feature = "job-source-mint",
     feature = "bucket-binding-mint",
     feature = "installation-admin-mint",
     feature = "retire-census-mint",

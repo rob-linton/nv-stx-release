@@ -295,6 +295,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     job reprocess --namespace <namespace_id> --bucket-id <bucket_id> --object-key <key> --version-id <version_id|null> [--idempotency-key <key>]   (--authority cluster; queues one job.requested job of that exact version; null is the null version, never the latest)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
@@ -445,6 +446,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("job reprocess", "namespaces.jobs.create"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     ("metrics", "namespaces.observability.metrics.get"),
@@ -801,6 +803,19 @@ pub(crate) enum Command {
         tenant: String,
         namespace: String,
         bucket_id: String,
+    },
+    /// `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null> [--idempotency-key
+    /// <key>]` (S3.9 slice 5, API-P04): `POST /v1/namespaces/{namespace_id}/jobs` with a [`JobCreate`] body, at cluster
+    /// authority (the tenant is the session's). The namespace and bucket are checked SEAM-02 ID texts, the object key
+    /// 1-1,024 bytes (refused, never truncated), the version a public version ID or `null` (the null version, never the
+    /// latest).
+    ///
+    /// [`JobCreate`]: nv_stx_mgmt_api::jobs::JobCreate
+    JobReprocess {
+        namespace: String,
+        body: nv_stx_mgmt_api::jobs::JobCreate,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
@@ -1812,6 +1827,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
         | Command::Search(_)
+        | Command::JobReprocess { .. }
         | Command::ConfigExport
         | Command::ConfigApply { .. }
         | Command::ConfigValidate { .. }
@@ -2199,6 +2215,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut content_type = None;
     // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
     let mut bucket_id = None;
+    // S3.9 slice 5: `job reprocess`'s object key and version (with --namespace, --bucket-id and --idempotency-key)
+    let (mut object_key, mut version_id) = (None, None);
     // S4.2 h: `search`'s size range
     let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
@@ -2313,6 +2331,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--bucket-id" => &mut bucket_id,
+            "--object-key" => &mut object_key,
+            "--version-id" => &mut version_id,
             "--prefix" => &mut prefix,
             "--login" => &mut login,
             "--roles" => &mut roles,
@@ -2419,6 +2439,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start", _]
                 | ["upgrades", "plan" | "start", _]
+                | ["job", "reprocess"]
         );
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
@@ -2431,8 +2452,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
              those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
-             `console register`, `upgrades plan|start`, `accounts create` and \
-             `accounts disable`"
+             `console register`, `upgrades plan|start`, `accounts create`, `accounts disable` and \
+             `job reprocess`"
                 .to_owned(),
         );
     }
@@ -2714,6 +2735,37 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 tenant: t.to_owned(),
                 namespace: n.to_owned(),
                 bucket_id: b.to_owned(),
+            }
+        }
+        // S3.9 slice 5: the tenant is the session's, so there is no --tenant
+        (["job", "reprocess"], None) => {
+            let (Some(n), Some(b), Some(k), Some(v)) =
+                (namespace, bucket_id, object_key, version_id)
+            else {
+                return Err(
+                    "job reprocess needs --namespace, --bucket-id, --object-key and --version-id"
+                        .to_owned(),
+                );
+            };
+            // the namespace goes into the request target: only checked text, never percent-encoded
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            // SEAM-02 INV-DM-05: 1-1,024 bytes, refused rather than truncated (the key's value is not echoed)
+            nv_stx_types::name::ObjectKey::from_wire_bytes(k.as_bytes())
+                .map_err(|_| "--object-key is not an object key (1 to 1024 bytes)".to_owned())?;
+            // `null` is the null version, never the latest
+            v.parse::<nv_stx_types::version::PublicVersionId>()
+                .map_err(|_| format!("--version-id {v} is not a version ID (or null)"))?;
+            Command::JobReprocess {
+                namespace: n.to_owned(),
+                body: nv_stx_mgmt_api::jobs::JobCreate {
+                    bucket_id: b.to_owned(),
+                    key: k.to_owned(),
+                    version_id: v.to_owned(),
+                },
+                key: valid_key(key)?,
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
@@ -3006,7 +3058,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
-                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `job reprocess --namespace <id> --bucket-id <id> --object-key <key> --version-id <id|null>`, \
+                 `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -3038,7 +3092,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::NsMetrics { .. }
+        Command::RacksSnapshot { .. }
+            | Command::RacksWatch { .. }
+            | Command::NsMetrics { .. }
+            | Command::JobReprocess { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
@@ -3051,7 +3108,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and `usage metered` only \
-             (--namespace also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
+             (--namespace also to `racks snapshot`, `racks watch`, `metrics` and `job reprocess`, whose tenant is the \
+             caller's own)"
                 .to_owned(),
         );
     }
@@ -3085,10 +3143,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if bucket_id.is_some()
         && !matches!(
             command,
-            Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::JobReprocess { .. }
         )
     {
-        return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
+        return Err(
+            "--bucket-id belongs to `index list`, `bucket versions` and `job reprocess` only"
+                .to_owned(),
+        );
+    }
+    if (object_key.is_some() || version_id.is_some())
+        && !matches!(command, Command::JobReprocess { .. })
+    {
+        return Err("--object-key and --version-id belong to `job reprocess` only".to_owned());
     }
     // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
     if password_ssm.is_some() {
@@ -4313,6 +4381,29 @@ pub(crate) fn run_paced(
             };
             replay = Some(account_create_replay_line(&key, login, roles));
             (client.account_create_head(&key, payload.len()), true)
+        }
+        // S3.9 slice 5: the job request's JSON body under the caller's key, or one from the OS CSPRNG
+        Command::JobReprocess {
+            namespace,
+            body,
+            key,
+        } => {
+            payload = match serde_json::to_vec(body) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            // the object key is the caller's own text, so the replay line names the flags, never the key's value
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... job reprocess with the same flags --idempotency-key {key})"
+            ));
+            (client.job_create_head(namespace, &key, payload.len()), true)
         }
         Command::AccountDisable { principal, key } => {
             let key = match key.clone().map_or_else(idem::generate, Ok) {

@@ -327,6 +327,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_BINDING_DISABLED, &LEAF),
         (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_REQUESTED_MINTED, &LEAF),
         (kinds::EXT_JOB_FINISHED, &LEAF),
         (kinds::EXT_HOOK_DENIED, &LEAF),
         (kinds::EXT_JOB_REPLAYED, &LEAF),
@@ -350,6 +351,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::MGT_NAMESPACE_JOB_REQUESTED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
@@ -452,6 +454,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
         Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobRequestedMinted(_) => kinds::EXT_JOB_REQUESTED_MINTED,
         Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
         Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
         Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
@@ -477,6 +480,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::MgtNamespaceJobRequested(_) => kinds::MGT_NAMESPACE_JOB_REQUESTED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
@@ -1517,6 +1521,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.not_after_ns",
             )
         }
+        Details::MgtNamespaceJobRequested(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.job_id), "details.job_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            // the public versionId only: `null` or `1` plus 26 digits, never an object key
+            ensure(
+                m.source_version_id == "null" || m.source_version_id.len() == 27,
+                "details.source_version_id",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.principal_id), "details.principal_id")?;
@@ -1906,6 +1922,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtBindingCreated(b) => binding_created_ok(b),
         Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
+        Details::ExtJobRequestedMinted(m) => {
+            ensure(id16(&m.job_id), "details.job_id")?;
+            ensure(
+                id16(&m.request_audit_event_id),
+                "details.request_audit_event_id",
+            )?;
+            // closed sets: a mint names no refusal, a refusal names one the enum defines
+            match proto::ExtJobMintOutcome::try_from(m.outcome) {
+                Ok(proto::ExtJobMintOutcome::Minted) => ensure(m.refusal == 0, "details.refusal"),
+                Ok(proto::ExtJobMintOutcome::Refused) => ensure(
+                    m.refusal != 0 && proto::ExtJobMintRefusal::try_from(m.refusal).is_ok(),
+                    "details.refusal",
+                ),
+                _ => Err(AuditCodecError::Invalid("details.outcome")),
+            }
+        }
         Details::ExtJobFinished(j) => job_finished_ok(j),
         Details::ExtHookDenied(h) => hook_denied_ok(h),
         Details::ExtJobReplayed(j) => job_replayed_ok(j),

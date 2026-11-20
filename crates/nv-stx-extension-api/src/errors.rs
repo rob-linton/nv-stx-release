@@ -52,11 +52,17 @@ pub enum ExtError {
     /// `EXT_LEASE_FENCED` (S3.4): the job's lease expired or its fence advanced, so the coordinator's durable record
     /// refused this attempt's heartbeat or checkpoint (SEAM-16 §3.18; registered in `ext.v1.toml`, ordinal 18).
     LeaseFenced,
+    /// `ERR_SNAPSHOT_EXPIRED` (S4.24 slice 1, SEAM-16 §3.12.4 0x0010 `catalog_snapshot`): the catalog snapshot's lease
+    /// ended (its metadata hold or its job's lease, whichever came first); the worker opens a new snapshot. The one
+    /// variant that is not an `EXT_` code: the SEAM-20 owner's ruling of 19 November 2026 reuses the registered
+    /// `ERR_SNAPSHOT_EXPIRED` (kind `fenced`, retry `after_change`) rather than a new EXT code, and the host maps both
+    /// bounds to it, so a worker never sees an MD code or learns which bound ended the snapshot.
+    SnapshotExpired,
 }
 
 impl ExtError {
     /// Every variant, in declaration order.
-    pub const ALL: [ExtError; 22] = [
+    pub const ALL: [ExtError; 23] = [
         ExtError::FeatureNotInstalled,
         ExtError::ProviderMissing,
         ExtError::ProviderUnavailable,
@@ -79,6 +85,7 @@ impl ExtError {
         ExtError::RpcVersionUnsupported,
         ExtError::WorkerUnauthenticated,
         ExtError::LeaseFenced,
+        ExtError::SnapshotExpired,
     ];
 
     /// The §6.1 code name.
@@ -106,6 +113,7 @@ impl ExtError {
             ExtError::RpcVersionUnsupported => "EXT_RPC_VERSION_UNSUPPORTED",
             ExtError::WorkerUnauthenticated => "EXT_WORKER_UNAUTHENTICATED",
             ExtError::LeaseFenced => "EXT_LEASE_FENCED",
+            ExtError::SnapshotExpired => "ERR_SNAPSHOT_EXPIRED",
         }
     }
 
@@ -145,7 +153,8 @@ mod tests {
         let names: BTreeSet<_> = ExtError::ALL.iter().map(|e| e.code_name()).collect();
         assert_eq!(names.len(), ExtError::ALL.len());
         for n in names {
-            assert!(n.starts_with("EXT_"), "{n}");
+            // the SEAM-20 owner's ruling (19 November 2026): the one reused ERR_ code
+            assert!(n.starts_with("EXT_") || n == "ERR_SNAPSHOT_EXPIRED", "{n}");
             assert!(
                 n.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
                 "{n}"
@@ -156,12 +165,23 @@ mod tests {
     #[test]
     fn code_names_exist_in_seam_16() {
         let doc = include_str!("../../../PLANS/architecture/seams/SEAM-16-plugin-extension.md");
-        for e in ExtError::ALL {
+        // ERR_SNAPSHOT_EXPIRED is SEAM-20's (registered in err.v1.toml); its SEAM-16 text follows in the daily docs PR
+        for e in ExtError::ALL
+            .into_iter()
+            .filter(|e| *e != ExtError::SnapshotExpired)
+        {
             assert!(
                 doc.contains(&format!("`{}`", e.code_name())),
                 "{e} is not a SEAM-16 §6.1 code"
             );
         }
+    }
+
+    #[test]
+    fn s424_the_snapshot_expiry_is_the_registered_err_code() {
+        let c = nv_stx_errors::registry::lookup(nv_stx_errors::err::ERR_SNAPSHOT_EXPIRED)
+            .expect("ERR_SNAPSHOT_EXPIRED is registered");
+        assert_eq!(ExtError::SnapshotExpired.code_name(), c.name());
     }
 
     #[test]

@@ -271,6 +271,14 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             provider_records::OP_RECORDS_READ,
         ),
+        // S3.9 slice 5 (SEAM-17 yes of nv-stx and nv-stx3, 18 November 2026): a namespace's job request; a dev-gate
+        // build only (the kernel's read acceptance)
+        #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            job_request::OP_JOB_CREATE,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -926,6 +934,10 @@ pub(crate) struct ProductHandler {
     /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
     #[cfg(feature = "dev-gate")]
     authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    /// (S3.9 slice 5) The job request's switch, release and output grant; the default serves none
+    /// (`ERR_FEATURE_DISABLED`).
+    #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+    jobs: job_request::JobsPort,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -1399,6 +1411,8 @@ impl ProductHandler {
             repository: None,
             #[cfg(feature = "dev-gate")]
             authz: None,
+            #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+            jobs: job_request::JobsPort::default(),
             statement_digest: None,
             served: Arc::new(provider_records::ServedNamespaces::none(
                 crate::exec::metering_consumer::CONSUMER,
@@ -1413,6 +1427,14 @@ impl ProductHandler {
     #[must_use]
     pub(crate) fn with_served(mut self, served: provider_records::ServedNamespaces) -> Self {
         self.served = Arc::new(served);
+        self
+    }
+
+    /// (S3.9 slice 5) This handler serving `metadata.namespace_job.create` with `port`.
+    #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+    #[must_use]
+    pub(crate) fn with_jobs(mut self, port: job_request::JobsPort) -> Self {
+        self.jobs = port;
         self
     }
 
@@ -1884,6 +1906,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
+            #[cfg(all(feature = "dev-gate", feature = "data-path"))]
+            job_request::OP_JOB_CREATE => self.job_request(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
             }
@@ -2132,6 +2156,9 @@ mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;
+// S3.9 slice 5: a namespace's job request (the user-callable job.requested entry)
+#[cfg(all(feature = "dev-gate", feature = "data-path"))]
+pub(crate) mod job_request;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
