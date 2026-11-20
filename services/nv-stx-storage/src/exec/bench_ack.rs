@@ -1304,6 +1304,16 @@ impl BenchAck {
         self.windowless.get().is_none_or(|w| w.gate.clear())
     }
 
+    /// q162 C: [`Self::peers_clear`] narrowed to `bucket`: always when no gate is set, else the gate serves it (Clear,
+    /// or Listed with `bucket` not listed by another member).
+    pub(crate) fn peers_clear_for(&self, bucket: BucketId) -> bool {
+        self.peers_clear()
+            || self
+                .windowless
+                .get()
+                .is_some_and(|w| w.gate.serves(bucket.as_bytes()))
+    }
+
     /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
     pub(crate) fn windowless(&self) -> Option<Arc<super::membership::Windowless>> {
         self.windowless.get().cloned()
@@ -2029,9 +2039,10 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
-            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
-            // judged yet): refused as the replay's (retryable), never a stale answer
-            Some(_) if !self.peers_clear() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists in this bucket (q162 C: a listed
+            // bucket, or any while the gate is Blocked or this node's membership is not judged yet): refused as the
+            // replay's (retryable), never a stale answer
+            Some(r) if !self.peers_clear_for(r.bucket()) => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
@@ -2589,9 +2600,10 @@ pub(crate) fn cross_node_barrier_within(
     // S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
     // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
     // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
-    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's. Either alone refuses
-    // (XO ruling 19 Nov: the stricter of the two)
-    if ack.windowless_refuses() || !ack.peers_clear() {
+    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's; q162 C: only for a
+    // bucket another member lists while the gate is Listed. Either alone refuses (XO ruling 19 Nov: the stricter of the
+    // two)
+    if ack.windowless_refuses() || !ack.peers_clear_for(bucket) {
         return false;
     }
     ack.window

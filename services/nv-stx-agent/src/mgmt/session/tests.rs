@@ -1137,6 +1137,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/keys",
+        "GET /v1/namespaces/{namespace_id}/keys/{key_id}",
         "GET /v1/namespaces/{namespace_id}/limits",
         "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
         "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
@@ -4747,6 +4749,46 @@ fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
             .collect::<Vec<_>>(),
         before.iter().collect::<Vec<_>>()
     );
+}
+
+/// R40: readiness `management.clock` is advisory. A host whose clock reads 113 days below the node's mark answers with
+/// `management.clock.sync_state` `suspect_behind` and the same `management.ready`, listeners, `data` and roles as a
+/// host with no clock watch, whose body omits the member.
+#[test]
+fn readiness_reports_a_clock_behind_without_changing_ready() {
+    use crate::mgmt::clock_watch::{ClockWatch, HIGH_WATER_FILE};
+    let (d1, d2, dc) = (tmp("ready-noclock"), tmp("ready-clock"), tmp("clock-dir"));
+    let without = readiness_body(&host(&d1.0, 23)).unwrap();
+    let v = serde_json::to_value(&without).unwrap();
+    assert!(v["management"].get("clock").is_none(), "{v}");
+
+    std::fs::create_dir_all(&dc.0).unwrap();
+    let mark: u64 = 1_795_003_200_000;
+    std::fs::write(
+        dc.0.join(HIGH_WATER_FILE),
+        format!("nvstx-clock-high-water v1 {mark}\n"),
+    )
+    .unwrap();
+    let watch = ClockWatch::open(&dc.0, mark - 113 * 86_400_000, 1_797_000_000);
+    let h = Arc::try_unwrap(host(&d2.0, 24))
+        .unwrap()
+        .with_clock(Some(watch));
+    let with = readiness_body(&h).unwrap();
+    let clock = with
+        .management
+        .clock
+        .clone()
+        .expect("the member is present");
+    assert_eq!(clock.sync_state, "suspect_behind");
+    assert_eq!(clock.source, "agent_observed");
+    assert!(with.management.ready);
+    assert_eq!(with.management.ready, without.management.ready);
+    assert_eq!(with.management.listeners, without.management.listeners);
+    assert_eq!(with.data, without.data);
+    assert_eq!(with.roles, without.roles);
+    let w = serde_json::to_value(&with).unwrap();
+    assert_eq!(w["management"]["clock"]["sync_state"], "suspect_behind");
+    assert_eq!(serde_json::from_value::<Readiness>(w).unwrap(), with);
 }
 
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no

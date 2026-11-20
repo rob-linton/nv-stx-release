@@ -1167,6 +1167,10 @@ pub(crate) struct Decided {
     /// `expected_selection`, so it serves that version, or still nothing, or nothing at all. `None`: nothing to pin (no
     /// owner answer used, or a `Versioned` token).
     pub(crate) evaluated_selection: Option<EvaluatedSelection>,
+    /// (S3.3 task 6) The bucket's binding-set generation from the same read (SEAM-03 `PolicyStateAnswer` field 16):
+    /// the dispatch pins it ([`super::relay::pins`]) and storage compares it with its own read before any bound gate
+    /// runs (SEAM-16 INV-EXT-22). 0: the bucket has no head row.
+    pub(crate) binding_set_generation: u64,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1791,6 +1795,7 @@ pub(crate) fn decide_marked(
         bucket_versioning: answer.bucket_versioning,
         // S4.7 task 3: whenever the answer carried a usable field 13 (a GET, HEAD, copy source or lineage source)
         evaluated_selection: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
+        binding_set_generation: answer.binding_set_generation,
     })
 }
 

@@ -2129,6 +2129,24 @@ fn act(
                 dir.unwrap_or_default()
             ))
         }
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (i), amendments A-B): bound to the removed plugin record the
+        // helper reads itself; a later live installation of the release makes it a no-op
+        HelperAction::WithdrawRelease { artifact } => epoch_current(req, journal)
+            .and_then(|()| crate::withdraw::authorize(req, artifact, journal))
+            .and_then(|decision| match decision {
+                crate::withdraw::Decision::Withdraw => {
+                    crate::withdraw::withdraw_release(&h.root, &owners, artifact)
+                }
+                crate::withdraw::Decision::Superseded => {
+                    tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core",
+                        f.journal_seq = req.journal_seq, f.artifact = %artifact,
+                        "drain-queue: the withdrawal is superseded by a later installation; nothing written");
+                    Ok(format!(
+                        "a live installation of {artifact} was journalled after journal_seq {}; nothing written",
+                        req.journal_seq
+                    ))
+                }
+            }),
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),
             artifact,

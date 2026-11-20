@@ -7,7 +7,9 @@
 //!
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
-//! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action and is never combined with `namespace.admin`
+//! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
+//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]) and is never combined with
+//! `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -29,6 +31,12 @@ pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
 /// records exist.
 pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
 
+/// (S4.14 keys-list e2e) The namespace key list: `mgmt:` + SEAM-17 `namespaces.keys.list`, the cluster route
+/// `GET /v1/namespaces/{namespace_id}/keys` that reaches nv-stx-kms's op 0x0228 (ListKeys) through CP-023. Held by the
+/// built-in `namespace.key-admin` only, the role the KMS requires of the assertion (SEAM-22 §3.19 op table; never
+/// `namespace.admin`: storage and key administrators stay separate, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_LIST: &str = "mgmt:namespaces.keys.list";
+
 /// (S4.22 task 2 slices 2-3) The namespace metrics read, `GET /v1/namespaces/{namespace_id}/observability/metrics`:
 /// `mgmt:` + SEAM-17 `namespaces.observability.metrics.get`. The racks read's twin: the same row fields, held by the
 /// built-in `namespace.admin` only (never `namespace.key-admin`, never a system role), granted only by a
@@ -42,6 +50,11 @@ pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.me
 /// 18 November 2026, superseding OD-AUZ-30 part I) The system-home root no longer holds it implicitly: its implicit set
 /// is [`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`], the first grant only.
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
+
+/// (S4.14) The namespace key item: `mgmt:` + SEAM-17 `namespaces.keys.get`, the cluster route
+/// `GET /v1/namespaces/{namespace_id}/keys/{key_id}` that reaches nv-stx-kms's op 0x0228 (GetKey) through CP-023. Held
+/// as the list is: by the built-in `namespace.key-admin` only (never `namespace.admin`, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_GET: &str = "mgmt:namespaces.keys.get";
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group write (`PUT
@@ -171,6 +184,24 @@ pub static ACTIONS: &[ActionRow] = &[
     },
     ActionRow {
         id: ACTION_NAMESPACE_RACKS_READ,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_LIST,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_GET,
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         requires_reason: false,
@@ -312,7 +343,12 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "namespace.key-admin",
         scope_kind: ScopeKind::Namespace,
         system_only: false,
-        actions: &[ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE],
+        // (S4.14) plus the namespace key list and item, the KMS's ListKeys and GetKey (SEAM-22 §3.19 "key-admin")
+        actions: &[
+            ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+            ACTION_NAMESPACE_KEYS_LIST,
+            ACTION_NAMESPACE_KEYS_GET,
+        ],
         never_combined_with: &["namespace.admin"],
     },
     // S4.7 slice 3: the bucket-administration actions a live route decides through bindings today (the bucket limits);

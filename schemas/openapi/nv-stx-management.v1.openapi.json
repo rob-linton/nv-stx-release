@@ -1020,6 +1020,56 @@
         "required": ["class", "source", "observed_at"],
         "type": "object"
       },
+      "KeyDetail": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys/{key_id} (S4.14; SEAM-22 §3.19 op 0x0228 GetKey, GetKeyAnswer): one key lineage with its Active version (\"0\" when it has none), the next version it will create, both u64 as decimal strings as KeyList renders them, and its versions in ascending order from the first, at most 128, each with its SEAM-22 §3.7 state; nothing of any key's material, wrap or provider. more is true when versions follow the last one listed",
+        "properties": {
+          "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "more": { "type": "boolean" },
+          "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "versions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": ["active", "decrypt_only", "retired", "revoked", "destroy_pending", "destroyed"],
+                  "type": "string"
+                },
+                "version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["version", "state"],
+              "type": "object"
+            },
+            "maxItems": 128,
+            "type": "array"
+          }
+        },
+        "required": ["key_id", "current_active", "next_version", "versions", "more"],
+        "type": "object"
+      },
+      "KeyList": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys, ListKeysAnswer): the namespace's key lineages in KeyId byte order, at most 256, with each lineage's Active version (\"0\" when it has none) and the next version it will create, both u64 as decimal strings; nothing of any key's material, wrap or provider. more is true when lineages follow the last one listed",
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["key_id", "current_active", "next_version"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "more": { "type": "boolean" }
+        },
+        "required": ["keys", "more"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -5214,6 +5264,89 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys": {
+      "get": {
+        "operationId": "namespaces.keys.list",
+        "responses": {
+          "200": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/KeyList" } } },
+            "description": "The namespace's KeyList"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's key lineages (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys; SEAM-17 §3.21.3 path 2). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.list on the path's namespace with the op and the SHA-256 of its body; on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a KMS refusal is its own code. No query parameters or body are read. 503 when storage cannot mint (no qualified time, no KMS authority learned, no signing leaf), when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}": {
+      "get": {
+        "operationId": "namespaces.keys.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyDetail" } }
+            },
+            "description": "The lineage's KeyDetail"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One key lineage of the namespace and its versions (S4.14; SEAM-22 §3.19 op 0x0228 GetKey; SEAM-17 §3.21.3 N/keys item GET). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.list: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.get on the path's namespace with the op and the SHA-256 of its body (GetKeyBody {key_id, sub_op GET, after_version 0}); on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a lineage the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; another KMS refusal is 503. No query parameters or body are read. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },

@@ -325,6 +325,8 @@ impl ClusterDispatch {
             principal_state_generation: permit.principal_state_generation(),
             path_params: call.path_params,
             query: call.query,
+            // S4.14: the KMS hop rides only on the namespace key routes (keys_dispatch), never on a System row
+            kms_admin: None,
         };
         if dispatch::check_request(&outer).is_err() {
             tracing::error!(

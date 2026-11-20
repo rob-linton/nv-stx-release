@@ -394,10 +394,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // XO MAJOR 18 Nov 2026: the leaf above came from an unqualified clock; this thread re-mints it whenever it stops
     // fitting the clock (a step, RN-7's renewal point), so a card started on a wrong clock recovers with no restart
-    if let Err(e) = mgmt::leaf_renew::spawn(mgmt::leaf_renew::Renewer::new(
-        &node,
-        mgmt::identity::sans(&all_binds),
-    )) {
+    let renewer = mgmt::leaf_renew::Renewer::new(&node, mgmt::identity::sans(&all_binds));
+    // R40 (SEAM-17, 18 Nov 2026): the renewer also feeds readiness `management.clock`, the agent's own view of its wall
+    // clock against the high-water mark it keeps in its state directory (advisory; never `ready`)
+    let clock = mgmt::clock_watch::ClockWatch::open(
+        &root,
+        now.saturating_mul(1_000),
+        renewer.not_after_s(),
+    );
+    if let Err(e) = mgmt::leaf_renew::spawn(renewer.with_clock(std::sync::Arc::clone(&clock))) {
         tracing::error!(error = %e, "agent.mgmt: the management leaf renewal thread could not start");
     }
     let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.leaf)) {
@@ -644,7 +649,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 )
             }),
         )
-        .with_mgmt_spki_sha256(node.mk_spki_sha256());
+        .with_mgmt_spki_sha256(node.mk_spki_sha256())
+        .with_clock(Some(clock));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
@@ -784,6 +790,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
         // waits, bounded, for the broker to answer (storage may still be starting)
         mgmt::package::service_upgrades::resume_meta_rolls(p);
+        // and a store a failed roll left under PD's evict-leader scheduler is resumed by itself (#3375 review M1)
+        mgmt::package::meta_roll::spawn_reconcile(p);
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
@@ -1432,6 +1440,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
                 }))
             })))
+            // S4.14: the key routes: storage's internal.auz.evaluate with kms_op over the same SCC first (its ALLOW
+            // carries the KmsAdminAssertion), then CP-023's supervised session with the KMS hop
+            .with_keys_dispatch(Some(std::sync::Arc::new(
+                mgmt::keys_dispatch::KeysDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                ),
+            )))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
             // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)

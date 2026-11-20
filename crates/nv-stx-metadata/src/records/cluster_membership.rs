@@ -23,6 +23,11 @@
 //!   the last Active member); `DELETE .../members/{node_id}` moves a Drained, Fenced or DeclaredApi entry to a Removed
 //!   tombstone (kept: it counts toward [`MEMBERS_MAX`]), epoch unchanged. Removed is terminal for a NodeId. The node
 //!   itself then moves Draining -> Drained ([`check_own_change`]).
+//! - **Pending buckets** (q162 C, slice C1): a windowless member's entry may list the buckets in which it may hold
+//!   windowless acks ([`Member::pending_buckets`], or [`Member::pending_all`] past [`PENDING_BUCKETS_MAX`]), under a
+//!   floor of at least [`PENDING_LIST_PROTOCOL`]. Only the member's own [`with_pending_bucket`] grows it (CP-019's
+//!   `add_pending_bucket`); a release keeps it on the Fenced entry; every other builder carries it unchanged; a
+//!   Removed tombstone lists nothing. Nothing in production writes it yet (C2).
 //!
 //! Access: CP-019's `cluster_membership` / `put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
@@ -52,6 +57,12 @@ pub const MEMBERS_MAX: usize = 256;
 /// binary below it does not know the field and would drop it on any re-encode, so such a binary must never write the
 /// record (its own floor check, M7, refuses a record above its protocol).
 pub const WINDOWLESS_PROTOCOL: u32 = 2;
+/// q162 C (C1): the least `protocol_floor` under which a member entry may carry a pending bucket list
+/// ([`Member::pending_buckets`], [`Member::pending_all`]). A binary below it does not know tags 7 and 8, so its decoder
+/// refuses a record carrying them (R4) and it never re-encodes one without them.
+pub const PENDING_LIST_PROTOCOL: u32 = 3;
+/// q162 C: the most buckets one entry lists; past it the entry sets [`Member::pending_all`] instead.
+pub const PENDING_BUCKETS_MAX: usize = 256;
 
 /// One member's state (design §3 M2 `InstanceMembership`). 0 is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -147,6 +158,16 @@ pub struct Member {
     /// on a declared entry. proto3 omits `false`, so an entry without it is byte-identical to one written before it.
     #[prost(bool, tag = "6")]
     pub windowless_acks: bool,
+    /// q162 C (C1): the 16-byte BucketIds in which the member may hold windowless acks no NodeWindow row lists, sorted
+    /// ascending and unique, at most [`PENDING_BUCKETS_MAX`]. Only with `windowless_acks` (never on a Removed entry) or
+    /// on a Fenced entry (a release keeps it), and only under a `protocol_floor` of at least [`PENDING_LIST_PROTOCOL`].
+    /// Grown only by the member's own [`with_pending_bucket`] (insert only). Empty is omitted on the wire.
+    #[prost(bytes = "vec", repeated, tag = "7")]
+    pub pending_buckets: Vec<Vec<u8>>,
+    /// q162 C (C1): the list overflowed: every bucket counts as listed. Never with a non-empty `pending_buckets`; the
+    /// same entry and floor rules. `false` is omitted on the wire.
+    #[prost(bool, tag = "8")]
+    pub pending_all: bool,
 }
 
 impl Member {
@@ -166,7 +187,15 @@ impl Member {
             protocol: 0,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }
+    }
+
+    /// q162 C: whether the entry carries a pending bucket list (a listed bucket or `pending_all`).
+    #[must_use]
+    pub fn lists_pending(&self) -> bool {
+        self.pending_all || !self.pending_buckets.is_empty()
     }
 }
 
@@ -226,6 +255,34 @@ fn check_member(m: &Member) -> Result<(), MdCodecError> {
     if m.fenced_at_generation > m.instance_generation {
         return Err(bad("fenced_at_generation above instance_generation"));
     }
+    check_pending(m, state)
+}
+
+/// q162 C (C1): a pending bucket list only on a flagged entry that is not Removed, or on a Fenced one (a release keeps
+/// it); each a non-zero 16-byte id, strictly ascending, at most [`PENDING_BUCKETS_MAX`]; `pending_all` never with a
+/// non-empty list.
+fn check_pending(m: &Member, state: MemberState) -> Result<(), MdCodecError> {
+    if !m.lists_pending() {
+        return Ok(());
+    }
+    let flagged = m.windowless_acks && state != MemberState::Removed;
+    if !flagged && state != MemberState::Fenced {
+        return Err(bad(
+            "a pending bucket list on an entry neither flagged nor Fenced",
+        ));
+    }
+    if m.pending_all && !m.pending_buckets.is_empty() {
+        return Err(bad("pending_all with a non-empty pending bucket list"));
+    }
+    if m.pending_buckets.len() > PENDING_BUCKETS_MAX {
+        return Err(MdCodecError::BoundExceeded("more than 256 pending buckets"));
+    }
+    for b in &m.pending_buckets {
+        id(b, "a pending bucket is not a 16-byte non-zero id")?;
+    }
+    if !m.pending_buckets.is_sorted_by(|a, b| a < b) {
+        return Err(bad("pending buckets not strictly ascending"));
+    }
     Ok(())
 }
 
@@ -253,6 +310,12 @@ impl Body for ClusterMembership {
             && self.members.iter().any(|m| m.windowless_acks)
         {
             return Err(bad("windowless acks under a protocol floor below 2"));
+        }
+        // q162 C: a pending bucket list only under a floor every writer of the record knows tags 7 and 8 at
+        if self.protocol_floor < PENDING_LIST_PROTOCOL
+            && self.members.iter().any(Member::lists_pending)
+        {
+            return Err(bad("a pending bucket list under a protocol floor below 3"));
         }
         Ok(())
     }
@@ -483,7 +546,8 @@ pub fn releasable(s: MemberState) -> bool {
 /// S6.23 M6a (pure): `old` with `victim`'s entry released: Fenced at `fenced_at` (the generation of its MemberLease
 /// row, 0 when it has none), its `instance_generation` raised to `fenced_at` when lower (a body rule), node and protocol
 /// kept; and the cluster epoch + 1 (M8: a fence changes allocation eligibility). `None` when `victim` has no entry or
-/// one in a state that is not [`releasable`], or at epoch overflow.
+/// one in a state that is not [`releasable`], or at epoch overflow. q162 C: the victim's `windowless_acks`,
+/// `pending_buckets` and `pending_all` are kept (its listed buckets stay refused until it returns).
 #[must_use]
 pub fn released_record(
     old: &ClusterMembership,
@@ -643,7 +707,8 @@ pub fn drained_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> Admin
 }
 
 /// S6.23 M9-2b (pure): the remove of `node` over `old`. From Drained, Fenced or DeclaredApi: `old` with the node's
-/// entry a Removed tombstone (generation and protocol kept, `fenced_at_generation` 0: the body rule), the cluster
+/// entry a Removed tombstone (generation and protocol kept, `fenced_at_generation` 0 and, q162 C, no pending bucket
+/// list: the body rules), the cluster
 /// epoch unchanged (eligibility already changed at Draining or Fenced; a DeclaredApi entry never had any). Removed is
 /// `Unchanged`; no record or no entry is `Absent`; Active, Joining, Draining and DeclaredSeeded (UNKNOWN: it may be a
 /// process from before the protocol) are `OtherState`.
@@ -660,6 +725,9 @@ pub fn removed_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> Admin
             if let Some(m) = next.members.iter_mut().find(|m| m.node.as_slice() == node) {
                 m.state = MemberState::Removed as i32;
                 m.fenced_at_generation = 0;
+                // q162 C: a Removed tombstone lists nothing (a body rule)
+                m.pending_buckets.clear();
+                m.pending_all = false;
             }
             AdminStep::Write(next)
         }
@@ -703,6 +771,63 @@ pub fn check_admin_change(
     }
 }
 
+/// q162 C (C1): what adding a bucket to a member's own pending list does ([`with_pending_bucket`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingStep {
+    /// The record to write: the bucket inserted in order into the writer's own list.
+    Added(ClusterMembership),
+    /// The bucket is already listed, or the entry already has `pending_all`: nothing changes.
+    Unchanged,
+    /// The list is full ([`PENDING_BUCKETS_MAX`]): the record to write has the entry's `pending_all` set and its list
+    /// cleared (every bucket counts as listed).
+    Overflow(ClusterMembership),
+    /// Not allowed: the record's floor is below [`PENDING_LIST_PROTOCOL`], the node has no entry, its entry declares no
+    /// windowless acks or is not in an own state (Joining, Active, Draining, Drained), or the bucket is zero.
+    Refused,
+}
+
+/// q162 C (C1, pure): `old` with `bucket` added to `node`'s OWN pending list ([`PendingStep`]): insert only, kept sorted
+/// and unique, no other entry and no cluster-wide field touched. The only way a list grows; CP-019's
+/// `add_pending_bucket` runs it inside its transaction over the record it read locked.
+#[must_use]
+pub fn with_pending_bucket(
+    old: &ClusterMembership,
+    node: &[u8; 16],
+    bucket: &[u8; 16],
+) -> PendingStep {
+    if old.protocol_floor < PENDING_LIST_PROTOCOL || bucket.iter().all(|b| *b == 0) {
+        return PendingStep::Refused;
+    }
+    let Some(m) = old.member(node) else {
+        return PendingStep::Refused;
+    };
+    if !m.windowless_acks || !m.member_state().own() {
+        return PendingStep::Refused;
+    }
+    if m.pending_all {
+        return PendingStep::Unchanged;
+    }
+    let Err(at) = m
+        .pending_buckets
+        .binary_search_by(|b| b.as_slice().cmp(bucket.as_slice()))
+    else {
+        return PendingStep::Unchanged;
+    };
+    let full = m.pending_buckets.len() >= PENDING_BUCKETS_MAX;
+    let mut next = old.clone();
+    let Some(e) = next.members.iter_mut().find(|e| e.node.as_slice() == node) else {
+        return PendingStep::Refused;
+    };
+    if full {
+        e.pending_buckets.clear();
+        e.pending_all = true;
+        PendingStep::Overflow(next)
+    } else {
+        e.pending_buckets.insert(at, bucket.to_vec());
+        PendingStep::Added(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
@@ -743,6 +868,8 @@ mod tests {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }
     }
 
@@ -1723,5 +1850,428 @@ mod tests {
         let rel = released_record(&old_flagged, &Y, 4).unwrap();
         assert!(rel.member(&Y).unwrap().windowless_acks);
         check_release(&old_flagged, &rel, &X, &Y).unwrap();
+    }
+
+    fn bucket(n: u8) -> [u8; 16] {
+        [n; 16]
+    }
+
+    fn listing(m: Member, buckets: &[u8]) -> Member {
+        Member {
+            pending_buckets: buckets.iter().map(|b| bucket(*b).to_vec()).collect(),
+            ..windowless(m)
+        }
+    }
+
+    /// The Member entry as written before q162 C (tags 1..6 only): an old binary's decoder, and the byte oracle for
+    /// tags 7 and 8.
+    #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+    struct PreListMember {
+        #[prost(bytes = "vec", tag = "1")]
+        node: Vec<u8>,
+        #[prost(int32, tag = "2")]
+        state: i32,
+        #[prost(uint64, tag = "3")]
+        instance_generation: u64,
+        #[prost(uint32, tag = "4")]
+        protocol: u32,
+        #[prost(uint64, tag = "5")]
+        fenced_at_generation: u64,
+        #[prost(bool, tag = "6")]
+        windowless_acks: bool,
+    }
+
+    /// The ClusterMembership body as an old binary decodes it (members of tags 1..6 only).
+    #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+    struct PreListMembership {
+        #[prost(uint64, tag = "1")]
+        cluster_epoch: u64,
+        #[prost(uint32, tag = "2")]
+        protocol_floor: u32,
+        #[prost(bool, tag = "3")]
+        created_on_empty: bool,
+        #[prost(message, repeated, tag = "4")]
+        members: Vec<PreListMember>,
+    }
+
+    /// An old binary's `decode_body` of these bytes: the wire decode, then R4 (the body must re-encode to exactly the
+    /// same bytes; an unknown field is refused, never stripped). Spelled out rather than through a second `Body` impl,
+    /// which would claim the ClusterMembership schema_id a second time (`md_schema_id_unique`).
+    fn old_decode(bytes: &[u8]) -> Result<PreListMembership, &'static str> {
+        use prost::Message as _;
+        let b = PreListMembership::decode(bytes).map_err(|_| "body does not decode")?;
+        if b.encode_to_vec() != bytes {
+            return Err("body is not in canonical form");
+        }
+        Ok(b)
+    }
+
+    /// q162 C1 (the SEAM-11 co-owner's mixed-version condition). ALLOW: an entry with no list encodes byte for byte as
+    /// it did before tags 7 and 8 existed (every stored record decodes and re-encodes unchanged); a list round-trips
+    /// through the value codec at floor 3. DENY: an old binary's decoder (tags 1..6) refuses a record carrying a list or
+    /// `pending_all` (R4: the re-encode would drop it), so it can never write one back without them; the record
+    /// without a list still decodes there.
+    #[test]
+    fn q162_c1_the_pending_list_is_wire_additive_and_an_old_decoder_refuses_it() {
+        use prost::Message as _;
+        let m = windowless(in_state(joining(X, 2), MemberState::Active));
+        let pre = PreListMember {
+            node: X.to_vec(),
+            state: MemberState::Active as i32,
+            instance_generation: 2,
+            protocol: 1,
+            fenced_at_generation: 0,
+            windowless_acks: true,
+        };
+        assert_eq!(m.encode_to_vec(), pre.encode_to_vec(), "no list: unchanged");
+        let key = cluster_membership_key().unwrap();
+        let plain = at_floor(3, vec![m.clone(), Member::seeded(Y)]);
+        let bytes = encode_body(&plain).unwrap();
+        old_decode(&bytes).unwrap();
+        for listed in [
+            at_floor(3, vec![listing(m.clone(), &[1, 2]), Member::seeded(Y)]),
+            at_floor(
+                3,
+                vec![
+                    Member {
+                        pending_all: true,
+                        ..m.clone()
+                    },
+                    Member::seeded(Y),
+                ],
+            ),
+        ] {
+            let v = encode_cluster_membership(&key, &listed, 4).unwrap();
+            assert_eq!(
+                decode_cluster_membership(&key, &v).unwrap(),
+                (listed.clone(), 4)
+            );
+            let body = encode_body(&listed).unwrap();
+            assert!(
+                old_decode(&body).is_err(),
+                "an old decoder refuses {listed:?}"
+            );
+        }
+    }
+
+    /// q162 C1 DENY (body rules, both directions): a list on an entry neither flagged nor Fenced (running, declared,
+    /// a flagged Removed tombstone), a zero or 15-byte id, an unsorted or duplicate list, more than 256 buckets,
+    /// `pending_all` with a list, and any list or `pending_all` under a floor below 3. ALLOW: a flagged running entry's
+    /// sorted list (256 included) or `pending_all` at floor 3; a Fenced entry's kept list.
+    #[test]
+    fn q162_c1_the_pending_list_body_rules() {
+        let key = cluster_membership_key().unwrap();
+        let x = |s: MemberState| in_state(joining(X, 2), s);
+        let many = |n: usize| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|i| {
+                    let mut b = [1u8; 16];
+                    b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    b.to_vec()
+                })
+                .collect()
+        };
+        let fenced = Member {
+            state: MemberState::Fenced as i32,
+            fenced_at_generation: 2,
+            ..x(MemberState::Active)
+        };
+        let bad_rows = [
+            (
+                "unflagged running",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: vec![bucket(1).to_vec()],
+                        ..x(MemberState::Active)
+                    }],
+                ),
+            ),
+            (
+                "declared",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: vec![bucket(1).to_vec()],
+                        ..Member::seeded(X)
+                    }],
+                ),
+            ),
+            (
+                "flagged Removed",
+                at_floor(3, vec![listing(x(MemberState::Removed), &[1])]),
+            ),
+            (
+                "zero id",
+                at_floor(3, vec![listing(x(MemberState::Active), &[0])]),
+            ),
+            (
+                "15 bytes",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: vec![vec![1; 15]],
+                        ..windowless(x(MemberState::Active))
+                    }],
+                ),
+            ),
+            (
+                "unsorted",
+                at_floor(3, vec![listing(x(MemberState::Active), &[2, 1])]),
+            ),
+            (
+                "duplicate",
+                at_floor(3, vec![listing(x(MemberState::Active), &[1, 1])]),
+            ),
+            (
+                "257",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: many(PENDING_BUCKETS_MAX + 1),
+                        ..windowless(x(MemberState::Active))
+                    }],
+                ),
+            ),
+            (
+                "pending_all with a list",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_all: true,
+                        ..listing(x(MemberState::Active), &[1])
+                    }],
+                ),
+            ),
+            (
+                "list at floor 2",
+                at_floor(2, vec![listing(x(MemberState::Active), &[1])]),
+            ),
+            (
+                "pending_all at floor 2",
+                at_floor(
+                    2,
+                    vec![Member {
+                        pending_all: true,
+                        ..windowless(x(MemberState::Active))
+                    }],
+                ),
+            ),
+            (
+                "unflagged pending_all",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_all: true,
+                        ..x(MemberState::Active)
+                    }],
+                ),
+            ),
+        ];
+        for (what, r) in bad_rows {
+            assert!(r.check().is_err(), "{what}");
+            assert!(encode_cluster_membership(&key, &r, 1).is_err(), "{what}");
+            assert!(
+                decode_body::<ClusterMembership>(&prost::Message::encode_to_vec(&r)).is_err(),
+                "{what}"
+            );
+        }
+        for (what, r) in [
+            (
+                "flagged Active",
+                at_floor(3, vec![listing(x(MemberState::Active), &[1, 2, 9])]),
+            ),
+            (
+                "flagged Draining",
+                at_floor(3, vec![listing(x(MemberState::Draining), &[1])]),
+            ),
+            (
+                "256",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: many(PENDING_BUCKETS_MAX),
+                        ..windowless(x(MemberState::Active))
+                    }],
+                ),
+            ),
+            (
+                "pending_all",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_all: true,
+                        ..windowless(x(MemberState::Joining))
+                    }],
+                ),
+            ),
+            (
+                "Fenced flagged",
+                at_floor(3, vec![listing(fenced.clone(), &[1])]),
+            ),
+            (
+                "Fenced unflagged",
+                at_floor(
+                    3,
+                    vec![Member {
+                        pending_buckets: vec![bucket(1).to_vec()],
+                        ..fenced.clone()
+                    }],
+                ),
+            ),
+        ] {
+            r.check().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let v = encode_cluster_membership(&key, &r, 2).unwrap();
+            assert_eq!(
+                decode_cluster_membership(&key, &v).unwrap(),
+                (r, 2),
+                "{what}"
+            );
+        }
+    }
+
+    /// q162 C1 `with_pending_bucket`. DENY (`Refused`): a floor below 3, no entry, an entry with no windowless flag, a
+    /// Fenced (or declared) entry, a zero bucket. ALLOW: inserts keep the list sorted and unique and touch only the
+    /// writer's entry (the result passes the own-entry rule and the body rules; the same change by another writer is
+    /// refused); a listed bucket and a `pending_all` entry are `Unchanged`; the 257th bucket is `Overflow`:
+    /// `pending_all` set, the list cleared.
+    #[test]
+    fn q162_c1_with_pending_bucket_is_own_entry_insert_only() {
+        let x = |s: MemberState| windowless(in_state(joining(X, 2), s));
+        let y = listing(in_state(joining(Y, 4), MemberState::Draining), &[7]);
+        let base = at_floor(3, vec![x(MemberState::Active), y.clone()]);
+        // DENY
+        let mut unflagged = base.clone();
+        unflagged.members[0].windowless_acks = false;
+        let mut fenced = base.clone();
+        fenced.members[0].state = MemberState::Fenced as i32;
+        fenced.members[0].fenced_at_generation = 2;
+        for (what, old, node, b) in [
+            (
+                "floor 2",
+                at_floor(2, vec![x(MemberState::Active)]),
+                X,
+                bucket(1),
+            ),
+            ("no entry", base.clone(), Z, bucket(1)),
+            ("not flagged", unflagged, X, bucket(1)),
+            ("Fenced", fenced, X, bucket(1)),
+            (
+                "declared",
+                at_floor(3, vec![Member::seeded(X)]),
+                X,
+                bucket(1),
+            ),
+            ("zero bucket", base.clone(), X, [0; 16]),
+        ] {
+            assert_eq!(
+                with_pending_bucket(&old, &node, &b),
+                PendingStep::Refused,
+                "{what}"
+            );
+        }
+        // ALLOW: sorted inserts, own entry only
+        let mut cur = base.clone();
+        for b in [5u8, 2, 9, 3] {
+            let PendingStep::Added(next) = with_pending_bucket(&cur, &X, &bucket(b)) else {
+                panic!("{b}: added")
+            };
+            check_own_change(Some(&cur), &next, &X).unwrap();
+            assert!(denied(Some(&cur), &next, Y), "another writer's add");
+            next.check().unwrap();
+            assert_eq!(next.members[1], y, "the other entry untouched");
+            assert_eq!(
+                (next.cluster_epoch, next.protocol_floor),
+                (cur.cluster_epoch, cur.protocol_floor)
+            );
+            cur = next;
+        }
+        assert_eq!(
+            cur.members[0].pending_buckets,
+            [2u8, 3, 5, 9].map(|b| bucket(b).to_vec()).to_vec()
+        );
+        assert_eq!(
+            with_pending_bucket(&cur, &X, &bucket(3)),
+            PendingStep::Unchanged
+        );
+        // the cap: 256 listed, the next one sets pending_all and clears the list
+        let mut full = base.clone();
+        full.members[0].pending_buckets = (0..PENDING_BUCKETS_MAX)
+            .map(|i| {
+                let mut b = [1u8; 16];
+                b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                b.to_vec()
+            })
+            .collect();
+        full.check().unwrap();
+        let PendingStep::Overflow(over) = with_pending_bucket(&full, &X, &[0xEE; 16]) else {
+            panic!("the 257th bucket overflows")
+        };
+        assert!(over.members[0].pending_all && over.members[0].pending_buckets.is_empty());
+        assert_eq!(over.members[1], y);
+        over.check().unwrap();
+        check_own_change(Some(&full), &over, &X).unwrap();
+        assert_eq!(
+            with_pending_bucket(&over, &X, &bucket(1)),
+            PendingStep::Unchanged
+        );
+    }
+
+    /// q162 C1: every other pure builder carries the lists forward. A release keeps the victim's list (and
+    /// `pending_all`) on its Fenced entry and every other entry's; a declare and a drain keep every list; a remove of a
+    /// Fenced listing member clears its own list only; the own-entry rule refuses a writer changing another member's
+    /// list (shrinking or growing it).
+    #[test]
+    fn q162_c1_the_record_builders_carry_the_lists_forward() {
+        let x = in_state(joining(X, 2), MemberState::Active);
+        let y = listing(in_state(joining(Y, 4), MemberState::Active), &[1, 3]);
+        let z_all = Member {
+            pending_all: true,
+            ..windowless(in_state(joining(Z, 5), MemberState::Joining))
+        };
+        let old = at_floor(3, vec![x.clone(), y.clone(), z_all.clone()]);
+        old.check().unwrap();
+        // release of Y: its list kept, Z's untouched
+        let rel = released_record(&old, &Y, 4).unwrap();
+        check_release(&old, &rel, &X, &Y).unwrap();
+        rel.check().unwrap();
+        assert_eq!(rel.members[1].pending_buckets, y.pending_buckets);
+        assert_eq!(rel.members[1].member_state(), MemberState::Fenced);
+        assert_eq!(rel.members[2], z_all);
+        // release of Z: pending_all kept
+        let rel_z = released_record(&old, &Z, 5).unwrap();
+        assert!(rel_z.members[2].pending_all);
+        rel_z.check().unwrap();
+        // declare and drain: every list kept
+        let AdminStep::Write(dec) = declared_record(Some(&old), &[0x77; 16]) else {
+            panic!("a declare writes")
+        };
+        assert_eq!(&dec.members[..3], &old.members[..]);
+        dec.check().unwrap();
+        let AdminStep::Write(drn) = drained_record(Some(&old), &Y) else {
+            panic!("a drain writes")
+        };
+        assert_eq!(drn.members[1].pending_buckets, y.pending_buckets);
+        assert_eq!(drn.members[2], z_all);
+        drn.check().unwrap();
+        // remove of the Fenced Y: its own list cleared (a tombstone lists nothing), Z's kept
+        let AdminStep::Write(rem) = removed_record(Some(&rel), &Y) else {
+            panic!("a remove writes")
+        };
+        assert!(!rem.members[1].lists_pending());
+        assert_eq!(rem.members[2], z_all);
+        rem.check().unwrap();
+        check_admin_change(Some(&rel), &rem, AdminOp::Remove, &Y).unwrap();
+        // DENY: X changing Y's list, either way
+        for edit in [
+            (|r: &mut ClusterMembership| r.members[1].pending_buckets.truncate(1))
+                as fn(&mut ClusterMembership),
+            |r| r.members[1].pending_buckets.push(bucket(9).to_vec()),
+            |r| r.members[2].pending_all = false,
+        ] {
+            let mut new = old.clone();
+            edit(&mut new);
+            assert!(denied(Some(&old), &new, X));
+        }
     }
 }
