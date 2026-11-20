@@ -336,6 +336,23 @@ fn the_committed_ex_d0_15_generic_half_counts_the_s0g_r2_probe_and_stays_partial
 }
 
 #[test]
+fn the_committed_ex_d0_10_card_half_counts_only_ct_pf_11_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-10")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted = h["counted"].as_array().unwrap();
+    assert_eq!(counted.len(), 6);
+    assert!(counted.iter().all(|c| {
+        c["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("evidence/runs/m0-pf-xfs-")
+    }));
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
 fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
