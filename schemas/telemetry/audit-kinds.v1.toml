@@ -154,6 +154,35 @@ details_schema = "audit-event.v1.proto#TelObservabilityConfigChanged"
 owner_seam     = "SEAM-18"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-18 §3.29 (export-sink configuration)"
 
+# S2.11 slice 2b (WP-D1-11; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a controlled development
+# core dump the card's helper wrote of one hosted provider process (`dev.dumps.capture` over the console channel), written
+# on the card's J1 node stream only when the helper reports it executed, before the capture is answered. Actor the
+# binding's console delegate, target the development session, `action` 121; details ids, digests, sizes and counts
+# only (the capture label's identity, SEAM-18 §3 capture label), never memory bytes, a path, a symbol or an environment.
+[[kind]]
+code           = 0x000C0004
+name           = "tel.capture.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelCaptureCreated"
+owner_seam     = "SEAM-18"
+arch_source    = "PDE §5 L125; SEAM-18 §3 capture label (:2092)"
+
+# S2.11 slice 3 (WP-D1-11; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a controlled development
+# CPU profile (perf.data) the card's helper recorded of one hosted provider process (`dev.profiles.start` over the
+# console channel), written on the card's J1 node stream only when the helper reports it executed, before the profile
+# is answered. Actor the binding's console delegate, target the development session, `action` 123; details ids,
+# digests, sizes and the seconds and frequency actually used only (the capture label's identity, SEAM-18 §3 capture
+# label), never samples, a path, a symbol or an environment.
+[[kind]]
+code           = 0x000C0005
+name           = "tel.profile.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelProfileCreated"
+owner_seam     = "SEAM-18"
+arch_source    = "PDE §5 L125; SEAM-18 §3 capture label (:2092)"
+
 # S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
 # requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
 # `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).

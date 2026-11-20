@@ -375,6 +375,8 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
+        (kinds::TEL_CAPTURE_CREATED, &MGT_MEMBER),
+        (kinds::TEL_PROFILE_CREATED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
         (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
@@ -500,6 +502,8 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
+        Details::TelCaptureCreated(_) => kinds::TEL_CAPTURE_CREATED,
+        Details::TelProfileCreated(_) => kinds::TEL_PROFILE_CREATED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
         Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
@@ -1774,6 +1778,65 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 m.audit_sink_count <= m.sink_count,
                 "details.audit_sink_count",
             )
+        }
+        Details::TelCaptureCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // one ELF64 header at least
+            ensure(m.core_size >= 64, "details.core_size")?;
+            ensure(hex64(&m.core_sha256), "details.core_sha256")?;
+            // a process image may hold any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-capture", "details.class")
+        }
+        Details::TelProfileCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // a perf.data file is never empty
+            ensure(m.profile_size >= 1, "details.profile_size")?;
+            ensure(hex64(&m.profile_sha256), "details.profile_sha256")?;
+            ensure((1..=5).contains(&m.seconds), "details.seconds")?;
+            ensure((1..=999).contains(&m.frequency_hz), "details.frequency_hz")?;
+            // samples_lost: any value when present; absent means not read
+            // stacks of a process may name any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-profile", "details.class")
         }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

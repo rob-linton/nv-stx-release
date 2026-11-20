@@ -142,6 +142,12 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
+    // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
+    (121, "dev.dumps.capture"),
+    // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
+    // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
+    (123, "dev.profiles.start"),
     // S4.19 T1 slice 5 (nv-stx3 as SEAM-18 owner, 18 November 2026, the audit ledger; 120-126 are held by other lanes):
     // a system-role caller's tenant get and list, audited on the agent's node stream (auz.system_read.*); the GET rows
     // carry the code as the racks read's 102 does
