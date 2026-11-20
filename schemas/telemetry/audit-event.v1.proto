@@ -304,6 +304,7 @@ message AuditDetails {
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -320,7 +321,12 @@ message AuditDetails {
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ExtBindingCreated ext_binding_created = 524300;                   // 0x0008000C, SEAM-16 (S2.7 task 3)
     ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
+    ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
+    ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
+    ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
+    ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
+    ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -348,6 +354,8 @@ message AuditDetails {
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
+    TelCaptureCreated tel_capture_created = 786436;                   // 0x000C0004, SEAM-18 (S2.11 slice 2b)
+    TelProfileCreated tel_profile_created = 786437;                   // 0x000C0005, SEAM-18 (S2.11 slice 3)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
     KmsUnsealShareSubmitted kms_unseal_share_submitted = 262146;      // 0x00040002, SEAM-22 (WP-D3-14 task 5)
   }
@@ -478,6 +486,17 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
+// committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID and
+// its record revisions only: never an address, hostname, alias or SNI of the body.
+message MgtSystemIngressGroupUpdated {
+  MgtCommon common = 1;                         // required
+  bytes ingress_group_id = 2;                   // 16 B: the SEAM-02 IngressGroupId
+  uint64 prior_revision = 3;                    // the replaced record revision (0: created)
+  uint64 new_revision = 4;                      // prior_revision + 1
+  bool created = 5;                             // prior_revision == 0
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
@@ -864,6 +883,48 @@ message TelObservabilityConfigChanged {
   uint32 audit_sink_count = 6;                  // the sinks carrying the audit plane, <= sink_count
 }
 
+// tel.capture.created (S2.11 slice 2b, WP-D1-11): one controlled development core dump the card's helper wrote of one
+// hosted provider process. Ids, digests, sizes and counts only: never memory bytes, a path, a symbol name or an
+// environment. The node is the envelope's scope, the principal its actor, the development session its target.
+message TelCaptureCreated {
+  MgtCommon common = 1;                         // required; origin CONSOLE_CHANNEL, operation dev.dumps.capture
+  bytes capture_id = 2;                         // 16 B, SEAM-02 CaptureId (0x00A8); required
+  bytes installation_id = 3;                    // 16 B, the dumped provider's installation; required
+  string instance = 4;                          // 1-32 B, the hosted provider instance (e.g. cp-023)
+  bytes dev_session_id = 5;                     // 16 B, the development session; required
+  uint64 development_epoch = 6;                 // >= 1
+  uint64 journal_seq = 7;                       // >= 1, the 0x8032 deciding record the dump was bound to
+  string release_sha256 = 8;                    // 64 lowercase hex: the installation's release artifact digest
+  uint64 core_size = 9;                         // the core file's size in bytes, >= 64 (one ELF header)
+  string core_sha256 = 10;                      // 64 lowercase hex: SHA-256 of the core file
+  uint64 truncated_bytes = 11;                  // readable bytes the size cap left out
+  uint64 unreadable_segments = 12;              // mappings that could not be read
+  bool may_contain_secrets = 13;                // always true (a process image)
+  string class = 14;                            // always "dev-capture"
+}
+
+// tel.profile.created (S2.11 slice 3, WP-D1-11): one controlled development CPU profile (perf.data) the card's helper
+// recorded of one hosted provider process. Ids, digests, sizes and the parameters actually used only: never samples, a
+// path, a symbol name or an environment. The node is the envelope's scope, the principal its actor, the development
+// session its target.
+message TelProfileCreated {
+  MgtCommon common = 1;                         // required; origin CONSOLE_CHANNEL, operation dev.profiles.start
+  bytes capture_id = 2;                         // 16 B, SEAM-02 CaptureId (0x00A8); required
+  bytes installation_id = 3;                    // 16 B, the profiled provider's installation; required
+  string instance = 4;                          // 1-32 B, the hosted provider instance (e.g. cp-023)
+  bytes dev_session_id = 5;                     // 16 B, the development session; required
+  uint64 development_epoch = 6;                 // >= 1
+  uint64 journal_seq = 7;                       // >= 1, the deciding record the profile was bound to
+  string release_sha256 = 8;                    // 64 lowercase hex: the installation's release artifact digest
+  uint64 profile_size = 9;                      // the perf.data file's size in bytes, >= 1 (never empty)
+  string profile_sha256 = 10;                   // 64 lowercase hex: SHA-256 of the perf.data file
+  uint64 seconds = 11;                          // 1-5, the seconds the helper actually recorded
+  uint64 frequency_hz = 12;                     // 1-999, the sampling frequency the helper actually used
+  optional uint64 samples_lost = 13;            // samples perf reported lost; absent = not read (never 0 for unknown)
+  bool may_contain_secrets = 14;                // always true (stacks of a process may name its data)
+  string class = 15;                            // always "dev-profile"
+}
+
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
 
 // io.object.published (SEAM-05 E11): the publication's T1 record. No object key or payload digest: the bucket is
@@ -1075,6 +1136,82 @@ message ExtTenantInstallationCreated {
   bytes allowed_hooks = 4;                      // 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly
                                                 // increasing (packed: §3.5 has no repeated field)
   uint64 generation = 5;                        // >= 1 (1 at create)
+}
+
+// How a hook delivery job ended (SEAM-16 §3.18.1). Closed and append-only; 0 is refused.
+enum ExtJobOutcome {
+  EXT_JOB_OUTCOME_UNSPECIFIED = 0;
+  EXT_JOB_OUTCOME_SUCCEEDED = 1;
+  EXT_JOB_OUTCOME_DEAD_LETTER = 2;              // refused for good, or its attempts spent
+  EXT_JOB_OUTCOME_CANCELLED = 3;
+}
+
+// ext.job.finished (S3.7 task 4a; nv-stx3's SEAM-18 allocation of 18 November 2026): the job step that ended a hook
+// delivery job, in its own transaction (T1, outbox partition 0). The bucket is target.resource_id. IDs, generations,
+// counts and closed code names only: no object key, user metadata or payload (CT-TEL-12).
+message ExtJobFinished {
+  bytes job_id = 1;                             // 16 B, the SEAM-02 JobId, never all-zero
+  string hook = 2;                              // the catalogue hook the job delivered (1-64 B, [a-z][a-z0-9.-]*)
+  ExtJobOutcome outcome = 3;                    // never UNSPECIFIED
+  string outcome_code = 4;                      // DEAD_LETTER only: the SEAM-20 code name that ended it; else empty
+  uint64 lease_fence = 5;                       // the job's fence when it ended
+  uint32 attempts = 6;                          // the attempts spent; 0 for a job cancelled before its first claim
+  uint32 replays = 7;                           // the authorised dead-letter replays before this end
+  bytes binding_id = 8;                         // empty, or 16 B, the SEAM-02 PluginBindingId
+  uint64 binding_generation = 9;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
+  bytes input_commit_id = 10;                   // empty, or 16 B, the CommitId of the publication the event announced
+  bytes output_generation = 11;                 // empty, or 16 B, the InternalGenerationId of its derived output
+}
+
+// ext.hook.denied (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026: via S1 + emission fold): a metadata
+// gate refused a PUT. One record per (namespace, bucket, hook, refusal code) per 60 s window, naming the window's
+// first refusal (the envelope's request_id). The envelope's outcome is denied with refusal_code. Code names, the
+// bucket ID and counts only: no object key, user metadata or payload (CT-TEL-12).
+message ExtHookDenied {
+  string hook = 1;                              // put.admit or object.pre-publish
+  string refusal_code = 2;                      // the SEAM-20 code name the caller saw
+  bytes bucket_id = 3;                          // 16 B, the SEAM-02 BucketId; empty exactly on an overflow record
+  uint32 suppressed = 4;                        // the window's later refusals folded into this record (saturating)
+  bool overflow = 5;                            // the hook's overflow record: refusals of keys the full table held not
+}
+
+// ext.job.replayed (S3.7 follow-up; nv-stx3's SEAM-18 ruling R45 of 18 November 2026): a dead-letter hook delivery
+// job was replayed (SEAM-16 §3.18.1 dead_letter --> queued), in the replay's own transaction (T1, outbox partition 0).
+// The bucket is target.resource_id. (job_id, replays) lines up with ext.job.finished's: finished(r), replayed(r + 1),
+// finished(r + 1). IDs, generations, counts and closed code names only: no object key, user metadata or payload
+// (CT-TEL-12).
+message ExtJobReplayed {
+  bytes job_id = 1;                             // 16 B, the SEAM-02 JobId, never all-zero
+  string hook = 2;                              // the catalogue hook the job delivers (1-64 B, [a-z][a-z0-9.-]*)
+  uint32 replays = 3;                           // the job's authorised replays after this one (>= 1)
+  uint64 lease_fence = 4;                       // the job's fence, kept by the replay (>= 1: a spent job was claimed)
+  string last_outcome_code = 5;                 // the SEAM-20 code name that dead-lettered it, kept by the replay
+  bytes binding_id = 6;                         // empty, or 16 B, the SEAM-02 PluginBindingId
+  uint64 binding_generation = 7;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
+}
+
+// ext.binding.enabled (0x0008000E, S2.7 task 3 slice 3): a bucket's plugin binding enabled in the CP-019 transaction that
+// wrote it (or found already enabled at that state, when the generations are unchanged and from_state = to_state). The
+// bucket is the envelope's target, never a details field. IDs, digest, codes and generations only.
+message ExtBindingEnabled {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint32 from_state = 4;                        // R22's EffectiveState code before, 1..=6
+  uint32 to_state = 5;                          // R22's EffectiveState code after: 1 PENDING or 2 ACTIVE
+  uint64 binding_generation = 6;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.binding.disabled (0x0008000F, S2.7 task 3 slice 3): a bucket's plugin binding disabled, as ext.binding.enabled.
+message ExtBindingDisabled {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint32 from_state = 4;                        // R22's EffectiveState code before, 1..=6
+  uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
+  uint64 binding_generation = 6;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

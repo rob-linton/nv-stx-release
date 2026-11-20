@@ -211,7 +211,8 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                         | MetaRequest::ListUploads(b)
                         | MetaRequest::ListParts(b)
                         | MetaRequest::AppendMeterCheckpoint(b)
-                        | MetaRequest::ReadClusterMembership(b),
+                        | MetaRequest::ReadClusterMembership(b)
+                        | MetaRequest::OwnMeterProducer(b),
                     ) => same_as_seam_03(want, b),
                     Err(e) => e.name().to_owned(),
                 }

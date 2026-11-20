@@ -9,11 +9,13 @@
 
 use std::sync::Arc;
 
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{MeterAppend, MeterFuture, MeterLog};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{MeterAppend, MeterFuture, MeterLog, ProducerIssuer};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_kernel::ids;
 use nv_stx_metadata::authority::MetadataAuthority;
-use nv_stx_types::id::{CommitKind, OutboxEventId, OutboxEventKind};
+use nv_stx_types::id::{
+    CommitKind, OutboxEventId, OutboxEventKind, ProducerId, ProducerKind, ShardId, ShardKind,
+};
 
 /// The meter log over one metadata authority (the bed's shared `TikvAuthority`, or a test's in-memory one).
 pub(crate) struct StorageMeterLog<A> {
@@ -54,5 +56,32 @@ where
                 .run(&*self.authority, commit, &events, now_unix_ms)
                 .await
         })
+    }
+}
+
+/// S4.21 5b-2: storage's minting port for CP-019's record half of C2 `OwnMeterProducer`. CP-019 has no mint grant
+/// (SEAM-02 OD-DM-17), so the storage kernel draws the lb's `ProducerId` (0x00A0) and, for the cluster's first record,
+/// its `ShardId` (0x00A2), each from the OS CSPRNG (XO ruling (b), 17 November 2026: both kinds are
+/// `STORAGE_PILOT_ISSUED`). It never chooses a node, a record or a key: those are CP-019's.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StorageProducerIssuer;
+
+impl ProducerIssuer for StorageProducerIssuer {
+    fn producer(&self) -> Result<ProducerId, NvStxError> {
+        // SEAM-02 INV-DM-24: a fresh kernel-minted ID, never derived from the node
+        ids::mint::<ids::Storage, ProducerKind>(&mut crate::exec::entropy::OsEntropy::new())
+            .map_err(|_| {
+                tracing::error!("md.own_producer: the storage kernel drew no ProducerId");
+                NvStxError::builder(err::ERR_INTERNAL).build()
+            })
+    }
+
+    fn shard(&self) -> Result<ShardId, NvStxError> {
+        ids::mint::<ids::Storage, ShardKind>(&mut crate::exec::entropy::OsEntropy::new()).map_err(
+            |_| {
+                tracing::error!("md.own_producer: the storage kernel drew no ShardId");
+                NvStxError::builder(err::ERR_INTERNAL).build()
+            },
+        )
     }
 }

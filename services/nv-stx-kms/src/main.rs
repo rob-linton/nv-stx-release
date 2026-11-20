@@ -10,7 +10,10 @@
 //!   (`--config`, or no `--share-fd`): `READY=1` then means bound and checked, never unsealed, every key operation is
 //!   refused, and the member-local officer ceremony over the role's supervisor socket ([`supervisor`], [`ceremony`])
 //!   unseals it. Slice 3b (WP-D3-14 task 6): the same socket carries the SEAM-17 supervisor channel, `Hello`/`HelloAck`
-//!   and `KmsAdmin` → `KmsAdminResult` ([`admin`]), every request verified by the member itself.
+//!   and `KmsAdmin` → `KmsAdminResult` ([`admin`]), every request verified by the member itself. S5.7 slice 4b:
+//!   `kms.peer` (7461) and U1 peer unseal over `nvkms-peer/1` ([`peer`]): an unsealed member under
+//!   `--peer-unseal true` gives ARR and its SEKs to an admitted, committed member started sealed with
+//!   `--peer-unseal-from` (engine-harness evidence only, never HA).
 //! - S4.14 / WP-D3-14 task 7, slice 1: `backup verify --in BUNDLE --ausk-public PUBKEY` checks a `KmsBackupBundle v1`
 //!   off card with the pinned AuSK public key only (SEAM-22 §3.21; module [`backup_cli`]).
 //! - Slice 2: `backup export --state DIR --out FILE --share-fd N...` writes a bundle of the kms-core state store, with
@@ -34,6 +37,7 @@ mod backup_cli;
 mod ceremony;
 mod client_admission;
 mod config;
+mod peer;
 mod serve;
 mod session;
 mod supervisor;

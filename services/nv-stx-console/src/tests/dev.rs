@@ -1166,6 +1166,8 @@ fn every_d_route_answers_only_the_sessions_creator() {
                 serde_json::json!({"label": "repro-1", "artifact_digests": [digest]}),
                 201,
             ),
+            // export (S2.13): served to the creator (a bundle not captured: 501 failed prerequisite), concealed to others
+            (format!("{base}/bundles/1/export"), serde_json::json!({}), 501),
             (
                 format!("{base}/core-bootstraps"),
                 serde_json::json!({
@@ -1337,6 +1339,53 @@ fn a_run_record_is_family_0xc017_and_round_trips() {
     assert_eq!(Rec::decode(0xC019, version, &payload), None);
     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(v["outcome"], "HarnessFailure");
+}
+
+/// S2.13 PR-4: a `D/bundles` record written before the capture (no `document`, `detail_code` or `captured_unix_ms`
+/// member) still decodes, with the three `None`; a record without them encodes exactly as before (none of the three
+/// members appears), and a captured record round-trips with all three.
+#[test]
+fn a_bundle_record_written_before_the_capture_still_decodes_and_encodes_as_before() {
+    use crate::store::{BundleState, DevBundle};
+    let legacy = serde_json::json!({
+        "session": "ds_".to_owned() + &"a".repeat(26),
+        "seq": 1,
+        "label": "repro-1",
+        "cards": [NodeId::from_bytes([0x71; 16]).unwrap().to_text()],
+        "artifact_digests": [format!("sha256:{}", "ab".repeat(32))],
+        "state": "requested",
+        "bundle_digest": null,
+        "requested_by": "pr_".to_owned() + &"b".repeat(26),
+        "created_unix_ms": 1,
+    });
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    let Some(Rec::Bundle(old)) = Rec::decode(0xC009, 1, &payload) else {
+        panic!("the legacy bundle record decodes")
+    };
+    assert_eq!(
+        (
+            old.state,
+            old.document.clone(),
+            old.detail_code.clone(),
+            old.captured_unix_ms
+        ),
+        (BundleState::Requested, None, None, None)
+    );
+    let (ty, version, again) = Rec::Bundle(old.clone()).encode().unwrap();
+    assert_eq!((ty, version), (0xC009, 1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&again).unwrap(),
+        legacy
+    );
+    let captured = DevBundle {
+        state: BundleState::Captured,
+        bundle_digest: Some(format!("sha256:{}", "cd".repeat(32))),
+        document: Some(r#"{"schema":"nv-stx.repro-bundle.v1"}"#.to_owned()),
+        captured_unix_ms: Some(2),
+        ..old
+    };
+    let (_, _, bytes) = Rec::Bundle(captured.clone()).encode().unwrap();
+    assert_eq!(Rec::decode(0xC009, 1, &bytes), Some(Rec::Bundle(captured)));
 }
 
 /// A `D/faults` record of `seq` in session `ds`, in `state`.
@@ -2816,5 +2865,208 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
         );
     })
     .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S2.13 EX-D1-10 and EX-D1-15 over a created session (no card is asked):
+/// - create-body compatibility: a body of only a label (the PR-4b form) is 201 `requested`, and one with a well-formed
+///   `workload` and `fixtures` is 201 too; a seed sent as a JSON number, a secret-shaped order entry (an `nvx1` token
+///   prefix), a 43-byte name of base64 alphabet only, a non-canonical fixture digest and an unknown workload member are
+///   refused (422 `MGT_FIELD_INVALID`, or 400 `ERR_MALFORMED_MESSAGE` for the unknown member) with nothing written;
+/// - DENY: export of a `requested` bundle and of a `failed` one is 501 `ERR_FAILED_PREREQUISITE`, of an unknown seq the
+///   concealed 404; a captured document with the administrator's bearer token planted in a label value, and one
+///   with a bare 64-hex string outside `source_digest`/`symbol_digest`, are 422 `MGT_FIELD_INVALID` on `document`
+///   with no value echoed; a stored document that does not match its digest is 500 `ERR_INTERNAL`;
+/// - ALLOW: a clean captured document (with a bare hex `source_digest`) is answered as its exact stored bytes;
+/// - no export writes anything (the journal is byte-identical before and after).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_bundles_export_refuses_a_planted_canary_and_a_bundle_not_captured() {
+    use crate::store::{BundleState, DevBundle};
+    let d = scratch("dev-bundle-export");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x3a; 16]).unwrap().to_text();
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> =
+            s.transact(|_| Ok((vec![Rec::Device(device(&card, &["dev", "observe"]))], ())));
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        // the canary: the administrator's own bearer token, an nv-stx token
+        assert!(admin.starts_with("nvx1"), "{admin}");
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({"cards": [card], "workspace": "ws-export", "permitted_operations": ["bundles"]}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let bundles = format!("/dev/v1/sessions/{ds}/bundles");
+        let count = || {
+            held.store()
+                .read(|e| e.bundles.iter().filter(|b| b.session == ds).count())
+                .unwrap()
+        };
+
+        // create-body compatibility and the new members' checks
+        let (st, body) = ask(post(&bundles, Some(&admin), &serde_json::json!({"label": "repro-1"})))
+            .await
+            .unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (201, "requested".into()), "{body}");
+        let fixture = format!("sha256:{}", "f1".repeat(32));
+        let full = serde_json::json!({
+            "label": "repro-2",
+            "workload": {"order": ["ct-io/put-crash-w4"], "seed": "7"},
+            "fixtures": [{"name": "objects-1k", "digest": fixture}],
+        });
+        let (st, body) = ask(post(&bundles, Some(&admin), &full)).await.unwrap();
+        assert_eq!((st, val(&body)["seq"].clone()), (201, 2.into()), "{body}");
+        let refused = [
+            ("workload seed as a number", serde_json::json!({"order": ["ct-io/a"], "seed": 7}), None, 422),
+            (
+                "a secret-shaped order entry",
+                serde_json::json!({"order": ["nvx1a_planted/x"], "seed": "7"}),
+                None,
+                422,
+            ),
+            ("an unknown workload member", serde_json::json!({"order": ["ct-io/a"], "seed": "7", "note": "x"}), None, 400),
+            ("a 43-byte base64-alphabet fixture name", serde_json::Value::Null, Some(("a".repeat(43), fixture.clone())), 422),
+            ("a non-canonical fixture digest", serde_json::Value::Null, Some(("f".to_owned(), "f1".repeat(32))), 422),
+        ];
+        for (why, workload, fixture, status) in refused {
+            let mut req = serde_json::json!({"label": "repro-x"});
+            if !workload.is_null() {
+                req["workload"] = workload;
+            }
+            if let Some((name, digest)) = fixture {
+                req["fixtures"] = serde_json::json!([{"name": name, "digest": digest}]);
+            }
+            let (st, body) = ask(post(&bundles, Some(&admin), &req)).await.unwrap();
+            let want = if status == 422 { "MGT_FIELD_INVALID" } else { "ERR_MALFORMED_MESSAGE" };
+            assert_eq!((st, code(&body).as_str()), (status, want), "{why}: {body}");
+            assert!(!body.contains(&admin), "{why}: the problem echoes the token");
+        }
+        assert_eq!(count(), 2, "a refused create writes nothing");
+
+        // captured records as a capture leaves them, planted directly
+        let hex = |b: &[u8]| crate::api::rollout::hex(b);
+        let plant = |seq: u32, state: BundleState, doc: Option<serde_json::Value>, digest: Option<String>| {
+            let text = doc.map(|v| {
+                let mut t = String::new();
+                super::channel::jcs_oracle(&v, &mut t);
+                t
+            });
+            let bundle_digest = digest.or_else(|| {
+                text.as_ref().map(|t| {
+                    format!(
+                        "sha256:{}",
+                        hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, t.as_bytes()).as_ref())
+                    )
+                })
+            });
+            let mut rec: DevBundle = serde_json::from_value(serde_json::json!({
+                "session": ds,
+                "seq": seq,
+                "label": "planted",
+                "cards": [card],
+                "artifact_digests": [],
+                "state": "requested",
+                "bundle_digest": null,
+                "requested_by": "pr_x",
+                "created_unix_ms": 1,
+            }))
+            .unwrap();
+            rec.state = state;
+            rec.bundle_digest = bundle_digest;
+            rec.document = text.clone();
+            rec.captured_unix_ms = Some(2);
+            held.store()
+                .transact(|_| Ok::<_, ()>((vec![Rec::Bundle(rec)], ())))
+                .unwrap();
+            text
+        };
+        let clean = serde_json::json!({
+            "schema": "nv-stx.repro-bundle.v1",
+            "bundle_id": 3,
+            "cards": [{"node_id": card, "labels": {"rack": "r1"}}],
+            "artifacts": [{"source_digest": "cd".repeat(32), "symbol_digest": null}],
+        });
+        let clean_text = plant(3, BundleState::Captured, Some(clean.clone()), None).unwrap();
+        let mut canary = clean.clone();
+        canary["cards"][0]["labels"]["note"] = admin.clone().into();
+        plant(4, BundleState::Captured, Some(canary), None);
+        let mut bare_hex = clean.clone();
+        bare_hex["cards"][0]["labels"]["note"] = "cd".repeat(32).into();
+        plant(5, BundleState::Captured, Some(bare_hex), None);
+        plant(6, BundleState::Failed, None, None);
+        plant(7, BundleState::Captured, Some(clean), Some(format!("sha256:{}", "00".repeat(32))));
+
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+        let before = journal();
+        let export = |n: u32| post(&format!("{bundles}/{n}/export"), Some(&admin), &serde_json::json!({}));
+        // ALLOW: the clean document, its exact bytes
+        let (st, body) = ask(export(3)).await.unwrap();
+        assert_eq!((st, body.as_str()), (200, clean_text.as_str()));
+        // DENY
+        for (n, status, want) in [
+            (1, 501, "ERR_FAILED_PREREQUISITE"),
+            (6, 501, "ERR_FAILED_PREREQUISITE"),
+            (4, 422, "MGT_FIELD_INVALID"),
+            (5, 422, "MGT_FIELD_INVALID"),
+            (7, 500, "ERR_INTERNAL"),
+        ] {
+            let (st, body) = ask(export(n)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (status, want), "seq {n}: {body}");
+            assert!(!body.contains(&admin) && !body.contains("rack"), "seq {n}: {body}");
+            if status == 422 {
+                assert_eq!(val(&body)["field_errors"][0]["pointer"], "/document", "{body}");
+            }
+        }
+        let (st, _) = ask(export(9)).await.unwrap();
+        assert_eq!(st, 404);
+        // a body with a member is malformed
+        let (st, body) = ask(post(&format!("{bundles}/3/export"), Some(&admin), &serde_json::json!({"upload": true})))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
+        assert_eq!(journal(), before, "an export writes nothing");
+
+        // S2.13 M1 (XO: MAJOR, secrets): the detail scans a stored document too. Seq 4 is a capture as a pre-fix
+        // console stored it, unscanned, with the token in a label: GET answers it captured with its digest but no
+        // `document`, never echoing the value; the clean seq 3 keeps its document (ALLOW)
+        let (st, body) = ask(get(&format!("{bundles}/4"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, "captured".into()), "{body}");
+        assert!(val(&body).get("document").is_none(), "{body}");
+        assert!(!body.contains(&admin), "the detail echoes the planted token: {body}");
+        let (st, body) = ask(get(&format!("{bundles}/3"), Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut text = String::new();
+        super::channel::jcs_oracle(&val(&body)["document"], &mut text);
+        assert_eq!(text, clean_text, "{body}");
+        server.abort();
+    });
     let _ = std::fs::remove_dir_all(&d);
 }
