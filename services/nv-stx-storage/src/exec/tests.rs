@@ -795,8 +795,83 @@ fn preserve_a_consistent_get_is_admitted() {
         request_id: raw(REQUEST),
         route_attempt: 1,
     };
-    assert!(!fx.credits.redeem(session, a.grant.id(), what, at));
+    assert!(fx.credits.redeem(session, a.grant.id(), what, at).is_err());
     assert_eq!(fx.credits.live(at), 1);
+}
+
+/// Diagnostics only (the `ERR_RESERVE_EXHAUSTED` WARN): each credit refusal names the rule that refused and the table's
+/// occupancy, and the answer is unchanged (a refused redemption is still refused, a declined reservation still
+/// `Overload`).
+#[test]
+fn a_credit_refusal_names_its_rule_and_the_tables_occupancy() {
+    let credits = Arc::new(WorkerCredits::new(2, credits::GRANT_TTL));
+    let t0 = Instant::now();
+    let s1 = credits.open_session().unwrap();
+    let s2 = credits.open_session().unwrap();
+    let what = |class, route_attempt| GrantFor {
+        scope: ns(A),
+        class,
+        request_id: raw(REQUEST),
+        route_attempt,
+    };
+    let read = what(CreditClass::Read, 1);
+    let g = credits.reserve(s1, read, t0).unwrap();
+    let why = |r: Result<(), CreditMiss>| r.unwrap_err().why;
+    assert_eq!(
+        why(credits.redeem(s1, g.grant_id + 100, read, t0)),
+        "unknown_grant"
+    );
+    assert_eq!(
+        why(credits.redeem(s2, g.grant_id, read, t0)),
+        "other_session"
+    );
+    let wrong = credits
+        .redeem(s1, g.grant_id, what(CreditClass::Write, 1), t0)
+        .unwrap_err();
+    assert_eq!(
+        (wrong.why, wrong.grant_class),
+        ("terms.class", Some(CreditClass::Read))
+    );
+    assert_eq!(
+        why(credits.redeem(s1, g.grant_id, read, t0 + credits::GRANT_TTL)),
+        "expired"
+    );
+    // none of the refusals spent it
+    assert_eq!(credits.redeem(s1, g.grant_id, read, t0), Ok(()));
+    let again = credits.redeem(s1, g.grant_id, read, t0).unwrap_err();
+    assert_eq!(
+        (again.why, again.running, again.unused, again.capacity),
+        ("consumed", 1, 0, 2)
+    );
+    // a second reservation fills the table; a third is declined Overload, as before, named `table_full`
+    credits.reserve(s1, what(CreditClass::Read, 2), t0).unwrap();
+    let full = credits
+        .reserve(s1, what(CreditClass::Read, 3), t0)
+        .unwrap_err();
+    assert_eq!(full.decline, Decline::Overload);
+    assert_eq!(
+        (full.miss.why, full.miss.running, full.miss.unused),
+        ("table_full", 1, 1)
+    );
+    let other = credits
+        .reserve(s1, what(CreditClass::Write, 2), t0)
+        .unwrap_err();
+    assert_eq!(
+        (other.decline, other.miss.why),
+        (Decline::Overload, "key_other_terms")
+    );
+    assert_eq!(credits.miss_now("no_session", t0).why, "no_session");
+}
+
+/// SEAM-18 §3.4 (WARN only rate-limited, with a `suppressed` count): the first 32 events of a site are logged, then the
+/// 64th, 128th, 256th ..., each with the events skipped since the previous logged one.
+#[test]
+fn the_warn_gate_logs_the_first_events_then_powers_of_two_with_the_skipped_count() {
+    let gate = WarnGate::new();
+    let logged: Vec<(u64, u64)> = (0..300).filter_map(|_| gate.tick()).collect();
+    let first: Vec<(u64, u64)> = (1..=32).map(|n| (n, 0)).collect();
+    assert_eq!(logged[..32], first[..]);
+    assert_eq!(logged[32..], [(64, 31), (128, 63), (256, 127)]);
 }
 
 /// SEAM-08 L860 (T1 dry run 5): a redeemed grant is its operation's slot. It holds the slot past the grant's TTL while
@@ -2196,8 +2271,9 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
         route_attempt: 1,
     };
     assert!(
-        !fx.credits
+        fx.credits
             .redeem(fx.s.session.unwrap(), a.grant.id(), what, at)
+            .is_err()
     );
 }
 
@@ -4399,6 +4475,8 @@ mod put_admit_gate {
                     mode: "sync",
                     outcome,
                     binding_generation: None,
+                    receipt: None,
+                    release: None,
                 })
             );
         }
@@ -4894,8 +4972,40 @@ mod put_admit_gate {
         assert_eq!(
             crate::exec::serve::complete_gated_with(&g, &req, |_, gate| gate(&candidate))
                 .map_err(|e| e.code()),
-            Ok((none, None))
+            Ok((none.clone(), None))
         );
+        // S3.7 task 4b: ALLOW: the released Complete hands nothing to the audit sink; DENY: a vetoing gate's refusal is
+        // handed over once as object.pre-publish with the request's bucket and RequestId, and the refusal is unchanged
+        let rec = crate::exec::hook_denied::Recorded::default();
+        let audited = |g: &crate::exec::pre_publish::PrePublishGate| {
+            crate::exec::serve::complete_gated_audited(Some(&rec), g, &req, |_, gate| {
+                gate(&candidate)
+            })
+            .map(|_| ())
+            .map_err(|e| e.code())
+        };
+        assert_eq!(audited(&gate(None)), Ok(()));
+        assert!(
+            rec.0.lock().unwrap().is_empty(),
+            "nothing for a released Complete"
+        );
+        let veto = crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Deny {
+                reason: nv_stx_extension_api::hooks::BoundedReason::new("no"),
+            }))),
+            package: PKG,
+            optional: false,
+            receipts: None,
+        };
+        assert_eq!(audited(&veto), Err(nv_stx_errors::ext::EXT_HOOK_DENIED));
+        let got = rec.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].hook, got[0].code),
+            ("object.pre-publish", "EXT_HOOK_DENIED")
+        );
+        assert_eq!(got[0].bucket, *ctx.bucket().unwrap().bucket.as_bytes());
+        assert_eq!(got[0].request_id, *ctx.request_id().as_bytes());
     }
 
     pub(super) fn put_ctx() -> Arc<RequestContext> {
@@ -5232,6 +5342,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: u32::from(*id),
+                    output: None,
+                    created_by: None,
                     settings: Some(settings.to_vec()),
                 };
                 let mut body = Vec::new();
@@ -5708,6 +5820,67 @@ mod put_admit_gate {
             assert_eq!(calls(&ok), 1);
         }
 
+        /// S3.7 task 4b (nv-stx3's SEAM-18 ruling of 18 November 2026, `ext.hook.denied` via S1): DENY: a PUT the
+        /// listed gate refuses hands exactly one refusal to the audit sink, naming the request's tenant, namespace,
+        /// bucket and RequestId, the hook and the code (no key, no metadata), and returns the same refusal. ALLOW: an
+        /// admitted PUT hands nothing over. An unavailable spool (an S1 writer with no spool) or no writer at all never
+        /// turns the refusal into an admit.
+        #[test]
+        fn s37_4b_a_refused_put_hands_one_hook_denial_over_and_an_admitted_put_none() {
+            use crate::exec::hook_denied::{DenialSink, Recorded};
+            let ctx = put_ctx();
+            let run = |sink: Option<&dyn DenialSink>, g: &Fixed, mem: &Mem| {
+                let read = std::cell::Cell::new(0);
+                let r = crate::exec::put_admit::then_put_audited(
+                    sink,
+                    g,
+                    None,
+                    false,
+                    Some((Some(&list()), mem)),
+                    |f| block_on(f),
+                    &ctx,
+                    &target(true),
+                    || read.set(read.get() + 1),
+                );
+                (r, read.get())
+            };
+            let denied = Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED));
+            let rec = Recorded::default();
+            assert_eq!(
+                run(Some(&rec), &deny(), &stored("gated-bucket")),
+                (denied, 0)
+            );
+            let got = rec.0.lock().unwrap().clone();
+            assert_eq!(got.len(), 1, "one refusal, one hand-over");
+            let d = got[0];
+            assert_eq!((d.hook, d.code), ("put.admit", "EXT_HOOK_DENIED"));
+            assert_eq!(d.bucket, *ctx.bucket().unwrap().bucket.as_bytes());
+            assert_eq!(d.tenant, *ctx.scope().tenant.as_bytes());
+            assert_eq!(d.namespace, *ctx.scope().namespace.as_bytes());
+            assert_eq!(d.request_id, *ctx.request_id().as_bytes());
+            // ALLOW: an admitted PUT runs its arm and hands nothing over
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(run(Some(&rec), &ok, &stored("gated-bucket")), (Ok(()), 1));
+            assert_eq!(
+                rec.0.lock().unwrap().len(),
+                1,
+                "nothing for an admitted PUT"
+            );
+            // fail closed: an S1 writer whose spool is unavailable, and no writer, leave the refusal as it was
+            let s1 = nv_stx_kernel::resources::audit::writer::S1Audit::start(
+                None,
+                [0x4e; 16],
+                crate::exec::entropy::OsEntropy::new(),
+                || 1,
+            )
+            .unwrap();
+            assert_eq!(
+                run(Some(&s1), &deny(), &stored("gated-bucket")),
+                (denied, 0)
+            );
+            assert_eq!(run(None, &deny(), &stored("gated-bucket")), (denied, 0));
+        }
+
         /// The release a binding pins when this process's gate serves it, and another one.
         const DEV: [u8; 32] = [0xD1; 32];
         const OTHER: [u8; 32] = [0x07; 32];
@@ -5756,6 +5929,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: 1,
+                    output: None,
+                    created_by: None,
                     settings: None,
                 };
                 store(&mem, &b.self_key().unwrap().unwrap(), &b);
@@ -6305,7 +6480,10 @@ mod put_lock {
         };
         let unspent = r.is_err()
             && fx.s.dedupe_len() == 0
-            && fx.credits.redeem(fx.s.session.unwrap(), grant, what, at);
+            && fx
+                .credits
+                .redeem(fx.s.session.unwrap(), grant, what, at)
+                .is_ok();
         (r, events, unspent)
     }
 

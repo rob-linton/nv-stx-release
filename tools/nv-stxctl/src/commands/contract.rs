@@ -373,6 +373,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.ingress_groups.update",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
         "namespaces.backup_policies.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -405,20 +413,43 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.enable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding enable, \
+         #2685, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.disable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding disable, \
+         #2685, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding read, \
+         ADMIN §5 L167, landed after #2685)",
+    ),
+    allow(
+        Registry,
         "tenants.plugin_installations.create",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 12
+    // /dev/v1: 11
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),
     dev("dev.sessions.checkpoints.restore", "slice 7"),
     dev("dev.sessions.checkpoints.export", "slice 7"),
     dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.bundles.export", "slice 7"),
     dev("dev.sessions.requests.explanation.get", "slice 7"),
     dev("dev.sessions.jobs.explanation.get", "slice 7"),
     dev("dev.sessions.traces.query", "slice 7"),

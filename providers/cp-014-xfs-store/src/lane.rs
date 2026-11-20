@@ -87,14 +87,35 @@ pub(crate) fn err(code: nv_stx_errors::ErrorCode, e: Errno) -> NvStxError {
 }
 
 /// A failed `openat2` beneath the pool root. A missing allocation directory, a symlink or a mount crossing is an
-/// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is `PF_IO`.
+/// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is [`fd_err`]'s.
 pub(crate) fn open_err(e: Errno) -> NvStxError {
     match e {
         Errno::NOENT | Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
             err(pf::PF_OWNERSHIP_MISMATCH, e)
         }
+        e => fd_err(e),
+    }
+}
+
+/// A failed call that takes a file descriptor (an open, a `dup`, a directory read's own open): at the process's or the
+/// system's fd limit a plain `ERR_INTERNAL` carrying the errno ([`is_fd_limit`]), otherwise `PF_IO`. An fd limit is
+/// never the device's, so no drive latches failed on it (`PF_IO` is device-class, arm main red, 19 November 2026), and
+/// never a throttle a client sees (operator order, 19 November 2026: no `SlowDown`, no backoff hint): the store
+/// releases its idle descriptors and retries inside the call ([`crate::store::XfsStore`]), and what still fails is an
+/// internal error, logged with the fd count.
+pub(crate) fn fd_err(e: Errno) -> NvStxError {
+    match e {
+        Errno::MFILE | Errno::NFILE => err(nv_stx_errors::err::ERR_INTERNAL, e),
         e => err(pf::PF_IO, e),
     }
+}
+
+/// Whether `e` is [`fd_err`]'s fd-limit answer: `ERR_INTERNAL` whose source is `EMFILE` or `ENFILE`.
+pub(crate) fn is_fd_limit(e: &NvStxError) -> bool {
+    e.code() == nv_stx_errors::err::ERR_INTERNAL
+        && std::error::Error::source(e)
+            .and_then(|s| s.downcast_ref::<Errno>())
+            .is_some_and(|n| matches!(*n, Errno::MFILE | Errno::NFILE))
 }
 
 pub(crate) fn hex(id: &[u8; 16]) -> String {
@@ -676,11 +697,8 @@ impl Lane {
         zeroed: u64,
     ) -> Result<Self, NvStxError> {
         let first = first_record_offset(header.record_alignment);
-        let clone_err = |e: std::io::Error| {
-            NvStxError::builder(pf::PF_IO)
-                .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
-                .build()
-        };
+        // the `dup` at the fd limit is the store's internal fd-limit error, never device-class (`fd_err`)
+        let clone_err = |e: std::io::Error| fd_err(Errno::from_io_error(&e).unwrap_or(Errno::IO));
         let sync_fd = seg.try_clone().map_err(clone_err)?;
         // the zeroer's own open file description, never a dup of the lane's: Linux reports a write-back error once per
         // open file description, so a shared one could let the zeroer's fdatasync consume a record's error and the
@@ -3313,6 +3331,41 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use nv_stx_format::record::{MAX_RECORD_PAYLOAD, MAX_TOTAL_HEADER_LEN};
+
+    /// Arm main red (XO MAJOR, 19 November 2026): every fd-taking call's errno mapping. ALLOW: at the process's or the
+    /// system's fd limit (`EMFILE`, `ENFILE`) an open (`open_err`), the lane's `dup` (its `std::io::Error`, as
+    /// `try_clone` returns it), the repair's `O_PATH` open and a directory read's own open (`fd_err`) are all a plain
+    /// `ERR_INTERNAL` that `is_fd_limit` recognises (no drive latches on it, no client sees a throttle). DENY: a device
+    /// error stays `PF_IO`, and an isolation alarm stays `PF_OWNERSHIP_MISMATCH`.
+    #[test]
+    fn an_fd_limit_is_a_plain_internal_error_on_every_fd_taking_path_and_a_device_error_stays_pf_io()
+     {
+        // (operator order, 19 November 2026) the fd limit is a plain internal error the store recognises, never
+        // `PF_BACKPRESSURE` (a client-visible SlowDown) and never device-class
+        for e in [Errno::MFILE, Errno::NFILE] {
+            for got in [fd_err(e), open_err(e)] {
+                assert_eq!(got.code(), nv_stx_errors::err::ERR_INTERNAL, "{e:?}");
+                assert!(is_fd_limit(&got), "{e:?}");
+            }
+            let io = std::io::Error::from_raw_os_error(e.raw_os_error());
+            let dup = fd_err(Errno::from_io_error(&io).unwrap_or(Errno::IO));
+            assert!(is_fd_limit(&dup), "the dup's {e:?}");
+        }
+        for e in [Errno::IO, Errno::NOSPC, Errno::ACCESS] {
+            assert_eq!(fd_err(e).code(), pf::PF_IO, "{e:?}");
+            assert_eq!(open_err(e).code(), pf::PF_IO, "{e:?}");
+            assert!(!is_fd_limit(&fd_err(e)), "{e:?}");
+        }
+        assert!(
+            !is_fd_limit(&NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build()),
+            "another internal error is not the fd limit"
+        );
+        assert_eq!(
+            open_err(Errno::NOENT).code(),
+            pf::PF_OWNERSHIP_MISMATCH,
+            "a missing file is still an isolation alarm"
+        );
+    }
 
     #[test]
     fn max_prefix_len_matches_the_codec_bounds() {

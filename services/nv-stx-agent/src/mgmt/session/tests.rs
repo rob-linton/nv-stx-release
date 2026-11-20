@@ -1127,12 +1127,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.14 keys-list's GET N/keys (ProductDispatch to
     // CP-023 with the KMS admin hop), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23 M9-2/M9-2b's membership
-    // read, declare, drain and remove (ProductAdmin) and S4.2-C's System super-admin grant (ProductAdmin). By name,
-    // one "METHOD path" per line in byte order, as SERVED above.
+    // read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant (ProductAdmin) and S2.7's plugin
+    // binding create, enable, disable and read (ProductAdmin). By name, one "METHOD path" per line in byte order, as
+    // SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
         "GET /v1/namespaces/{namespace_id}/keys",
         "GET /v1/namespaces/{namespace_id}/limits",
@@ -1150,6 +1152,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
@@ -1157,6 +1161,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/system/role-bindings",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
+        // S5.8 slice 2: the ingress group's write
+        "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch

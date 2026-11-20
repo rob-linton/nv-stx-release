@@ -279,6 +279,9 @@ fn s421_the_request_carries_the_session_and_the_path_only() {
     assert_eq!(rq.action.as_str(), RACKS);
     assert_eq!(d.request_id, evaluate_id(&rid(), 0).to_vec());
     assert_eq!(d.deadline_unix_ms, DEADLINE_NO_WALL_CLOCK);
+    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling) field 6 never reaches an evaluate, and the wrapper names no chain:
+    // the evaluate's target is the body's [tenant, namespace] alone
+    assert!(d.path_params.is_empty() && d.target_chain.is_empty());
     assert_ne!(evaluate_id(&rid(), 0), evaluate_id(&rid(), 1));
     assert_ne!(evaluate_id(&rid(), 0), super::super::resolve_id(&rid()));
     assert_ne!(
