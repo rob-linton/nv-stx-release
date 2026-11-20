@@ -1024,6 +1024,15 @@ fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
     })
 }
 
+/// A scenario's result, its failure logged when it is known (target `oqd017b`, the roll test's diagnosis of the
+/// scenarios that read PD's own counters and split API).
+fn traced(name: &str, r: Result<(), String>) -> Result<(), String> {
+    if let Err(e) = &r {
+        tracing::warn!(target: "oqd017b", scenario = name, error = %e, "scenario failed");
+    }
+    r
+}
+
 /// How a measured publication locks its head and version keys before it stages them.
 #[derive(Clone, Copy, Debug)]
 enum Locks {
@@ -2155,6 +2164,7 @@ async fn publish_tso_min(
             "publish",
         )?;
         let d = tso_handled(probe)? - t0;
+        tracing::info!(target: "oqd017b", publication = %k, before = t0, delta = d, want, "TSO count around one publication");
         seen.push(d);
         done.push((k, g));
         if d == want {
@@ -3450,16 +3460,25 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s17_one_phase_commit",
-            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
+            traced(
+                "s17_one_phase_commit",
+                Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
+            ),
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((
             "s19_lock_ahead_one_request",
-            s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+            traced(
+                "s19_lock_ahead_one_request",
+                s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+            ),
         ));
         out.push((
             "s18_split_write_set_two_phase",
-            s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+            traced(
+                "s18_split_write_set_two_phase",
+                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+            ),
         ));
     }
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
@@ -3510,7 +3529,10 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s27_async_commit",
-            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
+            traced(
+                "s27_async_commit",
+                Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
+            ),
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)

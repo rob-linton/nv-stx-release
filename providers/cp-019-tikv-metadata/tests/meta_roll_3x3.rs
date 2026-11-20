@@ -13,13 +13,18 @@
 //!   is marked by its exact address (the agent marks it by IP; on one host every member would match).
 //! - **Steps.** Roll TiKV store A (ALLOW), then PD's current leader (ALLOW: its drain transfers the leadership first).
 //!   Then crash mid-roll: after the drain (before the boundary) of store B, and after the restart of store C; each
-//!   resume (from the journalled phase alone, PD re-read) finishes `Activated` with the scheduler removed. Then (pilot
-//!   review HIGH-2) two rolls of two different members, a store and a PD member, started together: CP-019's cluster
-//!   roll lease (its TiKV record, the product's `TikvRollLease`) lets at most one restart; the other ends
-//!   `QuorumUnsafe` with its scheduler removed. Then a roll whose restart leaves the member down: it fails cleanly
-//!   (`NotReady`), the scheduler is still removed, and the cluster keeps serving. A write+read round trip (the `bed-meta-probe` shape, a key outside nv-stx's key format)
-//!   runs every 250 ms on its own client through all of it and must never fail. Last, the SEAM-03 conformance scenarios
-//!   of `tikv_authority.rs` run against the same cluster through every PD endpoint.
+//!   resume (from the journalled phase alone, PD re-read) finishes `Activated` with the scheduler removed. Then a roll
+//!   whose restart leaves the member down: it fails cleanly (`NotReady`), the scheduler is still removed, and the
+//!   cluster keeps serving. Then (pilot review HIGH-2) two rolls of two different members, a store and a PD member,
+//!   started together: CP-019's cluster roll lease (its TiKV record, the product's `TikvRollLease`) lets at most one
+//!   restart; the other ends `QuorumUnsafe` with its scheduler removed. Then PD's leader is rolled once more, so the
+//!   last roll before the scenarios always restarts a PD member. A write+read round trip (the `bed-meta-probe` shape, a
+//!   key outside nv-stx's key format) runs every 250 ms on its own client through all of it and must never fail. Last,
+//!   the SEAM-03 conformance scenarios of `tikv_authority.rs` run against the same cluster through every PD endpoint,
+//!   right after that PD member's restart.
+//! - **Diagnosis lines.** Target `oqd017b` on stderr (`OQD017B <UTC ms> <level> ...`): each readiness read after a
+//!   restart with the state machine's verdict, each resume, and from the last PD restart until the scenarios end PD's
+//!   leader, health and a TSO round trip every 100 ms, plus every PD API answer the scenarios' probe got.
 //! - **Harness gate.** As `tikv_authority.rs`: pinned artifacts checked before anything runs, claimed ports, the
 //!   memory floor; a cluster that never becomes whole (3 healthy PD members, 3 Up stores, no region missing a peer) is
 //!   NO DATA, never a pass.
@@ -73,6 +78,157 @@ use nv_stx_topology::meta_quorum::{MemberHealth, MetaQuorumView, MetaRollTarget,
 use nv_stx_topology::meta_roll::{
     Activation, MemberState, RollCall, RollEnd, RollFailure, RollLimits, RollPhase, RollPorts, run,
 };
+
+/// The diagnosis lines of this test (target `oqd017b`): a plain stderr subscriber, each line stamped with the UTC time in
+/// milliseconds. Libraries install no subscriber (SEAM-18 §3.3); this one lives in the test binary alone and lets only
+/// its own target through.
+mod trace_out {
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Metadata, Subscriber, span};
+
+    pub(crate) struct Stderr;
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
+            let _ = if f.name() == "message" {
+                write!(self.0, " {v:?}")
+            } else {
+                write!(self.0, " {}={v:?}", f.name())
+            };
+        }
+    }
+
+    /// `HH:MM:SS.mmmZ` of the wall clock (UTC), for the diagnosis lines only (to line them up with PD's and TiKV's own
+    /// logs); never a decision.
+    pub(crate) fn utc_ms() -> String {
+        #[allow(clippy::disallowed_methods)]
+        let now = std::time::SystemTime::now();
+        let d = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let s = d.as_secs() % 86_400;
+        format!(
+            "{:02}:{:02}:{:02}.{:03}Z",
+            s / 3600,
+            (s / 60) % 60,
+            s % 60,
+            d.subsec_millis()
+        )
+    }
+
+    impl Subscriber for Stderr {
+        fn enabled(&self, m: &Metadata<'_>) -> bool {
+            m.target() == "oqd017b"
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, e: &Event<'_>) {
+            let mut l = Line(String::new());
+            e.record(&mut l);
+            eprintln!("OQD017B {} {}{}", utc_ms(), e.metadata().level(), l.0);
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+}
+
+/// From the last PD member's restart until the scenarios finish, every 100 ms: each PD member's leader answer and
+/// `/health`, and a TSO round trip on a client of the scenarios' kind (CP-019's `client_config`); PD's TSO counter on
+/// each member every 10th poll. Diagnosis only: it asserts nothing.
+fn post_roll_monitor(
+    pds: Vec<String>,
+    tls: MetaTls,
+    http: Arc<rustls::ClientConfig>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(&tls, Duration::from_secs(10));
+        let client = rt.block_on(tikv_client::TransactionClient::new_with_config(
+            pds.clone(),
+            cfg,
+        ));
+        if let Err(e) = &client {
+            tracing::warn!(target: "oqd017b", error = %e, "monitor: TSO client did not connect");
+        }
+        let mut n = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            let t = Instant::now();
+            let mut members = Vec::new();
+            for e in &pds {
+                let Ok(a) = e.parse() else { continue };
+                let leader = probe::tls_http_get_why(a, "/pd/api/v1/leader", Arc::clone(&http))
+                    .map(|b| {
+                        serde_json::from_str::<serde_json::Value>(&b)
+                            .ok()
+                            .and_then(|v| v["name"].as_str().map(str::to_owned))
+                            .unwrap_or(b)
+                    })
+                    .unwrap_or_else(|w| format!("ERR {w}"));
+                let health = match probe::tls_http_get_why(a, "/health", Arc::clone(&http)) {
+                    Ok(_) => "200".to_owned(),
+                    Err(w) => format!("ERR {w}"),
+                };
+                let tso = if n.is_multiple_of(10) {
+                    pd_tso_count(a, &http)
+                } else {
+                    String::new()
+                };
+                members.push(format!("{e}: leader={leader} health={health} {tso}"));
+            }
+            let tso = match &client {
+                Ok(c) => {
+                    let t1 = Instant::now();
+                    // the timer is made inside the runtime (a timeout built outside it panics)
+                    match rt.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(2), c.current_timestamp()).await
+                    }) {
+                        Ok(Ok(ts)) => format!(
+                            "ok physical={} in {} ms",
+                            ts.physical,
+                            t1.elapsed().as_millis()
+                        ),
+                        Ok(Err(e)) => format!("ERR {e} in {} ms", t1.elapsed().as_millis()),
+                        Err(_) => "ERR no answer in 2 s".to_owned(),
+                    }
+                }
+                Err(_) => "no client".to_owned(),
+            };
+            tracing::info!(target: "oqd017b", poll = n, tso = %tso, members = ?members, "monitor");
+            n += 1;
+            if let Some(rest) = Duration::from_millis(100).checked_sub(t.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    })
+}
+
+/// PD's `pd_server_handle_tso_duration_seconds_count` on one member (the sum of its series), or why not.
+fn pd_tso_count(a: std::net::SocketAddr, http: &Arc<rustls::ClientConfig>) -> String {
+    match probe::tls_http_get_why(a, "/metrics", Arc::clone(http)) {
+        Ok(text) => {
+            let sum: f64 = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("pd_server_handle_tso_duration_seconds_count"))
+                .filter_map(|r| {
+                    r.rsplit_once(' ')
+                        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+                })
+                .sum();
+            format!("tso_count={sum}")
+        }
+        Err(w) => format!("tso_count=ERR {w}"),
+    }
+}
 
 /// The members of each kind.
 const N: usize = 3;
@@ -168,20 +324,52 @@ impl Cluster {
     }
 
     /// The first PD endpoint that answers `path` with a 200.
+    /// Each endpoint's refusal is logged (target `oqd017b`) with its status line and body, and for `/metrics` the
+    /// endpoint that answered with its TSO counter.
     fn pd_get(&self, path: &str) -> Option<String> {
         self.pd_endpoints.iter().find_map(|e| {
-            probe::tls_http_get(e.parse().ok()?, path, Arc::clone(&self.clients.health))
+            match probe::tls_http_get_why(e.parse().ok()?, path, Arc::clone(&self.clients.health)) {
+                Ok(b) => {
+                    if path == "/metrics" {
+                        let sum: f64 = b
+                            .lines()
+                            .filter_map(|l| {
+                                l.strip_prefix("pd_server_handle_tso_duration_seconds_count")
+                            })
+                            .filter_map(|r| {
+                                r.rsplit_once(' ')
+                                    .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+                            })
+                            .sum();
+                        tracing::info!(target: "oqd017b", endpoint = %e, tso_count = sum, "scenario probe: PD /metrics answered");
+                    }
+                    Some(b)
+                }
+                Err(why) => {
+                    tracing::warn!(target: "oqd017b", endpoint = %e, path, why = %why, "scenario probe: PD GET got no 200");
+                    None
+                }
+            }
         })
     }
 
     fn pd_post(&self, path: &str, body: &str) -> Option<String> {
         self.pd_endpoints.iter().find_map(|e| {
-            probe::tls_http_post(
+            match probe::tls_http_post_why(
                 e.parse().ok()?,
                 path,
                 body,
                 Arc::clone(&self.clients.health),
-            )
+            ) {
+                Ok(b) => {
+                    tracing::info!(target: "oqd017b", endpoint = %e, path, answer = %b, "scenario probe: PD POST answered");
+                    Some(b)
+                }
+                Err(why) => {
+                    tracing::warn!(target: "oqd017b", endpoint = %e, path, why = %why, "scenario probe: PD POST got no 200");
+                    None
+                }
+            }
         })
     }
 }
@@ -522,7 +710,7 @@ impl RollPorts for Ports<'_> {
             other => return Err(format!("{other:?}")),
         };
         let me = self.addr();
-        Ok(MetaQuorumView {
+        let view = MetaQuorumView {
             members: h
                 .members
                 .iter()
@@ -543,7 +731,24 @@ impl RollPorts for Ports<'_> {
             down_peer_regions: h.down_peer_regions,
             miss_peer_regions: h.miss_peer_regions,
             other_rolls: 0,
-        })
+        };
+        if self.restarted {
+            // the readiness read after the restart: what PD's health showed and the state machine's verdict on it
+            let members: Vec<String> = h
+                .members
+                .iter()
+                .map(|m| format!("{:?} healthy={}", m.client_urls, m.healthy))
+                .collect();
+            let stores: Vec<String> = h
+                .stores
+                .iter()
+                .map(|s| format!("{} up={}", s.address, s.up))
+                .collect();
+            tracing::info!(target: "oqd017b", member = ?self.member, target_kind = ?self.target, members = ?members, stores = ?stores,
+                down_peer = h.down_peer_regions, miss_peer = h.miss_peer_regions,
+                verdict = ?nv_stx_topology::meta_roll::ready(self.target, &view), "roll: readiness read");
+        }
+        Ok(view)
     }
 
     fn call(&mut self, call: RollCall) -> Result<MemberState, String> {
@@ -565,10 +770,19 @@ impl RollPorts for Ports<'_> {
             Ok(broker::BrokerCall::MetaRoll(r)) => r,
             other => return Err(format!("{other:?}")),
         };
+        if call == RollCall::Resume {
+            tracing::info!(target: "oqd017b", member = ?self.member, restarted = self.restarted, "roll: resume start (the member was judged ready)");
+        }
         let s = self
             .reader
             .roll(&req, Instant::now() + READ_BUDGET)
-            .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
+            .map_err(|e| e.code().name().unwrap_or("?").to_owned());
+        if call == RollCall::Resume || (call == RollCall::Read && self.restarted) {
+            tracing::info!(target: "oqd017b", member = ?self.member, call = ?call,
+                answer = ?s.as_ref().map(|s| (s.evicting, s.store_started.clone(), s.pd_leader.clone())),
+                "roll: call end (evicting, start mark, PD leader)");
+        }
+        let s = s?;
         let s = match broker::decode_roll_answer(
             &broker::encode_answer(&BrokerAnswer::Roll(s)).unwrap(),
         ) {
@@ -607,12 +821,14 @@ impl RollPorts for Ports<'_> {
 
     fn restart(&mut self) -> Result<(), String> {
         let m = &mut *self.process;
+        tracing::info!(target: "oqd017b", member = m.name, addr = %m.addr, "roll: restart: stopping");
         if !m.stop() {
             return Err(format!("{} did not stop", m.name));
         }
         if !self.restart_leaves_down {
             m.spawn();
         }
+        tracing::info!(target: "oqd017b", member = m.name, spawned = !self.restart_leaves_down, "roll: restart: stopped and spawned");
         self.restarted = true;
         self.restarts += 1;
         Ok(())
@@ -746,6 +962,7 @@ fn store_id(cl: &Cluster, index: usize) -> u64 {
 #[test]
 #[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts 3 PD + 3 TiKV; run with --ignored"]
 fn meta_roll_on_pinned_3pd_3tikv() {
+    let _ = tracing::subscriber::set_global_default(trace_out::Stderr);
     let mut cl = start(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let t0 = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
@@ -845,11 +1062,32 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         serde_json::json!({"end": format!("{end:?}"), "crashes": crashes}),
     );
 
-    // 5. pilot review HIGH-2: two rolls on two different members (store 1 and a PD member) started together. At most one
-    // restarts; the other ends Failed QuorumUnsafe with its own scheduler removed, and the cluster keeps serving. It runs
-    // before step 6 so the SEAM-03 scenarios (step 8) do not start right after a PD member's restart: with this step
-    // last, two runs failed only scenarios that read PD's TSO metrics and split API through the first PD endpoint that
-    // answers (s17/s19/s27 counted 0 TSO requests there, s18's split had no 200), while the round trip never failed
+    // 5. a restart that leaves store 0 down fails cleanly: NotReady, the scheduler removed, the cluster serving
+    let short = RollLimits {
+        ready_polls: 20,
+        ..LIMITS
+    };
+    let (end, _, _) = roll(&mut cl, MetaRollTarget::Tikv, 0, None, true, &short);
+    let failed = matches!(
+        &end,
+        RollEnd::Failed {
+            failure: RollFailure::NotReady,
+            ..
+        }
+    );
+    let sid = store_id(&cl, 0);
+    let evicting = state_of(&cl, RollMember::Store(sid)).0;
+    cl.tikvs[0].spawn();
+    settle("store 0's failed roll and its manual restart");
+    steps.insert(
+        "tikv_0_left_down".into(),
+        serde_json::json!({"end": format!("{end:?}"), "scheduler_removed": !evicting}),
+    );
+    assert!(failed, "{end:?}");
+    assert!(!evicting, "the scheduler is removed after a failure");
+
+    // 6. pilot review HIGH-2: two rolls on two different members (store 1 and a PD member) started together. At most one
+    // restarts; the other ends Failed QuorumUnsafe with its own scheduler removed, and the cluster keeps serving
     let reader2 = cl.reader();
     let pd_i = (li + 1) % N;
     let (kv_member, pd_member) = (
@@ -896,6 +1134,7 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         });
         (a.join().unwrap(), c.join().unwrap())
     });
+    tracing::info!(target: "oqd017b", tikv_restarts = kv.3, pd_restarts = pd.3, pd_member = pd_i, "step 6: two rolls ended");
     let kv_evicting = state_of(&cl, kv_member).0;
     settle("two rolls started together");
     let refused = |r: &Rolled| {
@@ -936,35 +1175,36 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     }
     assert!(!kv_evicting, "the store's scheduler is removed: {together}");
 
-    // 6. a restart that leaves store 0 down fails cleanly: NotReady, the scheduler removed, the cluster serving
-    let short = RollLimits {
-        ready_polls: 20,
-        ..LIMITS
-    };
-    let (end, _, _) = roll(&mut cl, MetaRollTarget::Tikv, 0, None, true, &short);
-    let failed = matches!(
-        &end,
-        RollEnd::Failed {
-            failure: RollFailure::NotReady,
-            ..
-        }
+    // 7. the last roll before the scenarios restarts a PD member, every run: PD's current leader (its drain transfers the
+    // leadership first). Step 6 restarts either member, so the scenarios (step 9) start right after a PD member's restart
+    // by this step, not by chance. From here until the scenarios end, the monitor logs PD's leader, health and a TSO
+    // round trip every 100 ms (diagnosis: two runs with step 6 last failed s17/s18/s19/s27 only)
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor = post_roll_monitor(
+        cl.pd_endpoints.clone(),
+        cl.tls.clone(),
+        Arc::clone(&cl.clients.health),
+        Arc::clone(&monitor_stop),
     );
-    let sid = store_id(&cl, 0);
-    let evicting = state_of(&cl, RollMember::Store(sid)).0;
-    cl.tikvs[0].spawn();
-    settle("store 0's failed roll and its manual restart");
+    let (_, _, leader) = state_of(&cl, RollMember::Pd("pd-m0".into()));
+    let li: usize = leader.trim_start_matches("pd-m").parse().unwrap();
+    tracing::info!(target: "oqd017b", rolled = %leader, "step 7: rolling PD's leader, the last roll before the scenarios");
+    let (end, _, calls) = roll(&mut cl, MetaRollTarget::Pd, li, None, false, &LIMITS);
+    tracing::info!(target: "oqd017b", rolled = %leader, end = ?end, "step 7: roll ended");
+    assert_eq!(end, RollEnd::Activated, "PD leader {leader}: {calls:?}");
+    settle("the last PD member's roll");
+    tracing::info!(target: "oqd017b", "step 7: the cluster is whole again");
     steps.insert(
-        "tikv_0_left_down".into(),
-        serde_json::json!({"end": format!("{end:?}"), "scheduler_removed": !evicting}),
+        "pd_last".into(),
+        serde_json::json!({"rolled": leader, "end": format!("{end:?}")}),
     );
-    assert!(failed, "{end:?}");
-    assert!(!evicting, "the scheduler is removed after a failure");
 
-    // 7. the round trip passed throughout
+    // 8. the round trip passed throughout
     stop.store(true, Ordering::SeqCst);
     let (trips, trip_failures) = probe.join().unwrap();
 
-    // 8. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
+    // 9. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
+    tracing::info!(target: "oqd017b", "step 9: scenarios start");
     let pd_get = |p: &str| {
         cl.pd_get(p)
             .ok_or_else(|| format!("PD GET {p}: no 200 answer"))
@@ -983,6 +1223,28 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         SCENARIO_LIMIT,
         Some(&server),
     );
+    tracing::info!(target: "oqd017b", "step 9: scenarios end");
+    monitor_stop.store(true, Ordering::SeqCst);
+    monitor.join().unwrap();
+    for (n, r) in &results {
+        if let Err(e) = r {
+            tracing::warn!(target: "oqd017b", scenario = n, error = %e, "scenario result: fail");
+        }
+    }
+    // the servers' own account of the split S18 asks for: each member's last lines about a split or an operator
+    for m in cl.pds.iter().chain(cl.tikvs.iter()) {
+        let text = std::fs::read_to_string(&m.log).unwrap_or_default();
+        let hits: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("split") || l.contains("operator") || l.contains("heartbeat stream")
+            })
+            .collect();
+        for l in hits.iter().skip(hits.len().saturating_sub(12)) {
+            tracing::info!(target: "oqd017b", member = m.name, addr = %m.addr, line = %l.get(..l.len().min(400)).unwrap_or_default(), "server log");
+        }
+    }
     let healthy = whole(&cl.reader()).is_ok();
     let (v, reason) = scenarios::verdict(&results, healthy);
     let cases: serde_json::Map<String, serde_json::Value> = results
