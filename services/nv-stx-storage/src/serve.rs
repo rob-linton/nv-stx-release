@@ -1246,9 +1246,11 @@ pub(crate) async fn product_prestart(
                     );
                 // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
                 // final seal
-                let e = e
-                    .with_resolver(Arc::clone(&resolver))
-                    .with_committed(Box::new(committed), Some(sink));
+                let e = e.with_resolver(Arc::clone(&resolver)).with_committed(
+                    Box::new(committed),
+                    Some(sink),
+                    None,
+                );
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);

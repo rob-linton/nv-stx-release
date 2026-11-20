@@ -392,6 +392,8 @@ pub(super) fn requested_binding(release: [u8; 32]) -> PluginBinding {
             deadline_ms: 0,
         }],
         order: 1,
+        output: None,
+        created_by: None,
         settings: None,
     }
 }

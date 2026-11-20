@@ -3190,7 +3190,7 @@ async fn owed_read<T: GuardedTxn + Send>(
         partition,
         order,
         &ev,
-        package,
+        Serves::One(package),
         namespace,
         kind,
         &mut PageReads::default(),
