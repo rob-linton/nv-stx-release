@@ -2581,8 +2581,8 @@ mod tests {
         }
         // the value is outside the signature: another token signs the same Authorization
         let other = [("x-nv-stx-lock-token".to_owned(), "T0L".to_owned())];
-        let (_, h2) = put_head(&signed, &other).unwrap();
-        assert_eq!(auth, authorization(&h2));
+        let (_, other_head) = put_head(&signed, &other).unwrap();
+        assert_eq!(auth, authorization(&other_head));
         // PRESERVE: without unsigned_headers the token is signed
         let s = put_step("lock_token = \"{tok}\"\n");
         let (signed, unsigned) = split_unsigned(&s, step_headers(&s, &vars).unwrap());
