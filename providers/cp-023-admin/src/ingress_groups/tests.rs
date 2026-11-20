@@ -11,7 +11,10 @@
 //!   disagreeing fields 3 and 4, another parameter set; an unparseable group (the concealed bytes of an unknown one); a
 //!   missing or invalid `frontend`, and any query on `get`.
 //! - DENY (render): an unknown frontend, a group with no serving member or no endpoint: `NET_FRONTEND_RENDER_INVALID`
-//!   with no text. A `Managed` frontend: `ERR_FEATURE_PLANNED` (501) with no text; the `CustomerManaged` one renders. An inconvertible stored answer is `ERR_INTERNAL`, never a partial one.
+//!   with no text. (S5.8 slice 9) A `Managed` frontend renders like a `CustomerManaged` one. An inconvertible stored answer is
+//!   `ERR_INTERNAL`, never a partial one.
+//! - S5.8 slice 9, the closed internal op (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b)), at the
+//!   end of this file.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -463,10 +466,11 @@ fn s58_f_deny_an_unknown_frontend_or_unrenderable_group_answers_no_text() {
     assert_eq!(route(&request(OP_FRONTEND_CONFIG), &fwd).status, 200);
 }
 
-/// DENY: a `Managed` frontend is `ERR_FEATURE_PLANNED` (501) with no text (agent-managed reload is a later slice);
-/// ALLOW beside it: the group's `CustomerManaged` frontend renders from the same stored answer.
+/// (S5.8 slice 9, the plan's "Managed renders") ALLOW: a `Managed` frontend now renders exactly as a `CustomerManaged`
+/// one does (it was `ERR_FEATURE_PLANNED` before this slice): the render model is mode-independent. Each frontend gets
+/// its own text from the same stored answer.
 #[test]
-fn s58_f_deny_a_managed_frontend_is_planned_with_no_text() {
+fn s58r_allow_a_managed_frontend_renders() {
     let mut g = stored(GROUP);
     g.frontends.push(StoredFrontend {
         frontend_id: "fe2".into(),
@@ -477,14 +481,20 @@ fn s58_f_deny_a_managed_frontend_is_planned_with_no_text() {
     managed.query = vec![param(QUERY_FRONTEND, "fe2")];
     let fwd = Fwd::answering(ok(&g));
     let r = route(&managed, &fwd);
-    assert_eq!(r.status, 501);
-    assert_eq!(detail_code(&r), "ERR_FEATURE_PLANNED");
-    assert!(json(&r).get("text").is_none() && json(&r).get("digest").is_none());
-    assert!(!String::from_utf8_lossy(&r.body).contains("frontend fe"));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let text = json(&r)["text"].as_str().unwrap().to_owned();
+    assert_eq!(nv_stx_net::haproxy::lint(&text), Ok(()));
+    assert!(text.contains("# frontend fe2,"), "{text}");
+    assert!(text.contains("203.0.113.11:443"), "{text}");
     let fwd = Fwd::answering(ok(&g));
     let r = route(&request(OP_FRONTEND_CONFIG), &fwd);
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-    assert!(json(&r)["text"].as_str().unwrap().contains("frontend fe1"));
+    assert!(
+        json(&r)["text"]
+            .as_str()
+            .unwrap()
+            .contains("# frontend fe1,")
+    );
 }
 
 /// DENY (nothing sent): a missing `frontend`, an invalid one (uppercase, empty, over 32 bytes), another query name, two
@@ -572,3 +582,401 @@ mod put_tests;
 
 /// S5.8 slice 2 part E: the PUT route, over the parser and a stand-in CP-019.
 mod put_route_tests;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 9: the closed internal op `ingress_group.frontend_config.internal` (SEAM-14 owner ruling, nv-stx7, 20 Nov
+// 2026 (S5.8 slice 9, option b); the XO's conditions 1-4). Security-relevant: each DENY is paired with the ALLOW.
+// ---------------------------------------------------------------------------------------------------------------------
+
+use nv_stx_mgmt_api::dispatch::{
+    METHOD_FRONTEND_CONFIG_INTERNAL, METHOD_ROUTE, OPERATION_FRONTEND_CONFIG_INTERNAL,
+};
+
+/// The node's binding: group [`GROUP`], frontend `fe1` (node.toml `[frontend]`, through the helper's drop-in).
+fn binding() -> FrontendBinding {
+    FrontendBinding {
+        group: IngressGroupId::from_bytes(GROUP).unwrap(),
+        frontend: Token::new("fe1").unwrap(),
+    }
+}
+
+/// The internal request as the agent's reconciler sends it: its request ID, its own cluster (field 3), a deadline, and
+/// nothing else.
+fn internal_request() -> DispatchRequest {
+    DispatchRequest {
+        request_id: RID.to_vec(),
+        operation: OPERATION_FRONTEND_CONFIG_INTERNAL.into(),
+        authority: Some(cluster()),
+        deadline_unix_ms: 1_800_000_002_000,
+        ..DispatchRequest::default()
+    }
+}
+
+/// The concealed not-found, byte for byte as an unknown group answers it.
+fn concealed() -> DispatchResponse {
+    dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, &RID).unwrap()
+}
+
+/// The stored group with `fe1` agent-managed (the reconciler's case).
+fn managed_group() -> IngressGroup {
+    let mut g = stored(GROUP);
+    g.frontends[0].mode = 1;
+    g
+}
+
+/// ALLOW: the bound group's rendering, exactly `{text, digest, revision}`; the digest is SHA-256(text) and the text is
+/// the very rendering the routed `frontend_config` gives for the same group and frontend (an independent path through
+/// the same renderer). The inner read is `metadata.ingress_group.get` of the bound group under `[System(cluster)]`, with
+/// no principal, key or field 14.
+#[test]
+fn s58r_allow_internal_renders_the_bound_frontend_only() {
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let r = frontend_config_internal(&internal_request(), Some(&binding()), &fwd);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.etag_revision.is_none() && r.audit_ref.is_empty());
+    let b = json(&r);
+    let keys: Vec<&str> = b.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["digest", "revision", "text"]);
+    let text = b["text"].as_str().unwrap();
+    assert_eq!(nv_stx_net::haproxy::lint(text), Ok(()));
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    assert_eq!(b["digest"], hex(digest.as_ref()));
+    assert_eq!(b["revision"], "9");
+    assert!(text.contains("# frontend fe1,"), "{text}");
+    assert!(!text.contains("-----BEGIN"), "{text}");
+    let seen = fwd.seen.borrow();
+    let [inner] = seen.as_slice() else {
+        panic!("one read")
+    };
+    assert_eq!(inner.operation, INNER_GET);
+    assert_eq!(inner.request_id, RID.to_vec());
+    assert_eq!(
+        inner.target_chain,
+        [ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: CLUSTER.to_vec()
+        }]
+    );
+    assert_eq!(
+        inner.path_params,
+        [param(PARAM_INGRESS_GROUP_ID, &ig_text(GROUP))]
+    );
+    assert!(inner.principal.is_none() && inner.idempotency.is_none() && inner.authority.is_none());
+    assert_eq!(inner.principal_state_generation, 0);
+    assert!(inner.query.is_empty() && inner.body.is_empty() && inner.if_match.is_none());
+    // the routed read of the same group and frontend renders the same bytes
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let routed = route(&request(OP_FRONTEND_CONFIG), &fwd);
+    assert_eq!(json(&routed)["text"], b["text"]);
+    assert_eq!(json(&routed)["digest"], b["digest"]);
+}
+
+/// DENY: the op with a principal (the routed path's shape) is `AUZ_DENIED`, nothing read; ALLOW paired above.
+#[test]
+fn s58r_deny_internal_with_a_principal() {
+    for req in [
+        DispatchRequest {
+            principal: Some(principal(&[])),
+            ..internal_request()
+        },
+        DispatchRequest {
+            principal_state_generation: PSG,
+            ..internal_request()
+        },
+    ] {
+        let fwd = Fwd {
+            answer: RefCell::new(None),
+            seen: RefCell::new(Vec::new()),
+        };
+        let r = frontend_config_internal(&req, Some(&binding()), &fwd);
+        assert_eq!(detail_code(&r), "AUZ_DENIED");
+        assert_eq!(fwd.sent(), 0);
+    }
+}
+
+/// DENY: a request naming any scope (another group as chain or parameter, another frontend as query, a body) gets the
+/// concealed not-found, with nothing read: the op takes no group or frontend, so another binding is never reachable.
+#[test]
+fn s58r_deny_internal_naming_another_group_or_frontend() {
+    let other = ig_text([0x17; 16]);
+    let cases = [
+        DispatchRequest {
+            target_chain: vec![ScopeRef {
+                kind: ScopeKind::System as i32,
+                id: CLUSTER.to_vec(),
+            }],
+            ..internal_request()
+        },
+        DispatchRequest {
+            path_params: vec![param(PARAM_INGRESS_GROUP_ID, &other)],
+            ..internal_request()
+        },
+        DispatchRequest {
+            path_params: vec![param(PARAM_INGRESS_GROUP_ID, &ig_text(GROUP))],
+            ..internal_request()
+        },
+        DispatchRequest {
+            query: vec![param(QUERY_FRONTEND, "fe2")],
+            ..internal_request()
+        },
+        DispatchRequest {
+            body: format!("{{\"ingress_group\":\"{other}\",\"frontend\":\"fe2\"}}").into_bytes(),
+            ..internal_request()
+        },
+    ];
+    for req in cases {
+        let fwd = Fwd {
+            answer: RefCell::new(None),
+            seen: RefCell::new(Vec::new()),
+        };
+        let r = frontend_config_internal(&req, Some(&binding()), &fwd);
+        assert_eq!(r.status, 404, "{req:?}");
+        // SEAM-20 INV-ERR-06: the concealed problem, byte for byte (it never names itself)
+        assert_eq!(r, concealed(), "{req:?}");
+        assert!(json(&r).get("text").is_none());
+        assert_eq!(fwd.sent(), 0, "{req:?}");
+    }
+}
+
+/// DENY: no `[frontend]` binding refuses (fail closed, no default, no first-frontend fallback): the concealed answer,
+/// nothing read.
+#[test]
+fn s58r_deny_internal_without_a_binding() {
+    let fwd = Fwd {
+        answer: RefCell::new(None),
+        seen: RefCell::new(Vec::new()),
+    };
+    let r = frontend_config_internal(&internal_request(), None, &fwd);
+    assert_eq!(r, concealed());
+    assert_eq!(fwd.sent(), 0);
+}
+
+/// DENY (nv-stx7's D3 terms): node.toml names frontend `fe9`; the live record no longer has it: the concealed answer,
+/// no text (a stale node.toml never renders a removed frontend). ALLOW paired: `fe1`, which the record has.
+#[test]
+fn s58r_deny_internal_a_frontend_the_record_no_longer_has() {
+    let stale = FrontendBinding {
+        frontend: Token::new("fe9").unwrap(),
+        ..binding()
+    };
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let r = frontend_config_internal(&internal_request(), Some(&stale), &fwd);
+    assert_eq!(r.status, 404);
+    assert_eq!(r, concealed());
+    assert!(json(&r).get("text").is_none());
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let r = frontend_config_internal(&internal_request(), Some(&binding()), &fwd);
+    assert_eq!(r.status, 200);
+}
+
+/// DENY: no cluster (field 3), a node authority, an idempotency key or an If-Match is malformed, nothing read.
+#[test]
+fn s58r_deny_internal_malformed_shapes() {
+    let cases = [
+        DispatchRequest {
+            authority: None,
+            ..internal_request()
+        },
+        DispatchRequest {
+            authority: Some(dispatch::AuthorityScope {
+                kind: dispatch::AuthorityKind::Node as i32,
+                id: vec![0x1e; 16],
+            }),
+            ..internal_request()
+        },
+        DispatchRequest {
+            if_match: Some(1),
+            ..internal_request()
+        },
+    ];
+    for req in cases {
+        let fwd = Fwd {
+            answer: RefCell::new(None),
+            seen: RefCell::new(Vec::new()),
+        };
+        let r = frontend_config_internal(&req, Some(&binding()), &fwd);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE", "{req:?}");
+        assert_eq!(fwd.sent(), 0);
+    }
+}
+
+/// The answer names certificate paths only: PEM material in a rendering is refused, never stripped. The renderer's
+/// typed inputs cannot carry it; the guard is checked on its own (DENY: a key or certificate block; ALLOW: the paths).
+#[test]
+fn s58r_deny_pem_material_in_a_rendering() {
+    assert!(holds_pem(
+        "crt x\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    ));
+    assert!(holds_pem("-----BEGIN CERTIFICATE-----"));
+    assert!(holds_pem("RSA PRIVATE KEY"));
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let r = frontend_config_internal(&internal_request(), Some(&binding()), &fwd);
+    assert!(!holds_pem(json(&r)["text"].as_str().unwrap()));
+}
+
+/// A forward that must never be reached.
+struct NoForward;
+
+impl MetadataForward for NoForward {
+    fn forward(&self, _inner: &DispatchRequest) -> Forwarded {
+        panic!("nothing is forwarded for a refused dispatch")
+    }
+}
+
+/// DENY: on the internal path every other operation (served or not) is `ERR_UNSUPPORTED`, nothing read; the internal op
+/// on the routed path (`METHOD_ROUTE`, with or without a principal) is the planned answer of any unserved operation,
+/// nothing read. ALLOW paired: the internal op on the internal path.
+#[test]
+fn s58r_deny_other_ops_on_the_internal_path_and_the_op_on_the_routed_path() {
+    use crate::provider::route_bound;
+    for op in [OP_FRONTEND_CONFIG, OP_GET, "system.ingress_groups.internal"] {
+        let body = prost::Message::encode_to_vec(&DispatchRequest {
+            operation: op.into(),
+            ..internal_request()
+        });
+        assert_eq!(
+            route_bound(
+                0,
+                METHOD_FRONTEND_CONFIG_INTERNAL,
+                &body,
+                &NoForward,
+                Some(&binding())
+            ),
+            Err("ERR_UNSUPPORTED"),
+            "{op}"
+        );
+    }
+    for req in [
+        internal_request(),
+        DispatchRequest {
+            principal: Some(principal(&[])),
+            ..internal_request()
+        },
+    ] {
+        let body = prost::Message::encode_to_vec(&req);
+        assert_eq!(
+            route_bound(0, METHOD_ROUTE, &body, &NoForward, Some(&binding())),
+            Err("ERR_FEATURE_PLANNED")
+        );
+    }
+    let fwd = Fwd::answering(ok(&managed_group()));
+    let body = prost::Message::encode_to_vec(&internal_request());
+    let answer = route_bound(
+        0,
+        METHOD_FRONTEND_CONFIG_INTERNAL,
+        &body,
+        &fwd,
+        Some(&binding()),
+    )
+    .unwrap();
+    assert_eq!(dispatch::decode_response(&answer).unwrap().status, 200);
+}
+
+/// XO condition 1 over a real `nvpv/1` session: the channel authenticates the caller before anything is read.
+/// ALLOW: a host running as the configured account (`SO_PEERCRED` uid = `NVSTX_PROVIDER_HOST_UID`) completes `HELLO`
+/// and the internal op answers the bound rendering, its nested read served by the host. DENY: a peer of another account
+/// gets end of file before `HELLO`, so it can send no op at all.
+#[test]
+fn s58r_internal_op_only_over_the_authenticated_agent_session() {
+    use nv_stx_extension_api::provider_channel::host::{
+        DispatchIds, FamilyRef, HostMethods, HostSession, NestedAnswer, ProviderExpectation,
+        Timeouts,
+    };
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = std::env::temp_dir().join(format!("cp023-s58r-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = std::fs::metadata(&dir).unwrap().uid();
+    let path = dir.join("nvpv.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let digest = [0x5e; 32];
+    let cfg = |host_uid| crate::provider::ProviderConfig {
+        release_digest: digest,
+        host_uid,
+        frontend: Some(binding()),
+    };
+    // DENY: the provider expects another account than this test's
+    let wrong = cfg(own.wrapping_add(1));
+    let l = listener.try_clone().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        crate::provider::serve_one(&mut s, &wrong);
+    });
+    let mut peer = UnixStream::connect(&path).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut peer, &mut b).unwrap(),
+        0,
+        "a refused account gets no HELLO"
+    );
+    t.join().unwrap();
+    // ALLOW: this test's own account
+    let right = cfg(own);
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        crate::provider::serve_one(&mut s, &right);
+    });
+    let expect = ProviderExpectation {
+        admitted_digest: digest,
+        families: vec![FamilyRef {
+            id: dispatch::FAMILY_ID.into(),
+            major: dispatch::FAMILY_MAJOR,
+        }],
+        peer_uid: None,
+    };
+    let mut session = HostSession::connect(&path, &expect, Timeouts::default()).unwrap();
+    let family = session
+        .family_index(dispatch::FAMILY_ID, dispatch::FAMILY_MAJOR)
+        .unwrap();
+    let ids = DispatchIds::new(
+        nv_stx_errors::ReconcileRef::Operation {
+            operation_id: u128::from_be_bytes(RID),
+        },
+        [0; 32],
+    )
+    .unwrap();
+    let stored_answer = DispatchResponse {
+        status: 200,
+        body: nv_stx_metadata::records::publication::encode_body(&managed_group()).unwrap(),
+        etag_revision: Some(REVISION),
+        audit_ref: Vec::new(),
+    };
+    let mut nested = 0;
+    let mut serve = |n: nv_stx_extension_api::provider_channel::host::NestedRequest<'_>| {
+        nested += 1;
+        assert_eq!(n.method, dispatch::METHOD_METADATA_DISPATCH);
+        let inner = dispatch::decode_request(n.body).unwrap();
+        assert_eq!(inner.operation, INNER_GET);
+        assert!(inner.principal.is_none());
+        NestedAnswer::Respond(Ok(prost::Message::encode_to_vec(&stored_answer)))
+    };
+    let methods = [(family, dispatch::METHOD_METADATA_DISPATCH)];
+    let reply = session
+        .dispatch_serving(
+            family,
+            METHOD_FRONTEND_CONFIG_INTERNAL,
+            &prost::Message::encode_to_vec(&internal_request()),
+            std::time::Duration::from_secs(10),
+            &ids,
+            HostMethods {
+                methods: &methods,
+                serve: &mut serve,
+            },
+        )
+        .unwrap();
+    let r = dispatch::decode_response(&reply.body).unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(
+        json(&r)["text"]
+            .as_str()
+            .unwrap()
+            .contains("# frontend fe1,")
+    );
+    assert_eq!(nested, 1);
+    drop(session);
+    t.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
