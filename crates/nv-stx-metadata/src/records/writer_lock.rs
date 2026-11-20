@@ -240,6 +240,90 @@ pub fn held_absent_refusal() -> nv_stx_errors::ErrorCode {
     nv_stx_errors::lk::LK_FENCED
 }
 
+/// `WriterFencePin` form tag: the key had no WriterLock `0x12` record (1 byte, the tag alone).
+pub const WRITER_FENCE_ABSENT: u8 = 0x01;
+/// `WriterFencePin` form tag: the key's WriterLock record was `released` at a fencing counter (the tag, then the counter
+/// as a u64 big-endian, 9 bytes, the counter >= 1).
+pub const WRITER_FENCE_RELEASED: u8 = 0x02;
+/// Reserved `WriterFencePin` form tag: held by the presented token's lock (S5.12 step 2b, not defined yet). Refused by
+/// [`WriterFencePin::from_bytes`] until that step defines its bytes.
+pub const WRITER_FENCE_HELD_RESERVED: u8 = 0x03;
+
+/// SEAM-06 §3.9 `WriterFenceRef`, the form a MultipartUpload `0x30` pins in `writer_fence` at Create (S5.12 step 2a):
+/// what the key's WriterLock `0x12` record was in the Create transaction. Create admits only an absent or a `released`
+/// record (`Guard::NoWriterLock`), so those are the two forms. The record is never deleted and its fencing counter only
+/// grows (an acquire and a break each move it), so any lock held on the key since Create leaves a record that differs
+/// from the pin, for good: Complete compares the pin with the current record and refuses a difference (`LK_FENCED`).
+///
+/// Bytes (deterministic, one form per value): a 1-byte form tag, then the form's fields. [`WRITER_FENCE_ABSENT`] alone;
+/// [`WRITER_FENCE_RELEASED`] then the counter u64 big-endian; [`WRITER_FENCE_HELD_RESERVED`] and every other tag are
+/// refused. An empty `writer_fence` is "not pinned" (an upload created before step 2a), never one of these forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterFencePin {
+    /// No WriterLock record for the key.
+    Absent,
+    /// The record was `released` at this fencing counter (>= 1).
+    Released {
+        /// The released record's `fencing_counter`.
+        fencing_counter: u64,
+    },
+}
+
+impl WriterFencePin {
+    /// The pin of a key's current WriterLock record: `None` (absent) is [`Self::Absent`], a record
+    /// [`WriterLock::publish_refusal`] admits (`released`) is [`Self::Released`] at its counter; any other record
+    /// (held, orphaned, recovery-blocked or of an unknown format) has no pin form and gives `None`.
+    #[must_use]
+    pub fn of(lock: Option<&WriterLock>) -> Option<Self> {
+        match lock {
+            None => Some(Self::Absent),
+            Some(l) if l.publish_refusal().is_none() => Some(Self::Released {
+                fencing_counter: l.fencing_counter,
+            }),
+            Some(_) => None,
+        }
+    }
+
+    /// The pin's bytes (the type doc's form).
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Absent => vec![WRITER_FENCE_ABSENT],
+            Self::Released { fencing_counter } => {
+                let mut b = Vec::with_capacity(9);
+                b.push(WRITER_FENCE_RELEASED);
+                b.extend_from_slice(&fencing_counter.to_be_bytes());
+                b
+            }
+        }
+    }
+
+    /// The pin a `writer_fence` holds: `Ok(None)` for empty bytes (not pinned: an upload created before S5.12 step 2a,
+    /// whose Complete keeps only `Guard::NoWriterLock`, today's behaviour).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for an unknown or reserved form tag, a form of another length, or a released counter of 0.
+    pub fn from_bytes(b: &[u8]) -> Result<Option<Self>, MdCodecError> {
+        match b {
+            [] => Ok(None),
+            [WRITER_FENCE_ABSENT] => Ok(Some(Self::Absent)),
+            [WRITER_FENCE_RELEASED, rest @ ..] => {
+                let c: [u8; 8] = rest
+                    .try_into()
+                    .map_err(|_| bad("writer_fence released form is not 9 bytes"))?;
+                // SEAM-06 INV-LK-37: a fencing value is never 0
+                match u64::from_be_bytes(c) {
+                    0 => Err(bad("writer_fence released at fencing counter 0")),
+                    fencing_counter => Ok(Some(Self::Released { fencing_counter })),
+                }
+            }
+            _ => Err(bad(
+                "writer_fence form unknown, reserved or of another length",
+            )),
+        }
+    }
+}
+
 /// WriterLockStateIndex `0x18` entry v1: no fields. The key `(state, bucket_id, key)` is the whole fact; the value is
 /// the §3.5 header and this empty body, never a zero-length value (nv-stx5's condition (2)).
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
@@ -384,6 +468,73 @@ mod tests {
                 "case {i}"
             );
         }
+    }
+
+    /// S5.12 step 2a, the `WriterFencePin` bytes: each form round-trips in its fixed bytes; empty is "not pinned"; an
+    /// unknown tag, the reserved held tag, another length and a released counter of 0 are refused. `of` pins only an
+    /// absent or a released record, and a re-acquire or a break (counter moved) never gives the same pin again.
+    #[test]
+    fn a_writer_fence_pin_round_trips_and_refuses_unknown_forms() {
+        let released = WriterFencePin::Released {
+            fencing_counter: 0x0102_0304_0506_0708,
+        };
+        assert_eq!(WriterFencePin::Absent.to_bytes(), vec![WRITER_FENCE_ABSENT]);
+        assert_eq!(
+            released.to_bytes(),
+            vec![WRITER_FENCE_RELEASED, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        for pin in [WriterFencePin::Absent, released] {
+            assert_eq!(
+                WriterFencePin::from_bytes(&pin.to_bytes()).unwrap(),
+                Some(pin)
+            );
+        }
+        assert_eq!(WriterFencePin::from_bytes(&[]).unwrap(), None);
+        for bad_form in [
+            vec![0x00],
+            vec![WRITER_FENCE_HELD_RESERVED],
+            vec![0x04],
+            vec![0xFF, 1],
+            vec![WRITER_FENCE_ABSENT, 0],
+            vec![WRITER_FENCE_RELEASED, 1, 2, 3],
+            vec![WRITER_FENCE_RELEASED, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+            vec![WRITER_FENCE_RELEASED, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(
+                WriterFencePin::from_bytes(&bad_form).is_err(),
+                "{bad_form:?} accepted"
+            );
+        }
+        // `of`: absent and released pin; held, orphaned, recovery-blocked and unknown records have no pin form
+        assert_eq!(WriterFencePin::of(None), Some(WriterFencePin::Absent));
+        let rel = WriterLock {
+            state: 4,
+            fencing_counter: 3,
+            ..active()
+        };
+        assert_eq!(
+            WriterFencePin::of(Some(&rel)),
+            Some(WriterFencePin::Released { fencing_counter: 3 })
+        );
+        for state in [1, 2, 3, 9] {
+            assert_eq!(
+                WriterFencePin::of(Some(&WriterLock {
+                    state,
+                    ..rel.clone()
+                })),
+                None,
+                "state {state}"
+            );
+        }
+        let moved = WriterLock {
+            fencing_counter: 4,
+            ..rel.clone()
+        };
+        assert_ne!(
+            WriterFencePin::of(Some(&moved)),
+            WriterFencePin::of(Some(&rel))
+        );
+        assert_ne!(WriterFencePin::of(Some(&rel)), WriterFencePin::of(None));
     }
 
     /// S4.6 slice 3, `Guard::WriterLockHeld`'s mapping (nv-stx5's ruling; SEAM-06 §3.9 rows 4-13). ALLOW: the active

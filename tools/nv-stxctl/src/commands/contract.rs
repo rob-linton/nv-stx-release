@@ -67,7 +67,9 @@ impl Source {
 pub(super) enum Reason {
     /// Served only to a service (a provider process), never an operator verb.
     ServiceOnly,
-    /// A reserved or planned row: the server answers 501 until its stage.
+    /// A reserved or planned row: the server answers 501 until its stage. No row uses it since slices 10 and 12 removed
+    /// the last ones; it stays as part of the plan's closed set.
+    #[allow(dead_code)]
     ReservedPlanned,
     /// Reachable only through the generic `api call` (a cluster-authority row with `--authority cluster`, S4.21, which
     /// retired the plan's `cluster_not_served`: no row is refused for its authority alone any more).
@@ -139,40 +141,19 @@ const fn dev(op: &'static str, slice: &'static str) -> Allow {
     )
 }
 
-use Reason::{ApiCallOnly, ReservedPlanned, ServiceOnly};
+use Reason::{ApiCallOnly, ServiceOnly};
 use Source::Registry;
 
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 28
+    // the route registry: 34
     allow(
         Registry,
         "system.plugin_installations.list",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "system.upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage M1): the node answers 501; `api call` reaches it; `upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.cancel",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades cancel` comes with slice 10",
     ),
     allow(
         Registry,
@@ -464,6 +445,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
     ),
     // /dev/v1: 13
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice

@@ -12,7 +12,8 @@
 //!   may carry a secret (an account's password), so the file is read under the token file's rule: a regular file of
 //!   mode 0600 or stricter that the caller owns (INV-MGT-37); no body is ever taken from argv. A row with no body
 //!   refuses `--file`; a `Chunk` row (an upload's chunk) is `plugins upload`'s.
-//! - **`If-Match`:** required with `--if-match <decimal generation>` on an `IfMatchRequired` row, refused elsewhere.
+//! - **`If-Match`:** required with `--if-match <decimal generation>` on an `IfMatchRequired` row, refused elsewhere;
+//!   sent as a cluster row's entity tag `"r<n>"` and as a node row's bare `"<n>"` ([`Call::if_match_tag`]).
 //! - **`Idempotency-Key`:** a `Required` or `Optional` row carries the caller's key or, without one, a key from the OS
 //!   CSPRNG ([`super::idem`]); every failure after the request was built ends with one stderr line naming the key and
 //!   the replay command (SEAM-20 §3.26). A `NotApplicable` row refuses the option.
@@ -62,6 +63,18 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    /// The `If-Match` value sent, quotes included. A cluster row's is the agent's entity tag `"r<n>"` (SEAM-17 §3.3;
+    /// `cluster_dispatch::revision_of` reads nothing else, and on the declare and system create rows `"r0"` names no
+    /// record yet); a node row's stays the bare `"<n>"` its handler compares (trust, config, observability).
+    pub(crate) fn if_match_tag(&self) -> Option<String> {
+        let g = self.if_match?;
+        Some(match std::num::NonZeroU64::new(g) {
+            Some(n) if self.authorities.cluster => nv_stx_mgmt_api::meta::Revision::new(n).etag(),
+            None if self.authorities.cluster => "\"r0\"".to_owned(),
+            _ => format!("\"{g}\""),
+        })
+    }
+
     /// (S4.21) Whether the row is served at the selected authority: `cluster` for `--authority cluster` (or a cluster
     /// profile), else node authority.
     ///
