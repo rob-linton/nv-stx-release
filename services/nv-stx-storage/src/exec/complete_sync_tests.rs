@@ -262,6 +262,15 @@ fn mp2b_more_than_one_root_page_takes_two_sync_counted_and_writes_nothing() {
     assert!(fake.writes.borrow().is_empty());
 }
 
+/// q150 P1 review H1: a bucket the plan reads as versioned (made so after the start, e.g. by a lock-enabled
+/// CreateBucket) takes two-sync, never a refusal, and nothing is written.
+#[test]
+fn q150_p1_a_bucket_versioned_after_the_start_takes_two_sync_and_writes_nothing() {
+    let fake = Fake::new(|| Ok(CompletePlan::Versioned), Store::Durable);
+    assert!(matches!(run(&fake), EarlyComplete::TwoSync));
+    assert!(fake.writes.borrow().is_empty());
+}
+
 #[test]
 fn mp2b_a_refused_plan_is_the_answer_and_writes_nothing() {
     let fake = Fake::new(

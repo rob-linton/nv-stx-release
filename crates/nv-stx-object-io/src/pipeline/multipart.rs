@@ -2130,6 +2130,10 @@ pub enum CompletePlan {
     },
     /// More than 509 parts: the Complete takes the two-sync path (`complete_upload`), counted.
     TooManyParts,
+    /// The bucket is versioned (Enabled or Suspended) as the plan read it: nothing is pinned, and the Complete takes the
+    /// two-sync path, which serves a versioned bucket (q150 P1 review H1: a lock-enabled CreateBucket after the start
+    /// makes a bucket versioned that the one-sync admission's start snapshot never saw).
+    Versioned,
 }
 
 /// q87 MP2: C1-C6 of [`complete_upload`] read-only, in a transaction rolled back, so a one-sync Complete pins its
@@ -2165,7 +2169,7 @@ pub async fn plan_complete<Md: MetadataAuthority>(
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
         if b.record.versioning != Versioning::Unversioned as i32 {
-            return Err(refuse(err::ERR_UNSUPPORTED));
+            return Ok(CompletePlan::Versioned);
         }
         let upload_key = MultipartUploadKey {
             bucket: req.bucket,

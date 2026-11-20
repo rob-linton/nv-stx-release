@@ -216,6 +216,12 @@ pub(crate) fn complete_early(
             );
             return EarlyComplete::TwoSync;
         }
+        // q150 P1 review H1: a bucket versioned since the start (a lock-enabled CreateBucket) is never refused here; the
+        // two-sync path serves it, nothing written
+        Ok(CompletePlan::Versioned) => {
+            tracing::info!("q150 P1: a Complete into a versioned bucket takes two-sync");
+            return EarlyComplete::TwoSync;
+        }
         Ok(CompletePlan::Assembled {
             root_page,
             logical_length,
