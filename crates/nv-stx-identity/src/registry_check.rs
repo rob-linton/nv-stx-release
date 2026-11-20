@@ -41,6 +41,8 @@ fn all() -> Vec<IdCode> {
         IdCode::RoleMismatch,
         // the revocation feed's consumer refusal (revocation::FeedError::code, §3.16)
         IdCode::RevocationFeedStale,
+        // a verifier member admission without a verifying administrator approval (member_approval, INV-ID-40)
+        IdCode::PolicyUnauthorized,
     ];
     for c in every {
         match c {
@@ -69,7 +71,8 @@ fn all() -> Vec<IdCode> {
             | IdCode::FloorRollback
             | IdCode::TimeUntrusted
             | IdCode::RoleMismatch
-            | IdCode::RevocationFeedStale => {}
+            | IdCode::RevocationFeedStale
+            | IdCode::PolicyUnauthorized => {}
         }
     }
     every.to_vec()
@@ -81,7 +84,7 @@ fn all() -> Vec<IdCode> {
 #[test]
 fn id_codes_are_registered() {
     let codes = all();
-    assert_eq!(codes.len(), 26);
+    assert_eq!(codes.len(), 27);
     for c in codes {
         let e = nv_stx_errors::registry::lookup_name(c.as_str())
             .unwrap_or_else(|| panic!("{} is raised but not registered", c.as_str()));

@@ -7,12 +7,21 @@
 //! bed-seed-system binding --principal <pr_...> --binding <rb_...> --granted-by <pr_...> --pd <host:port> \
 //!     --ca <pem> --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>] \
 //!     [--login <name> --realm <rm_...> --password-file <0600 file>]
+//! bed-seed-system tenant --tenant <tn_...> --name <tenant name> --root <pr_...> --login <name> --realm <rm_...> \
+//!     --password-file <0600 file> --pd <host:port> --ca <pem> --cert <pem> --key <pem> [--trust-domain <dev-...>] \
+//!     [--meta-link <mtls|loopback-plaintext>]
 //! ```
+//!
+//! `tenant` (S2.9) writes a second tenant whose root logs in on the agent's cluster listener (`nv-stxctl login`): the
+//! tenant's TenantRecord `0x01`, TenantNameIndex `0x02` and root Principal `0x04`, and the root's PrincipalByLoginName
+//! `0x05` and LocalCredential `0x25` at the tenant home, as storage's first-tenant start writes them for the first
+//! (`bed_system_seed::seed_tenant_root`). The realm is the existing bootstrap realm; its `0x03` is never written.
 //!
 //! In order, stopping at the first refusal (the bed seed tools' order, as `bed-seed-time-policy`):
 //! 1. **Arguments.** A subcommand, then flags that each take one value, each at most once. IDs are the canonical
 //!    lowercase text forms (a non-canonical one is refused, never normalized). `binding`'s `--login`, `--realm` and
-//!    `--password-file` come all three or not at all; the password is never an argument or an environment value.
+//!    `--password-file` come all three or not at all; `tenant` needs all three. The password is never an argument or
+//!    an environment value.
 //! 2. **Input.** `ingress-group`: the JSON file (at most 1 MiB) is the group in the shape CP-023's
 //!    `GET S/ingress-groups/{ig}` answers, without `etag`: `group_id`, `revision` (the IngressRevision, a decimal
 //!    string), `endpoints[] {endpoint_id, aliases[] {name, virtual_hosted}}`, `members[] {name, node_id, s3,
@@ -24,13 +33,16 @@
 //!    password file, opened `O_NOFOLLOW | O_NONBLOCK` and judged on the `fstat` of that descriptor (a regular file, no
 //!    group or other bit, owned by this process's uid by SEAM-13's one owner rule), one line with its trailing newline
 //!    dropped, held zeroized; the login name in SEAM-14's grammar and the password by the product's new-password rule
-//!    (`bed_system_seed::SystemLoginSeed`); a fresh credential ID from the OS random source.
+//!    (`bed_system_seed::SystemLoginSeed`); a fresh credential ID from the OS random source. `tenant`: the tenant name by
+//!    SEAM-02's `TenantName` rule (never folded), the three tenant rows encoded (`bed_system_seed::tenant_rows`), and the
+//!    password file and login as `binding --login`.
 //! 3. **Trust-domain gate**, before any connection: the meta-plane client chain must verify to `--ca`, and its domain
 //!    must be `dev-*` (and `--trust-domain`'s, when given).
 //! 4. **Private key file**, before any connection.
-//! 5. **TiKV.** One transaction (`bed_system_seed::seed_ingress_group` / `seed_system_binding`): written at
-//!    `record_revision` 1 when absent, nothing when the same rows are stored, refused (nothing written) when another
-//!    body is stored under the key or a rule of the login rows refuses (`bed_system_seed` module docs).
+//! 5. **TiKV.** One transaction (`bed_system_seed::seed_ingress_group` / `seed_system_binding` /
+//!    `seed_tenant_root`): written at `record_revision` 1 when absent, nothing when the same rows are stored, refused
+//!    (nothing written) when another body is stored under the key or a rule of the tenant or login rows refuses (the
+//!    name held by another tenant, the login held by another principal or home; `bed_system_seed` module docs).
 //! 6. **Report.** One JSON line (IDs, the login name and the outcome only: never the password, its verifier or the
 //!    credential ID).
 //!
@@ -43,8 +55,8 @@ use std::time::Duration;
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{DevTrustDomain, read_private_file};
 use nv_stx_cp_019_tikv_metadata::bed_system_seed::{
-    SystemBindingSeed, SystemLoginSeed, SystemSeedOutcome, ingress_group_row, seed_ingress_group,
-    seed_system_binding, system_binding_rows,
+    SystemBindingSeed, SystemLoginSeed, SystemSeedOutcome, TenantRootSeed, ingress_group_row,
+    seed_ingress_group, seed_system_binding, seed_tenant_root, system_binding_rows, tenant_rows,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
@@ -55,8 +67,9 @@ use nv_stx_metadata::records::ingress_group::{
     ProxyProtocol, RouteAlias, WeightMode,
 };
 use nv_stx_types::id::{
-    CredentialId, EndpointId, IngressGroupId, NodeId, PrincipalId, RealmId, RoleBindingId,
+    CredentialId, EndpointId, IngressGroupId, NodeId, PrincipalId, RealmId, RoleBindingId, TenantId,
 };
+use nv_stx_types::name::TenantName;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use serde_json::{Map, Value};
@@ -70,7 +83,10 @@ const USAGE: &str = "usage: bed-seed-system ingress-group --group-file <json> --
 --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>]\n       \
 bed-seed-system binding --principal <pr_...> --binding <rb_...> --granted-by <pr_...> --pd <host:port> --ca <pem> \
 --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>] \
-[--login <name> --realm <rm_...> --password-file <0600 file>]";
+[--login <name> --realm <rm_...> --password-file <0600 file>]\n       \
+bed-seed-system tenant --tenant <tn_...> --name <tenant name> --root <pr_...> --login <name> --realm <rm_...> \
+--password-file <0600 file> --pd <host:port> --ca <pem> --cert <pem> --key <pem> [--trust-domain <dev-...>] \
+[--meta-link <mtls|loopback-plaintext>]";
 const MAX_KEY_FILE: usize = 16 * 1024;
 const MAX_GROUP_FILE: u64 = 1 << 20;
 /// The longest password file: the product's longest password (256 bytes) and one trailing newline.
@@ -79,7 +95,7 @@ const MAX_PASSWORD_FILE: usize = 257;
 const PASSWORD_READ_CAP: u64 = 258;
 const STORE_LIMIT: Duration = Duration::from_secs(30);
 
-/// The system principal's login to seed with its binding.
+/// The login to seed: the system principal's with its binding, or the tenant root's.
 #[derive(Debug)]
 pub(crate) struct LoginArgs {
     pub(crate) login: String,
@@ -98,6 +114,13 @@ pub(crate) enum What {
         binding: RoleBindingId,
         granted_by: PrincipalId,
         login: Option<LoginArgs>,
+    },
+    Tenant {
+        tenant: TenantId,
+        /// The name as given; SEAM-02's rule is applied at the input step.
+        name: String,
+        root: PrincipalId,
+        login: LoginArgs,
     },
 }
 
@@ -128,13 +151,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
     let mut it = args.into_iter();
     let sub = it
         .next()
-        .ok_or("a subcommand is required: ingress-group or binding")?
+        .ok_or("a subcommand is required: ingress-group, binding or tenant")?
         .into_string()
         .map_err(|_| "the subcommand is not UTF-8")?;
     let (mut pd, mut ca, mut cert, mut key, mut td, mut link) =
         (None, None, None, None, None, None);
     let (mut file, mut principal, mut binding, mut granted) = (None, None, None, None);
     let (mut login, mut realm, mut password_file) = (None, None, None);
+    let (mut tenant, mut name, mut root) = (None, None, None);
     while let Some(flag) = it.next() {
         let flag = flag.into_string().map_err(|_| "a flag is not UTF-8")?;
         let value = it
@@ -160,12 +184,22 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             ("binding", "--principal") => once(&mut principal)?,
             ("binding", "--binding") => once(&mut binding)?,
             ("binding", "--granted-by") => once(&mut granted)?,
-            ("binding", "--login") => once(&mut login)?,
-            ("binding", "--realm") => once(&mut realm)?,
-            ("binding", "--password-file") => once(&mut password_file)?,
+            ("binding" | "tenant", "--login") => once(&mut login)?,
+            ("binding" | "tenant", "--realm") => once(&mut realm)?,
+            ("binding" | "tenant", "--password-file") => once(&mut password_file)?,
+            ("tenant", "--tenant") => once(&mut tenant)?,
+            ("tenant", "--name") => once(&mut name)?,
+            ("tenant", "--root") => once(&mut root)?,
             _ => return Err(format!("unknown flag {flag} for {sub}")),
         }
     }
+    let login_args = |login, realm: String, file: String| -> Result<LoginArgs, String> {
+        Ok(LoginArgs {
+            login,
+            realm: canonical!(RealmId, &realm, "--realm")?,
+            password_file: file.into(),
+        })
+    };
     let need = |v: Option<String>, f: &str| v.ok_or_else(|| format!("{f} is required"));
     let what = match sub.as_str() {
         "ingress-group" => What::IngressGroup {
@@ -177,17 +211,23 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             granted_by: canonical!(PrincipalId, &need(granted, "--granted-by")?, "--granted-by")?,
             login: match (login, realm, password_file) {
                 (None, None, None) => None,
-                (Some(login), Some(realm), Some(file)) => Some(LoginArgs {
-                    login,
-                    realm: canonical!(RealmId, &realm, "--realm")?,
-                    password_file: file.into(),
-                }),
+                (Some(login), Some(realm), Some(file)) => Some(login_args(login, realm, file)?),
                 _ => {
                     return Err(
                         "--login, --realm and --password-file come all three or not at all".into(),
                     );
                 }
             },
+        },
+        "tenant" => What::Tenant {
+            tenant: canonical!(TenantId, &need(tenant, "--tenant")?, "--tenant")?,
+            name: need(name, "--name")?,
+            root: canonical!(PrincipalId, &need(root, "--root")?, "--root")?,
+            login: login_args(
+                need(login, "--login")?,
+                need(realm, "--realm")?,
+                need(password_file, "--password-file")?,
+            )?,
         },
         other => return Err(format!("unknown subcommand {other}")),
     };
@@ -464,6 +504,16 @@ pub(crate) trait SystemWriter {
         seed: &SystemBindingSeed,
         login: Option<&SystemLoginSeed>,
     ) -> Result<SystemSeedOutcome, String>;
+    /// Runs `bed_system_seed::seed_tenant_root`'s transaction for `seed` and its root's `login`.
+    ///
+    /// # Errors
+    /// As [`SystemWriter::ingress_group`].
+    fn tenant(
+        &self,
+        a: &Args,
+        seed: &TenantRootSeed,
+        login: &SystemLoginSeed,
+    ) -> Result<SystemSeedOutcome, String>;
 }
 
 /// The real store: TiKV through PD, over the meta-plane link the arguments name.
@@ -526,6 +576,14 @@ impl SystemWriter for TikvWriter {
         login: Option<&SystemLoginSeed>,
     ) -> Result<SystemSeedOutcome, String> {
         Self::on_store(a, async |c| seed_system_binding(c, seed, login).await)
+    }
+    fn tenant(
+        &self,
+        a: &Args,
+        seed: &TenantRootSeed,
+        login: &SystemLoginSeed,
+    ) -> Result<SystemSeedOutcome, String> {
+        Self::on_store(a, async |c| seed_tenant_root(c, seed, login).await)
     }
 }
 
@@ -594,6 +652,14 @@ fn fresh_credential() -> Result<CredentialId, String> {
 enum Input {
     Group(IngressGroup),
     Binding(SystemBindingSeed, Option<SystemLoginSeed>),
+    Tenant(TenantRootSeed, SystemLoginSeed),
+}
+
+/// `l`'s account: the password file read by its rules, the login and password by the product's, a fresh credential ID.
+fn login_seed(l: &LoginArgs) -> Result<SystemLoginSeed, String> {
+    let password = read_password_file(&l.password_file)?;
+    SystemLoginSeed::new(l.realm, &l.login, fresh_credential()?, &password)
+        .map_err(|e| e.to_string())
 }
 
 fn input(a: &Args) -> Result<Input, String> {
@@ -626,17 +692,32 @@ fn input(a: &Args) -> Result<Input, String> {
                     e.code().name().unwrap_or("an unregistered code")
                 )
             })?;
-            let login = match login {
-                None => None,
-                Some(l) => {
-                    let password = read_password_file(&l.password_file)?;
-                    Some(
-                        SystemLoginSeed::new(l.realm, &l.login, fresh_credential()?, &password)
-                            .map_err(|e| e.to_string())?,
-                    )
-                }
-            };
+            let login = login.as_ref().map(login_seed).transpose()?;
             Ok(Input::Binding(s, login))
+        }
+        What::Tenant {
+            tenant,
+            name,
+            root,
+            login,
+        } => {
+            // the TenantName rule: one spelling, never folded or trimmed
+            let name = TenantName::parse(name)
+                .ok()
+                .filter(|n| n.as_str() == name)
+                .ok_or("--name is not a canonical tenant name (SEAM-02: lowercase, 1-63 bytes)")?;
+            let s = TenantRootSeed {
+                tenant: *tenant,
+                name,
+                root: *root,
+            };
+            tenant_rows(&s).map_err(|e| {
+                format!(
+                    "the tenant breaks a record rule: {}",
+                    e.code().name().unwrap_or("an unregistered code")
+                )
+            })?;
+            Ok(Input::Tenant(s, login_seed(login)?))
         }
     }
 }
@@ -685,6 +766,16 @@ fn seed(a: &Args, writer: &dyn SystemWriter) -> Result<String, String> {
             }
             (outcome, report)
         }
+        Input::Tenant(s, login) => (
+            writer.tenant(a, s, login)?,
+            // SEAM-14 INV-AUZ-42: the login name only; never the password, its verifier or the credential ID
+            serde_json::json!({
+                "kind": "tenant_root",
+                "tenant_id": s.tenant.to_text(),
+                "root": s.root.to_text(),
+                "login": login.login().as_str(),
+            }),
+        ),
     };
     let written = match outcome {
         SystemSeedOutcome::Written => true,
