@@ -14,8 +14,16 @@
 //! Canonical bytes: the lint admits property names `[a-z][a-z0-9_]{0,63}` only, numbers as integers or exact-number
 //! strings, and this workspace's `serde_json` keeps object keys sorted (no `preserve_order`), so `serde_json::to_vec`
 //! of a validated value is its JCS form. MD checks that form again on write (`binding_settings::check_settings`).
+//!
+//! (S2.8) A release that declares a `validate` callback for the `bucket_binding` scope has it run on the schema-valid
+//! candidate by the broker's [`SettingsCallback`] (the binding resolver on a product start; SEAM-17 §3.16.6 step 8).
+//! Its verdict decides: VALID stores the settings, INVALID refuses them (`MGT_FIELD_INVALID`), and anything else (no
+//! runner, a candidate the query cannot carry, a failed, crashed or late callback) is `MGT_VALIDATION_UNAVAILABLE`,
+//! never an accepted value (SEAM-17 INV-MGT-39).
 
 use nv_stx_errors::ErrorCode;
+use nv_stx_extension::rpc::callback::{CallbackScope, ValidateQuery, ValidateVerdict};
+use nv_stx_extension_api::errors::ExtError;
 use nv_stx_mgmt_api::pcfg::settings::FieldError;
 use serde_json::Value;
 
@@ -97,17 +105,142 @@ impl StagedDescriptor {
     fn linted(&self) -> Option<nv_stx_mgmt_api::pcfg::LintedDescriptor<'_>> {
         nv_stx_mgmt_api::pcfg::linted_descriptor(self.byte_len, &self.value, &self.package).ok()
     }
+
+    /// (S2.7 task 3 slice 4; ruling R27 item 5) Whether this descriptor declares any secret-bearing field, read fail
+    /// closed from the raw descriptor rather than from the lint's subset: a `fields` entry whose `sensitivity` is
+    /// anything but `plain` (absent included), or anywhere in the `bucket_binding` scope's schema a `writeOnly`, a
+    /// `format` of `nv-stx-secret-ref` (SEAM-17 §3.16.3) or an `x-nv-stx-secret*` keyword. The lint refuses all of
+    /// these at admission today; this check keeps a later widening of the lint from letting a PATCH write a secret.
+    fn has_secret_field(&self) -> bool {
+        fn secret_keyword(v: &Value) -> bool {
+            match v {
+                Value::Object(m) => m.iter().any(|(k, x)| {
+                    k == "writeOnly"
+                        || k.starts_with("x-nv-stx-secret")
+                        || (k == "format" && x.as_str() == Some("nv-stx-secret-ref"))
+                        || secret_keyword(x)
+                }),
+                Value::Array(a) => a.iter().any(secret_keyword),
+                _ => false,
+            }
+        }
+        let field_secret = self
+            .value
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|f| f.get("sensitivity").and_then(Value::as_str) != Some("plain"))
+            });
+        let scope_secret = self
+            .value
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .filter(|s| s.get("scope").and_then(Value::as_str) == Some(BINDING_SCOPE))
+                    .any(|s| s.get("schema").is_some_and(secret_keyword))
+            });
+        field_secret || scope_secret
+    }
 }
 
 /// The SEAM-17 code a field refusal renders as.
 fn field_code(errors: &[FieldError]) -> ErrorCode {
-    let not_integer = errors
-        .first()
-        .is_some_and(|e| e.reason.code() == "MGT_FIELD_NOT_INTEGER");
-    if not_integer {
-        nv_stx_errors::mgt::MGT_FIELD_NOT_INTEGER
-    } else {
-        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    match errors.first().map(|e| e.reason.code()) {
+        Some("MGT_FIELD_NOT_INTEGER") => nv_stx_errors::mgt::MGT_FIELD_NOT_INTEGER,
+        // (slice 4) a PATCH's refused change list: a path naming nothing, a duplicate or an overlap
+        Some("MGT_PATCH_PATH_INVALID") => nv_stx_errors::mgt::MGT_PATCH_PATH_INVALID,
+        _ => nv_stx_errors::mgt::MGT_FIELD_INVALID,
+    }
+}
+
+/// (S2.8) The broker's runner of a release's `config.validate` callback (module docs).
+pub(crate) trait SettingsCallback: Send + Sync {
+    /// Runs the `config.validate` callback of `release` on `query`, for a binding of `namespace`. `Ok` is the verdict
+    /// the worker stated; every `Err` is an unavailable validator, never valid.
+    ///
+    /// # Errors
+    /// The worker's or the launch's own (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`, a timeout, a crash).
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &ValidateQuery,
+    ) -> Result<ValidateVerdict, ExtError>;
+}
+
+/// (S2.8) Where a binding's declared callback runs: the release the binding pins, the broker-derived scope of the
+/// create (the `[tenant, namespace, bucket]` the kernel's grant was minted for, over the live view) with the
+/// namespace's live policy generation, and the runner (`None`: no runner in this build, every write under a declared
+/// callback is refused `MGT_VALIDATION_UNAVAILABLE`).
+pub(crate) struct CallbackSite<'a> {
+    pub(crate) runner: Option<&'a dyn SettingsCallback>,
+    pub(crate) release: [u8; 32],
+    pub(crate) scope: nv_stx_types::NamespaceScope,
+    pub(crate) bucket: [u8; 16],
+    pub(crate) policy_generation: u64,
+}
+
+/// (S2.8) Runs the declared callback on `candidate` (one value per top-level field, as JSON text) under the
+/// descriptor's `schema_digest` (module docs for the verdicts).
+fn run_callback(
+    site: &CallbackSite<'_>,
+    callback: &str,
+    schema_digest: [u8; 32],
+    candidate: &Value,
+) -> Result<(), ErrorCode> {
+    let unavailable = nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE;
+    let Some(runner) = site.runner else {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding create: the release declares a validate callback this build cannot run; settings refused"
+        );
+        return Err(unavailable);
+    };
+    // the query carries the candidate's fields only; one it cannot carry (no field, or outside its bounds) is never
+    // validated by omission
+    let mut fields = candidate.as_object().into_iter().flatten();
+    let query = fields
+        .next()
+        .ok_or(())
+        .and_then(|(f, v)| ValidateQuery::new(f, &v.to_string()).map_err(|_| ()))
+        .and_then(|q| fields.try_fold(q, |q, (f, v)| q.value(f, &v.to_string()).map_err(|_| ())));
+    let Ok(query) = query else {
+        tracing::info!(
+            callback,
+            "binding create: the candidate settings do not fit a validate query; settings refused"
+        );
+        return Err(unavailable);
+    };
+    // Rule (SEAM-17 §3.16.7): the scope is the broker's (the verified chain), never the plugin's
+    let query = query.scope(CallbackScope {
+        authority: 0,
+        tenant_id: Some(*site.scope.tenant.as_bytes()),
+        namespace_id: Some(*site.scope.namespace.as_bytes()),
+        bucket_id: Some(site.bucket),
+        schema_digest: Some(schema_digest),
+        policy_generation: site.policy_generation,
+        development_epoch: 0,
+    });
+    match runner.validate(site.release, *site.scope.namespace.as_bytes(), &query) {
+        Ok(ValidateVerdict::Valid) => Ok(()),
+        Ok(ValidateVerdict::Invalid(findings)) => {
+            // the finding's field and code only: its message is the author's text about tenant values
+            let found: Vec<(&str, &str)> = findings
+                .iter()
+                .map(|f| (f.field_id.as_str(), f.code.as_str()))
+                .collect();
+            tracing::info!(callback, findings = ?found, "binding create: the validate callback refused the settings");
+            Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+        }
+        Err(e) => {
+            tracing::warn!(callback, error = ?e, "binding create: the validate callback did not answer; settings refused");
+            Err(unavailable)
+        }
     }
 }
 
@@ -120,11 +253,13 @@ fn field_code(errors: &[FieldError]) -> ErrorCode {
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` (settings where none are taken, or a refused field), `MGT_FIELD_NOT_INTEGER` (the first
-/// refused field needs an integer), `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the
-/// scope, which this broker cannot run yet; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
+/// refused field needs an integer), `MGT_FIELD_INVALID` too when (S2.8) the declared validate callback refused the
+/// settings, `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the scope that `site`
+/// cannot run or that did not answer; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
 pub(crate) fn binding_settings(
     descriptor: Option<&StagedDescriptor>,
     settings: Option<Value>,
+    site: &CallbackSite<'_>,
 ) -> Result<([u8; 32], Option<Vec<u8>>), ErrorCode> {
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
     let Some(d) = descriptor.filter(|d| d.has_binding_settings()) else {
@@ -136,16 +271,6 @@ pub(crate) fn binding_settings(
     };
     let candidate = settings.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let linted = d.linted().ok_or(invalid)?;
-    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted; this broker cannot run
-    // one yet, so the write is refused (dependency_unavailable) and nothing is stored, never accepted unchecked
-    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
-        tracing::info!(
-            scope = BINDING_SCOPE,
-            callback,
-            "binding create: the release declares a validate callback this broker cannot run; settings refused"
-        );
-        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
-    }
     linted
         .validate_settings(BINDING_SCOPE, &candidate)
         .map_err(|errors| {
@@ -153,8 +278,118 @@ pub(crate) fn binding_settings(
             tracing::info!(fields = ?pointers, "binding create: settings refused by the descriptor");
             field_code(&errors)
         })?;
+    // SEAM-17 INV-MGT-39: (S2.8) a declared validate callback runs on the schema-valid candidate before any value is
+    // accepted (§3.16.6 step 8); only its explicit VALID verdict lets the settings be stored
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        run_callback(site, callback, d.schema_digest, &candidate)?;
+    }
     let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
     Ok((d.schema_digest, Some(bytes)))
+}
+
+/// (S2.7 task 3 slice 4) A binding's stored settings as the configuration's `values`: the object they hold, or `{}` for a
+/// configless binding.
+///
+/// # Errors
+/// `ERR_INTERNAL` for stored bytes that are not a JSON object (MD checks their canonical form on every read).
+pub(crate) fn config_values(settings: Option<&[u8]>) -> Result<Value, ErrorCode> {
+    match settings {
+        None => Ok(Value::Object(serde_json::Map::new())),
+        Some(b) => serde_json::from_slice::<Value>(b)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(nv_stx_errors::err::ERR_INTERNAL),
+    }
+}
+
+/// (S2.7 task 3 slice 4) A `PATCH P/config`'s new settings (SEAM-17 §3.16.6 steps 3, 5 and 7, the minimal subset) for a
+/// binding pinning `pinned` whose stored settings are `current`, under `descriptor` (the staged release's; `None`: no
+/// descriptor configured): the canonical settings to store (`None` for a configless binding) and how many of the
+/// changes' paths changed value.
+///
+/// - A configless pinned schema takes no settings: an empty change list changes nothing, any change is refused.
+/// - Otherwise the staged descriptor must be the one the binding pins; `changes` merge into the stored values
+///   (`apply_changes`), and the complete candidate is validated under the `bucket_binding` scope (`validate_settings`).
+///
+/// # Errors
+/// `MGT_PATCH_PATH_INVALID` (a change list `apply_changes` refuses), `MGT_FIELD_INVALID` or `MGT_FIELD_NOT_INTEGER` (a
+/// refused value; a change of a configless binding), `MGT_VALIDATION_UNAVAILABLE` (a declared `validate` callback this
+/// broker cannot run), `EXT_PROVIDER_MISSING` (this node does not hold the pinned release's descriptor),
+/// `ERR_FEATURE_PLANNED` (the pinned descriptor declares a secret field, refused fail closed), `ERR_INTERNAL`
+/// (stored settings that do not parse). The problem never echoes a value or a path (SEAM-17 §3.8).
+pub(crate) fn binding_patch(
+    descriptor: Option<&StagedDescriptor>,
+    pinned: &[u8],
+    current: Option<&[u8]>,
+    changes: &[nv_stx_mgmt_api::pcfg::settings::Change],
+) -> Result<(Option<Vec<u8>>, u32), ErrorCode> {
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    if nv_stx_metadata::records::binding_settings::is_configless(pinned) {
+        // a configless binding has no values to change
+        return if changes.is_empty() {
+            Ok((current.map(<[u8]>::to_vec), 0))
+        } else {
+            tracing::info!(
+                changes = changes.len(),
+                "binding config update: a configless binding takes no settings; refused"
+            );
+            Err(invalid)
+        };
+    }
+    // SEAM-16 INV-EXT-18: values are checked only against the descriptor the binding pins, never another release's
+    let Some(d) = descriptor.filter(|d| d.schema_digest.as_slice() == pinned) else {
+        tracing::warn!(
+            "binding config update: this node holds no descriptor of the pinned schema; refused"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    // ruling R27 item 5: a descriptor with a secret field is refused before any value is merged or validated, fail
+    // closed; secret references (SEAM-17 §3.16.6 step 6) are a later slice's, never a plain write
+    if d.has_secret_field() {
+        tracing::info!(
+            "binding config update: the pinned descriptor declares a secret field; refused (planned)"
+        );
+        return Err(nv_stx_errors::err::ERR_FEATURE_PLANNED);
+    }
+    if !d.has_binding_settings() {
+        return Err(invalid);
+    }
+    let linted = d.linted().ok_or(invalid)?;
+    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted (as on create)
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding config update: the release declares a validate callback this broker cannot run; refused"
+        );
+        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
+    }
+    let stored = config_values(current)?;
+    let refused = |what: &'static str| {
+        move |errors: Vec<FieldError>| {
+            let pointers: Vec<&str> = errors.iter().map(|e| e.pointer.as_str()).collect();
+            tracing::info!(fields = ?pointers, what, "binding config update refused by the descriptor");
+            field_code(&errors)
+        }
+    };
+    let candidate = linted
+        .apply_changes(BINDING_SCOPE, &stored, changes)
+        .map_err(refused("changes"))?;
+    linted
+        .validate_settings(BINDING_SCOPE, &candidate)
+        .map_err(refused("values"))?;
+    let changed = changes
+        .iter()
+        .filter(|c| {
+            let path = match c {
+                nv_stx_mgmt_api::pcfg::settings::Change::Set { path, .. }
+                | nv_stx_mgmt_api::pcfg::settings::Change::Unset { path } => path.as_str(),
+            };
+            stored.pointer(path) != candidate.pointer(path)
+        })
+        .count();
+    let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
+    Ok((Some(bytes), u32::try_from(changed).map_err(|_| invalid)?))
 }
 
 #[cfg(test)]

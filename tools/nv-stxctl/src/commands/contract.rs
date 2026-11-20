@@ -421,6 +421,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.config.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         read, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         PATCH, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.get",
         ApiCallOnly,
         Some("a later slice"),
@@ -435,14 +451,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 12
+    // /dev/v1: 11
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),
     dev("dev.sessions.checkpoints.restore", "slice 7"),
     dev("dev.sessions.checkpoints.export", "slice 7"),
     dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.bundles.export", "slice 7"),
     dev("dev.sessions.requests.explanation.get", "slice 7"),
     dev("dev.sessions.jobs.explanation.get", "slice 7"),
     dev("dev.sessions.traces.query", "slice 7"),

@@ -54,8 +54,9 @@ pub(crate) const MAX_WORKERS: usize = 7;
 
 /// Makes the launcher of one slot for one release's executable.
 pub(crate) trait SlotLaunch: Send + Sync {
-    /// The launcher of slot `slot` serving `exe`, its workers granted `granted` (the release's requests the operator
-    /// grants; module doc) and (S85) `state`, their binding's private state when `state.private` is granted.
+    /// The launcher of slot `slot` serving `exe`, whose worker's host grant holds at most `capabilities` (S4.23 task 5):
+    /// the release's requests the operator grants (S3.8; module doc), and (S85) `state`, their binding's private state
+    /// when `state.private` is granted.
     ///
     /// # Errors
     /// Why no launcher exists for the slot (a uid outside the pool).
@@ -63,28 +64,126 @@ pub(crate) trait SlotLaunch: Send + Sync {
         &self,
         slot: u32,
         exe: PinnedExecutable,
-        granted: Vec<String>,
+        capabilities: &[String],
         state: Option<StateGrant>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError>;
 }
 
+/// (S4.23 task 5) The operator's webhook destinations and the TLS trust they are reached under (the product
+/// `[webhook_egress]` table, read once at start): the most any worker's egress reaches.
+pub(crate) type WebhookReach = (
+    Arc<nv_stx_extension::broker::egress::WebhookDestinations>,
+    nv_stx_extension::broker::egress::EgressNet,
+);
+
+/// (S4.23 task 5) The reach of the validated table `table` (`[webhook_egress]`, or `[dev_worker]`'s destinations): each
+/// destination's key and the trust anchors read once, at start, by the broker's reader. `Err` (a file that cannot be
+/// read, a destination the broker refuses) stops the start, so no worker runs without the reach it was configured
+/// with; the message names the rule and the destination, never the key or the URL.
+pub(crate) fn webhook_reach(
+    table: &str,
+    h: &crate::config::DevWebhooks,
+) -> std::io::Result<WebhookReach> {
+    use nv_stx_extension::broker::egress::{
+        EgressNet, WebhookDestination, WebhookDestinations, webhook_files,
+    };
+    use nv_stx_types::generation::ConfigGeneration;
+    use nv_stx_types::id::NamespaceId;
+    let invalid = |what: &str, why: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("[{table}] {what}: {why}"),
+        )
+    };
+    let mut items = Vec::with_capacity(h.destinations.len());
+    for d in &h.destinations {
+        let what = format!("webhook_destination {:?}", d.name);
+        let key = webhook_files::read_key_file(&d.key_file).map_err(|e| invalid(&what, &e))?;
+        let ns = NamespaceId::from_bytes(d.namespace)
+            .map_err(|_| invalid(&what, &"namespace is not an ns_ ID"))?;
+        items.push(
+            WebhookDestination::new(&d.name, ns, &d.url, key).map_err(|e| invalid(&what, &e))?,
+        );
+    }
+    // one configuration generation for the process's lifetime: read once, before any launch
+    let generation = ConfigGeneration::new(1)
+        .ok_or_else(|| invalid("webhook_destination", &"configuration generation 1"))?;
+    let set = WebhookDestinations::new(generation, items)
+        .map_err(|e| invalid("webhook_destination", &e))?;
+    let pem = webhook_files::read_bounded_file(&h.trust_anchors, webhook_files::MAX_ANCHOR_FILE)
+        .map_err(|e| invalid("webhook_trust_anchors", &e))?;
+    let net =
+        EgressNet::production_from_pem(&pem).map_err(|e| invalid("webhook_trust_anchors", &e))?;
+    Ok((Arc::new(set), net))
+}
+
 /// The production slots: storage's `nvstx-worker@<uid>` units through systemd and polkit ([`crate::workers::POOL`]).
-pub(crate) struct SystemdSlots;
+/// (S4.23 task 5) Each launch's host grant is its release's declared capabilities narrowed to the unit's set
+/// (`HostGrant::of`, SEAM-16 INV-EXT-14), with an egress only when the release declares `egress:https-webhook-v1`, to
+/// the destinations of the worker key's own namespace only (INV-EXT-15, INV-EXT-60); a key with no namespace, or a
+/// node with no `[webhook_egress]`, gets none.
+#[derive(Default)]
+pub(crate) struct SystemdSlots {
+    reach: Option<WebhookReach>,
+}
+
+impl SystemdSlots {
+    /// The slots, reaching `reach`'s webhook destinations (`None`: no worker has egress).
+    pub(crate) fn new(reach: Option<WebhookReach>) -> Self {
+        Self { reach }
+    }
+}
+
+/// (S4.23 task 5) The host grant of a worker of a release declaring `capabilities`, with `reach` (module rules on
+/// [`SystemdSlots`]).
+pub(crate) fn grant_resolver(
+    capabilities: &[String],
+    reach: Option<WebhookReach>,
+) -> nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver {
+    use nv_stx_extension::broker::egress::{Egress, WebhookEgress};
+    use nv_stx_extension::sandbox::unit_launch::HostGrant;
+    use nv_stx_types::id::{BindingId, NamespaceId};
+    let capabilities = capabilities.to_vec();
+    let egress_declared = capabilities.iter().any(|c| c == EGRESS_CAPABILITY);
+    Arc::new(move |key: &WorkerKey| {
+        // SEAM-16 INV-EXT-15: the egress is scoped to the namespace the worker key names, never another
+        let egress = match (&reach, key.namespace) {
+            (Some((set, net)), Some(ns)) if egress_declared => NamespaceId::from_bytes(ns)
+                .ok()
+                .zip(BindingId::from_bytes(key.binding).ok())
+                .map(|(ns, binding)| {
+                    Box::new(WebhookEgress::new(
+                        Arc::clone(set),
+                        binding,
+                        ns,
+                        net.clone(),
+                    )) as Box<dyn Egress>
+                }),
+            _ => None,
+        };
+        Some(HostGrant::of(&capabilities, egress))
+    })
+}
+
+/// The capability a worker's webhook egress needs (SEAM-16 hosting row `egress:https-webhook-v1`).
+pub(crate) const EGRESS_CAPABILITY: &str = "egress:https-webhook-v1";
 
 impl SlotLaunch for SystemdSlots {
     fn launcher(
         &self,
         slot: u32,
         exe: PinnedExecutable,
-        granted: Vec<String>,
+        capabilities: &[String],
         state: Option<StateGrant>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
         use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
         SystemdLauncher::for_release(WorkerUnits::system(crate::workers::POOL), slot, exe)
-            .map(|l| match grant_of(granted, state) {
-                Some(g) => l.with_grants(g),
-                None => l,
-            })
+            .map(
+                |l| match grant_of(capabilities, self.reach.clone(), state) {
+                    Some(g) => l.with_grants(g),
+                    None => l,
+                },
+            )
             .map(|l| Box::new(l) as Box<dyn WorkerLauncher>)
             .map_err(|e| {
                 tracing::error!(slot, error = ?e, "resolver: no launcher for a storage slot");
@@ -113,25 +212,46 @@ impl StateGrant {
     }
 }
 
-/// (S3.8) The unit's host grant of `granted` (the release's requests the operator grants): `None` when nothing is
-/// granted, so no grant is installed and every host call is denied, as before S3.8. (S85) With `state`, a launch of
-/// that binding's key also gets its state store (installed only if `state.private` is granted, `HostGrant::with_state`).
+/// (S3.8) The unit's host grant of `granted` (the release's requests the operator grants), with `reach` as
+/// [`grant_resolver`] takes it: `None` when nothing is granted, so no grant is installed and every host call is denied,
+/// as before S3.8. (S85) With `state`, a launch of that binding's key also gets its state store (installed only if
+/// `state.private` is granted, `HostGrant::with_state`).
 pub(crate) fn grant_of(
-    granted: Vec<String>,
+    granted: &[String],
+    reach: Option<WebhookReach>,
     state: Option<StateGrant>,
 ) -> Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver> {
-    use nv_stx_extension::sandbox::unit_launch::HostGrant;
     if granted.is_empty() {
         return None;
     }
-    // SEAM-16 INV-EXT-15: no egress on this route (no destinations are configured for it)
+    let inner = grant_resolver(granted, reach);
     Some(Arc::new(move |key| {
-        let g = HostGrant::of(&granted, None);
+        let g = inner(key)?;
         Some(match state.as_ref().and_then(|s| s.for_key(key)) {
             Some(store) => g.with_state(store),
             None => g,
         })
     }))
+}
+
+/// (S4.23 task 5; nv-stx2's SEAM-19 answer 10) Stops each of `slots`' worker units before storage serves, so a unit a
+/// crashed storage left running is never adopted; each `stop` is allowed by the shipped polkit rule. A failed stop is
+/// logged and the start goes on: the resolver never reuses a slot's running unit (each launch starts it afresh).
+pub(crate) fn stop_slots(slots: impl IntoIterator<Item = u32>) {
+    use nv_stx_extension::sandbox::unit_launch::systemd::WorkerUnits;
+    let units = WorkerUnits::system(crate::workers::POOL);
+    for slot in slots {
+        if let Err(e) = units.stop(slot) {
+            tracing::warn!(slot, error = ?e, "resolver: a worker slot's unit did not stop at start");
+        }
+    }
+}
+
+/// The slot uids a product resolver uses: storage's first [`MAX_WORKERS`].
+pub(crate) fn product_slots() -> impl Iterator<Item = u32> {
+    nv_stx_config::worker_slots::SlotUid::all()
+        .map(nv_stx_config::worker_slots::SlotUid::get)
+        .take(MAX_WORKERS)
 }
 
 /// A boxed launcher as the supervisor's launcher type.
@@ -274,16 +394,14 @@ impl Resolver {
         self
     }
 
-    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd, under the
+    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through `slots`, under the
     /// operator's grant `capabilities`.
-    pub(crate) fn product(store: Arc<dyn ReleaseStore>, capabilities: Vec<String>) -> Self {
-        Self::new(
-            store,
-            Arc::new(SystemdSlots),
-            nv_stx_config::worker_slots::SlotUid::all()
-                .map(nv_stx_config::worker_slots::SlotUid::get),
-        )
-        .with_operator_grant(capabilities)
+    pub(crate) fn product(
+        store: Arc<dyn ReleaseStore>,
+        slots: SystemdSlots,
+        capabilities: Vec<String>,
+    ) -> Self {
+        Self::new(store, Arc::new(slots), product_slots()).with_operator_grant(capabilities)
     }
 
     /// The worker of the binding `b` (module rules): its entry, or a new one on a free or evicted slot.
@@ -378,7 +496,7 @@ impl Resolver {
             .collect();
         // (S85) its binding's state store when state.private is granted
         let state = self.state_grant(b, &granted);
-        let launcher = match self.slots.launcher(slot, release.exe, granted, state) {
+        let launcher = match self.slots.launcher(slot, release.exe, &granted, state) {
             Ok(l) => l,
             Err(e) => {
                 s.free.push(slot);
@@ -484,6 +602,64 @@ impl BoundWorker {
     /// The release digest the worker pins (the `ext.hook` span's package).
     pub(crate) fn release(&self) -> [u8; 32] {
         self.key.digest
+    }
+
+    /// (S4.23 task 5) Delivers one `object.committed` event to this binding's worker, under its own key and settings
+    /// (SEAM-16 INV-EXT-29), as a job under `lease` when one is given.
+    ///
+    /// # Errors
+    /// The supervisor's: a launch, crash, deadline or session failure, or the observer's own refusal.
+    pub(crate) fn observe(
+        &self,
+        hook: HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn nv_stx_extension::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.supervisor
+            .observe_configured(&self.key, &self.config, hook, object, deadline, lease)
+    }
+
+    /// (S2.8) Runs the release's `config.validate` callback on `query` on this worker, within the callback wall time.
+    ///
+    /// # Errors
+    /// The supervisor's: a launch, crash, deadline or session failure, or a verdict the session refused.
+    pub(crate) fn validate(
+        &self,
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        self.supervisor.validate_configured(
+            &self.key,
+            &self.config,
+            query,
+            nv_stx_extension::rpc::callback::CALLBACK_WALL_TIME,
+        )
+    }
+}
+
+/// (S2.8) A release's `config.validate` callback runs on a preview worker of that release: keyed to no binding (the
+/// all-zero binding ID, generation 0) in the create's namespace, launched with no settings. It is never the worker of a
+/// binding, so a candidate never reaches a binding's worker as its configuration, and the key names no `BindingId`, so
+/// the host grant holds no egress (SEAM-17 §3.16.7: no network; [`grant_resolver`]).
+impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        let preview = Bound {
+            binding: [0; 16],
+            generation: 0,
+            release,
+            settings: None,
+            namespace: Some(namespace),
+            // no derived-output grant: a preview worker publishes nothing
+            output: None,
+            // no stored read names a preview: it writes no gate receipt and no release row
+            set_generation: 0,
+        };
+        self.bound(&preview)?.validate(query)
     }
 }
 

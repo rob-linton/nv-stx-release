@@ -45,7 +45,7 @@ pub(crate) const PUT_INSPECT: u32 = 2;
 /// The `object.pre-publish` hook code (SEAM-16 hook catalogue).
 pub(crate) const PRE_PUBLISH: u32 = 6;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
-const OBJECT_COMMITTED: u32 = 8;
+pub(crate) const OBJECT_COMMITTED: u32 = 8;
 /// The `get.admit` hook code (SEAM-16 hook catalogue).
 pub(crate) const GET_ADMIT: u32 = 9;
 
@@ -139,8 +139,9 @@ pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
 }
 
 /// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
-/// validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the settings' length
-/// only (tenant data).
+/// validated settings (canonical JSON, field 32; `None` for a configless binding). (S3.5 part (c)) With the
+/// DestinationGrant its field 17 `output` names, the pointer its derived outputs publish under (`None`: the binding
+/// publishes no derived output). `Debug` shows the settings' length only (tenant data).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) binding: [u8; 16],
@@ -148,6 +149,7 @@ pub(crate) struct Bound {
     /// (S2.7 3e) The release the binding pins: the worker key's digest.
     pub(crate) release: [u8; 32],
     pub(crate) settings: Option<Vec<u8>>,
+    pub(crate) output: Option<nv_stx_types::id::DestinationGrantId>,
     /// (S3.3, WP-D2-03 tasks 1-2) The bucket's binding-set generation, from the head row of the read that named this
     /// binding (SEAM-03 INV-MD-38): the generation its gate receipts and its version release row record. 0 only for a
     /// binding not named by a stored read ([`bound_from`] alone, tests).
@@ -163,6 +165,32 @@ pub(crate) struct Bound {
     pub(crate) bucket: Option<[u8; 16]>,
 }
 
+impl Bound {
+    /// The binding `b` as a hook runs under it; `None` when a field fails its check. Every stored binding passed R22
+    /// on read, so this never fails; a failure is no binding, never a guess (an output grant that fails its check is
+    /// never read as "no output").
+    pub(crate) fn of(b: &PluginBinding) -> Option<Self> {
+        let release = b.release().ok()?;
+        let binding = <[u8; 16]>::try_from(b.binding_id.as_slice()).ok()?;
+        let output = match &b.output {
+            None => None,
+            Some(o) => Some(o.grant().ok()?),
+        };
+        Some(Self {
+            binding,
+            generation: b.generation,
+            release,
+            settings: b.settings.clone(),
+            output,
+            set_generation: 0,
+            // the read's scope names it (`resolved_plans`); a binding row never does
+            namespace: None,
+            tenant: None,
+            bucket: None,
+        })
+    }
+}
+
 impl core::fmt::Debug for Bound {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Bound")
@@ -174,6 +202,7 @@ impl core::fmt::Debug for Bound {
             .field("tenant", &self.tenant)
             .field("bucket", &self.bucket)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .field("output", &self.output)
             .finish()
     }
 }
@@ -192,6 +221,34 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     plan_in(t, bucket, Serves::One(package), OBJECT_COMMITTED).await
 }
 
+/// (S4.23 task 5) Part 2 on a resolving host (a product start): the `object.committed` plan of `bucket` over every
+/// release, each resolved per binding from the node's release store ([`Serves::Resolved`]), with the binding it runs
+/// under keyed to `namespace`, the namespace whose outbox the event was read from (the worker key's namespace, which
+/// scopes its egress, SEAM-16 INV-EXT-15). A bucket with no records takes the empty plan: a product host has no
+/// `[dev_gate]` list, so nothing is looked up, launched or delivered for it (INV-EXT-38).
+///
+/// # Errors
+/// The read's own failure; the caller holds the event.
+pub(crate) async fn committed_plan_resolved_in<T: GuardedTxn>(
+    t: &mut T,
+    bucket: BucketId,
+    namespace: [u8; 16],
+) -> Result<(Plan, Option<Bound>), MdError> {
+    let (plan, b) = plan_in(t, bucket, Serves::Resolved, OBJECT_COMMITTED).await?;
+    let plan = if plan == Plan::NoRecords {
+        Plan::Empty
+    } else {
+        plan
+    };
+    Ok((
+        plan,
+        b.map(|b| Bound {
+            namespace: Some(namespace),
+            ..b
+        }),
+    ))
+}
+
 /// The `hook` plan of one page of a bucket's bindings, with the binding it runs under.
 /// - `Run`: the one active binding of this release subscribed to `hook`. Two would need two settings in one worker:
 ///   the plan becomes `Refuse(EXT_PROVIDER_UNAVAILABLE)`, so a PUT is refused and an event held, never run under
@@ -205,23 +262,7 @@ fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, O
     let of_release = |b: &&PluginBinding| {
         b.subscription(hook).is_some() && b.release().is_ok_and(|r| serves.serves(r))
     };
-    let bound_of = |b: &PluginBinding| {
-        // every stored binding passed R22 on read, so this never fails; a failure is no binding, never a guess
-        let release = b.release().ok()?;
-        <[u8; 16]>::try_from(b.binding_id.as_slice())
-            .ok()
-            .map(|binding| Bound {
-                binding,
-                generation: b.generation,
-                release,
-                settings: b.settings.clone(),
-                set_generation: 0,
-                // the read's scope names it (`resolved_plans`); a binding row never does
-                namespace: None,
-                tenant: None,
-                bucket: None,
-            })
-    };
+    let bound_of = Bound::of;
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
         match (it.next(), it.next()) {
             (Some(b), None) => Some(b),
@@ -390,6 +431,8 @@ mod tests {
                 deadline_ms: 2_000,
             }],
             order: 1,
+            output: None,
+            created_by: None,
             settings: None,
         }
     }
@@ -557,6 +600,7 @@ mod tests {
                 generation: 3,
                 release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+                output: None,
                 set_generation: 0,
                 namespace: None,
                 tenant: None,

@@ -1309,7 +1309,7 @@
       "NodeInventory": {
         "type": "object",
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
-        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "content_digest"],
+        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "debug_qualification", "content_digest"],
         "properties": {
           "schema": { "type": "string", "enum": ["nv-stx.top.node-inventory-report/1"] },
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -1359,6 +1359,18 @@
                 "kind": { "type": "string", "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"] },
                 "claim": { "$ref": "#/components/schemas/InventoryClaim" }
               }
+            }
+          },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "type": ["object", "null"],
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "properties": {
+              "lockdown": { "type": ["string", "null"], "enum": ["none", "integrity", "confidentiality", null] },
+              "ptrace_scope": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "core_pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": "^[ -~]+$" },
+              "perf_event_paranoid": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "memlock": { "type": ["string", "null"], "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$" }
             }
           },
           "content_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
@@ -2466,11 +2478,11 @@
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin or system.infrastructure-admin (the system root's first grant is system.super-admin only); an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
         "required": ["principal_id", "role"],
         "properties": {
           "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
-          "role": { "type": "string", "enum": ["system.super-admin"] },
+          "role": { "type": "string", "enum": ["system.super-admin", "system.infrastructure-admin"] },
           "not_after": { "type": "string", "format": "date-time" }
         }
       },
@@ -2523,10 +2535,18 @@
       "PluginBindingCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "required": ["installation_id", "release_digest", "subscriptions"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "output": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["destination_grant"],
+            "properties": {
+              "destination_grant": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+            }
+          },
           "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
           "subscriptions": {
             "type": "array",
@@ -2575,6 +2595,40 @@
         "properties": {
           "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "PluginBindingConfigPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["schema_digest", "changes"],
+        "properties": {
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "changes": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op", "path"],
+              "properties": {
+                "op": { "type": "string", "enum": ["set", "unset"] },
+                "path": { "type": "string", "pattern": "^(/[a-z][a-z0-9_]{0,63})+$" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              }
+            }
+          }
+        }
+      },
+      "PluginBindingConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "required": ["revision", "schema_digest"],
+        "properties": {
+          "values": { "type": "object" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
         }
       },
       "PluginBindingView": {

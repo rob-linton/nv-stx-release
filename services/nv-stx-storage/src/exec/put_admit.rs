@@ -546,50 +546,17 @@ pub(crate) fn supervised(
 pub(crate) fn grants(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver>> {
-    use nv_stx_extension::broker::egress::{
-        Egress, EgressNet, WebhookDestination, WebhookDestinations, WebhookEgress, webhook_files,
-    };
+    use nv_stx_extension::broker::egress::{Egress, WebhookEgress};
     use nv_stx_extension::sandbox::unit_launch::HostGrant;
     use nv_stx_extension::supervisor::WorkerKey;
-    use nv_stx_types::generation::ConfigGeneration;
     use nv_stx_types::id::{BindingId, NamespaceId};
+    const DEV_WORKER_TABLE: &str = "dev_worker";
     if w.capabilities.is_empty() {
         return Ok(None);
     }
-    // the rule broken and the destination's name, never the key or the URL
-    let invalid = |what: &str, why: &dyn std::fmt::Display| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("[dev_worker] {what}: {why}"),
-        )
-    };
     let reach = match &w.webhooks {
         None => None,
-        Some(h) => {
-            let mut items = Vec::with_capacity(h.destinations.len());
-            for d in &h.destinations {
-                let what = format!("webhook_destination {:?}", d.name);
-                let key =
-                    webhook_files::read_key_file(&d.key_file).map_err(|e| invalid(&what, &e))?;
-                let ns = NamespaceId::from_bytes(d.namespace)
-                    .map_err(|_| invalid(&what, &"namespace is not an ns_ ID"))?;
-                items.push(
-                    WebhookDestination::new(&d.name, ns, &d.url, key)
-                        .map_err(|e| invalid(&what, &e))?,
-                );
-            }
-            // one configuration generation for the process's lifetime: read once, before any launch
-            let generation = ConfigGeneration::new(1)
-                .ok_or_else(|| invalid("webhook_destination", &"configuration generation 1"))?;
-            let set = WebhookDestinations::new(generation, items)
-                .map_err(|e| invalid("webhook_destination", &e))?;
-            let pem =
-                webhook_files::read_bounded_file(&h.trust_anchors, webhook_files::MAX_ANCHOR_FILE)
-                    .map_err(|e| invalid("webhook_trust_anchors", &e))?;
-            let net = EgressNet::production_from_pem(&pem)
-                .map_err(|e| invalid("webhook_trust_anchors", &e))?;
-            Some((Arc::new(set), net))
-        }
+        Some(h) => Some(super::resolver::webhook_reach(DEV_WORKER_TABLE, h)?),
     };
     let capabilities = w.capabilities.clone();
     Ok(Some(Arc::new(move |key: &WorkerKey| {

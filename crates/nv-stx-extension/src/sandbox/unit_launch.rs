@@ -474,6 +474,32 @@ impl UnitWorker {
             .inspect(hook, context, input, window, bytes, deadline)
     }
 
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (S2.8; cut to the 2 s callback wall time
+    /// by the session), bound to the release this unit was started from. `Ok` is the verdict the worker stated
+    /// explicitly; every `Err` is an unavailable validator, never valid. A callback acts for no operation, so it names
+    /// no `ReconcileRef`.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a missing or contradictory verdict, a timeout, a crash or a broken session.
+    pub fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_validate(context, query, digest, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
     /// given (the invocation may then heartbeat and checkpoint). `Ok` is the worker's `Ack`; an `Err` never changes the
     /// PUT the event describes (SEAM-16 INV-EXT-24). The correlation is fresh per delivery, as the local worker's is.
