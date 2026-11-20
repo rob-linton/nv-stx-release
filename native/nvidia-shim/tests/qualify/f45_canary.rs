@@ -471,10 +471,10 @@ fn child(o: &Opts) -> ExitCode {
     let base = self_base();
     let (j, _) = stage("child_start", base);
     eprintln!("{j}");
-    let kept = init_ucx(o, base, &mut |j, _| eprintln!("{j}"));
+    // the context and worker stay alive (never cleaned up) while the stack overflows
+    let _kept = init_ucx(o, base, &mut |j, _| eprintln!("{j}"));
     eprintln!("{{\"child\":\"overflowing the main thread stack\"}}");
     let n = recurse(0);
-    drop(kept);
     eprintln!("{{\"child\":\"returned from recursion (unexpected)\",\"n\":{n}}}");
     ExitCode::from(3)
 }
