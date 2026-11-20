@@ -892,6 +892,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         ),
     ]),
     node(
+        "service-upgrades.list",
+        &["service-upgrades", "list"],
+        &[R("system.service_upgrades.list")],
+        &[],
+        "Lists the node's service upgrades (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "service-upgrades.show",
+        &["service-upgrades", "show"],
+        &[R("system.service_upgrades.get")],
+        &[Arg::pos("upgrade_id")],
+        "One service upgrade's view: its state and, once failed, its failure.",
+    ),
+    node(
+        "service-upgrades.cancel",
+        &["service-upgrades", "cancel"],
+        &[R("system.service_upgrades.cancel")],
+        &[Arg::pos("upgrade_id"), KEY],
+        "Cancels a service upgrade (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "upgrades.list",
+        &["upgrades", "list"],
+        &[R("system.upgrades.list")],
+        &[],
+        "Lists the node's core upgrades (a reserved row, stage M1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
         "upgrades.plan",
         &["upgrades", "plan"],
         &[R("system.upgrades.create")],
@@ -916,9 +947,38 @@ pub(crate) const COMMANDS: &[Command] = &[
         "upgrades.show",
         &["upgrades", "show"],
         &[R("system.upgrades.get")],
-        &[Arg::pos("upgrade_id")],
-        "One core upgrade.",
-    ),
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+        ],
+        "One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["upgrades", "show", "op_00000000000000000000000001"],
+        &[
+            "upgrades",
+            "show",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "the view; with --wait, completed"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            13,
+            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+             limit",
+        ),
+        (
+            17,
+            "--wait: still in progress at the limit; the upgrade continues on the node and result is the last view",
+        ),
+    ]),
     node(
         "console.bindings.show",
         &["console", "bindings", "show"],
