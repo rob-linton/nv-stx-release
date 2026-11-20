@@ -1197,6 +1197,8 @@ pub(crate) async fn product_prestart(
                 let resolver = crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
                     crate::exec::resolver::SystemdSlots::new(reach),
+                    // S3.8: under the operator's grant (`[plugins] capabilities`)
+                    cfg.plugin_capabilities.clone(),
                 )
                 .with_meters(plugin_meters.clone());
                 // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
@@ -1863,6 +1865,13 @@ async fn start_and_serve(
                         // every GET's resolved version, a required gate before any byte (INV-EXT-23)
                         let host = if w.get_admit {
                             host.with_get_admit(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
+                        // S3.8 slice 8 (`[dev_worker] put_inspect`): the same supervised worker answers put.inspect on a
+                        // whole PutObject's first window, a required gate at W2 before it is staged
+                        let host = if w.put_inspect {
+                            host.with_put_inspect(s.gate.clone(), w.release_digest)
                         } else {
                             host
                         };

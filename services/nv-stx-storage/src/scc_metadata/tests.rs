@@ -2781,7 +2781,8 @@ fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
 }
 
 /// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs
-/// (put.admit, object.pre-publish, get.admit); any other (object.committed, put.inspect) is named and refused.
+/// (put.admit, (S3.8) put.inspect, object.pre-publish, get.admit); any other (object.committed, head.admit) is named
+/// and refused.
 #[test]
 fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
     use nv_stx_metadata::records::plugin_binding::{HookMode, Subscription};
@@ -2796,8 +2797,16 @@ fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
         plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(8), sub(9)]),
         None
     );
+    // S3.8: put.inspect is the product route's W2 gate, so a binding may subscribe to it
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(1), sub(2), sub(6), sub(9)]),
+        None
+    );
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(2), sub(0x18)]),
+        Some(0x18)
+    );
     assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(3)]), Some(3));
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
 }
 
 /// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.
