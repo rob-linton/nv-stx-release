@@ -4678,13 +4678,13 @@ fn dev_bundles_create_refuses_a_secret_shaped_capture_with_the_export_422_and_st
             "ERR_FAILED_PREREQUISITE",
             "{st} {exported}"
         );
-        // S2.13 settle audit (XO ruling (A)): the create's op 6 (68) and the settle's op 6 (137), the failure with no
+        // S2.13 settle audit (XO ruling (A)): the create's op 6 (68) and the settle's op 6 (145), the failure with no
         // digest, never one of the refused bytes
         assert_eq!(
             dev_session_ops(&b, &ds),
             vec![
                 (68, 6, Some(1), String::new()),
-                (137, 6, Some(1), String::new())
+                (145, 6, Some(1), String::new())
             ]
         );
     });
@@ -4729,11 +4729,11 @@ fn dev_bundles_a_clean_capture_round_trips_byte_identical_through_create_get_and
         );
         assert_eq!(created["bundle_digest"], digest.as_str());
         assert_eq!(one["bundle_digest"], digest.as_str());
-        // S2.13 settle audit (XO ruling (A)): exactly one settle record, op 6 under code 137, its digest the
+        // S2.13 settle audit (XO ruling (A)): exactly one settle record, op 6 under code 145, its digest the
         // bundle_digest
         assert_eq!(
             dev_session_ops(&b, &ds),
-            vec![(68, 6, Some(1), String::new()), (137, 6, Some(1), digest)]
+            vec![(68, 6, Some(1), String::new()), (145, 6, Some(1), digest)]
         );
     });
 }

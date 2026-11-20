@@ -259,9 +259,9 @@ pub(crate) const ACTION_DEV_BUILDS_CANCEL: u32 = 66;
 pub(crate) const ACTION_DEV_ARTIFACTS_CREATE: u32 = 67;
 /// SEAM-17 audit code 68, `dev.sessions.bundles.create` (nv-stx3's ruling, 9 November 2026).
 pub(crate) const ACTION_DEV_BUNDLES_CREATE: u32 = 68;
-/// SEAM-17 audit code 137, `dev.sessions.bundles.capture`: route none, the settle of a `D/bundles` create (S2.13; XO
+/// SEAM-17 audit code 145, `dev.sessions.bundles.capture`: route none, the settle of a `D/bundles` create (S2.13; XO
 /// ruling (A), 20 November 2026); a second `con.dev_session.operation` (op 6) in the settle's transaction.
-pub(crate) const ACTION_DEV_BUNDLES_CAPTURE: u32 = 137;
+pub(crate) const ACTION_DEV_BUNDLES_CAPTURE: u32 = 145;
 /// SEAM-17 audit code 69, `dev.sessions.core_bootstraps.create` (nv-stx3's ruling, 9 November 2026).
 pub(crate) const ACTION_DEV_CORE_BOOTSTRAPS_CREATE: u32 = 69;
 /// SEAM-17 audit code 70, `console.store.recover`: route none, system-originated, like 19 and 22 (nv-stx3's ruling, 9
@@ -709,7 +709,7 @@ pub(crate) fn admin(session: &nv_stx_auth::session::VerifiedSession) -> Who {
     }
 }
 
-/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71, 72, 89, 90 and 137) of development
+/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71, 72, 89, 90 and 145) of development
 /// session `ds` by `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4
 /// build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel, 10 workspace_reset, 11
 /// workspace_reseed), the record's `seq` when it has one and the artifact digest it names, if any. Target the session;

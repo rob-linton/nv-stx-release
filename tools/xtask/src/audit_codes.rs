@@ -158,7 +158,7 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
-    (137, "dev.sessions.bundles.capture"),
+    (145, "dev.sessions.bundles.capture"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

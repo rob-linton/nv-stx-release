@@ -3967,7 +3967,7 @@ fn settle_bundle(
 ///    CT-TEL-04 canary scan refuses ([`secret_in_document`], the export's gate) the export's 422 `MGT_FIELD_INVALID`
 ///    on `/document`, with no document stored.
 /// 5. The settle is a second transaction, written only while the record is still `requested`, with its own
-///    `con.dev_session.operation` record (op 6 bundle, audit code 137 `dev.sessions.bundles.capture`): the bundle's
+///    `con.dev_session.operation` record (op 6 bundle, audit code 145 `dev.sessions.bundles.capture`): the bundle's
 ///    seq, and its `bundle_digest` when it settled `captured` (none when `failed`, never a digest of refused bytes).
 ///    Not `tel.capture.created` (0x000C0004): that kind's details are a card core-dump capture's (XO ruling (A),
 ///    20 November 2026).
