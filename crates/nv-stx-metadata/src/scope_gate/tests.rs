@@ -1460,6 +1460,87 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
+/// S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2): the `HeldKeyMarker` scope (39) admits ONLY a put of its
+/// own namespace's HeldKeyMarker `0x1D` rows. DENY: a get, a range read or a delete of `0x1D`; a put of ObjectHead
+/// `0x10`, ObjectVersion `0x11` or NodeWindow `0x1B` (the families a fenced node must never write); another namespace's
+/// `0x1D` key; a commit marker; the unchecked operations.
+#[test]
+fn s623_majb_the_held_key_marker_scope_puts_only_its_own_markers() {
+    use crate::authority::{HeldKeyMarkerKey, NodeWindowKey, ObjectHeadKey, ObjectVersionKey};
+    use crate::records::held_key_marker::HeldKeyMarker;
+    use crate::records::node_window::NodeWindow;
+    use crate::records::publication::{ObjectHead, ObjectVersion};
+    use nv_stx_types::name::ObjectKey;
+    let s = scope(ScopePurpose::HeldKeyMarker, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let bucket = BucketId::from_bytes([3; 16]).unwrap();
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let marker = HeldKeyMarker {
+        bucket: bucket.as_bytes().to_vec(),
+        key: b"k".to_vec(),
+        node: vec![7; 16],
+        instance: vec![8; 16],
+        generation: 1,
+        carrier: Vec::new(),
+        at_tso: 1,
+    };
+    let own = HeldKeyMarkerKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    // ALLOW: the upsert (a plain put) and an insert-if-absent
+    g.put::<HeldKeyMarker>(&own, &marker, None).unwrap();
+    g.put::<HeldKeyMarker>(&own, &marker, Some(None)).unwrap();
+    // DENY: no read, range read or delete of its own markers
+    scope_violation(g.get::<HeldKeyMarker>(&own), "0x1D get");
+    scope_violation(g.scan_of::<HeldKeyMarker>(), "0x1D scan");
+    scope_violation(g.delete::<HeldKeyMarker>(&own), "0x1D delete");
+    // DENY: the families a fenced node must never write
+    let head = ObjectHeadKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<ObjectHead>(&head, &ObjectHead::default(), None),
+        "0x10 put",
+    );
+    let version = ObjectVersionKey {
+        bucket,
+        key: key.clone(),
+        generation: nv_stx_types::id::InternalGenerationId::from_bytes([4; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<ObjectVersion>(&version, &ObjectVersion::default(), None),
+        "0x11 put",
+    );
+    let window = NodeWindowKey {
+        node: nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.put::<NodeWindow>(&window, &NodeWindow::default(), None),
+        "0x1B put",
+    );
+    // DENY: another namespace's marker key, though the family is admitted
+    let foreign = HeldKeyMarkerKey { bucket, key }
+        .encode(&scope(ScopePurpose::HeldKeyMarker, 3))
+        .unwrap();
+    scope_violation(
+        g.put::<HeldKeyMarker>(&foreign, &marker, None),
+        "another namespace's 0x1D",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
 /// Builds `EVERY_PURPOSE` and `listed` from one list. `listed`'s match has no wildcard, so a purpose missing from the
 /// list is a compile error, and a purpose listed twice is an unreachable pattern (clippy `-D warnings`). The array's
 /// length is the list's, never a hand-kept count.
@@ -1493,6 +1574,7 @@ every_purpose! {
     FeedDelivery,
     FolderSecurityAdmin,
     GcPlanning,
+    HeldKeyMarker,
     IdentityAdmin,
     IngressGroups,
     IngressGroupsWrite,
@@ -2031,6 +2113,10 @@ mod tenant_create;
 // SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach
 #[path = "tests_system_root.rs"]
 mod system_root;
+
+// (S3.6 slice 2) the one PrincipalAdmin arm: the grant-built scope's exact 0x0F point get, the S3 context unchanged
+#[path = "tests_tenant_user.rs"]
+mod tenant_user;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

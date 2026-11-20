@@ -28,6 +28,13 @@
 //!   is 409 `AUZ_POLICY_CHANGED` (nv-stx7's ruling F), never the 401; field 14 is the generation the `ALLOW` answered
 //!   for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
 //!   own transaction.
+//! - **(S3.6 slice 2) The tenant user create.** `tenants.users.create` (`POST T/users`, [`is_system_tenant_row`]) takes
+//!   the same path: the tenant row's outer `DISPATCH` (the key required, the body bound, the chain `[the path's tenant]`,
+//!   field 9 bound to the system actor), then storage's evaluate for `mgmt:tenants.users.create` on the System target
+//!   (the super administrator's alone today; the tenant administrator grant is deferred, SEAM-14 line 3043), a second
+//!   `STALE` 409 `AUZ_POLICY_CHANGED`; a tenant-home principal, its tenant's root included, is `AUZ_DENIED` with
+//!   nothing sent. Storage decides again before it mints anything. The 201 holds the user's secret: the agent relays
+//!   it once and never logs a body.
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -57,7 +64,7 @@
 
 use nv_stx_auth::catalogue::{
     ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
-    ACTION_TENANT_LIMITS_UPDATE,
+    ACTION_TENANT_LIMITS_UPDATE, ACTION_TENANTS_USERS_CREATE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -109,9 +116,22 @@ pub(crate) fn is_system_write_row(row: &RouteSpec) -> bool {
 /// `PATCH T/limits` (CP-023's `limits::OP_TENANT_UPDATE`): the one tenant row a system principal acts on (S4.2-B).
 pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "tenants.limits.update";
 
-/// Whether `row` is the tenant limits change (module docs, "The tenant limits change").
+/// (S3.6 slice 2) `POST T/users` (CP-023's `tenant_users::OPERATION`): a tenant user and its first S3 key.
+pub(crate) const OP_TENANT_USERS_CREATE: &str = "tenants.users.create";
+
+/// Whether `row` is a tenant row a system principal acts on (module docs, "The tenant limits change" and "The tenant
+/// user create").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
-    row.operation.0 == OP_TENANT_LIMITS_UPDATE
+    system_tenant_action(row).is_some()
+}
+
+/// The System action storage evaluates for a tenant row a system principal acts on, `None` for any other row.
+fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
+    match row.operation.0 {
+        OP_TENANT_LIMITS_UPDATE => Some(ACTION_TENANT_LIMITS_UPDATE),
+        OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
+        _ => None,
+    }
 }
 
 /// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
@@ -413,10 +433,14 @@ impl ClusterDispatch {
         let Audience::ClusterMgmt(cluster) = session.audience else {
             return Err(Refused::Code(auz::AUZ_DENIED));
         };
+        // the row's own System action (never chosen by the request)
+        let Some(action) = system_tenant_action(input.row) else {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        };
         let permit = self.system_permit(
             session,
             reresolve,
-            ACTION_TENANT_LIMITS_UPDATE,
+            action,
             cluster,
             request,
             // (S4.2-B, nv-stx7's ruling F) the principal moved under the change: 409 AUZ_POLICY_CHANGED, retried fresh
@@ -424,7 +448,8 @@ impl ClusterDispatch {
         )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),
-            "cluster dispatch: storage allowed the tenant limits change; dispatching to CP-023"
+            action,
+            "cluster dispatch: storage allowed the system principal's tenant row; dispatching to CP-023"
         );
         // field 14: the generation the ALLOW answered for (the re-resolved session's after a STALE)
         outer.principal_state_generation = permit.principal_state_generation();
