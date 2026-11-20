@@ -170,8 +170,35 @@ impl ChangeAudit for &Audit {
     }
 }
 
+/// A reconciler over the fakes whose clock jumps an hour per reading, so every backoff has run out by the next pass
+/// (the backoff tests use [`ManualClock`]).
 fn reconciler<A: Apply>(source: Source, apply: A, audit: &Audit) -> Reconciler<Source, A, &Audit> {
-    Reconciler::new(binding(), source, apply, audit)
+    let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    Reconciler::new(binding(), source, apply, audit).with_timing(
+        POLL,
+        Arc::new(move || {
+            std::time::Duration::from_secs(n.fetch_add(3600, std::sync::atomic::Ordering::SeqCst))
+        }),
+    )
+}
+
+/// The poll period of the fakes: node.toml's default.
+const POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A clock the test advances: whole seconds since the origin.
+#[derive(Clone, Default)]
+struct ManualClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl ManualClock {
+    fn clock(&self) -> Clock {
+        let n = Arc::clone(&self.0);
+        Arc::new(move || {
+            std::time::Duration::from_secs(n.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
+    fn advance(&self, s: u64) {
+        self.0.fetch_add(s, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// `n` fetches of the fixture at revision 17.
@@ -658,6 +685,96 @@ fn s58r_the_change_record_lands_in_the_host_journal() {
     ));
     drop(j);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- the backoff (the XO's M1) ----
+
+/// 1,000 identical failing passes (the helper refuses every Reload, as when HAProxy is stopped), one per 5 s poll of a
+/// manual clock (83 simulated minutes), send a bounded number of Reloads and write a bounded number of candidates: the
+/// backoff starts at the poll period, doubles per repeat and is capped at 5 minutes. Each Reload is one helper
+/// request and so at most one result file. The bound, derived from the backoff alone: one first attempt, at most
+/// ceil(log2(300 / 5)) = 6 doubling steps before the cap, then one attempt per 300 s of the 5,000 s, so at most
+/// 1 + 6 + ceil(5000 / 300) = 24 (without the backoff: 1,000). One audit record: the reason never changes.
+#[test]
+fn s58r_backoff_bounds_reloads_over_1000_identical_failing_passes() {
+    let disk = Disk::running(16);
+    disk.reload_fails.set(true);
+    let audit = Audit::default();
+    let time = ManualClock::default();
+    let mut r =
+        Reconciler::new(binding(), fetches(1000), &disk, &audit).with_timing(POLL, time.clock());
+    let mut backing_off = 0u32;
+    for _ in 0..1000 {
+        match r.pass() {
+            Pass::ReloadFailed { revision: 17, .. } => {}
+            Pass::BackingOff { revision: 17 } => backing_off += 1,
+            p => panic!("unexpected pass {p:?}"),
+        }
+        time.advance(POLL.as_secs());
+    }
+    let reloads = disk.reloads.get();
+    let bound = 1 + 6 + 5000u32.div_ceil(300);
+    assert!(reloads <= bound, "{reloads} Reloads, bound {bound}");
+    // the attempts at 0, 5, 15, 35, 75, 155, 315 s, then every 300 s: 22 by 4,995 s
+    assert_eq!(reloads, 22, "the capped doubling schedule");
+    assert_eq!(disk.writes.get(), reloads, "one candidate per attempt only");
+    assert_eq!(backing_off, 1000 - reloads);
+    assert_eq!(
+        *disk.applied.borrow(),
+        Some(applied_at(&at_revision(16), 16))
+    );
+    assert_eq!(
+        *audit.records.borrow(),
+        [Change::Refused {
+            code: "ERR_DEPENDENCY_UNAVAILABLE"
+        }]
+    );
+}
+
+/// A change after failures resets the backoff: deep in the backoff of revision 17 (attempts at 0, 5, 15, 35, 75 and
+/// 155 s; the next not before 315 s), revision 18 (another digest) arrives at 200 s and is attempted and applied on that
+/// very pass. The success clears the backoff: revision 19 then fails and is attempted again one poll period later.
+#[test]
+fn s58r_backoff_resets_on_a_change_and_the_next_pass_reloads_at_once() {
+    let disk = Disk::running(16);
+    disk.reload_fails.set(true);
+    let audit = Audit::default();
+    let time = ManualClock::default();
+    let mut list: Vec<Result<Fetched, FetchError>> =
+        (0..40).map(|_| Ok(fetched(FIXTURE, 17))).collect();
+    list.push(Ok(fetched(&at_revision(18), 18)));
+    list.push(Ok(fetched(&at_revision(19), 19)));
+    list.push(Ok(fetched(&at_revision(19), 19)));
+    let mut r =
+        Reconciler::new(binding(), Source::of(list), &disk, &audit).with_timing(POLL, time.clock());
+    for _ in 0..40 {
+        r.pass();
+        time.advance(POLL.as_secs());
+    }
+    assert_eq!(disk.reloads.get(), 6, "attempts at 0, 5, 15, 35, 75, 155 s");
+    disk.reload_fails.set(false);
+    assert_eq!(
+        r.pass(),
+        Pass::Applied {
+            prior: 16,
+            revision: 18
+        },
+        "a new rendering is attempted at once"
+    );
+    assert_eq!(disk.reloads.get(), 7);
+    assert_eq!(
+        disk.live.borrow().as_deref(),
+        Some(at_revision(18).as_str())
+    );
+    disk.reload_fails.set(true);
+    time.advance(POLL.as_secs());
+    assert!(matches!(r.pass(), Pass::ReloadFailed { revision: 19, .. }));
+    time.advance(POLL.as_secs());
+    assert!(
+        matches!(r.pass(), Pass::ReloadFailed { revision: 19, .. }),
+        "after a success the backoff restarts at the poll period"
+    );
+    assert_eq!(disk.reloads.get(), 9);
 }
 
 // ---- the production applier on a real directory, with a fake helper ----

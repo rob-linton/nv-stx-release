@@ -262,3 +262,58 @@ fn s58r_deny_a_reload_of_any_other_unit() {
         denied(&request(&id, unit, "reload", ZERO, EPOCH, None), cause);
     }
 }
+
+/// A systemctl whose every call fails (HAProxy stopped, or the unit's ExecReload check refusing the candidate).
+struct Failing(u32);
+
+impl Systemctl for Failing {
+    fn run(&mut self, _call: Call) -> Result<ChildStatus, Refusal> {
+        self.0 += 1;
+        Ok(ChildStatus::Exited(1))
+    }
+}
+
+/// The XO's M1, the helper's half: `results/` stays bounded however many requests come. 300 failing frontend Reloads,
+/// each answered `refused`, leave at most `DONE_RING_ENTRIES` (256) result files at every step; the oldest requests'
+/// files are removed as they leave the done ring, while the newest result, the one its submitter is reading, stays.
+#[test]
+fn s58r_result_files_stay_bounded_over_many_failing_reloads() {
+    let b = bed();
+    let results = b.dir.join("run/nv-stx/helper/results");
+    let id = |n: usize| format!("op_01h{n:023}");
+    let mut sys = Failing(0);
+    for n in 0..300 {
+        put(&b, &request(&id(n), FRONTEND, "reload", ZERO, EPOCH, None));
+        drain_queue(&b.host, &mut sys, &mut Epoch(EPOCH)).unwrap_err();
+        assert_eq!(
+            result(&b, &id(n))["outcome"],
+            "refused",
+            "the newest result is there"
+        );
+        let files = std::fs::read_dir(&results).unwrap().count();
+        assert!(
+            files <= nv_stx_config::helper::DONE_RING_ENTRIES,
+            "{files} result files after {} requests",
+            n + 1
+        );
+    }
+    assert_eq!(sys.0, 300, "every request ran");
+    assert_eq!(
+        std::fs::read_dir(&results).unwrap().count(),
+        nv_stx_config::helper::DONE_RING_ENTRIES
+    );
+    assert!(!results.join(format!("{}.json", id(0))).exists());
+    assert!(!results.join(format!("{}.json", id(43))).exists());
+    assert!(results.join(format!("{}.json", id(44))).exists());
+    // a duplicate of a request still in the ring gets its recorded result again, nothing runs
+    put(
+        &b,
+        &request(&id(299), FRONTEND, "reload", ZERO, EPOCH, None),
+    );
+    assert!(matches!(
+        drain_queue(&b.host, &mut sys, &mut Epoch(EPOCH)),
+        Ok(Done::Duplicate)
+    ));
+    assert_eq!(sys.0, 300);
+    assert_eq!(result(&b, &id(299))["outcome"], "refused");
+}

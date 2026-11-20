@@ -2121,7 +2121,7 @@ pub(crate) fn drain_queue_with(
         },
     };
     queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &result.to_json())?;
-    queue::record_done(&helper, h.root_uid, &id, &result)?;
+    queue::record_done(&helper, h.root_uid, &agent, &id, &result)?;
     outcome.map(|_| Done::Executed)
 }
 

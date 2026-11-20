@@ -478,7 +478,12 @@ pub(crate) fn spawn(w: Wiring) {
             node: w.node,
             development: w.development,
         },
-    );
+    )
+    .with_timing(poll, {
+        // the backoff's monotonic clock (the XO's M1)
+        let origin = std::time::Instant::now();
+        Arc::new(move || origin.elapsed())
+    });
     let spawned = std::thread::Builder::new()
         .name("frontend-reconcile".to_owned())
         .spawn(move || {

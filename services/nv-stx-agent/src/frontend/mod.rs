@@ -23,6 +23,15 @@
 //!    Reload (the check refused the candidate, or the helper refused or did not answer) leaves the old configuration
 //!    live and `applied` unchanged, and records the refusal reason; the next pass retries.
 //!
+//! **Backoff** (the XO's M1: HAProxy stopped, or a digest the unit's check always refuses, would otherwise send a
+//! Reload every poll). A rendering that fails (refused or a failed Reload) is not attempted again until its backoff runs
+//! out: the poll period after the first failure, doubled per identical repeat (same digest, revision and reason), at
+//! most [`BACKOFF_CAP`] (5 minutes). Meanwhile each pass still fetches, the change detector, but checks, writes and
+//! reloads nothing ([`Pass::BackingOff`]). A new digest or revision is attempted at once; a different reason restarts
+//! at the poll period; a success or an unchanged pass clears it. Fetch failures send nothing and are not backed off.
+//! The per-change audit is the same. On the helper's side, `results/` stays bounded: it removes the result file of
+//! each request that leaves its 256-entry done ring.
+//!
 //! **ExecReload** (XO ruling R1, 20 November 2026; the kit of row 53s58 copies it). The command, run as
 //! `nvstx-frontend` in the frontend directory, is exactly
 //! `haproxy -c -q -f haproxy.cfg.new && mv haproxy.cfg.new haproxy.cfg && kill -USR2 $MAINPID`. As unit lines (a
@@ -52,6 +61,8 @@ pub(crate) mod audit;
 pub(crate) mod production;
 
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse};
@@ -228,6 +239,9 @@ pub(crate) enum Pass {
     /// The candidate was written, but the Reload failed: the old configuration live, `applied` unchanged, retried
     /// next pass.
     ReloadFailed { revision: u64, reason: String },
+    /// The same rendering failed the same way before and its backoff has not run out ([`BACKOFF_CAP`]): nothing
+    /// checked, written or reloaded this pass.
+    BackingOff { revision: u64 },
 }
 
 /// The registered name of a SEAM-20 code (the producer checks registration, SEAM-18 §3.5); `ERR_INTERNAL` if absent.
@@ -243,7 +257,7 @@ impl Pass {
         use nv_stx_errors::{err, net};
         let render = registered(net::NET_FRONTEND_RENDER_INVALID);
         Some(match self {
-            Self::Unchanged | Self::Applied { .. } => return None,
+            Self::Unchanged | Self::Applied { .. } | Self::BackingOff { .. } => return None,
             Self::Refused { reason, .. } => match reason {
                 Refusal::Lint(rule) => (format!("lint:{rule}"), render),
                 Refusal::DigestMismatch => ("digest".to_owned(), render),
@@ -307,7 +321,31 @@ fn named_files(text: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The decide-and-apply over a source, an applier and an audit sink (module docs), with the audit state of this run.
+/// The longest wait between two attempts at the same failing rendering (the XO's M1): 5 minutes.
+pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(300);
+
+/// The default poll period ([`nv_stx_config::bootstrap::DEFAULT_FRONTEND_POLL_S`]), the first backoff step.
+const DEFAULT_POLL: Duration = Duration::from_secs(5);
+
+/// A monotonic clock: the time since some fixed origin (production: the reconciler's start).
+pub(crate) type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// The backoff of one failing rendering (module docs, "Backoff").
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Backoff {
+    /// The rendering that failed: its digest and revision.
+    digest: String,
+    revision: u64,
+    /// The failure's key ([`Pass::refusal`]).
+    reason: String,
+    /// The current step: the poll period, doubled per identical repeat, at most [`BACKOFF_CAP`].
+    delay: Duration,
+    /// The clock reading before which the same rendering is not attempted again.
+    until: Duration,
+}
+
+/// The decide-and-apply over a source, an applier and an audit sink (module docs), with the audit and backoff state
+/// of this run.
 pub(crate) struct Reconciler<S, A, U> {
     pub(crate) binding: Binding,
     pub(crate) source: S,
@@ -318,14 +356,20 @@ pub(crate) struct Reconciler<S, A, U> {
     last: Option<String>,
     /// Passes that found nothing to do since start (the XO's R2 counter; no `nvstx_` metric, module docs).
     pub(crate) unchanged: u64,
+    /// The poll period: the first backoff step.
+    poll: Duration,
+    clock: Clock,
+    /// The failing rendering's backoff, if any (in memory: a restart attempts at once).
+    backoff: Option<Backoff>,
 }
 
 /// The [`Reconciler::last`] value of an applied change.
 const LAST_APPLIED: &str = "applied";
 
 impl<S: FrontendSource, A: Apply, U: ChangeAudit> Reconciler<S, A, U> {
-    /// A reconciler with no change recorded yet.
+    /// A reconciler with no change recorded yet, the default poll period and a monotonic clock from now.
     pub(crate) fn new(binding: Binding, source: S, apply: A, audit: U) -> Self {
+        let origin = std::time::Instant::now();
         Self {
             binding,
             source,
@@ -333,14 +377,58 @@ impl<S: FrontendSource, A: Apply, U: ChangeAudit> Reconciler<S, A, U> {
             audit,
             last: None,
             unchanged: 0,
+            poll: DEFAULT_POLL,
+            clock: Arc::new(move || origin.elapsed()),
+            backoff: None,
         }
     }
 
-    /// One pass (module docs, steps 1-5), then its audit (module docs, "Audit").
+    /// The same with poll period `poll` (the first backoff step) and clock `clock`.
+    pub(crate) fn with_timing(mut self, poll: Duration, clock: Clock) -> Self {
+        self.poll = poll;
+        self.clock = clock;
+        self
+    }
+
+    /// One pass (module docs, steps 1-5), then its backoff (module docs, "Backoff") and its audit (module docs,
+    /// "Audit").
     pub(crate) fn pass(&mut self) -> Pass {
-        let pass = self.reconcile();
+        let now = (self.clock)();
+        let (pass, attempted) = self.reconcile(now);
+        self.schedule(&pass, attempted, now);
         self.account(&pass);
         pass
+    }
+
+    /// The backoff half of a pass (the XO's M1). A success or an unchanged pass clears it. A failed attempt at a
+    /// rendering backs it off: by the poll period after a first failure, a change of rendering or a different reason;
+    /// by double the last step (at most [`BACKOFF_CAP`]) after the same failure of the same rendering again.
+    fn schedule(&mut self, pass: &Pass, attempted: Option<(String, u64)>, now: Duration) {
+        match pass {
+            Pass::Unchanged | Pass::Applied { .. } => self.backoff = None,
+            Pass::BackingOff { .. } | Pass::FetchFailed(_) => {}
+            Pass::Refused { .. } | Pass::ReloadFailed { .. } => {
+                let (Some((digest, revision)), Some((reason, _))) = (attempted, pass.refusal())
+                else {
+                    return;
+                };
+                let delay = match &self.backoff {
+                    Some(b)
+                        if b.digest == digest && b.revision == revision && b.reason == reason =>
+                    {
+                        b.delay.saturating_mul(2).min(BACKOFF_CAP)
+                    }
+                    _ => self.poll.min(BACKOFF_CAP),
+                };
+                self.backoff = Some(Backoff {
+                    digest,
+                    revision,
+                    reason,
+                    delay,
+                    until: now.saturating_add(delay),
+                });
+            }
+        }
     }
 
     /// The audit half of a pass: count an unchanged poll, record an applied revision, record a refusal whose reason
@@ -378,20 +466,37 @@ impl<S: FrontendSource, A: Apply, U: ChangeAudit> Reconciler<S, A, U> {
         }
     }
 
-    /// Steps 1-5 (module docs).
-    fn reconcile(&self) -> Pass {
+    /// Steps 1-5 (module docs) at clock reading `now`, and the rendering attempted (its digest and revision), if the
+    /// pass got as far as the checks.
+    fn reconcile(&self, now: Duration) -> (Pass, Option<(String, u64)>) {
         let f = match self.source.fetch() {
             Ok(f) => f,
             Err(e) => {
                 tracing::debug!(f.reason = %e, "frontend: no rendering this pass; HAProxy keeps its configuration");
-                return Pass::FetchFailed(e);
+                return (Pass::FetchFailed(e), None);
             }
         };
         let revision = f.revision;
         let applied = self.apply.read_applied();
         if applied.as_ref().is_some_and(|a| a.digest == f.digest) {
-            return Pass::Unchanged;
+            return (Pass::Unchanged, None);
         }
+        // the XO's M1: the same failing rendering is not attempted again before its backoff runs out, so no candidate
+        // is written and no Reload is sent; another digest or revision is attempted at once
+        if self
+            .backoff
+            .as_ref()
+            .is_some_and(|b| b.digest == f.digest && b.revision == f.revision && now < b.until)
+        {
+            return (Pass::BackingOff { revision }, None);
+        }
+        let attempted = Some((f.digest.clone(), revision));
+        (self.attempt(f, applied), attempted)
+    }
+
+    /// Steps 3-5 (module docs) for a rendering that is not the applied one.
+    fn attempt(&self, f: Fetched, applied: Option<Applied>) -> Pass {
+        let revision = f.revision;
         let prior = applied
             .and_then(|a| a.revision.parse::<u64>().ok())
             .unwrap_or(0);
