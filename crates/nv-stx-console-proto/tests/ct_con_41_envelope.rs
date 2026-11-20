@@ -1493,8 +1493,9 @@ mod dumps {
     use nv_stx_console_proto::action_groups::ActionGroup;
     use nv_stx_console_proto::cbor::BodyError;
     use nv_stx_console_proto::envelope::{
-        DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP, DevDump, DevDumpCapture, DevDumpCaptured,
-        DevDumps, MAX_DEV_DUMPS, console_op_group,
+        DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DevDump, DevDumpCapture,
+        DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps, MAX_DEV_DUMP_CHUNK, MAX_DEV_DUMPS,
+        console_op_group,
     };
     use nv_stx_dcbor::DValue;
     use nv_stx_types::id::{CaptureId, InstallationId};
@@ -1569,6 +1570,79 @@ mod dumps {
         let mut m = vec![(1, DValue::Array(entries)), (2, u(omitted))];
         m.extend(extra);
         enc(m)
+    }
+
+    /// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): group `dev`; the request and the chunk encode to the
+    /// reference map and round trip; a length of 0 or above 61440, data above 61440 bytes and a digest anywhere but at
+    /// offset 0 (or none there) are refused.
+    #[test]
+    fn dump_fetch_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_DUMPS_FETCH_OP, "dev.dumps.fetch");
+        assert_eq!(console_op_group(DEV_DUMPS_FETCH_OP), Some(ActionGroup::Dev));
+        assert_eq!(MAX_DEV_DUMP_CHUNK, 61_440);
+        let req = DevDumpFetch {
+            capture_id: CaptureId::from_bytes(cp(1)).unwrap(),
+            offset: u64::MAX,
+            length: MAX_DEV_DUMP_CHUNK,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&cp(1))), (2, u(u64::MAX)), (3, u(61_440))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevDumpFetch::decode(&want).unwrap(), req);
+        for bad in [0, 61_441] {
+            let r = DevDumpFetch {
+                length: bad,
+                ..req.clone()
+            };
+            assert!(matches!(r.encode(), Err(BodyError::Rule(_))), "{bad}");
+            let w = enc(vec![(1, b(&cp(1))), (2, u(0)), (3, u(bad))]);
+            assert!(
+                matches!(DevDumpFetch::decode(&w), Err(BodyError::Rule(_))),
+                "{bad}"
+            );
+        }
+        let first = DevDumpChunk {
+            offset: 0,
+            data: vec![7; 61_440],
+            total: 1 << 29,
+            sha256: Some([0xe3; 32]),
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, u(0)),
+            (2, b(&[7; 61_440])),
+            (3, u(1 << 29)),
+            (4, b(&[0xe3; 32])),
+        ]);
+        assert_eq!(first.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), first);
+        let later = DevDumpChunk {
+            offset: 61_440,
+            data: Vec::new(),
+            sha256: None,
+            ..first.clone()
+        };
+        let want = enc(vec![(1, u(61_440)), (2, b(&[])), (3, u(1 << 29))]);
+        assert_eq!(later.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), later);
+        for bad in [
+            DevDumpChunk {
+                data: vec![0; 61_441],
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: None,
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: Some([1; 32]),
+                ..later.clone()
+            },
+        ] {
+            assert!(matches!(bad.encode(), Err(BodyError::Rule(_))));
+        }
+        let w = enc(vec![(1, u(5)), (2, b(&[])), (3, u(9)), (4, b(&[1; 32]))]);
+        assert!(matches!(DevDumpChunk::decode(&w), Err(BodyError::Rule(_))));
     }
 
     /// ALLOW: both ops carry group `dev`; the capture request and its answer encode to the reference map byte for byte

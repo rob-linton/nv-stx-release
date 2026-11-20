@@ -1718,6 +1718,7 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
                 "dev.bundles.capture",
                 "dev.capabilities.get",
                 "dev.dumps.capture",
+                "dev.dumps.fetch",
                 "dev.dumps.list",
                 "dev.faults.arm",
                 "dev.faults.disarm",
