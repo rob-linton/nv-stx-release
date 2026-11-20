@@ -765,7 +765,6 @@ fn ct_auz_59_a_local_socket_attempt_is_served_before_queued_remote_ones() {
     assert!(a.hash_stats().peak_in_flight <= 2);
 }
 
-/// The §3.5.1 numbers, read from the document (an independent source), equal the crate's.
 /// SEAM-14 §3.4 HASH_PERMITS is per process: two authenticators on one pool (the node realm's and the product realm's
 /// logins in one agent) never hold more than [`HASH_PERMITS`] hashes at once. Deterministic: the holders block in
 /// `lookup` under their permits until the test releases them, and the third login is seen waiting in the pool, never
@@ -843,6 +842,7 @@ fn ct_auz_59_new_authenticators_take_the_process_pool() {
     assert!(!Arc::ptr_eq(auth().hash_pool(), &HashPermitPool::process()));
 }
 
+/// The §3.5.1 numbers, read from the document (an independent source), equal the crate's.
 #[test]
 fn ct_auz_59_the_crate_constants_are_the_documents() {
     let start = SEAM14

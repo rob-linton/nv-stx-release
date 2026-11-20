@@ -39,8 +39,9 @@ pub use password::{
 };
 
 /// Concurrent hash computations per process (SEAM-14 §3.4): the size of the one [`HashPermitPool`] every
-/// [`LocalAccountAuthenticator`] in the process shares, so the Argon2id memory in flight is at most `HASH_PERMITS` ×
-/// the policy's `m` however many authenticators the process holds.
+/// [`LocalAccountAuthenticator`] in the process shares, so login and verify hashes in flight hold at most
+/// `HASH_PERMITS` × the policy's `m` however many authenticators the process holds. Hashes outside a login (an
+/// authenticator's dummy verifier at construction, account create, bootstrap consume) take no permit.
 pub const HASH_PERMITS: usize = 2;
 /// New-password length bounds in bytes, UTF-8 (SEAM-14 §3.4).
 pub const PASSWORD_LEN: core::ops::RangeInclusive<usize> = 15..=256;
