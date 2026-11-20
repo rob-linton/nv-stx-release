@@ -217,3 +217,97 @@ fn p1b1_its_own_cursor_moves_forward_only() {
     scope_violation(g.unchecked(), "unchecked");
     scope_violation(refuse_grant_scope(&s), "resolve");
 }
+
+/// A System allow's facts, as the kernel sets them from a decision.
+fn system_allow() -> crate::authority::IngressWriteFacts {
+    crate::authority::IngressWriteFacts {
+        principal: nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        principal_state_generation: 3,
+        binding: nv_stx_types::id::RoleBindingId::from_bytes([0xBA; 16]).unwrap(),
+        binding_revision: 2,
+    }
+}
+
+/// (#3148, one `PurposeFacts`) DENY: no scope of another purpose answers families, not even one that carries facts of
+/// its own in the same slot (the ingress write's and the tenant-user create's System allow).
+// SEAM-03 INV-MD-02: the families are read only through the purpose-checked accessor
+#[test]
+fn s420_purpose_facts_other_purposes_answer_no_families() {
+    let allow = system_allow();
+    let ingress = MetadataScope::for_test_ingress_groups_write(
+        allow,
+        CommitId::from_bytes([0xC9; 16]).unwrap(),
+        deadline(),
+    );
+    assert_eq!(
+        ingress.ingress_write(),
+        Some(&allow),
+        "the ingress write's own facts"
+    );
+    assert!(ingress.owned_families().is_empty(), "IngressGroupsWrite");
+    let user = MetadataScope::for_test_tenant_user_create(
+        nv_stx_types::NamespaceScope {
+            tenant: tenant(),
+            namespace: ns(1),
+        },
+        allow,
+        CommitId::from_bytes([0xC3; 16]).unwrap(),
+        deadline(),
+    );
+    assert_eq!(
+        user.tenant_user_allow(),
+        Some(&allow),
+        "the tenant-user create's own facts"
+    );
+    assert!(
+        user.owned_families().is_empty(),
+        "the tenant-user PrincipalAdmin"
+    );
+    for p in [
+        ScopePurpose::ObjectIo,
+        ScopePurpose::PrincipalAdmin,
+        ScopePurpose::IngressGroups,
+        ScopePurpose::OutboxConsumerRegister,
+        ScopePurpose::LimitsAdmin,
+        ScopePurpose::LbAdapter,
+    ] {
+        assert!(scope(p, 1).owned_families().is_empty(), "{p:?}");
+    }
+}
+
+/// (#3148, one `PurposeFacts`) DENY: a provider's scope, write or read, answers no System allow through either accessor.
+#[test]
+fn s420_purpose_facts_provider_scopes_answer_no_system_allow() {
+    for p in [
+        ScopePurpose::ProviderOwnedRecords,
+        ScopePurpose::ProviderOwnedRead,
+    ] {
+        let s = scope(p, 1);
+        assert_eq!(s.ingress_write(), None, "{p:?} ingress_write");
+        assert_eq!(s.tenant_user_allow(), None, "{p:?} tenant_user_allow");
+    }
+}
+
+/// (#3148, one `PurposeFacts`) ALLOW: both provider purposes still answer their table row's families, and two scopes
+/// whose families differ are not the same authority.
+#[test]
+fn s420_purpose_facts_provider_scopes_answer_their_families() {
+    assert_eq!(owned(1).owned_families(), FAMILIES);
+    assert_eq!(
+        scope(ScopePurpose::ProviderOwnedRead, 1).owned_families(),
+        &[0x14, 0x16]
+    );
+    assert!(owned(1).same_authority(&owned(1)));
+    let narrow = MetadataScope::for_test_provider_owned_records(
+        nv_stx_types::NamespaceScope {
+            tenant: tenant(),
+            namespace: ns(1),
+        },
+        CommitId::from_bytes([0x47; 16]).unwrap(),
+        OWN,
+        &[0x15],
+        deadline(),
+    )
+    .unwrap();
+    assert!(!owned(1).same_authority(&narrow), "other families");
+}
