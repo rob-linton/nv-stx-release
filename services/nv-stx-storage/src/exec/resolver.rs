@@ -15,6 +15,11 @@
 //!   a rule, a launch that fails, or a worker that crashes or misses its deadline refuses with the supervisor's code.
 //! - **Unbound buckets** take the empty plan before anything here is asked: no lookup, launch or worker RPC
 //!   (INV-EXT-38; the callers in `put_admit`).
+//! - **Withdrawn releases** (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii)): every dispatch first checks that
+//!   its binding's release is not withdrawn (`ReleaseStore::refuse_withdrawn`: one `fstatat` beneath a held
+//!   directory), before a warm worker is reused or a new one launched; a withdrawn release is refused
+//!   `EXT_PROVIDER_UNAVAILABLE` and its workers are retired ([`Resolver::retire`]): calls in flight finish, then the
+//!   workers end and are never reused.
 //! - **Grant** (S3.8, INV-EXT-14): a worker's host grant is the capabilities its release requests that the operator's
 //!   `[plugins] capabilities` also names, and the worker unit implements (`HostGrant::of`). No input adds one: an
 //!   unrequested or ungranted capability is never granted, and with none every host call is denied.
@@ -272,6 +277,9 @@ struct Entry {
     slot: u32,
     supervisor: Arc<WorkerSupervisor<DynLauncher>>,
     used: u64,
+    /// Its release was withdrawn ([`Resolver::retire`]): never handed out again; it leaves, freeing its slot, once no
+    /// call holds it.
+    retired: bool,
 }
 
 struct State {
@@ -280,6 +288,23 @@ struct State {
     tick: u64,
     /// S3.4: set by [`Resolver::stop_all`]; no worker is started after it.
     stopped: bool,
+}
+
+impl State {
+    /// Takes out every retired entry no call holds any more, freeing its slot; dropping its supervisor ends its
+    /// worker, if one is still up.
+    fn reap(&mut self) {
+        let mut i = 0;
+        while let Some(e) = self.entries.get(i) {
+            if e.retired && Arc::strong_count(&e.supervisor) == 1 {
+                let gone = self.entries.swap_remove(i);
+                gone.supervisor.stop();
+                self.free.push(gone.slot);
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 /// The binding resolver (module doc).
@@ -416,6 +441,13 @@ impl Resolver {
         let Some(namespace) = b.namespace else {
             return Err(ExtError::ProviderUnavailable);
         };
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): every dispatch checks its release is not withdrawn
+        // (one fstatat beneath a held directory) before any worker, warm or new, is handed out; a withdrawn release
+        // retires its workers
+        if self.store.refuse_withdrawn(&b.release).is_err() {
+            self.retire(&b.release);
+            return Err(ExtError::ProviderUnavailable);
+        }
         let key = WorkerKey {
             binding: b.binding,
             generation: b.generation,
@@ -450,8 +482,8 @@ impl Resolver {
         }
         s.tick = s.tick.wrapping_add(1);
         let tick = s.tick;
-        // another request may have started it meanwhile
-        if let Some(e) = s.entries.iter_mut().find(|e| e.key == key) {
+        // another request may have started it meanwhile (never a retired one)
+        if let Some(e) = s.entries.iter_mut().find(|e| e.key == key && !e.retired) {
             e.used = tick;
             return Ok(BoundWorker {
                 supervisor: Arc::clone(&e.supervisor),
@@ -514,6 +546,7 @@ impl Resolver {
             slot,
             supervisor: Arc::clone(&supervisor),
             used: tick,
+            retired: false,
         });
         Ok(BoundWorker {
             supervisor,
@@ -532,16 +565,52 @@ impl Resolver {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
+        s.reap();
         s.tick = s.tick.wrapping_add(1);
         let tick = s.tick;
-        Ok(s.entries.iter_mut().find(|e| e.key == *key).map(|e| {
-            e.used = tick;
-            BoundWorker {
-                supervisor: Arc::clone(&e.supervisor),
-                key: *key,
-                config: config.clone(),
-            }
-        }))
+        Ok(s.entries
+            .iter_mut()
+            .find(|e| e.key == *key && !e.retired)
+            .map(|e| {
+                e.used = tick;
+                BoundWorker {
+                    supervisor: Arc::clone(&e.supervisor),
+                    key: *key,
+                    config: config.clone(),
+                }
+            }))
+    }
+
+    /// Retires every worker of the withdrawn release `release` (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii)),
+    /// so removing its last installation stops the plugin node-wide within one request:
+    /// - a worker's call already in flight finishes with its own answer; then the worker is retired: ended, and never
+    ///   reused (`WorkerSupervisor::retire_release`), idle or busy;
+    /// - every entry of the release is marked retired at once, so no dispatch is handed it again (a warm worker is
+    ///   never reused); an idle one leaves now, freeing its slot, and a busy one when its last call ends (`reap`);
+    /// - a later dispatch of the release is refused before anything is looked up or launched, for as long as its
+    ///   marker stands; once a reinstall removes the marker, a dispatch launches a fresh worker under a fresh supervisor.
+    ///
+    /// Never waits for a worker: retiring only marks, and ends a worker only when no call holds it.
+    fn retire(&self, release: &[u8; 32]) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut retired = 0usize;
+        for e in s
+            .entries
+            .iter_mut()
+            .filter(|e| e.key.digest == *release && !e.retired)
+        {
+            e.retired = true;
+            e.supervisor.retire_release(release);
+            retired = retired.saturating_add(1);
+        }
+        s.reap();
+        if retired > 0 {
+            tracing::info!(
+                f.release = %crate::releases::hex(release),
+                f.workers = retired,
+                "resolver: the withdrawn release's workers are retired after their calls in flight"
+            );
+        }
     }
 
     /// S3.4 (SEAM-25 owner condition (b), 19 November 2026): the graceful stop, before the plugin-work producer's final

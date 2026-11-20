@@ -703,3 +703,112 @@ fn s28_a_validate_callback_runs_on_a_preview_worker_of_the_release() {
     assert!(r.validate(missing, NS_A, &with_mode).is_err());
     assert_eq!(launches.lock().unwrap().len(), 1, "nothing launched for it");
 }
+
+/// A resolver over the node layout under the scratch state directory `state` (trees in `releases/`, markers in
+/// `releases-withdrawn/`), with `n` slots, launching through [`TestSlots`].
+fn resolver_at_state(state: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launches) {
+    let launches = Launches::default();
+    let r = Resolver::new(
+        Arc::new(ReleaseTree::at_state(state, me())),
+        Arc::new(TestSlots {
+            launches: Arc::clone(&launches),
+            answer,
+            grants: Grants::default(),
+        }),
+        1_000_000..1_000_000 + n,
+    );
+    (r, launches)
+}
+
+/// Red-then-green: after the last removal's marker, a new binding and a dispatch of the digest are refused.
+#[test]
+fn s16_withdraw_red_then_green_a_new_binding_and_a_dispatch_are_refused() {
+    use crate::releases::tests::{state_scratch, withdraw};
+    let state = state_scratch("withdraw-green");
+    let release = Plugin::new(WORKER).install(&state.join(crate::releases::RELEASES));
+    let (r, _launches) = resolver_at_state(&state, 2, Answer::Policy);
+    let w = r.bound(&bound(1, 1, release, None)).unwrap();
+    assert_eq!(ask(&w, DS), Ok(GateOutcome::Continue));
+    drop(w);
+    // the helper's marker, where WithdrawRelease writes it: beside releases/, never inside a tree
+    withdraw(&state, &release);
+    let new_binding = ReleaseTree::at_state(&state, me())
+        .plugin(&release)
+        .map(|_| ());
+    let dispatch = r.bound(&bound(1, 1, release, None)).map(|_| ());
+    let _ = std::fs::remove_dir_all(&state);
+    // on main bade0bb37d this was (Ok(()), Ok(())): the removed release kept serving and could be bound again
+    assert_eq!(
+        (new_binding, dispatch),
+        (
+            Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE),
+            Err(ExtError::ProviderUnavailable)
+        )
+    );
+}
+
+/// DENY: a dispatch on a withdrawn digest is refused with one warn; ALLOW: another release's binding still serves.
+#[test]
+fn s16_withdraw_a_dispatch_on_a_withdrawn_digest_is_refused_with_one_warn() {
+    use crate::releases::tests::{WITHDRAWN_LINE, logged, state_scratch, withdraw};
+    let state = state_scratch("withdraw-dispatch");
+    let releases = state.join(crate::releases::RELEASES);
+    let gone = Plugin::new(WORKER).install(&releases);
+    let kept = Plugin::new(b"\x7fELF a release never removed").install(&releases);
+    let (r, launches) = resolver_at_state(&state, 2, Answer::Policy);
+    withdraw(&state, &gone);
+    let (refused, text) = logged(|| r.bound(&bound(1, 1, gone, None)).map(|_| ()));
+    assert_eq!(refused, Err(ExtError::ProviderUnavailable));
+    assert_eq!(text.matches(WITHDRAWN_LINE).count(), 1, "{text}");
+    assert!(
+        launches.lock().unwrap().is_empty(),
+        "nothing launched for it"
+    );
+    // ALLOW: a live, never-removed release beside it serves
+    let w = r.bound(&bound(2, 1, kept, None)).unwrap();
+    assert_eq!(ask(&w, DS), Ok(GateOutcome::Continue));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// DENY: with a warm worker present, the marker refuses the next dispatch and the worker is retired, never reused;
+/// ALLOW: the reinstall removes the marker and a fresh worker serves.
+#[test]
+fn s16_withdraw_a_warm_worker_is_retired_and_never_reused() {
+    use crate::releases::tests::{state_scratch, withdraw};
+    let state = state_scratch("withdraw-warm");
+    let release = Plugin::new(WORKER).install(&state.join(crate::releases::RELEASES));
+    let (r, launches) = resolver_at_state(&state, 2, Answer::Policy);
+    let b = bound(1, 1, release, None);
+    let warm = r.bound(&b).unwrap();
+    assert_eq!(ask(&warm, DS), Ok(GateOutcome::Continue));
+    assert!(warm.supervisor.worker_pid().is_some(), "the worker is warm");
+    withdraw(&state, &release);
+    // the next dispatch: refused, never handed the warm worker
+    assert!(matches!(r.bound(&b), Err(ExtError::ProviderUnavailable)));
+    // the warm worker was idle: retired now, ended, and the supervisor refuses every later call on it
+    assert!(
+        warm.supervisor.worker_pid().is_none(),
+        "the warm worker was not ended"
+    );
+    assert_eq!(ask(&warm, DS), Err(ExtError::ProviderUnavailable));
+    assert_eq!(launches.lock().unwrap().len(), 1, "nothing relaunched");
+    // its entry leaves, freeing the slot, once no call holds it
+    drop(warm);
+    assert!(matches!(r.bound(&b), Err(ExtError::ProviderUnavailable)));
+    assert!(r.slots_in_use().is_empty(), "{:?}", r.slots_in_use());
+    // ALLOW: the reinstall's InstallRelease removes the marker; a fresh worker (a new launch) serves again
+    std::fs::remove_file(
+        state
+            .join(crate::releases::WITHDRAWN_DIR)
+            .join(crate::releases::hex(&release)),
+    )
+    .unwrap();
+    let fresh = r.bound(&b).unwrap();
+    assert_eq!(ask(&fresh, DS), Ok(GateOutcome::Continue));
+    assert_eq!(
+        launches.lock().unwrap().len(),
+        2,
+        "a fresh launch, not the retired worker"
+    );
+    let _ = std::fs::remove_dir_all(&state);
+}
