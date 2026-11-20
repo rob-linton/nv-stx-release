@@ -919,6 +919,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.14) The `KmsAdminAssertion` minter of `internal.auz.evaluate` (storage's `svc` leaf and data-KMS client);
+    /// `None`: no assertion is minted, and an evaluate asking for one answers `UNAVAILABLE`.
+    kms_minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
     /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
     /// only; `SessionResolveDeps::system_root`).
     system_root: crate::first_tenant::SystemRootCache,
@@ -1386,9 +1389,20 @@ impl ProductHandler {
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
             sealer: None,
         }
+    }
+
+    /// (S4.14) This handler minting `KmsAdminAssertion`s with `minter`.
+    #[must_use]
+    pub(crate) fn with_kms_minter(
+        mut self,
+        minter: Option<Arc<crate::scc_session::kms_assertion::ProductMinter>>,
+    ) -> Self {
+        self.kms_minter = minter;
+        self
     }
 
     /// (S3.6 slice 2) This handler sealing new S3 secrets with `sealer` (`None`: no `Active` member is held, and every
@@ -1702,6 +1716,15 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
+    }
+    fn kms_minter(&self) -> Option<&dyn crate::scc_session::kms_assertion::KmsMinter> {
+        self.kms_minter
+            .as_deref()
+            .map(|m| m as &dyn crate::scc_session::kms_assertion::KmsMinter)
+    }
+    fn development(&self) -> bool {
+        // pilot shortcut 7b.3 (1): storage's own node state, never a request field
+        crate::node_mode::at_start().mode == nv_stx_config::devmode::NodeMode::Development
     }
     fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
         // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names

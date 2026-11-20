@@ -91,9 +91,13 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
     let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
         .expect("namespace.key-admin");
     assert_eq!(key_admin.name, "namespace.key-admin");
+    // the security-profile route and (S4.14) the namespace key list, nothing else
     assert_eq!(
         key_admin.actions,
-        &[format!("mgmt:{ROUTE_OPERATION}").as_str()]
+        &[
+            format!("mgmt:{ROUTE_OPERATION}").as_str(),
+            "mgmt:namespaces.keys.list"
+        ]
     );
     assert!(!key_admin.system_only);
     // never combined with namespace.admin (SEAM-14 §3.9; MVP §18 L1321)
@@ -149,6 +153,40 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(json_holders, ["namespace.admin"]);
+}
+
+/// (S4.14 keys-list e2e) the namespace key list: its row in both files; held by `namespace.key-admin` alone (ALLOW),
+/// never by `namespace.admin` (DENY: storage and key administrators stay separate, INV-AUZ-47).
+#[test]
+fn the_keys_list_row_is_held_by_key_admin_only() {
+    const KEYS: &str = "mgmt:namespaces.keys.list";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == KEYS)
+        .expect("the keys list is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["min_assurance"], 1);
+    let rust = catalogue::action(KEYS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_KEYS_LIST);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(KEYS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.key-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == KEYS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.key-admin"]);
 }
 
 /// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in

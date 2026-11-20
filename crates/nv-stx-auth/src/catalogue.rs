@@ -7,7 +7,8 @@
 //!
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
-//! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action and is never combined with `namespace.admin`
+//! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
+//! [`ACTION_NAMESPACE_KEYS_LIST`]) and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -28,6 +29,12 @@ pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
 /// grants nothing. A tenant reader holding it through a custom role bound on the namespace is OWED until custom-role
 /// records exist.
 pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
+
+/// (S4.14 keys-list e2e) The namespace key list: `mgmt:` + SEAM-17 `namespaces.keys.list`, the cluster route
+/// `GET /v1/namespaces/{namespace_id}/keys` that reaches nv-stx-kms's op 0x0228 (ListKeys) through CP-023. Held by the
+/// built-in `namespace.key-admin` only, the role the KMS requires of the assertion (SEAM-22 §3.19 op table; never
+/// `namespace.admin`: storage and key administrators stay separate, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_LIST: &str = "mgmt:namespaces.keys.list";
 
 /// (S4.22 task 2 slices 2-3) The namespace metrics read, `GET /v1/namespaces/{namespace_id}/observability/metrics`:
 /// `mgmt:` + SEAM-17 `namespaces.observability.metrics.get`. The racks read's twin: the same row fields, held by the
@@ -179,6 +186,15 @@ pub static ACTIONS: &[ActionRow] = &[
         data_access: false,
     },
     ActionRow {
+        id: ACTION_NAMESPACE_KEYS_LIST,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
         id: ACTION_SYSTEM_INGRESS_GROUPS_READ,
         scope_kind: ScopeKind::System,
         system_only: true,
@@ -312,7 +328,11 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "namespace.key-admin",
         scope_kind: ScopeKind::Namespace,
         system_only: false,
-        actions: &[ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE],
+        // (S4.14) plus the namespace key list, the KMS's ListKeys (SEAM-22 §3.19 "key-admin")
+        actions: &[
+            ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+            ACTION_NAMESPACE_KEYS_LIST,
+        ],
         never_combined_with: &["namespace.admin"],
     },
     // S4.7 slice 3: the bucket-administration actions a live route decides through bindings today (the bucket limits);

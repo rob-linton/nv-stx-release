@@ -1137,6 +1137,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/keys",
         "GET /v1/namespaces/{namespace_id}/limits",
         "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
         "GET /v1/namespaces/{namespace_id}/observability/racks/stream",

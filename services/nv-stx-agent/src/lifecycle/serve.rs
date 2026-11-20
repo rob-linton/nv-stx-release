@@ -1440,6 +1440,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
                 }))
             })))
+            // S4.14: the key routes: storage's internal.auz.evaluate with kms_op over the same SCC first (its ALLOW
+            // carries the KmsAdminAssertion), then CP-023's supervised session with the KMS hop
+            .with_keys_dispatch(Some(std::sync::Arc::new(
+                mgmt::keys_dispatch::KeysDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                ),
+            )))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
             // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)
