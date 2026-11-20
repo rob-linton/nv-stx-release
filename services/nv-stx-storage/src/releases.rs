@@ -53,6 +53,10 @@ pub(crate) struct PluginRelease {
     pub(crate) descriptor: Vec<u8>,
     /// The manifest's `config.schema_sha256`.
     pub(crate) schema_digest: [u8; 32],
+    /// (S4.23 task 5) The capabilities the manifest declares (`extension.capabilities[].name`, admitted against the
+    /// installing authority's ceiling at install, SEAM-16 V11): what the worker's host grant may hold at most, before
+    /// the unit's own set narrows it (`HostGrant::of`). Absent: none.
+    pub(crate) capabilities: Vec<String>,
 }
 
 /// Where the plugin releases staged on this node come from.
@@ -291,11 +295,22 @@ impl ReleaseTree {
         let mut exe_path = self.root();
         exe_path.push(hex);
         exe_path.push(path);
+        // (S4.23 task 5) the declared capabilities: absent is none; a malformed list refuses the tree, never "none"
+        let capabilities = match &m["extension"]["capabilities"] {
+            Value::Null => Vec::new(),
+            Value::Array(cs) => cs
+                .iter()
+                .map(|c| c["name"].as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad("an extension.capabilities[] entry has no name"))?,
+            _ => return Err(bad("extension.capabilities is not a list")),
+        };
         Ok(PluginRelease {
             release,
             exe: PinnedExecutable::of_release(exe_path, file_digest, release),
             descriptor,
             schema_digest,
+            capabilities,
         })
     }
 }

@@ -70,6 +70,29 @@
 //!   Its ticks skip the periodic rewrite ([`ROW_PERIOD`], [`ROW_HEARTBEAT`]) unless the listed set must change (arm C,
 //!   [`NodeWindows::tick`]); the first refresh that sees a peer's row rewrites it.
 //!
+//! - **A product start** (S6.29-P4a). A product start whose signed catalog names more than one holder (or a declared
+//!   node whose membership count is not known yet, [`product_holders`], [`starts_product_window`]) keeps these rows
+//!   too; one with a single holder keeps none, takes no barrier and makes no NodeWindow call. Its start order is the
+//!   lease and join first, then the window, then the META reads open (`ExecHost::start_product_window`), and its rows
+//!   are written only once the join committed ([`spawn_ticks_after_join`]): a row written before the node's lease row
+//!   would make it unreleasable. Its window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`) and its
+//!   writes follow the membership record (q150 P3-2): with another ack-capable member they are two-sync and its rows
+//!   list no bucket of its own (a held bucket of a replay excepted); a node that kept its window while its count was
+//!   not known yet and is the sole ack-capable member answers one-sync, and its rows list those buckets (extra waits
+//!   only). S6.29-P4c: like a bed's, its rows advertise
+//!   CP-017's cross-node barrier, which every start installs before its reclaimer spawns ([`RemoteReclaimWindows`]).
+//!   - **Rows fewer than holders** ([`HolderFloor`]): a lone product node keeps no window, so its answered,
+//!     unpublished one-sync writes are listed nowhere. On a multi-holder catalog a read is served across nodes only
+//!     while the namespace's rows cover the holders (each other catalog holder has a row; with membership on, at least
+//!     the membership's ack-capable count); otherwise it waits and is refused (retryable 503), never served stale. So a
+//!     node that ran alone must restart on the multi-holder catalog (its start replays, then starts its window) before
+//!     a newcomer's reads of the namespace succeed; membership change handling is P3's.
+//!   - **Departed members** (nv-stx's ruling, limit L1). A product never deletes or settles another node's row. A
+//!     departed member's row stays as it was (stale), which only costs availability and two-sync, never safety; it is
+//!     removed only by P3's member release (CP-019 `TikvAuthority::release_member`, which fences the member and settles
+//!     and departs its rows in one transaction). A released node that returns keeps its row stale until it rejoins:
+//!     its own start settles its rows only after its join.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
 //! keep waiting elsewhere); a writer that crashed, or stopped with a place pending past [`LEAVE_BOUND`], holds its
@@ -128,7 +151,7 @@ pub(crate) fn floor_now() -> u64 {
     LATEST_TSO.load(Ordering::Acquire)
 }
 
-/// The metadata the rows are kept in (CP-019's bed-only `bed_*` calls in the product, a map in tests).
+/// The metadata the rows are kept in (CP-019's `bed_*` NodeWindow calls in a bed or product start, a map in tests).
 pub(crate) trait WindowPort: Send + Sync {
     /// One fresh TSO.
     ///
@@ -210,6 +233,9 @@ struct Cache {
     /// S6.23 M1: the last refresh's snapshot held no other non-departed row (this node is alone in the namespace):
     /// drained buckets linger ([`ALONE_LINGER`]) and the refresh publishes no `seen`.
     alone: bool,
+    /// S6.29-P4a: the last refresh's snapshot did not cover the holders floor ([`NodeWindows::require_holders`]): no
+    /// read passes from the cache.
+    short: bool,
 }
 
 /// q79 C10: [`LEASE`] in TSO units (PD's physical milliseconds, shifted past the 18 logical bits).
@@ -219,8 +245,9 @@ fn lease_in_tso() -> u64 {
         .saturating_mul(1 << 18)
 }
 
-/// q79 C10: what this node's rows advertise. Every bed start that keeps rows also installs CP-017's cross-node
-/// barrier (`Server::start_window` and `set_remote` run in the same bed start), so its rows carry the bit.
+/// q79 C10: what this node's rows advertise. Every start that keeps rows also installs CP-017's cross-node barrier
+/// (`set_remote` runs in every start, a bed's and, S6.29-P4c, a product's, before the reclaimer spawns), so its rows
+/// carry the bit.
 const ADVERTISED: u32 = NODE_WINDOW_UPLOAD_BARRIER;
 
 /// q90 Q4b instrumentation (XO: name the PUT c32 cost from counters before any fix): cumulative, logged every
@@ -367,6 +394,9 @@ pub(crate) struct NodeWindows {
     /// S6.23 M4: this process's writer lease, whose membership verdict gates the cross-node barrier while it is
     /// Joining ([`Self::gate_on`]); unset (tests of the window alone): never gated.
     membership: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// S6.29-P4a: the rows a cross-node read needs before it is served ([`Self::require_holders`]); unset (a bed, or a
+    /// test of the window alone): no floor.
+    holders: std::sync::OnceLock<HolderFloor>,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -415,7 +445,22 @@ impl NodeWindows {
             stats_logged: AtomicU64::new(0),
             listed_fast: Mutex::new(HashMap::new()),
             membership: std::sync::OnceLock::new(),
+            holders: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S6.29-P4a: from now on a cross-node read ([`Self::hold_for`], [`Self::fast_pass`]) is served only while the
+    /// namespace's rows cover `floor` ([`HolderFloor::covered`]); otherwise it waits and is refused. Set once, before
+    /// the rows are shared.
+    pub(crate) fn require_holders(&self, floor: HolderFloor) {
+        let _ = self.holders.set(floor);
+    }
+
+    /// S6.29-P4a: whether `rows` (one namespace's, at one snapshot) cover the holders floor; always with none set.
+    fn covered(&self, rows: &[NodeWindow]) -> bool {
+        self.holders
+            .get()
+            .is_none_or(|f| f.covered(self.node, rows))
     }
 
     /// S6.23 M4 (design rev 2 §3 M4 step 3): the cross-node barrier ([`Self::hold_for`], [`Self::fast_pass`]) refuses
@@ -792,10 +837,12 @@ impl NodeWindows {
         let alone = !read
             .iter()
             .any(|w| w.node.as_slice() != own && w.features & NODE_WINDOW_DEPARTED == 0);
+        let short = !self.covered(&read);
         // the cache before the publish: a writer that reads `seen >= L′` finds the listing already cached here
         {
             let mut cache = self.cache();
             let e = cache.entry(*ns).or_default();
+            e.short = short;
             e.others = others;
             e.unpublished_peer = unpublished_peer;
             e.barrier_rows = barrier_rows;
@@ -921,7 +968,8 @@ impl NodeWindows {
 
     /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live, every
     /// other node's row at its snapshot has published `seen` (a pre-Q4 writer's row has none: it stamps without the
-    /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket.
+    /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket. S6.29-P4a:
+    /// and that snapshot covered the holders floor ([`Self::require_holders`]).
     pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
         let now = self.clock.now();
         // S6.23: a leaving process serves no read from its cache (its rows say departed)
@@ -930,6 +978,7 @@ impl NodeWindows {
             && self.cache().get(ns).is_some_and(|c| {
                 c.lease_until.is_some_and(|u| now < u)
                     && !c.unpublished_peer
+                    && !c.short
                     && !c.others.contains(bucket.as_bytes())
             });
         let st = &self.stats;
@@ -1285,6 +1334,7 @@ impl NodeWindows {
     /// DELETE committing after the wait is never undone by that node's replay). The rows are re-read every
     /// [`ROW_PERIOD`], at most `bound`; `false` (refused, retryable 503) when the bound runs out or a read fails,
     /// never a pass (fail closed). S6.23 M4: refused at once while the membership gates this node ([`Self::gate_on`]).
+    /// S6.29-P4a: with a holders floor ([`Self::require_holders`]) it also waits while the rows do not cover it.
     pub(crate) fn hold_for(
         &self,
         ns: &NamespaceScope,
@@ -1314,7 +1364,9 @@ impl NodeWindows {
                 .iter()
                 .filter(|w| w.node.as_slice() != own && w.holds(&key, t_r))
                 .count();
-            if holding == 0 {
+            // S6.29-P4a: rows that do not cover the holders floor are not the whole namespace: a holder with no row may
+            // hold an answered, unlisted write, so the read waits for its row (fail closed), never passes
+            if holding == 0 && self.covered(&rows) {
                 return true;
             }
             if waited.saturating_add(ROW_PERIOD) > bound {
@@ -1368,22 +1420,139 @@ pub(crate) fn spawn_ticks(
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("node-window".into())
+        .spawn(move || run_ticks(&windows, &*pending, &settle))
+        .map(|_| ())
+}
+
+/// [`spawn_ticks`]'s thread body: the settle, then the ticks and refreshes, for the life of the process.
+fn run_ticks(windows: &NodeWindows, pending: &dyn PendingPlaces, settle: &[NamespaceScope]) {
+    windows.settle(settle, pending);
+    let mut logged = Instant::now();
+    loop {
+        std::thread::sleep(REFRESH);
+        windows.tick(pending, Instant::now());
+        for ns in settle {
+            windows.refresh(ns, pending);
+        }
+        if logged.elapsed() >= STATS_PERIOD {
+            windows.log_stats();
+            logged = Instant::now();
+        }
+    }
+}
+
+/// S6.29-P4a: [`spawn_ticks`] for a product start, whose thread writes no row (no settle, no tick, no refresh) until
+/// `lease`'s join committed ([`super::writer_lease::WriterLease::joined`]): a window row written before this node's
+/// lease row would make the node unreleasable (P3's release refuses a member with window rows and no lease row). No
+/// `lease` (membership off): the rows start at once, as a bed's do. A join that never commits leaves the rows unwritten
+/// (a crashed process's row stays as it was: its buckets keep waiting elsewhere, fail closed), with one WARN after
+/// [`JOIN_WAIT_WARN`].
+pub(crate) fn spawn_ticks_after_join(
+    windows: Arc<NodeWindows>,
+    pending: Arc<dyn PendingPlaces + Send + Sync>,
+    settle: Vec<NamespaceScope>,
+    lease: Option<Arc<super::writer_lease::WriterLease>>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("node-window".into())
         .spawn(move || {
-            windows.settle(&settle, &*pending);
-            let mut logged = Instant::now();
-            loop {
-                std::thread::sleep(REFRESH);
-                windows.tick(&*pending, Instant::now());
-                for ns in &settle {
-                    windows.refresh(ns, &*pending);
-                }
-                if logged.elapsed() >= STATS_PERIOD {
-                    windows.log_stats();
-                    logged = Instant::now();
+            if let Some(l) = lease {
+                let since = Instant::now();
+                let mut warned = false;
+                while !l.joined() {
+                    if !warned && since.elapsed() >= JOIN_WAIT_WARN {
+                        warned = true;
+                        tracing::warn!(
+                            waited_ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "S6.29-P4a: this node's membership join has not committed; its window rows are not written                              until it does (reads still wait on the other nodes' rows)"
+                        );
+                    }
+                    std::thread::sleep(REFRESH);
                 }
             }
+            run_ticks(&windows, &*pending, &settle);
         })
         .map(|_| ())
+}
+
+/// S6.29-P4a: how long [`spawn_ticks_after_join`] waits for the join before its one WARN.
+pub(crate) const JOIN_WAIT_WARN: Duration = Duration::from_secs(30);
+
+/// S6.29-P4a: the holder count a product's window start and its barrier use. With membership on (`lease`: a declared
+/// node's writer lease) it is the ClusterMembership record's ack-capable member count
+/// ([`super::writer_lease::WriterLease::ack_members`]), `None` while that is unknown (no read yet, or the last read
+/// failed or found no record): a caller reads `None` as "not known", never as fewer holders (fail closed). With
+/// membership off (no record names this node: today's product) it is the signed catalog's `holders[]` count.
+pub(crate) fn product_holders(
+    catalog: usize,
+    lease: Option<&super::writer_lease::WriterLease>,
+) -> Option<usize> {
+    match lease {
+        Some(l) => l.ack_members(),
+        None => Some(catalog),
+    }
+}
+
+/// S6.29-P4a: whether a product start keeps a window: more than one holder, or a count not known yet (fail closed: a
+/// window only adds waits). One holder keeps none, so a lone product node's PUT and GET make no NodeWindow call.
+pub(crate) fn starts_product_window(holders: Option<usize>) -> bool {
+    holders.is_none_or(|n| n > 1)
+}
+
+/// S6.29-P4c (P4b review M3): whether a product start's catalog is multi-holder, as [`starts_product_window`] decides
+/// it from [`product_holders`] (`catalog`: the signed catalog's `holders[]` count, `None` for a bed source or no
+/// catalog; `lease`: a declared node's writer lease). Decided from the catalog and the cached membership count alone,
+/// never from whether this node kept a window: a multi-holder node whose window did not start (one-sync off, no node
+/// identity) is still multi-holder. No metadata call.
+pub(crate) fn product_multi_holder(
+    catalog: Option<usize>,
+    lease: Option<&super::writer_lease::WriterLease>,
+) -> bool {
+    catalog.is_some_and(|n| starts_product_window(product_holders(n, lease)))
+}
+
+/// S6.29-P4a: the rows a multi-holder product's cross-node read needs before it is served ([`NodeWindows::require_holders`]).
+/// A lone node keeps no window, so its answered, unpublished one-sync writes are listed in no row: a namespace whose
+/// rows do not cover every holder may hide one, and a read there waits and is refused (retryable), never served stale.
+#[derive(Clone)]
+pub(crate) struct HolderFloor {
+    /// The signed catalog's `holders[]` nodes (this node may be among them).
+    pub(crate) catalog: Vec<NodeId>,
+    /// A declared node's writer lease (membership on); `None`: membership off.
+    pub(crate) lease: Option<Arc<super::writer_lease::WriterLease>>,
+}
+
+impl core::fmt::Debug for HolderFloor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HolderFloor")
+            .field("catalog", &self.catalog.len())
+            .field("membership", &self.lease.is_some())
+            .finish()
+    }
+}
+
+impl HolderFloor {
+    /// Whether `rows` (one namespace's, at one snapshot) cover the holders, as `own` sees them: with membership off,
+    /// every other catalog holder has a row; with it on, the rows of distinct other nodes plus this one number at least
+    /// [`product_holders`] (unknown: not covered). A departed row counts (its writer left with nothing pending).
+    pub(crate) fn covered(&self, own: NodeId, rows: &[NodeWindow]) -> bool {
+        let own = own.as_bytes().as_slice();
+        let others: HashSet<&[u8]> = rows
+            .iter()
+            .map(|w| w.node.as_slice())
+            .filter(|n| *n != own)
+            .collect();
+        match &self.lease {
+            None => self
+                .catalog
+                .iter()
+                .map(|n| n.as_bytes().as_slice())
+                .filter(|n| *n != own)
+                .all(|n| others.contains(n)),
+            Some(l) => product_holders(self.catalog.len(), Some(l))
+                .is_some_and(|n| others.len().saturating_add(1) >= n),
+        }
+    }
 }
 
 /// E4c: whether `node`'s own row lists no bucket in any of `namespaces` (no row counts as none): a node with no pool
@@ -1412,7 +1581,8 @@ pub(crate) fn own_rows_clear(
 /// (object-io `RemoteWindows`). It reads every node's row of the namespace at one fresh snapshot at call time, so a node
 /// that joined after this start is seen, and answers pending while another node's row lists the bucket and has not
 /// settled past that snapshot (the q90 barrier's rule, `NodeWindow::holds`). Fail closed: unreadable rows are pending,
-/// and with no node identity of its own every listing row counts. Installed on every bed start, whatever the holder
+/// and with no node identity of its own every listing row counts. Installed on every start (a bed's and, S6.29-P4c, a
+/// product's), whatever the holder
 /// count; with one storage node it costs one row read and passes.
 pub(crate) struct RemoteReclaimWindows {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
@@ -1521,7 +1691,8 @@ pub(crate) fn remote_rows_hold(
     })
 }
 
-/// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.
+/// [`WindowPort`] over the metadata (CP-019's NodeWindow calls: a bed's, and a multi-holder product start's), run to its
+/// end on `rt`.
 pub(crate) struct MdWindow {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,

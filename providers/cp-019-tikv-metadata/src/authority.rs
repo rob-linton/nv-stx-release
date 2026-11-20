@@ -81,8 +81,9 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
-    check_lineage_caps,
+    BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP,
+    check_caps, check_cleared_at_caps, check_created_by_caps, check_lineage_caps,
+    check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1176,21 +1177,32 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
 }
 
 /// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
-/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings, and (S3.5 (b))
+/// `md.binding-output` exactly when it carries field 17 `output`.
 fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
-    let has_settings =
+    let binding =
         if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
-            Some(
-                PluginBinding::decode_body(body, header.schema_version)?
-                    .settings
-                    .is_some(),
-            )
+            Some(PluginBinding::decode_body(body, header.schema_version)?)
         } else {
             None
         };
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
-    check_caps(&header.required_caps, has_settings)?;
+    check_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.settings.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: S3.5 (b), md.binding-output exactly when a PluginBinding carries field 17; both mismatches
+    // refuse the record (a binding with output never stored without the capability an older reader must refuse it by)
+    check_output_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.output.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: md.binding-created-by exactly when a PluginBinding carries field 30; both mismatches refuse
+    check_created_by_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.created_by.is_some()),
+    )?;
     // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
     // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
     let has_lineage = if header.family == FAMILY_OBJECT_VERSION
@@ -1716,9 +1728,10 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
-/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
-/// binary advertises in its `NodeMdCapabilities` row.
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
+/// `md.binding-output` (S3.5 (b)) and `md.binding-created-by` (PluginBinding field 30). A record requiring any other code
+/// is unreadable here, never stripped or downgraded. Ascending: it is also the set this binary advertises in its
+/// `NodeMdCapabilities` row.
 pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
@@ -1726,6 +1739,8 @@ pub const KNOWN_CAPS: &[u16] = &[
     // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
     // stamp (UnstampedDeleteMark 0x1C)
     nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
+    BINDING_OUTPUT_CAP,
+    BINDING_CREATED_BY_CAP,
 ];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
@@ -1733,13 +1748,12 @@ pub const NODE_WINDOW_PAGE: u32 = 256;
 /// q90 Q3: the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
 pub const NODE_WINDOW_MAX: usize = 4096;
 
-/// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
+/// (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
 /// page (the range is exhausted), else just past its last key. A full page is never the end of the read (Q1 review L3).
 ///
 /// # Errors
 /// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`] rows or for a page longer than [`NODE_WINDOW_PAGE`]; a row that does not
 /// decode.
-#[cfg(feature = "bed-config-source")]
 fn node_window_page(
     page: Vec<(Vec<u8>, Vec<u8>)>,
     out: &mut Vec<NodeWindow>,
@@ -1764,9 +1778,8 @@ fn node_window_page(
     })
 }
 
-/// BED ONLY (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
+/// (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
 /// listing this write adds.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn node_window_adds<'r>(
     stored: Option<&NodeWindow>,
     row: &'r NodeWindow,
@@ -1778,14 +1791,13 @@ pub(crate) fn node_window_adds<'r>(
         .collect()
 }
 
-/// BED ONLY (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
+/// (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
 /// one (absent, `Deleting` or any other state refuses).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
     rec.is_some_and(|r| r.state == BucketState::Active as i32)
 }
 
-/// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
+/// (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
 /// must be `expected`, and the row is put at the next revision.
 ///
 /// S6.23 J1a (DeleteBucket against a listing): each bucket the write adds to the row has its BucketRecord read for
@@ -1793,7 +1805,6 @@ pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
 /// for update leaves a Lock write on the bucket key at this commit and the row is never put there, so a DeleteBucket
 /// that began before this commit conflicts at its prewrite of that key (`MD_CONFLICT`), and one that committed first
 /// left the bucket `Deleting` or conflicts this commit: a listing never lands beside a DeleteBucket that missed it.
-#[cfg(feature = "bed-config-source")]
 async fn node_window_put_in(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -2476,6 +2487,9 @@ pub struct TikvAuthority {
     /// S6.23 M6a: this process's membership fence on its write commits (a storage node's that is a declared member, set once before its start
     /// replay, [`TikvAuthority::install_member_fence`]); unset everywhere else.
     member_fence: OnceLock<MemberFence>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health reader over the PD endpoints and link [`TikvAuthority::connect`]
+    /// was given; `None` for an authority built from a bare client.
+    meta_health: Option<crate::meta_health::MetaHealthReader>,
 }
 
 /// (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
@@ -2791,13 +2805,15 @@ impl TikvAuthority {
             .version())
     }
 
-    /// BED ONLY (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
+    /// (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
     /// fresh timestamp through [`decode_record`] (the §3.5 owner check, and R9: a body naming another node is refused);
     /// `None` when the node has no row.
     ///
+    /// The `bed_` name is historical: since S6.29-P4a a product start on a multi-holder catalog calls the three
+    /// NodeWindow calls ([`Self::bed_node_windows`], [`Self::bed_put_node_window`]) too.
+    ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_node_window(
         &self,
         scope: &NamespaceScope,
@@ -2815,14 +2831,14 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
+    /// (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
     /// snapshot's timestamp (the barrier's `T_R`). The rows are read in pages of [`NODE_WINDOW_PAGE`] and each passes
     /// [`decode_record`] (owner check, R9); more than [`NODE_WINDOW_MAX`] rows is `MD_BOUND_EXCEEDED`, never a short
-    /// answer (Q1 review L3: a full page is never taken as the whole namespace).
+    /// answer (Q1 review L3: a full page is never taken as the whole namespace). A bed's, and (S6.29-P4a) a
+    /// multi-holder product start's.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_node_windows(
         &self,
         scope: &NamespaceScope,
@@ -2846,10 +2862,11 @@ impl TikvAuthority {
         Ok((ts, rows))
     }
 
-    /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
+    /// (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
     /// writer last wrote (`expected`; `None`: no row yet), in one optimistic transaction. Another revision, or another
     /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
-    /// overwrite each other's listing silently. Returns the new revision.
+    /// overwrite each other's listing silently. Returns the new revision. A bed's, and (S6.29-P4a) a multi-holder
+    /// product start's, each writing only its own node's row.
     ///
     /// S6.23 J1a: a write that adds a bucket to the row reads that bucket's record for update and refuses unless it is
     /// `Active` ([`node_window_put_in`]).
@@ -2857,7 +2874,6 @@ impl TikvAuthority {
     /// # Errors
     /// `MD_CONFLICT`; `ERR_CONCEALED_NOT_FOUND` for an added bucket that is not `Active` in the namespace;
     /// `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_put_node_window(
         &self,
         scope: &NamespaceScope,
@@ -3871,6 +3887,7 @@ impl TikvAuthority {
             sealer: None,
             selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             member_fence: OnceLock::new(),
+            meta_health: None,
         }
     }
 
@@ -4280,10 +4297,23 @@ impl TikvAuthority {
             return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
         };
         let cfg = cfg.with_kv_connections_per_store(kv_connections);
+        // OQ-D0-17 (B) slice 1: the broker's meta-health read goes to the same PD endpoints over the same link
+        let reader = crate::meta_health::MetaHealthReader::new(pd_endpoints.clone(), link.clone());
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
-            .map(Self::new)
+            .map(|c| {
+                let mut a = Self::new(c);
+                a.meta_health = Some(reader);
+                a
+            })
             .map_err(|e| map_client_error(&e, None))
+    }
+
+    /// The meta-health reader over this authority's own PD endpoints and link (OQ-D0-17 (B) slice 1); `None` for an
+    /// authority not built by [`TikvAuthority::connect`].
+    #[must_use]
+    pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
+        self.meta_health.clone()
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
@@ -5481,6 +5511,21 @@ impl GuardedTxn for TikvTxn<'_> {
             self.gate.read::<R>(key, got.as_ref());
         }
         Ok(out)
+    }
+
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<ClusterMembership>, MdError> {
+        // S6.25 (F) D3: an infrastructure key names no family of the namespace gate; refused under a grant scope
+        self.gate.unchecked()?;
+        // S6.29-P4b: the 0x22 record locked in this transaction (its key in the write set, never written), so a member
+        // release or rejoin committing the record and this fence serialise on it; the codec's checks, never a raw read
+        let key = cluster_membership_key()?;
+        let got = self.read_raw(key.clone(), true).await?;
+        Ok(got
+            .map(|v| decode_cluster_membership(&key, &v))
+            .transpose()?
+            .map(|(r, _)| r))
     }
 
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {

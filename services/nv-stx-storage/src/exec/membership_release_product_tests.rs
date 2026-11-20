@@ -17,7 +17,9 @@ use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, Member, MemberState, check_own_change, check_release, released_record,
 };
 use nv_stx_metadata::records::member_lease::MemberLease;
-use nv_stx_types::id::NodeId;
+use nv_stx_metadata::records::node_window::{NODE_WINDOW_DEPARTED, NodeWindow};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, NodeId, TenantId};
 
 use super::member_clock::Boottime;
 use super::membership::{
@@ -34,6 +36,9 @@ fn id(n: [u8; 16]) -> NodeId {
     NodeId::from_bytes(n).unwrap()
 }
 
+/// q150 P3-3: one (namespace, node)'s NodeWindow row and its revision.
+type WindowRow = (NamespaceScope, [u8; 16], NodeWindow, u64);
+
 /// The ClusterMembership record, the members' MemberLease rows and the infrastructure audit stream in memory, under
 /// CP-019's rules: the revision CAS and the own-entry rule on a put, and `release_member`'s rule on a release (the same
 /// record and lease row re-read, the per-victim rule, `check_release`), with a fake TiKV clock in ms.
@@ -44,6 +49,11 @@ struct Store {
     now_ms: Mutex<u64>,
     /// One (victim, cluster epoch, N) per committed release; seq = index + 1.
     audit: Mutex<Vec<(NodeId, u64, usize)>>,
+    /// q150 P3-3: each (namespace, node)'s NodeWindow row and its revision.
+    windows: Mutex<Vec<WindowRow>>,
+    /// q150 P3-3: the release list (`MdMembership::namespaces`): the namespaces whose window rows activity reads and a
+    /// release settles.
+    namespaces: Vec<NamespaceScope>,
 }
 
 impl Store {
@@ -68,6 +78,16 @@ impl Store {
             fenced_at_generation: 0,
         });
         r.renew_seq += 1;
+    }
+
+    /// `node`'s window row in `scope`, as its revision `rev` holds it, or `None`.
+    fn window(&self, scope: &NamespaceScope, node: [u8; 16]) -> Option<(NodeWindow, u64)> {
+        self.windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(s, n, _, _)| s == scope && *n == node)
+            .map(|(_, _, w, r)| (w.clone(), *r))
     }
 }
 
@@ -101,14 +121,19 @@ impl MembershipPort for Store {
             .collect())
     }
 
-    // a lease row's revision is its renew_seq + 1 here (each renewal writes it once); a product node has no window rows
+    // a lease row's revision is its renew_seq + 1 here (each renewal writes it once); window rows over the release list
+    // only (CP-019 `member_activity`)
     fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
         let rows = self.leases.lock().unwrap();
         let acts = nodes
             .iter()
             .map(|n| MemberActivity {
                 lease: rows.get(n.as_bytes()).map(|r| (r.clone(), r.renew_seq + 1)),
-                windows: Vec::new(),
+                windows: self
+                    .namespaces
+                    .iter()
+                    .map(|s| self.window(s, *n.as_bytes()))
+                    .collect(),
             })
             .collect();
         Ok((*self.now_ms.lock().unwrap(), acts))
@@ -122,6 +147,10 @@ impl MembershipPort for Store {
         seen: &MemberActivity,
         _ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
+        // CP-019 `release_member`: one list for the observation and the release
+        if seen.windows.len() != self.namespaces.len() {
+            return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
+        }
         let now = self.activity(&[victim])?.1.remove(0);
         let mut rec = self.rec.lock().unwrap();
         let (old, rev) = rec.clone().expect("a record");
@@ -150,11 +179,21 @@ impl MembershipPort for Store {
             r.fenced_at_generation = r.generation;
             r.renew_seq += 1;
         }
+        // CP-019 `release_apply`: each of the victim's rows over the release list settled at the release's TSO
+        let s = *self.now_ms.lock().unwrap();
+        let mut pending_buckets = 0usize;
+        for (scope, node, w, rev) in self.windows.lock().unwrap().iter_mut() {
+            if *node == *victim.as_bytes() && self.namespaces.contains(scope) {
+                pending_buckets += w.buckets.len();
+                *w = w.settled_by_release(s);
+                *rev += 1;
+            }
+        }
         let mut audit = self.audit.lock().unwrap();
-        audit.push((victim, new.cluster_epoch, 0));
+        audit.push((victim, new.cluster_epoch, pending_buckets));
         Ok(ReleaseOutcome::Released {
             cluster_epoch: new.cluster_epoch,
-            pending_buckets: 0,
+            pending_buckets,
             audit_seq: u64::try_from(audit.len()).unwrap(),
         })
     }
@@ -295,4 +334,95 @@ fn s623_l1_a_product_node_releases_a_dead_peer_after_the_default_t() {
     pass_at(&store, &lease, &j, died + 3 * t);
     assert_eq!(lease.releases().0, 1, "no second release");
     assert_eq!(store.audit.lock().unwrap().len(), 1);
+}
+
+/// A catalog namespace, `n` apart.
+fn scope(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x71; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x80 + n; 16]).unwrap(),
+    }
+}
+
+/// `node`'s row listing `buckets` (unsettled: the survivor's reads of those buckets wait on it).
+fn row_listing(node: [u8; 16], buckets: &[u8]) -> NodeWindow {
+    NodeWindow {
+        node: node.to_vec(),
+        s: 50,
+        mark: 40,
+        buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
+        epoch: 1,
+        seen: 1,
+        features: 0,
+    }
+}
+
+/// q150 P3-3 (the SEAM-03 owner's ruling): a product node's release list is its catalog's namespaces, from the same one
+/// read its window rows are written from ([`super::serve::product_release_list`]). ALLOW: a dead peer with NodeWindow
+/// rows in TWO catalog namespaces is released and both rows are settled (no bucket listed, departed), N counting both
+/// rows' buckets; with the old empty list neither row was read or settled. TRAP 1: the product start list stays empty
+/// (the record's seed, `created_on_empty`, as before), apart from the release list, which the observation and the
+/// release share.
+#[test]
+fn q150_p3_3_a_product_release_settles_the_peers_rows_in_two_catalog_namespaces() {
+    let t = DEFAULT_RELEASE_AFTER_MS;
+    let (n1, n2) = (scope(1), scope(2));
+    let window = Some((vec![id(X), id(Y)], vec![n1, n2]));
+    let store = Arc::new(Store {
+        namespaces: super::serve::product_release_list(window.as_ref()).to_vec(),
+        ..Store::default()
+    });
+    *store.rec.lock().unwrap() = Some((
+        ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: MEMBERSHIP_PROTOCOL,
+            created_on_empty: false,
+            members: vec![declared(X), declared(Y)],
+        },
+        1,
+    ));
+    store.windows.lock().unwrap().extend([
+        (n1, Y, row_listing(Y, &[1]), 4),
+        (n2, Y, row_listing(Y, &[2, 3]), 6),
+    ]);
+    let j = product_join(&store);
+    join_once(&j, id(Y), 2, &Boottime).unwrap();
+    store.renew(Y, 2);
+    let lease =
+        WriterLease::new(true, id(X), [0xA1; 16], DEFAULT_TTL_MS, DEFAULT_RENEW_MS).require_join();
+    // Y renews no more after X's first observation; at T X releases it
+    pass_at(&store, &lease, &j, 1_000);
+    assert!(lease.joined());
+    pass_at(&store, &lease, &j, 1_000 + t);
+    assert_eq!(store.state_of(Y), MemberState::Fenced, "released");
+    for n in [n1, n2] {
+        let (w, _) = store.window(&n, Y).unwrap();
+        assert!(
+            w.buckets.is_empty() && w.features & NODE_WINDOW_DEPARTED != 0,
+            "settled in {n:?}: {w:?}"
+        );
+    }
+    let (_, report) = lease.releases();
+    assert_eq!(report.unwrap().pending_buckets, 3, "both rows' buckets");
+    // TRAP 1 and the one catalog read, in serve.rs (comments and whitespace removed)
+    let src: String = include_str!("serve.rs")
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(
+        src.matches("self.source.product_window()").count(),
+        1,
+        "one read"
+    );
+    assert_eq!(src.matches("namespaces:release.to_vec(),").count(), 1);
+    assert_eq!(src.matches("empty:start.is_empty(),").count(), 1);
+    assert_eq!(
+        src.matches("self.start_lease(bench,node.ok(),&[],release,")
+            .count(),
+        1,
+        "a product start's start list stays empty"
+    );
 }

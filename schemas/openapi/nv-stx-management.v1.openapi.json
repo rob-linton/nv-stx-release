@@ -1568,6 +1568,29 @@
         "properties": {
           "agent_build": { "type": "string" },
           "content_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "properties": {
+              "core_pattern": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[ -~]+$",
+                "type": ["string", "null"]
+              },
+              "lockdown": {
+                "enum": ["none", "integrity", "confidentiality", null],
+                "type": ["string", "null"]
+              },
+              "memlock": {
+                "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$",
+                "type": ["string", "null"]
+              },
+              "perf_event_paranoid": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] },
+              "ptrace_scope": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] }
+            },
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "type": ["object", "null"]
+          },
           "dpu": {
             "properties": {
               "claim": { "$ref": "#/components/schemas/InventoryClaim" },
@@ -1633,6 +1656,7 @@
           "dpu",
           "host_class",
           "nics",
+          "debug_qualification",
           "content_digest"
         ],
         "type": "object"
@@ -2249,9 +2273,15 @@
       },
       "PluginBindingCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "output": {
+            "additionalProperties": false,
+            "properties": { "destination_grant": { "pattern": "^[0-9a-f]{32}$", "type": "string" } },
+            "required": ["destination_grant"],
+            "type": "object"
+          },
           "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
           "settings": { "type": "object" },
           "subscriptions": {

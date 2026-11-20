@@ -397,3 +397,22 @@ message        = "The expected generation is not the current one; nothing change
 status         = "active"
 since          = "1.0"
 source         = "(ADMIN §1.1 L34); SEAM-19 §3.17 step 3, §6; SEAM-20 §3.3, §3.6 (row owed to the docs PR)"
+
+# OQ-D0-17 (B) slice 1, code first (the XO's approval of 20 November 2026; the SEAM-19 §6 and SEAM-20 §3.6 rows go to
+# the docs PR): the SEAM-19 §3.19 step (2) safety gate of a third-party-runtime (TiKV/PD) member roll refuses when
+# taking the member down would leave PD or TiKV without a quorum, or when the quorum cannot be read (SEAM-11's
+# SafetyReport rule: unknown counts as unsafe). Kind `insufficient_capacity` with its §3.3 default retry
+# `after_change`: the cluster lacks the spare members the roll needs, and only adding or healing members changes the
+# answer; effect `none`, because the gate runs at plan, before anything is journalled, drained or restarted.
+[[code]]
+name           = "DEP_ROLL_QUORUM_UNSAFE"
+ordinal        = 29
+kind           = "insufficient_capacity"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.roll_quorum_unsafe"
+message        = "Restarting this member would leave PD or TiKV without a quorum, or the quorum could not be read; nothing changed. Add or heal members, then plan again."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-19 §3.19 step (2), §6; SEAM-11 §3 SafetyReport (unknown is unsafe); SEAM-20 §3.6 (row owed to the docs PR)"
