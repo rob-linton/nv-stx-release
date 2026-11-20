@@ -15,6 +15,7 @@ use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ServiceKind};
+use nv_stx_types::id::IngressGroupId;
 use serde::Deserialize;
 
 /// SEAM-12 §3.3 listener 0x0010 `lb.s3`.
@@ -131,8 +132,9 @@ pub(crate) struct Values {
     #[serde(default)]
     metering: Option<Metering>,
     /// S5.8 slice 4 (every build; a bed build refuses it): `[readiness]`, the pool and member `lb.readiness` answers
-    /// for (SEAM-12 §3.11.1). Interim: taken from the configuration until the agent's frontend reconciler delivers the
-    /// ingress-group record. Absent: `lb.readiness` is not bound.
+    /// for (SEAM-12 §3.11.1) and (slice 6) the ingress group whose `frontend` certificates it accepts. Interim: taken
+    /// from the configuration until the agent's frontend reconciler delivers the ingress-group record. Absent:
+    /// `lb.readiness` is not bound.
     #[serde(default)]
     readiness: Option<ReadinessValues>,
 }
@@ -145,6 +147,10 @@ struct ReadinessValues {
     pool: String,
     /// This member's opaque reference in the body.
     member: String,
+    /// S5.8 slice 6: this lb's ingress group (SEAM-02 `IngressGroupId` text, `ig_…`), the only qualifier a probe's
+    /// `frontend/q/<ingress-group-id>` certificate may carry. Required: absent is refused, never an unbound verifier.
+    #[serde(default)]
+    ingress_group: Option<String>,
 }
 
 /// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
@@ -900,6 +906,8 @@ pub(crate) struct ReadinessConfig {
     pub(crate) pool: Token,
     /// This member's reference.
     pub(crate) member: Token,
+    /// This lb's ingress group: the `frontend` certificate qualifier `lb.readiness` accepts (S5.8 slice 6).
+    pub(crate) ingress_group: IngressGroupId,
 }
 
 /// The validated configuration.
@@ -1569,6 +1577,23 @@ fn readiness_config(
             "must be 1-32 bytes of [a-z0-9_-], starting with a letter",
         ))
     };
+    // SEAM-13 INV-ID-48: the probe verifier binds the frontend qualifier to this ingress group, so [readiness] without
+    // one, or with text that is not a canonical IngressGroupId, refuses the start; it never falls back to unbound
+    let ingress_group = v
+        .ingress_group
+        .as_deref()
+        .ok_or(field(
+            "readiness.ingress_group",
+            "is required with [readiness]: the ingress group lb.readiness accepts probes for",
+        ))
+        .and_then(|s| {
+            IngressGroupId::parse_text(s).map_err(|_| {
+                field(
+                    "readiness.ingress_group",
+                    "must be an ingress-group ID in canonical text (ig_ + 26 lowercase Crockford base32)",
+                )
+            })
+        })?;
     Ok(Some(ReadinessConfig {
         management: PlaneBinding {
             plane: NetworkPlane::Management,
@@ -1586,6 +1611,7 @@ fn readiness_config(
         },
         pool: token(&v.pool, "readiness.pool")?,
         member: token(&v.member, "readiness.member")?,
+        ingress_group,
     }))
 }
 
