@@ -2985,3 +2985,22 @@ fn the_discovery_query_is_answered_by_one_report() {
     }
     assert_eq!(failing.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// DENY: tenant-installation and binding create (one staging step) refuse a withdrawn release; ALLOW: unmarked.
+#[test]
+fn s16_withdraw_tenant_installation_and_binding_create_refuse_a_withdrawn_release() {
+    use crate::releases::tests::{
+        Plugin, WITHDRAWN_LINE, WORKER, logged, me, state_scratch, withdraw,
+    };
+    let state = state_scratch("scc-withdrawn");
+    let release = Plugin::new(WORKER).install(&state.join(crate::releases::RELEASES));
+    let store = crate::releases::ReleaseTree::at_state(&state, me());
+    // ALLOW: an installed, unmarked release stages (both routes call `installed_release`: tenant_installation.rs
+    // `TenantInstallation` create and plugin_binding.rs binding create, through `ProductHandler::installed`)
+    assert!(installed_release(Some(&store), &release).is_ok());
+    withdraw(&state, &release);
+    let (r, text) = logged(|| installed_release(Some(&store), &release).map(|_| ()));
+    assert_eq!(r, Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE));
+    assert_eq!(text.matches(WITHDRAWN_LINE).count(), 1, "{text}");
+    let _ = std::fs::remove_dir_all(&state);
+}

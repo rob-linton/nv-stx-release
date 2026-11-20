@@ -18,6 +18,7 @@
       "oneOf": [
         { "$ref": "#/$defs/unit_control" },
         { "$ref": "#/$defs/install_release" },
+        { "$ref": "#/$defs/withdraw_release" },
         { "$ref": "#/$defs/activate_generation" },
         { "$ref": "#/$defs/install_unit" },
         { "$ref": "#/$defs/dev_dump" },
@@ -46,6 +47,16 @@
       "required": ["verb", "artifact"],
       "properties": {
         "verb": { "const": "install_release" },
+        "artifact": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "withdraw_release": {
+      "description": "SEAM-19 ruling of 20 November 2026 (nv-stx3, (i) and amendments A-C): withdraw the removed plugin release artifact node-wide. The request's journal_seq is the plugin installation's removed record of artifact. The helper writes the empty root 0444 marker releases-withdrawn/<hex> beside releases/ (never inside a release tree) and deletes no release byte; it writes nothing when a live plugin installation of artifact was journalled after that record. No path: the helper derives the marker from artifact.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "artifact"],
+      "properties": {
+        "verb": { "const": "withdraw_release" },
         "artifact": { "$ref": "#/$defs/digest" }
       }
     },

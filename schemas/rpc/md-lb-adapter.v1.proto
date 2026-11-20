@@ -168,6 +168,11 @@ message PolicyStateAnswer {
   // while still pinning field 13. True only beside field 13 (refused beside field 14 or without field 13); false (or
   // absent: an older broker) is an object version. An older nv-stx-lb ignores it.
   bool evaluated_delete_marker = 15;
+  // S3.3 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): the answered bucket's BindingSetHead binding_set_generation,
+  // read in this snapshot, which nv-stx-lb pins as PinnedGenerations.binding and storage compares with its own read.
+  // Present only beside bucket_context and only when the bucket has a head row (never 0: refused); absent is no head
+  // row (R23, generation 0) or an older broker. An older nv-stx-lb ignores it.
+  optional uint64 binding_set_generation = 16;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

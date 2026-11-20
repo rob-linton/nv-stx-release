@@ -4955,6 +4955,7 @@ impl<S: ExecSource> SessionExec<S> {
                 self.host.meta.authority(),
                 |f| rt.block_on(f),
                 &a.ctx,
+                a.binding,
                 view,
             ) {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
@@ -5377,6 +5378,8 @@ impl<S: ExecSource> SessionExec<S> {
                 .put_inspect
                 .or_else(|| self.host.put_inspect.clone()),
             part_ready: self.host.part_ready.clone(),
+            // S3.3 G6: the required earlier gates whose receipts the release needs
+            prior: resolved.prior,
             // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
             hook_audit: self
                 .host
@@ -7510,6 +7513,7 @@ impl<S: ExecSource> SessionExec<S> {
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
                     &a.ctx,
+                    a.binding,
                 ) {
                     Ok(g) => g,
                     Err((status, c)) => {
@@ -8353,6 +8357,9 @@ pub(super) fn complete_gated_audited<R>(
             // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
+            // a Complete runs no earlier gate here: a bucket bound to put.admit, put.inspect or part-ready refuses the
+            // create (an upload created before such a binding is not covered yet)
+            &[],
         )
         .map_err(|(_, code)| {
             super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
@@ -8820,6 +8827,7 @@ impl<S: ExecSource> SessionExec<S> {
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
+                let pinned = admitted.binding;
                 let early = d.early_windows;
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
@@ -8838,6 +8846,7 @@ impl<S: ExecSource> SessionExec<S> {
                         package.map(|_| (list.as_deref(), meta.authority())),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         || self.put(admitted, scope, early, io, Default::default()),
                     ),
@@ -8847,6 +8856,7 @@ impl<S: ExecSource> SessionExec<S> {
                         meta.authority(),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         |gates| self.put(admitted, scope, early, io, gates),
                     ),
