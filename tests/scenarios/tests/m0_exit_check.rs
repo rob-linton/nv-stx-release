@@ -114,7 +114,7 @@ fn the_committed_map_reads_and_says_hold_with_the_bf4_storage_half_not_passed() 
     // and the production roots both count; the row stays Partial while its ABI/loading-policy freeze is owed (F78)
     let ex15 = row(&rep, "EX-M0-15");
     assert_eq!(ex15["halves"][0]["result"], "Pass");
-    assert_eq!(ex15["halves"][0]["counted"].as_array().unwrap().len(), 5);
+    assert_eq!(ex15["halves"][0]["counted"].as_array().unwrap().len(), 8);
     assert_eq!(ex15["halves"][1]["result"], "Pass");
     assert_eq!(ex15["halves"][2]["name"], "abi-loading-policy");
     assert_eq!(ex15["result"], "Partial");
