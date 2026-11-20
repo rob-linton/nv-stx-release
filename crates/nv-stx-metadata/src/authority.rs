@@ -2418,6 +2418,7 @@ impl MetadataScope {
             budget_grant: Some((vec![namespace], grant_kind)),
             target_user: None,
             system_allow: None,
+            ownership_bucket: None,
         }
     }
 
@@ -2472,6 +2473,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            ownership_bucket: None,
         }
     }
 
@@ -2539,6 +2541,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            ownership_bucket: None,
         }
     }
 
