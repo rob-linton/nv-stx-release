@@ -32,6 +32,8 @@ use std::fmt::Write as _;
 pub const SPAN_SCHEMA: &str = "nv-stx.span.v1";
 /// The `schema` of an explanation.
 pub const EXPLANATION_SCHEMA: &str = "nv-stx.causal-explanation.v1";
+/// The job explanation's schema name (`schemas/telemetry/job-explanation.v1.schema.json`; S3.7, WP-D2-07 task 2).
+pub const JOB_EXPLANATION_SCHEMA: &str = "nv-stx.job-explanation.v1";
 /// The `parent_span_id` of a root span.
 pub const ROOT_PARENT: &str = "0000000000000000";
 
@@ -78,6 +80,19 @@ pub struct HookRef {
     pub mode: String,
     /// The outcome's code name.
     pub outcome: String,
+    /// `object.pre-publish`'s receipt step (S3.7, WP-D2-07 task 1): `minted` or `reused`; `None` for another hook, a
+    /// call that recorded no receipt or an older spool line.
+    pub receipt: Option<String>,
+    /// `object.pre-publish`'s release decision (a kernel `ReleaseState` name: `released`, `denied`, ...); `None` when
+    /// no decision was taken or for an older spool line.
+    pub release: Option<String>,
+    /// The job an asynchronous delivery ran as (its `jb_` text; S3.7, WP-D2-07 task 4), `None` for a synchronous hook
+    /// or an older spool line.
+    pub job_id: Option<String>,
+    /// The fence of the job lease the attempt ran under.
+    pub lease_fence: Option<u64>,
+    /// The attempt the lease was granted for.
+    pub attempt: Option<u64>,
 }
 
 /// One class folded inside a GET root line (`children`: `[calls, duration_ns]` or `[calls, duration_ns, failed]`).
@@ -124,6 +139,11 @@ pub struct SpanLine {
     pub policy_generation: Option<u64>,
     /// The quota reservation's outcome ([`SpanAttr::Quota`]).
     pub quota: Option<String>,
+    /// The version a publication committed or a delivery carried ([`SpanAttr::VersionGeneration`], hex).
+    pub version_generation: Option<String>,
+    /// How many outbox events a committed publication emitted with its version ([`SpanAttr::Published`]; S3.7,
+    /// WP-D2-07 task 1), `None` for another line, a failed publication or an older spool line.
+    pub outbox_events: Option<u64>,
     /// A GET root's inline classes.
     pub inline: Vec<InlineChild>,
 }
@@ -164,6 +184,21 @@ pub enum SpanAttr {
     PolicyGeneration(u64),
     /// `"quota":"<outcome>"`: the W1 reservation's outcome (`kernel.quota.reserve`).
     Quota(QuotaOutcome),
+    /// `"version_generation":"<32 hex>"`: the InternalGenerationId of the version a publication committed
+    /// (`cp019.publish`, `cp019.publish_group`, `cp019.complete_ordered`) and of the version an `object.committed`
+    /// delivery carried (S3.7, WP-D2-07 tasks 1-2): the one value that joins a PUT to its deliveries, which run on the
+    /// feed's own thread under no trace. An internal ID, never a key, bucket or metadata value.
+    VersionGeneration([u8; 16]),
+    /// A committed publication (`cp019.publish`; S3.7, WP-D2-07 task 1): `version_generation` as
+    /// [`Self::VersionGeneration`], and `"outbox_events":<n>`, how many outbox events the commit emitted with the
+    /// version (the audit event, and a `gc.handoff`, an `object.committed` or a `metering.evidence` where taken). A
+    /// count only, never an event's ID or body.
+    Published {
+        /// The committed version's InternalGenerationId.
+        version: [u8; 16],
+        /// The outbox events its transaction emitted.
+        outbox_events: u32,
+    },
 }
 
 impl SpanAttr {
@@ -172,8 +207,28 @@ impl SpanAttr {
         let _ = match self {
             Self::PolicyGeneration(g) => write!(o, ",\"policy_generation\":{g}"),
             Self::Quota(q) => write!(o, ",\"quota\":\"{}\"", q.name()),
+            Self::VersionGeneration(g) => {
+                push_version(o, g);
+                Ok(())
+            }
+            Self::Published {
+                version,
+                outbox_events,
+            } => {
+                push_version(o, version);
+                write!(o, ",\"outbox_events\":{outbox_events}")
+            }
         };
     }
+}
+
+/// `,"version_generation":"<32 hex>"`.
+fn push_version(o: &mut String, g: [u8; 16]) {
+    o.push_str(",\"version_generation\":\"");
+    for b in g {
+        let _ = write!(o, "{b:02x}");
+    }
+    o.push('"');
 }
 
 /// What the caller could read of one service's span spool.
@@ -394,6 +449,10 @@ pub struct ExplainStep {
     pub policy_generation: Option<u64>,
     /// The quota reservation's outcome.
     pub quota: Option<String>,
+    /// The version a publication committed or a delivery carried (hex).
+    pub version_generation: Option<String>,
+    /// The outbox events a committed publication emitted with its version.
+    pub outbox_events: Option<u64>,
 }
 
 impl ExplainStep {
@@ -424,6 +483,11 @@ pub struct CausalExplanation {
     pub missing: Vec<(SpanService, GapReason)>,
     /// The steps, in causal order.
     pub steps: Vec<ExplainStep>,
+    /// The `object.committed` deliveries of the version(s) this request published, by start ([`Self::with_deliveries`];
+    /// S3.7, WP-D2-07 tasks 1-2): `ext.hook` lines the committed feed wrote on its own thread, under no request or
+    /// trace, joined to the request by [`SpanAttr::VersionGeneration`]. Each retry is its own step. Empty when none was
+    /// found: the feed is off, the delivery has not run yet, or the spool rotated past it (never a gap).
+    pub deliveries: Vec<ExplainStep>,
     /// The publication state.
     pub publication: Option<Publication>,
     /// The lb root's answer.
@@ -433,6 +497,45 @@ pub struct CausalExplanation {
 }
 
 impl CausalExplanation {
+    /// The versions this request's publication steps committed ([`SpanAttr::VersionGeneration`]), each once.
+    #[must_use]
+    pub fn published_generations(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self
+            .steps
+            .iter()
+            .filter(|s| s.kind == Some(StepKind::Publication))
+            .filter_map(|s| s.version_generation.as_deref())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Adds, as [`Self::deliveries`], the `object.committed` `ext.hook` lines of `candidates` whose version is one this
+    /// request published ([`Self::published_generations`]); any other candidate is ignored. Each delivery is a root of
+    /// its own (depth 0): it runs on the feed's thread, under no trace of this request.
+    #[must_use]
+    pub fn with_deliveries(mut self, candidates: &[SpanLine]) -> Self {
+        let gens = self.published_generations();
+        let mut d: Vec<&SpanLine> = candidates
+            .iter()
+            .filter(|l| l.svc == SpanService::Storage && l.op == "ext.hook")
+            .filter(|l| {
+                l.hook
+                    .as_ref()
+                    .is_some_and(|h| h.hook == "object.committed")
+            })
+            .filter(|l| {
+                l.version_generation
+                    .as_deref()
+                    .is_some_and(|g| gens.contains(&g))
+            })
+            .collect();
+        d.sort_by_key(|l| l.start_unix_ns);
+        self.deliveries = d.into_iter().map(|l| step_of(l, 0)).collect();
+        self
+    }
+
     /// Whether no gap was found.
     #[must_use]
     pub fn complete(&self) -> bool {
@@ -467,6 +570,13 @@ impl CausalExplanation {
         }
         o.push_str("]},\"steps\":[");
         for (i, s) in self.steps.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            step_json(&mut o, s);
+        }
+        o.push_str("],\"deliveries\":[");
+        for (i, s) in self.deliveries.iter().enumerate() {
             if i > 0 {
                 o.push(',');
             }
@@ -553,6 +663,16 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             json_str(o, &h.mode);
             o.push_str(",\"outcome\":");
             json_str(o, &h.outcome);
+            o.push_str(",\"receipt\":");
+            opt_str(o, h.receipt.as_deref());
+            o.push_str(",\"release\":");
+            opt_str(o, h.release.as_deref());
+            o.push_str(",\"job_id\":");
+            opt_str(o, h.job_id.as_deref());
+            o.push_str(",\"lease_fence\":");
+            opt_u64(o, h.lease_fence);
+            o.push_str(",\"attempt\":");
+            opt_u64(o, h.attempt);
             o.push('}');
         }
     }
@@ -560,7 +680,179 @@ fn step_json(o: &mut String, s: &ExplainStep) {
     opt_u64(o, s.policy_generation);
     o.push_str(",\"quota\":");
     opt_str(o, s.quota.as_deref());
+    o.push_str(",\"version_generation\":");
+    opt_str(o, s.version_generation.as_deref());
+    o.push_str(",\"outbox_events\":");
+    opt_u64(o, s.outbox_events);
     o.push('}');
+}
+
+/// A processing job's explanation (S3.7, WP-D2-07 task 2, `dev.jobs.explain`'s offline form): every attempt of one
+/// `object.committed` delivery job the storage spool holds, the version it delivered, and the request whose
+/// publication committed that version (the job's origin, joined by [`SpanAttr::VersionGeneration`]: a delivery runs
+/// under no trace of its own).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobExplanation {
+    /// The job (its `jb_` text).
+    pub job_id: String,
+    /// The version the job delivered (hex), when an attempt named one.
+    pub version_generation: Option<String>,
+    /// The origin request and its trace, when the spool still holds its publication line.
+    pub origin: Option<(String, String)>,
+    /// The job's attempts, by start.
+    pub attempts: Vec<ExplainStep>,
+    /// The steps the job took under its leases, by start (S3.7, WP-D2-07 task 1).
+    pub lease_steps: Vec<LeaseStep>,
+    /// What was read of the storage spool.
+    pub source: SourceRead,
+}
+
+/// One step a job took under a lease (S3.7, WP-D2-07 task 1), as the storage spool's `ext.job.<step>` line names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseStep {
+    /// The job (its `jb_` text).
+    pub job_id: String,
+    /// The step: `lease`, `heartbeat`, `checkpoint`, `output` or `finish`.
+    pub step: String,
+    /// Who asked for it: the committed feed (`feed`) or the job's worker (`worker`).
+    pub by: String,
+    /// Start (unix ns).
+    pub start_unix_ns: u64,
+    /// Duration (ns).
+    pub duration_ns: u64,
+    /// `OK` or `FAILED`.
+    pub status: String,
+    /// The registered code a refused step names.
+    pub code: Option<String>,
+    /// The lease's fence.
+    pub lease_fence: u64,
+    /// The attempt the lease was granted for.
+    pub attempt: u64,
+    /// The version the job delivers (hex), as the line names it.
+    pub version_generation: Option<String>,
+}
+
+impl JobExplanation {
+    /// The explanation of job `job_id` from `deliveries` (the storage spool's `object.committed` delivery lines; those
+    /// of another job are ignored), `steps` (its lease step lines, S3.7 task 1; another job's are ignored) and
+    /// `publications` (its publication lines that name a version, each with the request it names; the first naming
+    /// the job's version is the origin). The version is the deliveries' and, for a job with lease steps but no
+    /// delivery line yet (its worker still running, or its first heartbeat refused), its steps'.
+    #[must_use]
+    pub fn new(
+        job_id: &str,
+        deliveries: &[SpanLine],
+        steps: &[LeaseStep],
+        publications: &[(String, SpanLine)],
+        source: SourceRead,
+    ) -> Self {
+        let mut mine: Vec<&SpanLine> = deliveries
+            .iter()
+            .filter(|l| {
+                l.hook
+                    .as_ref()
+                    .is_some_and(|h| h.job_id.as_deref() == Some(job_id))
+            })
+            .collect();
+        mine.sort_by_key(|l| l.start_unix_ns);
+        let mut lease_steps: Vec<LeaseStep> = steps
+            .iter()
+            .filter(|s| s.job_id == job_id)
+            .cloned()
+            .collect();
+        lease_steps.sort_by_key(|s| s.start_unix_ns);
+        let version_generation = mine
+            .iter()
+            .find_map(|l| l.version_generation.clone())
+            .or_else(|| {
+                lease_steps
+                    .iter()
+                    .find_map(|s| s.version_generation.clone())
+            });
+        let origin = version_generation.as_deref().and_then(|g| {
+            publications
+                .iter()
+                .filter(|(_, p)| step_kind(&p.op) == Some(StepKind::Publication))
+                .find(|(_, p)| p.version_generation.as_deref() == Some(g))
+                .map(|(rq, p)| (rq.clone(), p.trace_id.clone()))
+        });
+        Self {
+            job_id: job_id.to_owned(),
+            version_generation,
+            origin,
+            attempts: mine.into_iter().map(|l| step_of(l, 0)).collect(),
+            lease_steps,
+            source,
+        }
+    }
+
+    /// The `nv-stx.job-explanation.v1` JSON (one object, no newline): the last attempt's outcome is the job's latest.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut o =
+            String::with_capacity(self.attempts.len().saturating_add(1).saturating_mul(320));
+        o.push_str("{\"schema\":");
+        json_str(&mut o, JOB_EXPLANATION_SCHEMA);
+        o.push_str(",\"job_id\":");
+        json_str(&mut o, &self.job_id);
+        o.push_str(",\"version_generation\":");
+        opt_str(&mut o, self.version_generation.as_deref());
+        o.push_str(",\"origin\":");
+        match &self.origin {
+            None => o.push_str("null"),
+            Some((rq, trace)) => {
+                o.push_str("{\"request_id\":");
+                json_str(&mut o, rq);
+                o.push_str(",\"trace_id\":");
+                json_str(&mut o, trace);
+                o.push('}');
+            }
+        }
+        o.push_str(",\"latest_outcome\":");
+        opt_str(
+            &mut o,
+            self.attempts
+                .last()
+                .and_then(|a| a.hook.as_ref())
+                .map(|h| h.outcome.as_str()),
+        );
+        o.push_str(",\"attempts\":[");
+        for (i, s) in self.attempts.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            step_json(&mut o, s);
+        }
+        o.push_str("],\"lease_steps\":[");
+        for (i, s) in self.lease_steps.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("{\"step\":");
+            json_str(&mut o, &s.step);
+            o.push_str(",\"by\":");
+            json_str(&mut o, &s.by);
+            let _ = write!(
+                o,
+                ",\"start_unix_ns\":{},\"duration_ns\":{},\"status\":",
+                s.start_unix_ns, s.duration_ns
+            );
+            json_str(&mut o, &s.status);
+            o.push_str(",\"code\":");
+            opt_str(&mut o, s.code.as_deref());
+            let _ = write!(
+                o,
+                ",\"lease_fence\":{},\"attempt\":{}}}",
+                s.lease_fence, s.attempt
+            );
+        }
+        let _ = write!(
+            o,
+            "],\"instrumentation\":{{\"sampling\":\"all\",\"sources\":[{{\"svc\":\"storage\",\"state\":\"{}\"}}]}}}}",
+            self.source.name()
+        );
+        o
+    }
 }
 
 fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
@@ -580,6 +872,8 @@ fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
         hook: l.hook.clone(),
         policy_generation: l.policy_generation,
         quota: l.quota.clone(),
+        version_generation: l.version_generation.clone(),
+        outbox_events: l.outbox_events,
     }
 }
 
@@ -722,6 +1016,7 @@ pub fn explain_with_losses(
             .map(|l| l.trace_id.clone()),
         missing,
         steps,
+        deliveries: Vec::new(),
         publication,
         final_response: root.map(|r| FinalResponse {
             op: r.op.clone(),
@@ -767,6 +1062,8 @@ fn place<'a>(
             hook: None,
             policy_generation: None,
             quota: None,
+            version_generation: None,
+            outbox_events: None,
         });
     }
     let Some(id) = l.span_id.as_deref() else {

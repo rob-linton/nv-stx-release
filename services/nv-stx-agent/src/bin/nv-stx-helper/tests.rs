@@ -1169,6 +1169,7 @@ fn argv(words: &[&str]) -> Vec<OsString> {
 }
 
 /// Actions that each count a call in `calls` and return 0.
+#[allow(clippy::type_complexity)]
 fn counting(
     calls: &Cell<u32>,
 ) -> Actions<
@@ -1176,6 +1177,7 @@ fn counting(
     impl FnOnce() -> u8 + '_,
     impl FnOnce() -> u8 + '_,
     impl FnOnce() -> u8 + '_,
+    impl FnOnce(crate::dev_dump::Writer, nv_stx_types::id::CaptureId) -> u8 + '_,
 > {
     let hit = move || {
         calls.set(calls.get() + 1);
@@ -1186,14 +1188,22 @@ fn counting(
         core_update: hit,
         drain: hit,
         readahead: hit,
+        dump: move |_, _| hit(),
     }
 }
 
 /// Actions where only `verb`'s runs, returning `code`; any other panics.
+#[allow(clippy::type_complexity)]
 fn only(
     verb: Verb,
     code: u8,
-) -> Actions<impl FnOnce() -> u8, impl FnOnce() -> u8, impl FnOnce() -> u8, impl FnOnce() -> u8> {
+) -> Actions<
+    impl FnOnce() -> u8,
+    impl FnOnce() -> u8,
+    impl FnOnce() -> u8,
+    impl FnOnce() -> u8,
+    impl FnOnce(crate::dev_dump::Writer, nv_stx_types::id::CaptureId) -> u8,
+> {
     let action = move |mine: Verb| {
         move || {
             assert_eq!(verb, mine, "{mine:?} ran for {verb:?}");
@@ -1205,7 +1215,74 @@ fn only(
         core_update: action(Verb::CoreUpdate),
         drain: action(Verb::DrainQueue),
         readahead: action(Verb::PoolReadahead),
+        dump: move |k, c| {
+            action(match k {
+                crate::dev_dump::Writer::Dump => Verb::DevDump(c),
+                crate::dev_dump::Writer::Profile => Verb::DevProfile(c),
+            })()
+        },
     }
+}
+
+/// S2.11 slice 2: `dev-dump` takes exactly one capture ID in its canonical text; anything else is a usage error
+/// before any read, and the writer runs with the parsed ID.
+#[test]
+fn s211_dev_dump_argv_is_one_canonical_capture_id() {
+    const CP: &str = "cp_01h00000000000000000000000";
+    for words in [
+        &["dev-dump"][..],
+        &["dev-dump", CP, "x"],
+        &["dev-dump", "/run/nv-stx/helper/dev-dump/x.json"],
+        &["dev-dump", "op_01h00000000000000000000000"],
+        &["dev-dump", "CP_01H00000000000000000000000"],
+        &["dev-dump", "--capture", CP],
+        &["dev_dump", CP],
+    ] {
+        let calls = Cell::new(0);
+        assert_eq!(
+            dispatch(&argv(words), counting(&calls)),
+            EX_USAGE,
+            "{words:?}"
+        );
+        assert_eq!(calls.get(), 0, "{words:?} reached a verb");
+    }
+    let id: nv_stx_types::id::CaptureId = CP.parse().unwrap();
+    assert_eq!(parse_argv(&argv(&["dev-dump", CP])), Verb::DevDump(id));
+    assert_eq!(
+        dispatch(&argv(&["dev-dump", CP]), only(Verb::DevDump(id), 70)),
+        70
+    );
+}
+
+/// S2.11 slice 3: `dev-profile` takes the same one canonical capture ID and reaches the profile writer, never the
+/// dump writer; anything else is a usage error before any read.
+#[test]
+fn s211_dev_profile_argv_is_one_canonical_capture_id() {
+    const CP: &str = "cp_01h00000000000000000000000";
+    for words in [
+        &["dev-profile"][..],
+        &["dev-profile", CP, "x"],
+        &["dev-profile", "/tmp/x.json"],
+        &["dev-profile", "--seconds", "5"],
+        &["dev_profile", CP],
+    ] {
+        let calls = Cell::new(0);
+        assert_eq!(
+            dispatch(&argv(words), counting(&calls)),
+            EX_USAGE,
+            "{words:?}"
+        );
+        assert_eq!(calls.get(), 0, "{words:?} reached a verb");
+    }
+    let id: nv_stx_types::id::CaptureId = CP.parse().unwrap();
+    assert_eq!(
+        parse_argv(&argv(&["dev-profile", CP])),
+        Verb::DevProfile(id)
+    );
+    assert_eq!(
+        dispatch(&argv(&["dev-profile", CP]), only(Verb::DevProfile(id), 70)),
+        70
+    );
 }
 
 #[test]

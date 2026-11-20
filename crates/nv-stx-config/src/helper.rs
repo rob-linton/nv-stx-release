@@ -33,6 +33,14 @@
 //!             "memory_high_bytes": 1, "memory_max_bytes": 2, "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024,
 //!             "io_weight": 100}}
 //! ```
+//!
+//! `dev_dump` (S2.11 slice 2, WP-D1-11) asks for a controlled development dump of a hosted provider's running process
+//! ([`crate::dev_dump`]); no unit name, pid or path, only the installation, its instance, the capture's ID and the
+//! development session:
+//!
+//! ```json
+//! {"verb": "dev_dump", "installation_id": "in_…", "instance": "cp-023", "capture_id": "cp_…", "session": "ds_…"}
+//! ```
 //! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
@@ -46,7 +54,7 @@ use std::str::FromStr;
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::id::{CaptureId, DevSessionId, InstallationId, NodeId, OperationId};
 use nv_stx_types::topology::ServiceRole;
 use serde::Deserialize;
 
@@ -297,6 +305,34 @@ pub enum HelperAction {
         /// The unit's budgeted limits.
         dropin: PresetDropIn,
     },
+    /// A controlled development dump (S2.11 slice 2, WP-D1-11; [`crate::dev_dump`]) of the running provider process of
+    /// `instance`, whose deciding `0x8032` record (at the request's `journal_seq`) is installation `installation_id`'s
+    /// and runs. No unit name, pid or path: the helper derives the unit from the closed instance list and reads its
+    /// `MainPID` itself. Development mode only.
+    DevDump {
+        /// The installation.
+        installation_id: InstallationId,
+        /// Its hosted provider instance.
+        instance: HostedInstance,
+        /// The capture's ID: the writer unit's instance and the dump files' stem.
+        capture_id: CaptureId,
+        /// The development session that asked (the capture label's `session`).
+        session: DevSessionId,
+    },
+    /// A development CPU profile (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): `perf record` of the running provider
+    /// process of `instance` for `spec`, bound as [`Self::DevDump`] is. Development mode only.
+    DevProfile {
+        /// The installation.
+        installation_id: InstallationId,
+        /// Its hosted provider instance.
+        instance: HostedInstance,
+        /// The capture's ID: the profile writer unit's instance and the profile files' stem.
+        capture_id: CaptureId,
+        /// The development session that asked (the profile label's `session`).
+        session: DevSessionId,
+        /// Seconds and samples per second, each in its range.
+        spec: crate::dev_dump::ProfileSpec,
+    },
 }
 
 impl HelperAction {
@@ -308,6 +344,8 @@ impl HelperAction {
             Self::InstallRelease { .. } => "install_release",
             Self::ActivateGeneration { .. } => "activate_generation",
             Self::InstallUnit { .. } => "install_unit",
+            Self::DevDump { .. } => "dev_dump",
+            Self::DevProfile { .. } => "dev_profile",
         }
     }
 }
@@ -374,6 +412,20 @@ enum RawAction {
     InstallUnit {
         unit: String,
         dropin: RawDropIn,
+    },
+    DevDump {
+        installation_id: String,
+        instance: String,
+        capture_id: String,
+        session: String,
+    },
+    DevProfile {
+        installation_id: String,
+        instance: String,
+        capture_id: String,
+        session: String,
+        seconds: u64,
+        hz: u64,
     },
 }
 
@@ -514,6 +566,38 @@ impl HelperRequest {
                 dropin.check().map_err(RequestInvalid)?;
                 HelperAction::InstallUnit { unit, dropin }
             }
+            RawAction::DevDump {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+            } => HelperAction::DevDump {
+                installation_id: text(
+                    &installation_id,
+                    "installation_id is not an installation ID",
+                )?,
+                instance: instance.parse()?,
+                capture_id: text(&capture_id, "capture_id is not a capture ID")?,
+                session: text(&session, "session is not a development session ID")?,
+            },
+            RawAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                seconds,
+                hz,
+            } => HelperAction::DevProfile {
+                installation_id: text(
+                    &installation_id,
+                    "installation_id is not an installation ID",
+                )?,
+                instance: instance.parse()?,
+                capture_id: text(&capture_id, "capture_id is not a capture ID")?,
+                session: text(&session, "session is not a development session ID")?,
+                spec: crate::dev_dump::ProfileSpec::new(seconds, hz)
+                    .ok_or(RequestInvalid("seconds or hz is out of range"))?,
+            },
         };
         Ok(Self {
             request_id: text(&raw.request_id, "request_id is not an operation ID")?,
@@ -610,6 +694,39 @@ impl HelperRequest {
                 action.insert("verb".into(), Value::String("install_unit".into()));
                 action.insert("unit".into(), Value::String(unit.as_str().into()));
                 action.insert("dropin".into(), Value::Object(d));
+            }
+            HelperAction::DevDump {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+            } => {
+                action.insert("verb".into(), Value::String("dev_dump".into()));
+                action.insert(
+                    "installation_id".into(),
+                    Value::String(installation_id.to_string()),
+                );
+                action.insert("instance".into(), Value::String(instance.as_str().into()));
+                action.insert("capture_id".into(), Value::String(capture_id.to_string()));
+                action.insert("session".into(), Value::String(session.to_string()));
+            }
+            HelperAction::DevProfile {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+                spec,
+            } => {
+                action.insert("verb".into(), Value::String("dev_profile".into()));
+                action.insert(
+                    "installation_id".into(),
+                    Value::String(installation_id.to_string()),
+                );
+                action.insert("instance".into(), Value::String(instance.as_str().into()));
+                action.insert("capture_id".into(), Value::String(capture_id.to_string()));
+                action.insert("session".into(), Value::String(session.to_string()));
+                action.insert("seconds".into(), Value::from(spec.seconds()));
+                action.insert("hz".into(), Value::from(spec.hz()));
             }
         }
         let mut m = serde_json::Map::new();
@@ -1472,5 +1589,52 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&no.to_json()).unwrap();
         assert_eq!(v["code"], "DEP_HELPER_REFUSED");
         assert_eq!(v["outcome"], "refused");
+    }
+
+    fn dev_dump() -> serde_json::Value {
+        json!({"verb": "dev_dump", "installation_id": "in_01h00000000000000000000000",
+               "instance": "cp-023", "capture_id": "cp_01h00000000000000000000000",
+               "session": "ds_01h00000000000000000000000"})
+    }
+
+    /// S2.11 slice 2: `dev_dump` reads strictly and round trips through `to_json`; ALLOW the well-formed request.
+    #[test]
+    fn s211_dev_dump_round_trips_through_parse() {
+        let r = parse(&with_action(dev_dump())).unwrap();
+        let HelperAction::DevDump {
+            instance,
+            capture_id,
+            ..
+        } = &r.action
+        else {
+            panic!("not a dev_dump: {r:?}");
+        };
+        assert_eq!(instance.as_str(), "cp-023");
+        assert_eq!(capture_id.to_string(), "cp_01h00000000000000000000000");
+        assert_eq!(r.action.verb(), "dev_dump");
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+    }
+
+    /// S2.11 slice 2, DENY: no unit, pid or path member is read; an instance outside the closed list (a key-holding
+    /// role's name included) and every non-canonical ID are refused by the parser.
+    #[test]
+    fn s211_dev_dump_refuses_every_other_shape() {
+        let bad = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut a = dev_dump();
+            f(&mut a);
+            parse(&with_action(a)).unwrap_err()
+        };
+        bad(&|a| a["unit"] = json!("nv-stx-kms.service"));
+        bad(&|a| a["pid"] = json!(1234));
+        bad(&|a| a["path"] = json!("/proc/1"));
+        bad(&|a| a["instance"] = json!("kms"));
+        bad(&|a| a["instance"] = json!("storage"));
+        bad(&|a| a["instance"] = json!("cp-022"));
+        bad(&|a| a["installation_id"] = json!("IN_01H00000000000000000000000"));
+        bad(&|a| a["capture_id"] = json!("op_01h00000000000000000000000"));
+        bad(&|a| a["session"] = json!(null));
+        bad(&|a| {
+            a.as_object_mut().unwrap().remove("capture_id");
+        });
     }
 }

@@ -57,13 +57,18 @@ use crate::engines::{Hosted, OpenDriver, Sources};
 pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// The representation registry every pool store of this process writes and reads with: CP-014's raw baseline, and in
-/// a `provider-cp-011` build also AES-256-GCM v1, so a sealed record is written and read (WP-M0-20 4c slice 2b). A
-/// build without it refuses an encrypted record's codes (SEAM-04 INV-PF-04), as before.
+/// a `provider-cp-011` build also AES-256-GCM v1, so a sealed record is written and read (WP-M0-20 4c slice 2b), and
+/// (S4.8 task 3) in a `provider-cp-010` build also `lz4` versions 1 to 3, so a compressed record is written and read.
+/// A build without either refuses that family's codes (SEAM-04 INV-PF-04), as before.
 fn store_repr() -> Arc<dyn nv_stx_format::record::ReprRegistry + Send + Sync> {
     #[cfg(feature = "provider-cp-011")]
-    return Arc::new(crate::cp011::Cp011Repr);
+    let base = crate::cp011::Cp011Repr;
     #[cfg(not(feature = "provider-cp-011"))]
-    Arc::new(nv_stx_cp_014_xfs_store::store::BaselineRepr)
+    let base = nv_stx_cp_014_xfs_store::store::BaselineRepr;
+    #[cfg(feature = "provider-cp-010")]
+    return Arc::new(crate::cp010::Cp010Repr(base));
+    #[cfg(not(feature = "provider-cp-010"))]
+    Arc::new(base)
 }
 
 /// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
@@ -937,6 +942,16 @@ impl<
         let engine = {
             let _rt = self.read.enter();
             let read = get_read();
+            // the node's served data drives (one per open pool), read by the benchmark kits from this line
+            tracing::info!(
+                pools = n,
+                drives = n,
+                drive_writers = self.drive_writers,
+                get_streams = read.max_streams,
+                get_lease_slots = self.slots.slots,
+                get_lease_slot_bytes = self.slots.slot_bytes,
+                "storage: GET engine hosted over the open data pools (one drive each)"
+            );
             Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, read))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store

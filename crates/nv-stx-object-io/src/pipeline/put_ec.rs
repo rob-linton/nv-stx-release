@@ -37,7 +37,7 @@ use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityC
 use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, refuse, seal_record_with,
+    answered_all, bind_store_scope, oldest_deadline, refuse, seal_record_with,
 };
 
 /// An EC session's plan and the stripes written so far, in object order.
@@ -115,6 +115,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// (S3 `503 SlowDown`) when no gather budget came within the wait: nothing is written, and the session writes
     /// nothing more (the PUT is never written plain for want of budget).
     pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
+        // S4.8 task 3: compression under an EC layout is not served; refused, never written plain or as copies
+        if self.codec.is_some() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
         if self.ec.is_some()
             || self.stripe.is_some()
             || self.inline.is_some()
@@ -263,6 +267,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             sealer,
             scope,
             key_refs,
+            oldest_lease_deadline_ns,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
@@ -305,6 +310,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     if let Some(k) = sealer.last_key_ref() {
                         key_refs.push((record_id, k));
                     }
+                    // S4.3 C2 (R-S43C1-c): and its lease deadline, folded into the session's oldest
+                    oldest_deadline(
+                        oldest_lease_deadline_ns,
+                        sealer.last_lease_deadline_boottime_ns(),
+                    );
                     sealed.push(SealedMember {
                         record_id,
                         representation,

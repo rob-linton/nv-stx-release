@@ -13,7 +13,7 @@ use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{ErrorCode, NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change, check_release, released_record,
+    ClusterMembership, Member, MemberState, check_own_change, check_release, released_record,
 };
 use nv_stx_metadata::records::member_lease::MemberLease;
 use nv_stx_metadata::records::node_window::NodeWindow;
@@ -171,6 +171,10 @@ impl MembershipPort for Record {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
+            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                &old,
+                victim.as_bytes(),
+            ),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -261,6 +265,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         create: true,
         release_after: T,
         pending: None,
+        windowless: None,
     }
 }
 
@@ -492,7 +497,6 @@ fn s623_m1_a_one_holder_node_leases_and_lists_before_its_first_ack() {
 /// advertise check then fails closed).
 #[test]
 fn s623_m3_the_lease_thread_caches_the_records_ack_capable_members() {
-    use nv_stx_metadata::records::cluster_membership::Member;
     let clock = Arc::new(Clock::default());
     let store = Arc::new(Record::default());
     let (_ack, lease) = bed_lease(X, &clock);
@@ -680,7 +684,6 @@ fn s623_m4_an_ambiguous_active_cas_and_a_failed_lease_read() {
 #[test]
 fn s623_m4_the_active_check_by_member_state() {
     use super::membership::{active_check, lease_subjects};
-    use nv_stx_metadata::records::cluster_membership::Member;
     let entry = |n: [u8; 16], state: MemberState, protocol: u32| Member {
         state: state as i32,
         instance_generation: u64::from(protocol != 0),
@@ -691,7 +694,11 @@ fn s623_m4_the_active_check_by_member_state() {
         cluster_epoch: 1,
         protocol_floor: MEMBERSHIP_PROTOCOL,
         created_on_empty: false,
-        members: [vec![entry(X, MemberState::Joining, 1)], others].concat(),
+        members: [
+            vec![entry(X, MemberState::Joining, MEMBERSHIP_PROTOCOL)],
+            others,
+        ]
+        .concat(),
     };
     let none = std::collections::BTreeSet::new();
     let passing = rec(vec![
@@ -708,7 +715,7 @@ fn s623_m4_the_active_check_by_member_state() {
         MemberState::Active,
         MemberState::Draining,
     ] {
-        let r = rec(vec![entry(Y, state, 1)]);
+        let r = rec(vec![entry(Y, state, MEMBERSHIP_PROTOCOL)]);
         let c = active_check(&r, id(X), &none);
         assert!(
             !c.active && c.unknown.is_empty(),
@@ -734,7 +741,6 @@ fn s623_m4_the_active_check_by_member_state() {
 /// writes nothing, logs one ERROR, and its cross-node reads are refused as with an unreadable record.
 #[test]
 fn s623_m7_a_protocol_floor_above_the_binary_refuses_join_and_ack() {
-    use nv_stx_metadata::records::cluster_membership::Member;
     let clock = Arc::new(Clock::default());
     let store = Arc::new(Record::default());
     *store.rec.lock().unwrap() = Some((
@@ -915,9 +921,15 @@ fn s623_m6a_a_heartbeating_member_is_never_released_and_a_silent_one_is() {
 #[test]
 fn s623_m6a_the_per_victim_rule_both_ways() {
     use super::membership::release_allowed;
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true) && release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(
+        release_allowed(false, true, true, false) && release_allowed(false, false, false, false)
+    );
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a member declaring windowless acks is never released
+    assert!(
+        !release_allowed(true, true, false, true) && !release_allowed(false, true, false, true)
+    );
 }
 
 /// S6.23 M6a XO test (1): a named-namespace bed (record `created_on_empty` false) whose seeded member never booted (no
@@ -1022,6 +1034,9 @@ fn s623_m6a_release_after_floor_and_self_fence_bound() {
     assert!(check_release_after(59_999, DEFAULT_TTL_MS).is_err());
     assert!(check_release_after(68_000, 58_999).is_ok());
     assert!(check_release_after(67_999, 58_999).is_err());
+    // q150 P3-2: the floor itself is 60 s, and nothing below it is taken
+    assert_eq!(super::membership::RELEASE_AFTER_MIN_MS, 60_000);
+    assert!(check_release_after(0, DEFAULT_TTL_MS).is_err());
 }
 
 /// A lease row its release fenced: the acquire answers Fenced; the rejoin takes generation 6 and records the FINAL
@@ -1345,4 +1360,268 @@ fn s623_m9_2b_a_removed_node_still_running_never_acks_again() {
     let e = join_once(&j, id(X), 7, &*clock).unwrap_err();
     assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
     assert_eq!(store.get().1, rev);
+}
+
+// ---- SKEW-STALE-READ: the SEAM-03 co-owners' conditions (nv-stx 1-5, Q3; nv-stx5 Q2 (b), Q3) ----
+
+/// A windowless (product) `Join` over `store` (a product start's: it seeds or adds itself), with its gate and settled
+/// check set on `ack` as `serve.rs` sets them.
+fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
+    let weak = Arc::downgrade(ack);
+    let w = Arc::new(super::membership::Windowless {
+        gate: super::membership::PeerGate::unread(),
+        flaggable: true,
+        settled: Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+        }),
+    });
+    ack.set_windowless(Arc::clone(&w));
+    let a = Arc::clone(ack);
+    Join {
+        pending: Some(Arc::new(move || a.pending_all())),
+        windowless: Some(w),
+        ..join(store, &[], false)
+    }
+}
+
+/// nv-stx5 Q2 (b): two windowless processes find the record absent at once. The flag is decided at the CAS revision
+/// and decided again on the retry: exactly one entry declares windowless acks (the creator's, the sole member then);
+/// the loser re-reads, sees the winner Joining, and joins without the flag.
+#[test]
+fn skew_two_sole_joins_on_an_empty_record_give_exactly_one_flag() {
+    let store = Arc::new(Record::default());
+    let clock = Clock::default();
+    let (ya, _) = bed_lease(Y, &Arc::new(Clock::default()));
+    let (xa, _) = bed_lease(X, &Arc::new(Clock::default()));
+    let y = super::membership::join_once_as(&windowless_join(&store, &ya), id(Y), 3, &clock, true)
+        .unwrap();
+    // X's first read raced Y's create
+    *store.stale.lock().unwrap() = 1;
+    let x = super::membership::join_once_as(&windowless_join(&store, &xa), id(X), 7, &clock, true)
+        .unwrap();
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1, "X's create lost");
+    let (rec, _) = store.get();
+    assert_eq!(rec.protocol_floor, MEMBERSHIP_PROTOCOL);
+    assert!(rec.member(&Y).unwrap().windowless_acks, "the creator, sole");
+    assert!(!rec.member(&X).unwrap().windowless_acks, "the loser");
+    assert!(y.windowless && !x.windowless);
+}
+
+/// nv-stx condition 5: a window-keeping process (a bed's `Join`, `windowless` `None`) never sets the flag, sole or not;
+/// a windowless one sets it only as the sole ack-capable member of a record at floor 2 (a Declared-api entry, which
+/// never ran, does not count; a Declared-seeded one, which may be a process from before the protocol, does).
+#[test]
+fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
+    use super::membership::joined_record_as;
+    let own = |r: &ClusterMembership| r.member(&X).unwrap().windowless_acks;
+    // window-keeping: never
+    let store = Arc::new(Record::default());
+    join_once(&join(&store, &[X], true), id(X), 1, &Clock::default()).unwrap();
+    assert!(!own(&store.get().0), "a bed join set the flag");
+    assert!(!own(&joined_record_as(
+        None,
+        id(X),
+        1,
+        &[X].map(id),
+        true,
+        false
+    )
+    .unwrap()));
+    // windowless: sole -> set; a Declared-api other -> still sole; a seeded or joined other, or floor 1 -> not set
+    assert!(own(&joined_record_as(
+        None,
+        id(X),
+        1,
+        &[X].map(id),
+        true,
+        true
+    )
+    .unwrap()));
+    let with = |m: Member, floor: u32| ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: floor,
+        created_on_empty: false,
+        members: vec![m],
+    };
+    let api = with(Member::declared_api(Y), MEMBERSHIP_PROTOCOL);
+    assert!(own(&joined_record_as(
+        Some(&api),
+        id(X),
+        1,
+        &[],
+        false,
+        true
+    )
+    .unwrap()));
+    let seeded = with(Member::seeded(Y), MEMBERSHIP_PROTOCOL);
+    assert!(!own(&joined_record_as(
+        Some(&seeded),
+        id(X),
+        1,
+        &[],
+        false,
+        true
+    )
+    .unwrap()));
+    let low = with(Member::declared_api(Y), 1);
+    assert!(!own(&joined_record_as(
+        Some(&low),
+        id(X),
+        1,
+        &[],
+        false,
+        true
+    )
+    .unwrap()));
+}
+
+/// nv-stx condition 4 and Q3 (pure, `peer_gate_of`, then the gate itself). ALLOW: no other member flagged -> Clear;
+/// a Fenced (or Removed, Drained) member with the flag left on leaves the gate Clear (its acks are the release's to
+/// account for, M6b). DENY: an ack-capable member flagged -> Blocked, naming it; this node's own entry missing (a record
+/// deleted or re-created), Removed or Fenced -> Unread, so a Clear gate reverts (a sole node of a fresh record could
+/// be windowless again).
+#[test]
+fn skew_the_read_gate_follows_the_record_and_reverts_to_unread_without_its_own_entry() {
+    use super::membership::{GateState, PeerGate, peer_gate_of};
+    let mine = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 2,
+        protocol: MEMBERSHIP_PROTOCOL,
+        ..Member::seeded(X)
+    };
+    let flagged = |s: MemberState| Member {
+        state: s as i32,
+        instance_generation: 4,
+        protocol: MEMBERSHIP_PROTOCOL,
+        fenced_at_generation: if s == MemberState::Fenced { 4 } else { 0 },
+        windowless_acks: true,
+        ..Member::seeded(Y)
+    };
+    let rec = |members: Vec<Member>| ClusterMembership {
+        cluster_epoch: 2,
+        protocol_floor: MEMBERSHIP_PROTOCOL,
+        created_on_empty: false,
+        members,
+    };
+    let gate = PeerGate::unread();
+    let apply = |r: &ClusterMembership| {
+        let (g, b) = peer_gate_of(r, id(X));
+        gate.set(g, &b);
+        (g, b)
+    };
+    assert_eq!(apply(&rec(vec![mine.clone()])).0, GateState::Clear);
+    assert!(gate.clear());
+    for s in [
+        MemberState::Fenced,
+        MemberState::Removed,
+        MemberState::Drained,
+    ] {
+        assert_eq!(
+            apply(&rec(vec![mine.clone(), flagged(s)])).0,
+            GateState::Clear,
+            "{s:?} with the flag"
+        );
+    }
+    for s in [
+        MemberState::Joining,
+        MemberState::Active,
+        MemberState::Draining,
+    ] {
+        assert_eq!(
+            apply(&rec(vec![mine.clone(), flagged(s)])),
+            (GateState::Blocked, vec![id(Y)]),
+            "{s:?} with the flag"
+        );
+        assert!(!gate.clear());
+    }
+    assert_eq!(apply(&rec(vec![mine.clone()])).0, GateState::Clear);
+    // a Clear gate reverts without this node's own ack-capable entry
+    for own in [
+        None,
+        Some(MemberState::Removed),
+        Some(MemberState::Fenced),
+        Some(MemberState::DeclaredApi),
+    ] {
+        let members = own
+            .map(|s| Member {
+                state: s as i32,
+                fenced_at_generation: if s == MemberState::Fenced { 2 } else { 0 },
+                ..if s == MemberState::DeclaredApi {
+                    Member::declared_api(X)
+                } else {
+                    mine.clone()
+                }
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(apply(&rec(members)).0, GateState::Unread, "own {own:?}");
+        assert!(!gate.clear());
+        assert_eq!(apply(&rec(vec![mine.clone()])).0, GateState::Clear);
+    }
+}
+
+/// A lease row whose renewals all fail (the node cut off from TiKV); the first acquire is granted.
+struct Partitioned;
+
+impl LeasePort for Partitioned {
+    fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation: 1,
+            revision: 1,
+            took_over: false,
+        })
+    }
+    fn renew(
+        &self,
+        _: NodeId,
+        _: [u8; 16],
+        _: u64,
+        _: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+    }
+}
+
+/// nv-stx5 Q3 (i): a windowless node's acks are bounded by its writer lease. X joins alone and answers one-sync; then
+/// it is cut off (every renewal fails, so it never sees a joiner and never demotes). DENY: once its own clock passes
+/// the lease's TTL less the ack margin, it answers no PUT one-sync, so a member released after T (> L) never had a
+/// windowless ack outstanding past L. ALLOW: within the TTL it still answers one-sync.
+#[test]
+fn skew_a_partitioned_windowless_node_stops_one_sync_within_its_lease() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let j = windowless_join(&store, &ack);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(store.get().0.member(&X).unwrap().windowless_acks);
+    let t = ack.admit(bucket(1), b"k").expect("alone: one-sync");
+    ack.finish(&t);
+    // cut off: renewals fail; within the TTL the lease still holds
+    assert_eq!(
+        renew_and_join(&lease, &Partitioned, Some(&j)),
+        Renewal::Failed
+    );
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS) / 2));
+    let t = ack.admit(bucket(1), b"k2").expect("within the TTL");
+    ack.finish(&t);
+    // past ttl - ACK_MARGIN on its own clock: no one-sync answer
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS)));
+    let _ = renew_and_join(&lease, &Partitioned, Some(&j));
+    assert!(!lease.held_for_ack());
+    assert!(
+        ack.admit(bucket(1), b"k3").is_none(),
+        "a cut-off windowless node answered one-sync past its lease"
+    );
+}
+
+/// nv-stx Q4 (C8d/C10 pin): a windowless node keeps no NodeWindow rows, so its Complete never takes one-sync, whatever
+/// the cross-node barrier says (`one_sync_membership(window: false, _)` is false).
+#[test]
+fn skew_a_windowless_node_completes_two_sync() {
+    assert!(!super::complete_sync::one_sync_membership(false, true));
+    assert!(!super::complete_sync::one_sync_membership(false, false));
 }

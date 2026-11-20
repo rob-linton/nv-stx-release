@@ -25,6 +25,7 @@
 pub mod batch;
 #[cfg(test)]
 pub(crate) mod capture;
+pub mod codec;
 pub mod committed_event;
 pub mod delete;
 pub mod digest;
@@ -39,6 +40,8 @@ pub mod failstop;
 pub mod gc_handoff;
 pub mod get;
 pub mod health;
+// S4.3 C2: the publication guard of SEAM-03 ruling R-S43C1-c (a sealed record's DEK lease deadline + G)
+pub mod lease_guard;
 pub mod legal_hold;
 pub(crate) mod manifest_walk;
 pub(crate) mod metering_event;

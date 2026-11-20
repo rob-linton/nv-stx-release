@@ -1484,3 +1484,1049 @@ mod fault_disarm {
         );
     }
 }
+
+// ---- S2.11 slice 2, WP-D1-11: dev.dumps.capture and dev.dumps.list
+
+mod dumps {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::cbor::BodyError;
+    use nv_stx_console_proto::envelope::{
+        CaptureKind, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
+        DEV_PROFILES_START_OP, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk,
+        DevDumpFetch, DevDumps, DevProfileStart, DevProfileStarted, MAX_DEV_DUMP_CHUNK,
+        MAX_DEV_DUMPS, MAX_DEV_PROFILE_HZ, MAX_DEV_PROFILE_SECONDS, console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::id::{CaptureId, InstallationId};
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn t(s: &str) -> DValue {
+        DValue::Text(s.to_owned())
+    }
+
+    fn b(x: &[u8]) -> DValue {
+        DValue::Bytes(x.to_vec())
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    fn enc(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// A capture ID whose last byte is `n` (never all-zero for `n` >= 1).
+    fn cp(n: u8) -> [u8; 16] {
+        let mut x = [0x0c; 16];
+        x[15] = n;
+        x
+    }
+
+    fn dump(n: u8) -> DevDump {
+        DevDump {
+            capture_id: CaptureId::from_bytes(cp(n)).unwrap(),
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            instance: "cp-023".to_owned(),
+            size: 4096,
+            truncated_bytes: 0,
+            unreadable_segments: 2,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+            kind: CaptureKind::Core,
+        }
+    }
+
+    /// The reference map of [`dump`], written from the section comment's key table (never through the body encoder).
+    fn dump_value(n: u8) -> Vec<(u64, DValue)> {
+        vec![
+            (1, b(&cp(n))),
+            (2, b(&[0x1a; 16])),
+            (3, t("cp-023")),
+            (4, u(4096)),
+            (5, u(0)),
+            (6, u(2)),
+            (7, u(5)),
+            (8, t("core")),
+        ]
+    }
+
+    /// One dump entry with key `k` replaced by `v` (or dropped for `None`).
+    fn dump_with(n: u8, k: u64, v: Option<DValue>) -> DValue {
+        map(dump_value(n)
+            .into_iter()
+            .filter_map(|(i, x)| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, x))
+                }
+            })
+            .collect())
+    }
+
+    fn list(entries: Vec<DValue>, omitted: u64, extra: Vec<(u64, DValue)>) -> Vec<u8> {
+        let mut m = vec![(1, DValue::Array(entries)), (2, u(omitted))];
+        m.extend(extra);
+        enc(m)
+    }
+
+    /// ALLOW and DENY of `dev.profiles.start` (S2.11 slice 3): group `dev`; the request and its answer encode to the
+    /// reference map and round trip, the bounds themselves accepted; seconds 0 or above 5, hz 0 or above 999, a
+    /// missing key and a 31-byte digest are refused (`Rule`, on decode and on encode); an unknown critical key is
+    /// refused.
+    #[test]
+    fn profile_start_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_PROFILES_START_OP, "dev.profiles.start");
+        assert_eq!(
+            console_op_group(DEV_PROFILES_START_OP),
+            Some(ActionGroup::Dev)
+        );
+        assert_eq!((MAX_DEV_PROFILE_SECONDS, MAX_DEV_PROFILE_HZ), (5, 999));
+        let req = DevProfileStart {
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            seconds: 5,
+            hz: 999,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&[0x1a; 16])), (2, u(5)), (3, u(999))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevProfileStart::decode(&want).unwrap(), req);
+        let low = DevProfileStart {
+            seconds: 1,
+            hz: 1,
+            ..req.clone()
+        };
+        assert_eq!(
+            DevProfileStart::decode(&low.encode().unwrap()).unwrap(),
+            low
+        );
+        let ans = DevProfileStarted {
+            capture_id: CaptureId::from_bytes(cp(3)).unwrap(),
+            size: 4096,
+            sha256: [0x5a; 32],
+            seconds: 2,
+            hz: 99,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 32])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(ans.encode().unwrap(), want);
+        assert_eq!(DevProfileStarted::decode(&want).unwrap(), ans);
+        for (s, h) in [(0, 99), (6, 99), (2, 0), (2, 1000)] {
+            let bad = enc(vec![(1, b(&[0x1a; 16])), (2, u(s)), (3, u(h))]);
+            assert_eq!(
+                DevProfileStart::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+            let r = DevProfileStart {
+                seconds: s,
+                hz: h,
+                ..req.clone()
+            };
+            assert_eq!(r.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let a = DevProfileStarted {
+                seconds: s,
+                hz: h,
+                ..ans.clone()
+            };
+            assert_eq!(a.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let bad = enc(vec![
+                (1, b(&cp(3))),
+                (2, u(4096)),
+                (3, b(&[0x5a; 32])),
+                (4, u(s)),
+                (5, u(h)),
+            ]);
+            assert_eq!(
+                DevProfileStarted::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+        }
+        for missing in [
+            enc(vec![(2, u(5)), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (2, u(5))]),
+            enc(vec![(1, b(&[0x1a; 15])), (2, u(5)), (3, u(9))]),
+        ] {
+            assert_eq!(
+                DevProfileStart::decode(&missing).unwrap_err().class(),
+                "Rule"
+            );
+        }
+        let short = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 31])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(
+            DevProfileStarted::decode(&short).unwrap_err().class(),
+            "Rule"
+        );
+        let crit = enc(vec![
+            (0, DValue::Array(vec![u(9)])),
+            (1, b(&[0x1a; 16])),
+            (2, u(5)),
+            (3, u(9)),
+        ]);
+        assert_eq!(
+            DevProfileStart::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+
+    /// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): group `dev`; the request and the chunk encode to the
+    /// reference map and round trip; a length of 0 or above 61440, data above 61440 bytes and a digest anywhere but at
+    /// offset 0 (or none there) are refused.
+    #[test]
+    fn dump_fetch_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_DUMPS_FETCH_OP, "dev.dumps.fetch");
+        assert_eq!(console_op_group(DEV_DUMPS_FETCH_OP), Some(ActionGroup::Dev));
+        assert_eq!(MAX_DEV_DUMP_CHUNK, 61_440);
+        let req = DevDumpFetch {
+            capture_id: CaptureId::from_bytes(cp(1)).unwrap(),
+            offset: u64::MAX,
+            length: MAX_DEV_DUMP_CHUNK,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&cp(1))), (2, u(u64::MAX)), (3, u(61_440))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevDumpFetch::decode(&want).unwrap(), req);
+        for bad in [0, 61_441] {
+            let r = DevDumpFetch {
+                length: bad,
+                ..req.clone()
+            };
+            assert!(matches!(r.encode(), Err(BodyError::Rule(_))), "{bad}");
+            let w = enc(vec![(1, b(&cp(1))), (2, u(0)), (3, u(bad))]);
+            assert!(
+                matches!(DevDumpFetch::decode(&w), Err(BodyError::Rule(_))),
+                "{bad}"
+            );
+        }
+        let first = DevDumpChunk {
+            offset: 0,
+            data: vec![7; 61_440],
+            total: 1 << 29,
+            sha256: Some([0xe3; 32]),
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, u(0)),
+            (2, b(&[7; 61_440])),
+            (3, u(1 << 29)),
+            (4, b(&[0xe3; 32])),
+        ]);
+        assert_eq!(first.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), first);
+        let later = DevDumpChunk {
+            offset: 61_440,
+            data: Vec::new(),
+            sha256: None,
+            ..first.clone()
+        };
+        let want = enc(vec![(1, u(61_440)), (2, b(&[])), (3, u(1 << 29))]);
+        assert_eq!(later.encode().unwrap(), want);
+        assert_eq!(DevDumpChunk::decode(&want).unwrap(), later);
+        for bad in [
+            DevDumpChunk {
+                data: vec![0; 61_441],
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: None,
+                ..first.clone()
+            },
+            DevDumpChunk {
+                sha256: Some([1; 32]),
+                ..later.clone()
+            },
+        ] {
+            assert!(matches!(bad.encode(), Err(BodyError::Rule(_))));
+        }
+        let w = enc(vec![(1, u(5)), (2, b(&[])), (3, u(9)), (4, b(&[1; 32]))]);
+        assert!(matches!(DevDumpChunk::decode(&w), Err(BodyError::Rule(_))));
+    }
+
+    /// ALLOW: both ops carry group `dev`; the capture request and its answer encode to the reference map byte for byte
+    /// (written from the key table, never through the encoder) and round trip, at the u64 bounds.
+    #[test]
+    fn dump_capture_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(DEV_DUMPS_CAPTURE_OP, "dev.dumps.capture");
+        assert_eq!(DEV_DUMPS_LIST_OP, "dev.dumps.list");
+        for op in [DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let req = DevDumpCapture {
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&[0x1a; 16]))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevDumpCapture::decode(&want).unwrap(), req);
+        for (size, truncated) in [(0, 0), (u64::MAX, u64::MAX), (1 << 30, 7)] {
+            let a = DevDumpCaptured {
+                capture_id: CaptureId::from_bytes(cp(1)).unwrap(),
+                size,
+                sha256: [0xe3; 32],
+                truncated_bytes: truncated,
+                critical_keys: Vec::new(),
+            };
+            let want = enc(vec![
+                (1, b(&cp(1))),
+                (2, u(size)),
+                (3, b(&[0xe3; 32])),
+                (4, u(truncated)),
+            ]);
+            assert_eq!(a.encode().unwrap(), want, "{size} {truncated}");
+            assert_eq!(DevDumpCaptured::decode(&want).unwrap(), a);
+        }
+        // ALLOW: an unlisted top-level key is ignored
+        let wide = enc(vec![(1, b(&[0x1a; 16])), (5, u(1))]);
+        assert_eq!(DevDumpCapture::decode(&wide).unwrap(), req);
+    }
+
+    /// DENY: a capture request with an unknown critical key, a 15-byte or all-zero installation ID, a text ID or no
+    /// key 1; an answer with a 15-byte or all-zero capture ID, a 31-byte digest, a text size or a missing key. An
+    /// unknown critical key is refused on encode as well.
+    #[test]
+    fn dump_capture_bodies_out_of_form_are_refused() {
+        let crit = enc(vec![(0, DValue::Array(vec![u(2)])), (1, b(&[0x1a; 16]))]);
+        assert_eq!(
+            DevDumpCapture::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(2)
+        );
+        for bad in [
+            enc(vec![(1, b(&[0x1a; 15]))]),
+            enc(vec![(1, b(&[0; 16]))]),
+            enc(vec![(1, t("in_x"))]),
+            enc(vec![]),
+        ] {
+            assert_eq!(
+                DevDumpCapture::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{bad:02x?}"
+            );
+        }
+        assert_eq!(
+            DevDumpCapture {
+                installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+                critical_keys: vec![2],
+            }
+            .encode()
+            .unwrap_err(),
+            BodyError::UnknownCriticalKey(2)
+        );
+        let good = || vec![(1, b(&cp(1))), (2, u(1)), (3, b(&[0xe3; 32])), (4, u(0))];
+        let with = |k: u64, v: Option<DValue>| {
+            enc(good()
+                .into_iter()
+                .filter_map(|(i, x)| {
+                    if i == k {
+                        v.clone().map(|v| (i, v))
+                    } else {
+                        Some((i, x))
+                    }
+                })
+                .collect())
+        };
+        assert!(DevDumpCaptured::decode(&with(0, None)).is_ok());
+        for (k, v) in [
+            (1, Some(b(&[0x0c; 15]))),
+            (1, Some(b(&[0; 16]))),
+            (3, Some(b(&[0xe3; 31]))),
+            (2, Some(t("1"))),
+            (4, Some(t("0"))),
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, None),
+        ] {
+            assert_eq!(
+                DevDumpCaptured::decode(&with(k, v.clone()))
+                    .unwrap_err()
+                    .class(),
+                "Rule",
+                "key {k} = {v:?}"
+            );
+        }
+        let mut crit = good();
+        crit.insert(0, (0, DValue::Array(vec![u(9)])));
+        assert_eq!(
+            DevDumpCaptured::decode(&enc(crit)).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+
+    /// ALLOW: a two-entry list and the empty one encode to the reference map byte for byte and round trip; an
+    /// unlisted top-level key and an entry key above 7 are ignored (R-C1).
+    #[test]
+    fn dev_dumps_round_trip_byte_exactly() {
+        let x = DevDumps {
+            dumps: vec![
+                dump(1),
+                DevDump {
+                    instance: "cp-005".to_owned(),
+                    size: u64::MAX,
+                    truncated_bytes: 9,
+                    unreadable_segments: 0,
+                    development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    kind: CaptureKind::Profile,
+                    ..dump(2)
+                },
+            ],
+            omitted: 3,
+            critical_keys: Vec::new(),
+        };
+        let want = list(
+            vec![
+                map(dump_value(1)),
+                map(vec![
+                    (1, b(&cp(2))),
+                    (2, b(&[0x1a; 16])),
+                    (3, t("cp-005")),
+                    (4, u(u64::MAX)),
+                    (5, u(9)),
+                    (6, u(0)),
+                    (7, u(u64::MAX)),
+                    (8, t("profile")),
+                ]),
+            ],
+            3,
+            vec![],
+        );
+        assert_eq!(x.encode().unwrap(), want);
+        assert_eq!(DevDumps::decode(&want).unwrap(), x);
+        let empty = DevDumps::default();
+        assert_eq!(empty.encode().unwrap(), list(vec![], 0, vec![]));
+        assert_eq!(DevDumps::decode(&list(vec![], 0, vec![])).unwrap(), empty);
+        let mut wide = dump_value(1);
+        wide.push((9, u(1)));
+        let ignored = list(vec![map(wide)], 0, vec![(9, u(1))]);
+        assert_eq!(DevDumps::decode(&ignored).unwrap().dumps, vec![dump(1)]);
+        // S2.11 slice 3: an entry without key 8 (an older card) is a core dump
+        let mut old = dump_value(1);
+        old.pop();
+        assert_eq!(
+            DevDumps::decode(&list(vec![map(old)], 0, vec![]))
+                .unwrap()
+                .dumps,
+            vec![dump(1)]
+        );
+        // the bound itself is accepted
+        let full: Vec<DValue> = (1..=MAX_DEV_DUMPS)
+            .map(|i| map(dump_value(u8::try_from(i).unwrap())))
+            .collect();
+        assert_eq!(
+            DevDumps::decode(&list(full, 0, vec![]))
+                .unwrap()
+                .dumps
+                .len(),
+            MAX_DEV_DUMPS
+        );
+    }
+
+    /// DENY: an unknown critical key (`UnknownCriticalKey`, on decode and on encode); key 0 or a text key in an entry
+    /// (`UnknownKey`); a missing key, entries out of order or repeated, more than `MAX_DEV_DUMPS` entries, a bad
+    /// instance, a 15-byte or all-zero ID, a development epoch of 0 (`Rule`, on decode and, where the struct can
+    /// express it, on encode).
+    #[test]
+    fn dev_dumps_out_of_form_are_refused() {
+        let crit = list(
+            vec![map(dump_value(1))],
+            0,
+            vec![(0, DValue::Array(vec![u(3)]))],
+        );
+        assert_eq!(
+            DevDumps::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(3)
+        );
+        let bad_crit = DevDumps {
+            dumps: vec![dump(1)],
+            omitted: 0,
+            critical_keys: vec![3],
+        };
+        assert_eq!(
+            bad_crit.encode().unwrap_err(),
+            BodyError::UnknownCriticalKey(3)
+        );
+        for k in [u(0), t("x")] {
+            let mut e: Vec<(DValue, DValue)> =
+                dump_value(1).into_iter().map(|(i, v)| (u(i), v)).collect();
+            e.push((k.clone(), u(1)));
+            assert_eq!(
+                DevDumps::decode(&list(vec![DValue::Map(e)], 0, vec![])).unwrap_err(),
+                BodyError::UnknownKey,
+                "{k:?}"
+            );
+        }
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("no key 1", enc(vec![(2, u(0))])),
+            ("no key 2", enc(vec![(1, DValue::Array(vec![]))])),
+            ("no instance", list(vec![dump_with(1, 3, None)], 0, vec![])),
+            (
+                "no development_epoch",
+                list(vec![dump_with(1, 7, None)], 0, vec![]),
+            ),
+            (
+                "15-byte capture_id",
+                list(vec![dump_with(1, 1, Some(b(&[0x0c; 15])))], 0, vec![]),
+            ),
+            (
+                "all-zero capture_id",
+                list(vec![dump_with(1, 1, Some(b(&[0; 16])))], 0, vec![]),
+            ),
+            (
+                "15-byte installation_id",
+                list(vec![dump_with(1, 2, Some(b(&[0x1a; 15])))], 0, vec![]),
+            ),
+            (
+                "all-zero installation_id",
+                list(vec![dump_with(1, 2, Some(b(&[0; 16])))], 0, vec![]),
+            ),
+            (
+                "bad instance",
+                list(vec![dump_with(1, 3, Some(t("CP-023")))], 0, vec![]),
+            ),
+            (
+                "empty instance",
+                list(vec![dump_with(1, 3, Some(t("")))], 0, vec![]),
+            ),
+            (
+                "text size",
+                list(vec![dump_with(1, 4, Some(t("1")))], 0, vec![]),
+            ),
+            (
+                "epoch 0",
+                list(vec![dump_with(1, 7, Some(u(0)))], 0, vec![]),
+            ),
+            (
+                "out of order",
+                list(vec![map(dump_value(2)), map(dump_value(1))], 0, vec![]),
+            ),
+            (
+                "repeated",
+                list(vec![map(dump_value(1)), map(dump_value(1))], 0, vec![]),
+            ),
+            (
+                "too many",
+                list(
+                    (1..=MAX_DEV_DUMPS + 1)
+                        .map(|i| map(dump_value(u8::try_from(i).unwrap())))
+                        .collect(),
+                    0,
+                    vec![],
+                ),
+            ),
+        ];
+        for (what, raw) in cases {
+            assert_eq!(
+                DevDumps::decode(&raw).unwrap_err().class(),
+                "Rule",
+                "{what}"
+            );
+        }
+        // S2.11 slice 3: a kind that is not "core" or "profile", or not text
+        for k in [t("heap"), t("Core"), u(1)] {
+            let raw = list(vec![dump_with(1, 8, Some(k.clone()))], 0, vec![]);
+            assert_eq!(DevDumps::decode(&raw).unwrap_err().class(), "Rule", "{k:?}");
+        }
+        let bad_instance = DevDump {
+            instance: "CP-023".to_owned(),
+            ..dump(1)
+        };
+        for bad in [
+            vec![dump(2), dump(1)],
+            vec![dump(1), dump(1)],
+            vec![bad_instance],
+            (1..=MAX_DEV_DUMPS + 1)
+                .map(|i| dump(u8::try_from(i).unwrap()))
+                .collect(),
+        ] {
+            let d = DevDumps {
+                dumps: bad,
+                omitted: 0,
+                critical_keys: Vec::new(),
+            };
+            assert_eq!(d.encode().unwrap_err().class(), "Rule", "{d:?}");
+        }
+    }
+}
+
+// ---- S2.13 PR-4, WP-D1-13: dev.bundles.capture
+
+mod bundles {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::cbor::BodyError;
+    use nv_stx_console_proto::envelope::{
+        DEV_BUNDLES_CAPTURE_OP, DevBundleContribution, DevBundleFault, DevBundleInstalled,
+        DevBundlePlatform, MAX_DEV_BUNDLE_FAULTS, MAX_DEV_BUNDLE_INSTALLED, MAX_DEV_BUNDLE_TEXT,
+        console_op_group, valid_bundle_text,
+    };
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::ArtifactDigest;
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn t(s: &str) -> DValue {
+        DValue::Text(s.to_owned())
+    }
+
+    fn b(x: &[u8]) -> DValue {
+        DValue::Bytes(x.to_vec())
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    fn enc(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// `e` with key `k` replaced by `v` (or dropped for `None`).
+    fn with(e: Vec<(u64, DValue)>, k: u64, v: Option<DValue>) -> Vec<(u64, DValue)> {
+        e.into_iter()
+            .filter_map(|(i, x)| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, x))
+                }
+            })
+            .collect()
+    }
+
+    /// fsp01's card facts (the BOM `c2bd9cec…`'s values, written out here).
+    fn card() -> DevBundlePlatform {
+        DevBundlePlatform {
+            card_slug: Some("bf3-b3220".to_owned()),
+            part_number: Some("900-9D3B6-00CV-AA0".to_owned()),
+            psid: Some("MT_0000000884".to_owned()),
+            firmware: Some("32.50.1002".to_owned()),
+            bsp: Some("4.16.0.14075".to_owned()),
+            doca: Some("3.5.0098".to_owned()),
+            kernel: "6.8.0-1030-bluefield".to_owned(),
+            execution_mode: Some("dpu".to_owned()),
+            bom_digest: [0xc2; 32],
+        }
+    }
+
+    fn card_value() -> Vec<(u64, DValue)> {
+        vec![
+            (1, t("bf3-b3220")),
+            (2, t("900-9D3B6-00CV-AA0")),
+            (3, t("MT_0000000884")),
+            (4, t("32.50.1002")),
+            (5, t("4.16.0.14075")),
+            (6, t("3.5.0098")),
+            (7, t("6.8.0-1030-bluefield")),
+            (8, t("dpu")),
+            (9, b(&[0xc2; 32])),
+        ]
+    }
+
+    fn installed(instance: &str) -> DevBundleInstalled {
+        DevBundleInstalled {
+            instance: instance.to_owned(),
+            artifact: ArtifactDigest([0xa7; 32]),
+            generation: 3,
+            state: "active".to_owned(),
+        }
+    }
+
+    fn installed_value(instance: &str) -> Vec<(u64, DValue)> {
+        vec![
+            (1, t(instance)),
+            (2, b(&[0xa7; 32])),
+            (3, u(3)),
+            (4, t("active")),
+        ]
+    }
+
+    fn fault(seq: u32) -> DevBundleFault {
+        DevBundleFault {
+            seq: NonZeroU32::new(seq).unwrap(),
+            failpoint: "mgt.journal.before_fsync".to_owned(),
+            hits: 2,
+        }
+    }
+
+    fn fault_value(seq: u32) -> Vec<(u64, DValue)> {
+        vec![
+            (1, u(u64::from(seq))),
+            (2, t("mgt.journal.before_fsync")),
+            (3, u(2)),
+        ]
+    }
+
+    fn contribution() -> DevBundleContribution {
+        DevBundleContribution {
+            development_epoch: NonZeroU64::new(2).unwrap(),
+            loaded_core: Some(ArtifactDigest([0x1c; 32])),
+            core_generation: 4,
+            platform: card(),
+            installed: vec![installed("cp-005"), installed("cp-023")],
+            faults: vec![fault(1), fault(7)],
+            critical_keys: Vec::new(),
+        }
+    }
+
+    /// The reference map of [`contribution`], written from the section comment's key table (never through the encoder).
+    fn contribution_value() -> Vec<(u64, DValue)> {
+        vec![
+            (1, u(2)),
+            (2, b(&[0x1c; 32])),
+            (3, u(4)),
+            (4, map(card_value())),
+            (
+                5,
+                DValue::Array(vec![
+                    map(installed_value("cp-005")),
+                    map(installed_value("cp-023")),
+                ]),
+            ),
+            (
+                6,
+                DValue::Array(vec![map(fault_value(1)), map(fault_value(7))]),
+            ),
+        ]
+    }
+
+    /// ALLOW: the op is a `dev` group op; a card's contribution and a generic host's (no card fields, no DOCA, no
+    /// loaded core, empty lists) encode to the reference map byte for byte and round trip; full lists at the bounds and
+    /// 128-byte texts round trip; an unlisted top-level key and a nested key above its table are ignored (R-C1).
+    #[test]
+    fn bundle_contributions_encode_to_the_reference_and_round_trip() {
+        assert_eq!(DEV_BUNDLES_CAPTURE_OP, "dev.bundles.capture");
+        assert_eq!(
+            console_op_group(DEV_BUNDLES_CAPTURE_OP),
+            Some(ActionGroup::Dev)
+        );
+        let c = contribution();
+        let want = enc(contribution_value());
+        assert_eq!(c.encode().unwrap(), want);
+        assert_eq!(DevBundleContribution::decode(&want).unwrap(), c);
+
+        // a generic host (XO ruling OQ4): the card fields and DOCA are absent, never empty
+        let host = DevBundleContribution {
+            loaded_core: None,
+            core_generation: 0,
+            platform: DevBundlePlatform {
+                card_slug: None,
+                part_number: None,
+                psid: None,
+                firmware: None,
+                bsp: None,
+                doca: None,
+                kernel: "6.8.0-1024-aws".to_owned(),
+                execution_mode: None,
+                bom_digest: [0x04; 32],
+            },
+            installed: Vec::new(),
+            faults: Vec::new(),
+            ..contribution()
+        };
+        let want = enc(vec![
+            (1, u(2)),
+            (3, u(0)),
+            (4, map(vec![(7, t("6.8.0-1024-aws")), (9, b(&[0x04; 32]))])),
+            (5, DValue::Array(Vec::new())),
+            (6, DValue::Array(Vec::new())),
+        ]);
+        assert_eq!(host.encode().unwrap(), want);
+        assert_eq!(DevBundleContribution::decode(&want).unwrap(), host);
+
+        // the bounds themselves
+        let long = "x".repeat(MAX_DEV_BUNDLE_TEXT);
+        let full = DevBundleContribution {
+            development_epoch: NonZeroU64::MAX,
+            core_generation: u64::MAX,
+            platform: DevBundlePlatform {
+                kernel: long.clone(),
+                ..card()
+            },
+            installed: (0..MAX_DEV_BUNDLE_INSTALLED)
+                .map(|i| DevBundleInstalled {
+                    generation: u64::MAX,
+                    ..installed(&format!("i{i:03}"))
+                })
+                .collect(),
+            // seqs 1..=63, then u32::MAX
+            faults: (1..MAX_DEV_BUNDLE_FAULTS)
+                .map(|s| u32::try_from(s).unwrap())
+                .chain([u32::MAX])
+                .map(|s| DevBundleFault {
+                    failpoint: long.clone(),
+                    hits: u64::MAX,
+                    ..fault(s)
+                })
+                .collect(),
+            ..contribution()
+        };
+        assert_eq!(full.faults.len(), MAX_DEV_BUNDLE_FAULTS);
+        let bytes = full.encode().unwrap();
+        assert_eq!(DevBundleContribution::decode(&bytes).unwrap(), full);
+
+        // R-C1: unlisted keys are ignored
+        let mut wide = contribution_value();
+        wide.push((9, u(1)));
+        let wide = with(
+            wide,
+            4,
+            Some(map({
+                let mut p = card_value();
+                p.push((10, t("ignored")));
+                p
+            })),
+        );
+        assert_eq!(DevBundleContribution::decode(&enc(wide)).unwrap(), c);
+        assert!(valid_bundle_text(" ~"));
+    }
+
+    /// DENY, each bound on encode: a list over 64, out of order or repeated; a text empty, of 129 bytes, non-ASCII or
+    /// holding a control character, wherever it sits; an unknown critical key.
+    #[test]
+    fn bundle_contributions_breaking_a_bound_are_not_encoded() {
+        let over_installed = DevBundleContribution {
+            installed: (0..=MAX_DEV_BUNDLE_INSTALLED)
+                .map(|i| installed(&format!("i{i:03}")))
+                .collect(),
+            ..contribution()
+        };
+        let over_faults = DevBundleContribution {
+            faults: (1..=u32::try_from(MAX_DEV_BUNDLE_FAULTS).unwrap() + 1)
+                .map(fault)
+                .collect(),
+            ..contribution()
+        };
+        let mut bad = vec![
+            over_installed,
+            over_faults,
+            DevBundleContribution {
+                installed: vec![installed("cp-023"), installed("cp-005")],
+                ..contribution()
+            },
+            DevBundleContribution {
+                installed: vec![installed("cp-023"), installed("cp-023")],
+                ..contribution()
+            },
+            DevBundleContribution {
+                faults: vec![fault(7), fault(1)],
+                ..contribution()
+            },
+            DevBundleContribution {
+                faults: vec![fault(7), fault(7)],
+                ..contribution()
+            },
+        ];
+        for s in [
+            String::new(),
+            "x".repeat(MAX_DEV_BUNDLE_TEXT + 1),
+            "caf\u{e9}".to_owned(),
+            "a\nb".to_owned(),
+            "\u{7f}".to_owned(),
+        ] {
+            assert!(!valid_bundle_text(&s), "{s:?}");
+            let c = contribution();
+            bad.push(DevBundleContribution {
+                platform: DevBundlePlatform {
+                    kernel: s.clone(),
+                    ..card()
+                },
+                ..c.clone()
+            });
+            bad.push(DevBundleContribution {
+                platform: DevBundlePlatform {
+                    card_slug: Some(s.clone()),
+                    ..card()
+                },
+                ..c.clone()
+            });
+            bad.push(DevBundleContribution {
+                platform: DevBundlePlatform {
+                    doca: Some(s.clone()),
+                    ..card()
+                },
+                ..c.clone()
+            });
+            bad.push(DevBundleContribution {
+                installed: vec![DevBundleInstalled {
+                    state: s.clone(),
+                    ..installed("cp-023")
+                }],
+                ..c.clone()
+            });
+            bad.push(DevBundleContribution {
+                installed: vec![installed(&s)],
+                ..c.clone()
+            });
+            bad.push(DevBundleContribution {
+                faults: vec![DevBundleFault {
+                    failpoint: s.clone(),
+                    ..fault(1)
+                }],
+                ..c
+            });
+        }
+        for c in bad {
+            assert_eq!(c.encode().unwrap_err().class(), "Rule", "{c:?}");
+        }
+        assert_eq!(
+            DevBundleContribution {
+                critical_keys: vec![7],
+                ..contribution()
+            }
+            .encode()
+            .unwrap_err(),
+            BodyError::UnknownCriticalKey(7)
+        );
+    }
+
+    /// DENY, each bound on decode: epoch 0; a 31- or 33-byte loaded core, artifact or BOM digest; a seq of 0 or above
+    /// `u32::MAX`; `null` for an optional key; a missing required key; lists over 64, out of order or repeated; a
+    /// non-ASCII, empty or 129-byte text; key 0 in a nested map; an unknown critical key.
+    #[test]
+    fn bundle_contributions_breaking_a_bound_are_refused() {
+        let base = contribution_value;
+        let platform =
+            |k: u64, v: Option<DValue>| with(base(), 4, Some(map(with(card_value(), k, v))));
+        let one_installed = |k: u64, v: Option<DValue>| {
+            with(
+                base(),
+                5,
+                Some(DValue::Array(vec![map(with(
+                    installed_value("cp-023"),
+                    k,
+                    v,
+                ))])),
+            )
+        };
+        let one_fault = |k: u64, v: Option<DValue>| {
+            with(
+                base(),
+                6,
+                Some(DValue::Array(vec![map(with(fault_value(1), k, v))])),
+            )
+        };
+        let installed_list = |names: Vec<String>| {
+            with(
+                base(),
+                5,
+                Some(DValue::Array(
+                    names.iter().map(|n| map(installed_value(n))).collect(),
+                )),
+            )
+        };
+        let fault_list = |seqs: Vec<u32>| {
+            with(
+                base(),
+                6,
+                Some(DValue::Array(
+                    seqs.into_iter().map(|s| map(fault_value(s))).collect(),
+                )),
+            )
+        };
+        let long = "x".repeat(MAX_DEV_BUNDLE_TEXT + 1);
+        let cases: Vec<(&str, Vec<(u64, DValue)>)> = vec![
+            ("epoch 0", with(base(), 1, Some(u(0)))),
+            ("no epoch", with(base(), 1, None)),
+            ("33-byte loaded core", with(base(), 2, Some(b(&[0x1c; 33])))),
+            ("31-byte loaded core", with(base(), 2, Some(b(&[0x1c; 31])))),
+            ("null loaded core", with(base(), 2, Some(DValue::Null))),
+            ("no core generation", with(base(), 3, None)),
+            ("text core generation", with(base(), 3, Some(t("4")))),
+            ("no platform", with(base(), 4, None)),
+            ("no installed", with(base(), 5, None)),
+            ("no faults", with(base(), 6, None)),
+            ("33-byte bom digest", platform(9, Some(b(&[0xc2; 33])))),
+            ("no bom digest", platform(9, None)),
+            ("no kernel", platform(7, None)),
+            ("null doca", platform(6, Some(DValue::Null))),
+            ("null card slug", platform(1, Some(DValue::Null))),
+            ("empty psid", platform(3, Some(t("")))),
+            (
+                "non-ASCII firmware",
+                platform(4, Some(t("32.50.1002\u{e9}"))),
+            ),
+            ("129-byte kernel", platform(7, Some(t(&long)))),
+            ("33-byte artifact", one_installed(2, Some(b(&[0xa7; 33])))),
+            ("no instance", one_installed(1, None)),
+            ("text generation", one_installed(3, Some(t("3")))),
+            ("control state", one_installed(4, Some(t("act\tive")))),
+            ("seq 0", one_fault(1, Some(u(0)))),
+            (
+                "seq above u32",
+                one_fault(1, Some(u(u64::from(u32::MAX) + 1))),
+            ),
+            ("no hits", one_fault(3, None)),
+            ("empty failpoint", one_fault(2, Some(t("")))),
+            (
+                "installed out of order",
+                installed_list(vec!["cp-023".into(), "cp-005".into()]),
+            ),
+            (
+                "installed repeated",
+                installed_list(vec!["cp-023".into(), "cp-023".into()]),
+            ),
+            (
+                "65 installed",
+                installed_list(
+                    (0..=MAX_DEV_BUNDLE_INSTALLED)
+                        .map(|i| format!("i{i:03}"))
+                        .collect(),
+                ),
+            ),
+            ("faults out of order", fault_list(vec![7, 1])),
+            ("faults repeated", fault_list(vec![7, 7])),
+            (
+                "65 faults",
+                fault_list((1..=u32::try_from(MAX_DEV_BUNDLE_FAULTS).unwrap() + 1).collect()),
+            ),
+        ];
+        for (what, raw) in cases {
+            assert_eq!(
+                DevBundleContribution::decode(&enc(raw))
+                    .unwrap_err()
+                    .class(),
+                "Rule",
+                "{what}"
+            );
+        }
+        // R-C1: key 0 in a nested map is refused, never ignored
+        let mut zero = installed_value("cp-023");
+        zero.insert(0, (0, u(1)));
+        assert_eq!(
+            DevBundleContribution::decode(&enc(with(
+                base(),
+                5,
+                Some(DValue::Array(vec![map(zero)]))
+            )))
+            .unwrap_err(),
+            BodyError::UnknownKey
+        );
+        let mut crit = base();
+        crit.insert(0, (0, DValue::Array(vec![u(9)])));
+        assert_eq!(
+            DevBundleContribution::decode(&enc(crit)).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+}

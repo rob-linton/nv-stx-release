@@ -107,7 +107,7 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 4] = [
+const CODE_ONLY: [(&str, &str); 8] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
@@ -115,6 +115,14 @@ const CODE_ONLY: [(&str, &str); 4] = [
     // S2.11 WP-D1-11: the third card read, relaying §3.18.4's `dev.processes.list` (the dev-ops table lists the op as
     // planned; §3.18.5 has no route for it yet)
     ("GET", "/cards/{node_id}/processes"),
+    // S2.11 slice 2, WP-D1-11: the card's controlled dumps, relaying §3.18.4's `dev.dumps.list` and `dev.dumps.capture`
+    // (§3.18.5 has no route for them yet)
+    ("GET", "/cards/{node_id}/dumps"),
+    ("POST", "/cards/{node_id}/dumps"),
+    // S2.11 slice 2b: one chunk of a capture's core file, relaying `dev.dumps.fetch`
+    ("GET", "/cards/{node_id}/dumps/{capture_id}/core"),
+    // S2.11 slice 3: a CPU profile of the same process, relaying `dev.profiles.start`
+    ("POST", "/cards/{node_id}/profiles"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -220,10 +228,11 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
             }
         }
     }
-    // 12: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
+    // 11: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
     // the four D/runs operations served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
-    // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6 (WP-D1-06 task 6)
-    assert_eq!(planned, 12);
+    // D/faults operations since S2.13 WP-D1-13, the three D/deployments operations since S2.6 (WP-D1-06 task 6), and
+    // D/bundles/{seq}/export since S2.13 EX-D1-15
+    assert_eq!(planned, 11);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,
@@ -303,6 +312,102 @@ fn the_card_views_are_the_seam_text_s() {
     );
     assert_eq!(p["running_release"]["pattern"], "^sha256:[0-9a-f]{64}$");
     assert_eq!(p["up_for_s"]["type"], serde_json::json!(["string", "null"]));
+    // S2.11 slice 2 (code only, see CODE_ONLY): `/dumps` GET is `{dumps: [{capture_id, installation_id, instance, size,
+    // truncated_bytes, unreadable_segments, development_epoch}], omitted}`, every u64 a decimal string; its POST takes
+    // `{installation_id}` and answers `{capture_id, size, sha256, truncated_bytes}`, the digest bare lowercase hex
+    assert_eq!(
+        schema_of("/cards/{node_id}/dumps"),
+        "#/components/schemas/DumpsView"
+    );
+    assert_eq!(props("DumpsView"), set(&["dumps", "omitted"]));
+    let dump_u64s = [
+        "size",
+        "truncated_bytes",
+        "unreadable_segments",
+        "development_epoch",
+    ];
+    let mut dump_all = dump_u64s.to_vec();
+    dump_all.extend(["capture_id", "installation_id", "instance", "kind"]);
+    assert_eq!(props("DumpView"), set(&dump_all));
+    for f in dump_u64s {
+        assert_eq!(s["DumpView"]["properties"][f]["type"], "string", "{f}");
+    }
+    assert_eq!(s["DumpsView"]["properties"]["omitted"]["type"], "string");
+    let id = |n: &str, f: &str| s[n]["properties"][f]["pattern"].clone();
+    assert_eq!(id("DumpView", "capture_id"), "^cp_[0-9a-hjkmnp-tv-z]{26}$");
+    assert_eq!(
+        id("DumpView", "installation_id"),
+        "^in_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    let post = &paths[format!("{D}/cards/{{node_id}}/dumps").as_str()]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DumpCaptureRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DumpCapturedView"
+    );
+    assert_eq!(props("DumpCaptureRequest"), set(&["installation_id"]));
+    assert_eq!(
+        id("DumpCaptureRequest", "installation_id"),
+        "^in_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    assert_eq!(
+        props("DumpCapturedView"),
+        set(&["capture_id", "size", "sha256", "truncated_bytes"])
+    );
+    assert_eq!(id("DumpCapturedView", "sha256"), "^[0-9a-f]{64}$");
+    assert_eq!(
+        id("DumpCapturedView", "capture_id"),
+        "^cp_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    assert_eq!(
+        s["DumpView"]["properties"]["kind"]["enum"],
+        serde_json::json!(["core", "profile"])
+    );
+    // S2.11 slice 3: `/profiles` POST takes `{installation_id, seconds, hz?}` (1..=5 and 1..=999) and answers
+    // `{capture_id, size, sha256, seconds, hz}`
+    let post = &paths[format!("{D}/cards/{{node_id}}/profiles").as_str()]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProfileStartedView"
+    );
+    assert_eq!(
+        props("ProfileStartRequest"),
+        set(&["installation_id", "seconds", "hz"])
+    );
+    let r = &s["ProfileStartRequest"]["properties"];
+    assert_eq!(
+        (
+            r["seconds"]["minimum"].clone(),
+            r["seconds"]["maximum"].clone()
+        ),
+        (1.into(), 5.into())
+    );
+    assert_eq!(
+        (r["hz"]["minimum"].clone(), r["hz"]["maximum"].clone()),
+        (1.into(), 999.into())
+    );
+    assert_eq!(
+        props("ProfileStartedView"),
+        set(&["capture_id", "size", "sha256", "seconds", "hz"])
+    );
+    assert_eq!(id("ProfileStartedView", "sha256"), "^[0-9a-f]{64}$");
+    for n in [
+        "ProfileStartRequest",
+        "ProfileStartedView",
+        "DumpsView",
+        "DumpView",
+        "DumpCaptureRequest",
+        "DumpCapturedView",
+    ] {
+        assert_eq!(s[n]["additionalProperties"], false, "{n}");
+    }
 }
 
 /// Every `$ref` names a component that exists, and every `{name}` of a path is declared as a path parameter there.

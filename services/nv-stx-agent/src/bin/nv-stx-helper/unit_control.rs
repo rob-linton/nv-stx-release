@@ -95,11 +95,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit, MAX_BOOTSTRAP_BYTES,
-    MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account, interim_provider_unit,
+    INTERIM_PROVIDER_UNITS, INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit,
+    MAX_BOOTSTRAP_BYTES, MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account,
+    interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
-use nv_stx_config::devmode::NEVER_ENTERED;
+use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
     ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
@@ -254,7 +255,7 @@ pub(crate) fn role_row(role: ServiceRole) -> Option<&'static RoleUnit> {
 pub(crate) const LAUNCH_DIR: &str = "/run/nv-stx/helper/launch";
 
 /// systemd's runtime unit directory, relative to `/` (tmpfs; only root can write it).
-const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
+pub(crate) const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
@@ -327,6 +328,13 @@ pub(crate) trait JournalSource {
     /// The `RoleActivation` records, folded per role and keyed by the role's code; a record that does not decode or a
     /// generation that goes back refuses them all (fail closed).
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal>;
+    /// The persisted development mode and epoch (`dev_dump`, S2.11 slice 2). A source that cannot say refuses: the
+    /// default fails closed, so no source reads as `Development` by omission.
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        Err(Refusal::refused(
+            "this journal source does not read the development mode",
+        ))
+    }
 }
 
 /// The real systemctl.
@@ -382,6 +390,10 @@ impl JournalSource for JournalReader<'_> {
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
         self.journal()?.role_activations()
     }
+
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        self.journal()?.mode()
+    }
 }
 
 /// The agent's host-journal directory below its state root: `Store::open_agent`'s `<state_root>/journal`, where the
@@ -421,7 +433,13 @@ impl HostJournal {
     /// The persisted development epoch: per SEAM-19 §3.21, the floor reading of `0x8050` (no record is
     /// [`NEVER_ENTERED`], else the last one); an unreadable record is never read as Production or epoch 1.
     pub(crate) fn epoch(&self) -> Result<DevelopmentEpoch, Refusal> {
-        let mut epoch = NEVER_ENTERED.1;
+        self.mode().map(|(_, epoch)| epoch)
+    }
+
+    /// The persisted development mode and epoch: the floor reading of `0x8050` as [`Self::epoch`] reads it (no record
+    /// is [`NEVER_ENTERED`], `Production`; else the last one); an unreadable record is refused, never `Development`.
+    pub(crate) fn mode(&self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        let (mut mode, mut epoch) = NEVER_ENTERED;
         for f in self
             .frames
             .iter()
@@ -433,9 +451,10 @@ impl HostJournal {
                     self.dir_shown, f.seq
                 ))
             })?;
+            mode = r.mode;
             epoch = r.development_epoch;
         }
-        Ok(epoch)
+        Ok((mode, epoch))
     }
 
     /// The `0x8041 CoreUpgrade` record committed at `seq`, if that frame is one: the record a core-update request's
@@ -742,7 +761,7 @@ pub(crate) fn passwd_entries(
 }
 
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
-fn account_files(
+pub(crate) fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
@@ -866,6 +885,9 @@ pub(crate) enum Plan {
         user: &'static str,
         /// The service drop-in's `Group=`, from the compiled table.
         group: &'static str,
+        /// The service drop-in's `Environment=` lines of the row's node.toml settings, checked (S4.28 R2b;
+        /// [`node_environment`]); empty for a row with none.
+        node_env: String,
     },
     Stop(&'static InterimProviderUnit),
     /// Start or restart a role unit with the launch's instance token in its environment.
@@ -884,6 +906,18 @@ pub(crate) enum Plan {
 /// with no `0x8032` record ever).
 fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
     Ok(read_node(h)?.providers.hosts(instance))
+}
+
+/// The service drop-in lines of `row`'s node.toml settings (S4.28 R2b; `InterimProviderUnit::node_environment`):
+/// empty, and node.toml not read, for a row with none; otherwise read from the root-owned `/etc/nv-stx/node.toml` and
+/// checked again by the writer. A missing or refused value refuses the Start before anything is written.
+fn node_environment(h: &Host, row: &InterimProviderUnit) -> Result<String, Refusal> {
+    if row.node_environment.is_empty() {
+        return Ok(String::new());
+    }
+    let node = read_node(h)?;
+    row.node_environment(&node.bmc)
+        .map_err(|e| Refusal::refused(format!("Start of {} is refused: {e}", row.instance)))
 }
 
 /// The root-owned `/etc/nv-stx/node.toml`, parsed: a regular file of root's, neither group- nor other-writable and at
@@ -1127,6 +1161,7 @@ pub(crate) fn authorize(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1184,6 +1219,7 @@ fn authorize_unrecorded(
         agent_uid: agent.uid,
         user,
         group,
+        node_env: node_environment(h, row)?,
     })
 }
 
@@ -1427,8 +1463,10 @@ fn release_hex(release: &ArtifactDigest) -> String {
 
 /// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
 /// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
-/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and,
+/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and
+/// its checked node.toml settings (`node_env`, S4.28 R2b) and,
 /// for a row with a fast listener, its node.toml address ([`fast_addr`]), nothing from the request.
+#[allow(clippy::too_many_arguments)] // the row, the release, two uids, the account, then node.toml's two inputs
 pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
@@ -1436,6 +1474,7 @@ pub(crate) fn service_dropin(
     agent_uid: u32,
     user: &str,
     group: &str,
+    node_env: &str,
     fast_addr: Option<std::net::SocketAddr>,
 ) -> String {
     unit.rendered_service_dropin(
@@ -1444,6 +1483,7 @@ pub(crate) fn service_dropin(
         agent_uid,
         user,
         group,
+        node_env,
         fast_addr,
     )
 }
@@ -1607,7 +1647,7 @@ fn launch_dir(h: &Host) -> Result<OwnedFd, Refusal> {
 /// `<unit>.d/` in systemd's runtime unit directory, created when missing: every component of
 /// [`RUNTIME_UNIT_DIR_REL`] must exist (systemd made it) and, like `<unit>.d/`, be root-owned and not group- or
 /// other-writable; a symlink is refused, never followed.
-fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
+pub(crate) fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
     let mut dir: Option<OwnedFd> = None;
     for (path, name) in fsview::prefixes(RUNTIME_UNIT_DIR_REL).zip(RUNTIME_UNIT_DIR_REL.split('/'))
     {
@@ -1679,7 +1719,7 @@ fn place_token(h: &Host, unit: &RoleUnit, token: &LaunchToken) -> Result<(), Ref
 
 /// Unlinks `name` and its temporary name beneath `rel` (a missing directory or file is nothing to remove), then
 /// `fsync`s the directory.
-fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
+pub(crate) fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
     let dir = match fsview::open_dir(&h.root, rel) {
         Ok(d) => d,
         Err(Errno::NOENT) => return Ok(()),
@@ -1727,6 +1767,7 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             agent_uid,
             user,
             group,
+            node_env,
         } => {
             // a row whose release cannot carry its account (cp-020) gets it from the helper first: the compiled line,
             // idempotent; then it must be usable exactly as a release's account is, before anything is written
@@ -1735,9 +1776,12 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 ran(sys.run(call), call)?;
                 service_account(&h.root, h.root_uid, unit.instance)?;
             }
-            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
+            // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them;
+            // S4.28 R2b: a row's node.toml settings, checked at authorization, close its [Service] lines
             let fast = fast_addr(h, unit);
-            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group, fast);
+            let service = service_dropin(
+                unit, release, *host_uid, *agent_uid, user, group, node_env, fast,
+            );
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
             // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
             // drop-in unchanged (a socket repair) never bounces a running provider.
@@ -1874,13 +1918,40 @@ fn act(
         HelperAction::InstallRelease { artifact } => {
             epoch_current(req, journal)?;
             let done = install::install_release(&h.root, &owners, artifact, ports)?;
-            if !done.sysusers {
+            let Some(instance) = done.sysusers else {
                 return Ok(done.detail);
-            }
+            };
             // §3.4: the release's own account, from its installed and checked fragment, by a fixed program and path
             let call = Call::Sysusers(*artifact);
             ran(sys.run(call), call)?;
-            Ok(format!("{}; its service account applied", done.detail))
+            // S4.28 R2b (XO q134): the instance's credential directory, owned by the account just applied (the first
+            // point it certainly exists), from the compiled row only
+            let Some(row) = INTERIM_PROVIDER_UNITS
+                .iter()
+                .find(|r| r.instance == instance && r.credential_dir.is_some())
+            else {
+                return Ok(format!("{}; its service account applied", done.detail));
+            };
+            // SEAM-19 INV-DEP-34: the account comes from the compiled table, never from the release or the request
+            let (user, group) = interim_provider_service_account(instance).ok_or_else(|| {
+                Refusal::refused(format!(
+                    "{instance} has no service account in the compiled table"
+                ))
+            })?;
+            let (passwd, groups) = account_files(&h.root, h.root_uid)?;
+            let (uid, gid) =
+                accounts::service_account(&passwd, &groups, user, group).map_err(|e| {
+                    Refusal::refused(format!(
+                        "service account {user}:{group} is not usable: {}",
+                        e.rule
+                    ))
+                })?;
+            let dir = install::credential_dir(&h.root, &owners, row, uid, gid)?;
+            Ok(format!(
+                "{}; its service account applied; {} is its account's 0700 directory",
+                done.detail,
+                dir.unwrap_or_default()
+            ))
         }
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),
@@ -1910,6 +1981,14 @@ fn act(
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
+        // S2.11 slices 2 and 3: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
+        HelperAction::DevDump { .. } | HelperAction::DevProfile { .. } => crate::dev_dump::serve(
+            h,
+            agent.gid,
+            req,
+            journal,
+            &mut crate::dev_dump::SystemDumpPorts,
+        ),
     }
 }
 

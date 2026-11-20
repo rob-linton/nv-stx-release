@@ -329,6 +329,7 @@ fn proposal(invoker: Option<[u8; 16]>) -> DerivedOutputProposal {
             fence: 3,
         },
         invoker: invoker.map(|p| PrincipalId::from_bytes(p).unwrap()),
+        grant: nv_stx_extension_api::publication::OutputGrant::Host,
     }
 }
 

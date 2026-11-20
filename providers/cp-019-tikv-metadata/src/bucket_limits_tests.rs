@@ -19,6 +19,7 @@ use crate::bucket_admin::tests::{A, B, Mem, OWNER, block_on, bucket, code, commi
 use nv_stx_errors::md;
 use nv_stx_metadata::authority::{OP_CREATE_BUCKET, Record, RecordKey};
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::quota::COVERAGE_SINCE_CREATE;
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 
 fn rate(max: u64) -> LimitTerms {
@@ -389,4 +390,283 @@ fn a_stored_document_this_binary_cannot_read_is_refused_never_defaulted() {
         code(put(&mem, A, 0x61, 1, &p, &reg, 2)),
         adm::ADM_DIMENSION_UNKNOWN
     );
+}
+
+/// (S4.19 PR-A) Stores shard `shard` of bucket `b`'s `logical_total_bytes` counter in namespace [`A`] as object-io
+/// writes it (below the fold).
+fn plant_shard(mem: &Mem, b: u8, shard: u16, committed: i64, coverage: u32) {
+    let s = scope(A, OWNER, None);
+    let key = UsageCounterShardKey {
+        bucket: bucket(b),
+        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        shard,
+    }
+    .encode(&s)
+    .unwrap();
+    let body = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket(b).as_bytes().to_vec(),
+        dimension: u32::from(DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        shard: u32::from(shard),
+        committed,
+        coverage,
+        ..UsageCounterShard::default()
+    };
+    let mut bytes = Vec::new();
+    body.encode_body(&mut bytes).unwrap();
+    let header = ValueHeader {
+        domain: <UsageCounterShard as Record>::DOMAIN,
+        family: <UsageCounterShard as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <UsageCounterShard as Record>::SCHEMA_ID,
+        schema_version: <UsageCounterShard as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *s.tenant_id().unwrap().as_bytes(),
+        owner_namespace: *s.namespace_id().unwrap().as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    mem.insert_value(key, encode_value(&kh, &header, &bytes).unwrap());
+}
+
+/// (S4.19 PR-A) Bucket `b`'s shard `shard` in namespace [`A`], as (committed, coverage, sealed).
+fn shard_of(mem: &Mem, b: u8, shard: u16) -> Option<(i64, u32, bool)> {
+    let s = scope(A, OWNER, None);
+    mem.get::<UsageCounterShard>(
+        &s,
+        &UsageCounterShardKey {
+            bucket: bucket(b),
+            dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
+            shard,
+        },
+    )
+    .map(|v| (v.record.committed, v.record.coverage, v.record.sealed))
+}
+
+fn limit(v: LimitValue) -> LimitsPatch {
+    set(
+        DimensionCode::LOGICAL_TOTAL_BYTES,
+        LimitTerms {
+            ceiling: v,
+            guaranteed: 0,
+            burst: BurstPolicy::None,
+        },
+    )
+}
+
+/// S4.19 PR-A, coverage: ALLOW a bucket created while metering is on carries shard 0 with coverage SINCE_CREATE and
+/// nothing counted; DENY a bucket created with metering off gets no usage row at all (uncounted, and no write).
+#[test]
+fn s419a_a_metered_create_records_coverage_and_an_unmetered_one_writes_no_usage_row() {
+    let mem = Mem::default();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let mut r = create(&s, 0x64, b"metered-on", 0x47);
+    r.metered = true;
+    block_on(create_bucket(&mem, &r)).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x64, 0),
+        Some((0, COVERAGE_SINCE_CREATE, false))
+    );
+    new_bucket(&mem, A, 0x65, b"metered-off", 0x48);
+    assert_eq!(shard_of(&mem, 0x65, 0), None);
+}
+
+/// S4.19 PR-A, the fold (XO ruling; SEAM-21 owner nv-stx8's condition (b)): the write that makes a metered bucket
+/// limited moves every shard's usage into shard 0 and seals shards 1..7 (present or not), so the limited path, which
+/// reads shard 0 only, holds the bucket's whole usage and no shard 1..7 holds any (ALLOW: the total is unchanged and
+/// coverage kept; a second limited write changes nothing). Back to unlimited, the seals go (metered writes count on
+/// those shards again); `Disabled` also drops shard 0's coverage (nothing counts the bucket any more). A negative sum
+/// is folded to 0, never refused (H1): [`s419a_h1_d_a_fold_over_a_negative_sum_sets_the_limit_at_zero_uncounted`].
+#[test]
+fn s419a_a_limit_folds_the_shards_into_shard_zero_and_seals_the_rest() {
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x62, b"metered", 0x40);
+    plant_shard(&mem, 0x62, 0, 7, COVERAGE_SINCE_CREATE);
+    plant_shard(&mem, 0x62, 3, 50, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x62, 5, -10, COVERAGE_UNKNOWN);
+    put(&mem, A, 0x62, 0, &limit(LimitValue::Max(1000)), &reg, 0x41).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((47, COVERAGE_SINCE_CREATE, false))
+    );
+    for s in 1..METERED_SHARDS {
+        assert_eq!(
+            shard_of(&mem, 0x62, s),
+            Some((0, COVERAGE_UNKNOWN, true)),
+            "shard {s}"
+        );
+    }
+    // a second limited write: nothing moves
+    put(&mem, A, 0x62, 1, &limit(LimitValue::Max(2000)), &reg, 0x42).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((47, COVERAGE_SINCE_CREATE, false))
+    );
+    // back to unlimited: the seals are gone, the total and coverage stay
+    put(
+        &mem,
+        A,
+        0x62,
+        2,
+        &limit(LimitValue::UnlimitedWithinParent),
+        &reg,
+        0x43,
+    )
+    .unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((47, COVERAGE_SINCE_CREATE, false))
+    );
+    for s in 1..METERED_SHARDS {
+        assert_eq!(shard_of(&mem, 0x62, s), None, "shard {s}");
+    }
+    // Disabled: nothing counts the bucket any more, so its coverage is dropped
+    put(&mem, A, 0x62, 3, &limit(LimitValue::Disabled), &reg, 0x44).unwrap();
+    assert_eq!(shard_of(&mem, 0x62, 0), Some((47, COVERAGE_UNKNOWN, false)));
+}
+
+/// S4.19 metering-on follow-up (C1/C2): the limits write that makes a bucket limited folds its unfolded UsageDelta rows
+/// into shard 0 with the shards, in the same transaction, and deletes them: the limited path then starts from a shard 0
+/// holding the whole usage (7 + 50 - 10 + 60 + 30 = 137). PRESERVE: an unlimited write leaves the rows where they are
+/// (still counted by every reader); DENY (isolation): another namespace's rows of the same bucket ID stay.
+#[test]
+fn s419_a_limit_folds_the_buckets_deltas_into_shard_zero() {
+    use crate::bucket_admin::tests::{deltas_in, plant_delta};
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x62, b"metered", 0x40);
+    plant_shard(&mem, 0x62, 0, 7, COVERAGE_SINCE_CREATE);
+    plant_shard(&mem, 0x62, 3, 50, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x62, 5, -10, COVERAGE_UNKNOWN);
+    plant_delta(&mem, A, 0x62, 0x71, 60);
+    plant_delta(&mem, A, 0x62, 0x72, 30);
+    plant_delta(&mem, B, 0x62, 0x73, 5);
+    put(
+        &mem,
+        A,
+        0x62,
+        0,
+        &limit(LimitValue::UnlimitedWithinParent),
+        &reg,
+        0x41,
+    )
+    .unwrap();
+    assert_eq!(
+        deltas_in(&mem, A, 0x62),
+        vec![60, 30],
+        "unlimited: the rows stay"
+    );
+    put(&mem, A, 0x62, 1, &limit(LimitValue::Max(1000)), &reg, 0x42).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((137, COVERAGE_SINCE_CREATE, false))
+    );
+    assert_eq!(
+        deltas_in(&mem, A, 0x62),
+        Vec::<i64>::new(),
+        "folded and deleted"
+    );
+    assert_eq!(
+        deltas_in(&mem, B, 0x62),
+        vec![5],
+        "another namespace's row stays"
+    );
+}
+
+/// The §3.5 `schema_version` of the value stored at bucket `b`'s shard `shard` in namespace [`A`].
+fn stored_version(mem: &Mem, b: u8, shard: u16) -> u16 {
+    let key = UsageCounterShardKey {
+        bucket: bucket(b),
+        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        shard,
+    }
+    .encode(&scope(A, OWNER, None))
+    .unwrap();
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = mem.snapshot().get(&key).cloned().unwrap();
+    nv_stx_metadata::value::decode_value(&kh, &bytes, &[])
+        .unwrap()
+        .header
+        .schema_version
+}
+
+/// S4.19 PR-A, H1 scenario (D): a bucket whose stored shards sum below zero (a legacy or corrupt counter) is still
+/// limited by a limits write, never refused: the fold writes shard 0 = 0 with coverage dropped (uncounted, never
+/// negative) and seals the rest. Before H1 this write failed `MD_VALUE_MALFORMED` and the limit could not be set.
+/// MED-3 pair: the folded shard 0 (coverage 0, committed 0) is stored as `schema_version` 1, a sealed shard as 2.
+#[test]
+fn s419a_h1_d_a_fold_over_a_negative_sum_sets_the_limit_at_zero_uncounted() {
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x63, b"negative", 0x45);
+    plant_shard(&mem, 0x63, 0, 5, COVERAGE_SINCE_CREATE);
+    plant_shard(&mem, 0x63, 2, -9, COVERAGE_UNKNOWN);
+    put(&mem, A, 0x63, 0, &limit(LimitValue::Max(10)), &reg, 0x46).unwrap();
+    assert_eq!(
+        read(&mem, A, 0x63).unwrap().generation,
+        1,
+        "the limit is set"
+    );
+    assert_eq!(
+        shard_of(&mem, 0x63, 0),
+        Some((0, COVERAGE_UNKNOWN, false)),
+        "Σ folds to 0, coverage dropped"
+    );
+    for s in 1..METERED_SHARDS {
+        assert_eq!(
+            shard_of(&mem, 0x63, s),
+            Some((0, COVERAGE_UNKNOWN, true)),
+            "shard {s}"
+        );
+    }
+    assert_eq!(stored_version(&mem, 0x63, 0), 1);
+    assert_eq!(stored_version(&mem, 0x63, 2), 2);
+    // a negative shard 0 alone (nothing on another shard to move) folds to 0 too
+    new_bucket(&mem, A, 0x66, b"negative-zero", 0x49);
+    plant_shard(&mem, 0x66, 0, -4, COVERAGE_SINCE_CREATE);
+    put(&mem, A, 0x66, 0, &limit(LimitValue::Max(10)), &reg, 0x4A).unwrap();
+    assert_eq!(shard_of(&mem, 0x66, 0), Some((0, COVERAGE_UNKNOWN, false)));
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (e) ALLOW, with (a): a bucket as object-io leaves it after a metered
+/// DELETE of bytes that were never counted (sum 0 over a positive and a negative shard, shard 0's coverage dropped)
+/// still takes a limits PUT: the limit is set, the fold writes shard 0 = 0 and seals the rest, and coverage stays
+/// partial. Back to unlimited, coverage is still partial: no limits write brings SINCE_CREATE back (one way).
+#[test]
+fn s419a_e_a_limit_put_after_a_clamped_delete_sets_the_limit_and_coverage_stays_partial() {
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x67, b"clamped", 0x4B);
+    plant_shard(&mem, 0x67, 0, 0, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x67, 2, 10, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x67, 4, -10, COVERAGE_UNKNOWN);
+    put(&mem, A, 0x67, 0, &limit(LimitValue::Max(100)), &reg, 0x4C).unwrap();
+    let got = read(&mem, A, 0x67).unwrap();
+    assert_eq!(got.generation, 1, "the limit is set");
+    assert_eq!(
+        got.configured[&DimensionCode::LOGICAL_TOTAL_BYTES].ceiling,
+        LimitValue::Max(100)
+    );
+    assert_eq!(shard_of(&mem, 0x67, 0), Some((0, COVERAGE_UNKNOWN, false)));
+    for s in 1..METERED_SHARDS {
+        assert_eq!(
+            shard_of(&mem, 0x67, s),
+            Some((0, COVERAGE_UNKNOWN, true)),
+            "shard {s}"
+        );
+    }
+    put(
+        &mem,
+        A,
+        0x67,
+        1,
+        &limit(LimitValue::UnlimitedWithinParent),
+        &reg,
+        0x4D,
+    )
+    .unwrap();
+    assert_eq!(shard_of(&mem, 0x67, 0), Some((0, COVERAGE_UNKNOWN, false)));
 }

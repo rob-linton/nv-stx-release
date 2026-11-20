@@ -1413,6 +1413,22 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
+                                    // S2.11 slices 2 and 3: the dump and profile ops wait on the helper, off this task
+                                    Ok(ConsoleOp::Dev(op))
+                                        if matches!(
+                                            op.handler,
+                                            dev::Handler::DumpsCapture
+                                                | dev::Handler::DumpsList
+                                                | dev::Handler::DumpsFetch
+                                                | dev::Handler::ProfilesStart
+                                        ) =>
+                                    {
+                                        dev::dumps(op, &req, tt.binding_id, self.packages.as_ref()).await
+                                    }
+                                    // S2.13 PR-4: the bundle contribution takes the store's locks, off this task
+                                    Ok(ConsoleOp::Dev(op)) if op.handler == dev::Handler::BundleCapture => {
+                                        dev::bundle(&req, self.packages.as_ref()).await
+                                    }
                                     Ok(ConsoleOp::Dev(op)) => {
                                         // T6d: the binding as the journal holds it now (this session's view if the
                                         // binding is no longer active), the mode and epoch check 8 just read

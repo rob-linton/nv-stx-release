@@ -199,6 +199,10 @@ mod resume_tests;
 #[path = "put_digest_tests.rs"]
 mod digest_tests;
 
+// S4.8 task 3: a compressed bucket's PUT and GET through the injected record codec
+#[path = "put_compress_tests.rs"]
+mod compress_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -1430,6 +1434,7 @@ async fn preserve_complete_then_get_round_trip() {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await
@@ -3268,6 +3273,8 @@ struct XorSealer {
     fail_at: Option<usize>,
     /// Answers `Ok` without sealing anything.
     noop: bool,
+    /// (S4.3 C2) The lease deadline it reports for its n-th seal (1-based: index n - 1); none past the end.
+    deadlines: Vec<u64>,
 }
 
 impl RecordSealer for XorSealer {
@@ -3299,6 +3306,11 @@ impl RecordSealer for XorSealer {
             value: vec![0x77; 60],
         });
         Ok(())
+    }
+
+    fn last_lease_deadline_boottime_ns(&self) -> Option<u64> {
+        let n = *self.calls.lock().unwrap();
+        self.deadlines.get(n.checked_sub(1)?).copied()
     }
 }
 
@@ -3545,5 +3557,48 @@ fn deny_begin_sealed_outside_an_encrypted_only_bucket() {
         assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
         assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
         assert_eq!(*calls.lock().unwrap(), 0, "{name}");
+    }
+}
+
+/// S4.3 C2 (R-S43C1-c): a sealed session keeps the OLDEST lease deadline its sealer reported over its records (records
+/// sealed under batches of different leases), and the publication guard of its ready body guards that one; a sealer
+/// that reports none (no leases) leaves the body unguarded.
+#[test]
+fn s43c2_a_sealed_session_keeps_the_oldest_lease_deadline_over_its_records() {
+    use crate::pipeline::lease_guard::LeaseGuard;
+    use crate::pipeline::publication::tests::lease_guard_tests::{StepClock, TIMING};
+    let b = body(3 * 4096 + 7);
+    for (deadlines, want) in [
+        (vec![30, 10, 20, 40], Some(10)),
+        (vec![50, 60], Some(50)),
+        (Vec::new(), None),
+    ] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let sealer = XorSealer {
+            deadlines: deadlines.clone(),
+            ..XorSealer::default()
+        };
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap();
+        let mut ids = Counter(0);
+        block_on(s.write(&b, &mut ids)).unwrap();
+        let r = s.finish().unwrap();
+        assert_eq!(r.receipts().len(), 4);
+        assert_eq!(r.oldest_lease_deadline_ns(), want, "{deadlines:?}");
+        let clock = StepClock::at(0);
+        assert_eq!(
+            LeaseGuard::for_ready(&r, TIMING, &clock).map(|g| g.oldest_deadline_ns()),
+            want,
+            "{deadlines:?}"
+        );
     }
 }

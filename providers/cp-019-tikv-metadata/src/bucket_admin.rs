@@ -17,7 +17,8 @@
 //!   bucket's MultipartUpload `0x30` range (any row blocks) and ObjectHead `0x10` range (a head with a current or null
 //!   version blocks; an emptied head, which the pilot DELETE leaves behind, does not); content is
 //!   `MD_BUCKET_NOT_EMPTY` with nothing written. Past 10,000 heads the probe fails closed and reports content. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
-//!   which CP-019's §3.6.1 coupling check requires anyway.
+//!   which CP-019's §3.6.1 coupling check requires anyway. (S4.19 metering-on follow-up) The same commit folds one page
+//!   of the bucket's unfolded UsageDelta `0x64` rows into its shard 0 and deletes them (`usage_deltas::fold_bucket_in`).
 //!
 //! **Out of scope:** the BucketIdTombstone `0x04`, the `Deleting` → `Tombstoned` step and the reclaim of the bucket's
 //! stripes and policy document (SEAM-03 §3.20) come later; a `Deleting` bucket keeps those records.
@@ -43,8 +44,8 @@ use nv_stx_metadata::authority::{
     OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
     OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING,
     OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT, OutboxEventDraft,
-    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
-    commit_placed,
+    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, UsageCounterShardKey,
+    bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
@@ -59,13 +60,18 @@ use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
 };
+use nv_stx_metadata::records::quota::{
+    COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET, UsageCounterShard,
+};
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, OutboxEventId, PrincipalId,
     SecurityDomainId,
 };
-use nv_stx_types::profile::{BucketTransformConfig, EncryptionDefault, EncryptionMode};
+use nv_stx_types::profile::{
+    BucketTransformConfig, CodecSelection, EncryptionDefault, EncryptionMode,
+};
 use nv_stx_types::{Cbe, Selection};
 
 /// The bucket policy document a new bucket gets: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
@@ -109,6 +115,9 @@ pub(crate) struct NewBucket<'a> {
     /// The bucket's creation-time encryption (SEAM-02 INV-DM-13): explicit `none`, or the namespace default's
     /// encrypted profile (KMS slice 2e, [`resolve_encryption`]).
     pub(crate) encryption: EncryptionMode,
+    /// (S4.8 task 3) The bucket's creation-time compression: explicit `none`, or the namespace default's codec
+    /// ([`compression_for_new_bucket`]).
+    pub(crate) compression: Selection<CodecSelection>,
     pub(crate) created_at_ns: i64,
 }
 
@@ -125,13 +134,17 @@ pub(crate) struct NewBucketRecords {
 /// `MD_VALUE_MALFORMED` if a generation 1 cannot be formed (never, for the constants used).
 pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
-    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly (deduplication `none`; compression the
+    // creation-time selection, S4.8 task 3), never left out
+    // SEAM-03 INV-MD-38: (S4.8 task 3, owner ruling R3) the compression rides the 0x03 record's BucketContext, which
+    // every row has always carried with it (explicit `none` before), so an older row reads as none and the PUT reads
+    // it in the same snapshot as the rest of the context
     // SEAM-02 INV-DM-17: the empty pipeline is a valid configuration, built as the SEAM-02 §3.10 types
     let config = BucketTransformConfig {
         pipeline_generation: PipelineGeneration::new(1)
             .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
         deduplication: Selection::None,
-        compression: Selection::None,
+        compression: b.compression.clone(),
         encryption: b.encryption_profile,
     };
     let context = config.bucket_context(
@@ -402,6 +415,10 @@ pub struct CreateBucketRequest<'a> {
     /// the record is written versioning Enabled with this field 64, in the create's own transaction (nv-stx-8c
     /// condition 6); `None` for a plain bucket (Unversioned, no field 64), exactly as before.
     pub object_lock: Option<LockConfigWrite<'a>>,
+    /// (S4.19 PR-A) The creating node's metering switch is on (`[billing] metering_enabled`): the create also writes
+    /// the bucket's UsageCounterShard `0x61` shard 0 with `coverage` SINCE_CREATE (counted from its first byte).
+    /// `false`: no usage row, so the bucket's coverage is unknown (uncounted), exactly as before.
+    pub metered: bool,
 }
 
 /// One write of a bucket's Object Lock configuration, BucketRecord field 64 (S4.6 Object Lock slice 2), with the
@@ -535,11 +552,11 @@ fn keeps_lock(current: &BucketRecord, next: &BucketRecord) -> Result<(), MdError
 /// The read's errors: a present row that does not decode, is another namespace's, names another version than its key,
 /// or breaks a body rule fails the create closed (`MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH`), never `none`, because
 /// a fallback would create an unencrypted bucket in an encrypted namespace (nv-stx5 condition 3).
-pub(crate) async fn resolve_encryption<T: BucketAdminTxn>(
-    txn: &mut T,
+pub(crate) fn resolve_encryption(
+    profile: Option<&NamespaceSecurityProfile>,
     stand_in: SecurityDomainId,
 ) -> Result<(EncryptionMode, SecurityDomainId), MdError> {
-    let Some(profile) = txn.current_namespace_profile().await? else {
+    let Some(profile) = profile else {
         return Ok((EncryptionMode::None, stand_in));
     };
     // SEAM-03 INV-MD-38: the read already applied the body rules; a selected default without its domain is corrupt
@@ -549,6 +566,45 @@ pub(crate) async fn resolve_encryption<T: BucketAdminTxn>(
         (EncryptionDefault::Selected(_), None) => Err(integrity(
             "a selected namespace encryption default names no security domain",
         )),
+    }
+}
+
+/// (S4.8 task 3) The new bucket's compression from its namespace's current NamespaceSecurityProfile `0xC0` (the same
+/// row [`resolve_encryption`] reads, read once): no profile row, or one written before its compression field, is
+/// `none`; otherwise the namespace default as it says. The provider was admitted when the default was written
+/// ([`crate::namespace_profile::admit_compression`]) and is checked again by storage's write path; the record is
+/// created with it explicitly.
+///
+/// # Errors
+/// A present compression default its rules refuse (`MD_VALUE_MALFORMED`), never `none` in place of a bad row;
+/// `ERR_UNSUPPORTED` when it selects a codec and `encryption` is encrypted (no write path compresses an encrypted
+/// bucket's records yet), before anything is written.
+pub fn compression_for_new_bucket(
+    profile: Option<&NamespaceSecurityProfile>,
+    encryption: &EncryptionMode,
+) -> Result<Selection<CodecSelection>, MdError> {
+    let Some(profile) = profile else {
+        return Ok(Selection::None);
+    };
+    let compression = profile.compression_default()?;
+    // SEAM-05 INV-IO-09: compression with encryption is refused at creation, never a bucket whose PUTs all fail
+    if matches!(compression, Selection::Selected(_)) && !matches!(encryption, EncryptionMode::None)
+    {
+        tracing::info!("bucket create refused: the namespace selects compression and encryption");
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(compression)
+}
+
+/// (S4.19 PR-A) The shard 0 a bucket created while metering is on starts with: nothing counted, coverage SINCE_CREATE.
+fn coverage_row(bucket: BucketId) -> UsageCounterShard {
+    UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        shard: 0,
+        coverage: COVERAGE_SINCE_CREATE,
+        ..UsageCounterShard::default()
     }
 }
 
@@ -592,7 +648,10 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
             refuse(md::MD_BUCKET_EXISTS)
         });
     }
-    let (encryption, security_domain) = resolve_encryption(txn, req.security_domain).await?;
+    // the namespace's current profile, read once for both defaults (S4.8 task 3)
+    let profile = txn.current_namespace_profile().await?;
+    let (encryption, security_domain) = resolve_encryption(profile.as_ref(), req.security_domain)?;
+    let compression = compression_for_new_bucket(profile.as_ref(), &encryption)?;
     let mut new = new_bucket_records(&NewBucket {
         bucket: req.bucket,
         name: req.name,
@@ -600,6 +659,7 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         encryption_profile: req.encryption_profile,
         security_domain,
         encryption,
+        compression,
         created_at_ns: req.created_at_ns,
     })?;
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled bucket is born versioning Enabled with its
@@ -636,6 +696,19 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         &new.document,
         None,
     )?;
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A, coverage) created while metering is on, the bucket is counted from its first
+    // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
+    if req.metered {
+        txn.put_if_revision(
+            &UsageCounterShardKey {
+                bucket: req.bucket,
+                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                shard: 0,
+            },
+            &coverage_row(req.bucket),
+            None,
+        )?;
+    }
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 2): a lock configuration written commits with its
     // `bucket.config-changed` event, last before the commit (OD-MD-06)
     if let Some(lock) = &req.object_lock {
@@ -730,6 +803,15 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
         }
         None => return Err(integrity("an Active bucket has no name entry")),
     }
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up) the emptied bucket's unfolded UsageDelta 0x64 rows (one page) fold
+    // into its shard 0 and are deleted in this commit, so its usage stays shards + deltas (exactly 0 once counted) with
+    // no delta row left behind; any past the page are folded by storage's background fold
+    nv_stx_metadata::usage_deltas::fold_bucket_in(
+        txn,
+        req.bucket,
+        nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+    )
+    .await?;
     let mut deleting = current.record.clone();
     deleting.state = BucketState::Deleting as i32;
     keeps_lock(&current.record, &deleting)?;

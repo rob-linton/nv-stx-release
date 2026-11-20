@@ -270,6 +270,8 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// S6.24 slice 3: publications still to be refused by a writer lock (`LK_LOCK_HELD`, nothing written).
+    lock_refuses: Cell<u32>,
     /// q87 MP2b: each Complete carrier's payload by record ID, as the store returns it.
     carriers: RefCell<HashMap<[u8; 16], Vec<u8>>>,
     /// q87 MP2b: the root page of each Complete published.
@@ -441,6 +443,10 @@ impl ReplayPort for Md {
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
+        if self.lock_refuses.get() > 0 {
+            self.lock_refuses.set(self.lock_refuses.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::lk::LK_LOCK_HELD).build());
         }
         // the marker is written expected absent: an existing one refuses the publication
         if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
@@ -1253,6 +1259,8 @@ struct Guarded {
     /// The store refuses a transaction whose deadline has passed with `MD_DEADLINE`, as CP-019's `begin` does
     /// (`TikvAuthority::begin`: `scope.deadline().expired(now)`), once it answers again.
     deadline_bound: std::sync::atomic::AtomicBool,
+    /// (S4.3 C2) Each publication's `(answered, lease-guarded)`, as object-io's guard reads them.
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
 }
 
 impl Guarded {
@@ -1264,6 +1272,10 @@ impl Guarded {
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.answered, req.lease_guard.is_some()));
         if self.fatal.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
         }
@@ -2408,8 +2420,9 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
-// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; the
-// metering switch is a bed key (`[billing]`, `bed-config-source` only), so these run in the bed's builds, as before
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; they
+// run in the bed's builds, as before (S4.19 opened `[billing]` to every `data-path` build; the host-wiring guard here
+// reads both starts)
 #[cfg(feature = "bed-config-source")]
 mod metering;
 
@@ -4072,6 +4085,45 @@ fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
     );
 }
 
+/// S4.3 C2 restart (R-S43C1-b, R-S43C1-c): after a restart, an answered one-sync record that is sealed under a key the
+/// replay cannot name (its `key_ref` is not recovered) holds the census back while the start's replay is pending
+/// (`BenchAck::pending_sealed_under`); the replay then publishes it as an answered publication with no lease guard,
+/// so it is never refused for its lease, and once the replay finished nothing holds the census.
+#[test]
+fn s43c2_a_replayed_answered_record_publishes_unguarded_after_a_restart() {
+    use super::bench_ack::{object_meta_gate, publish_settled};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let (m, mut r) = meta(BUCKET, b"sealed", 1, 100);
+    // aes-256-gcm v1: a sealed carrier whose key the replay does not recover
+    r.representation.encryption = ReprTag {
+        code: 0x0202,
+        version: 1,
+    };
+    let job = job_of((m, r));
+    assert!(job.ready.key_refs().is_empty());
+    assert_eq!(job.ready.oldest_lease_deadline_ns(), None);
+    let ns = *job.ctx.scope();
+    let any_key = [0x11u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN];
+    assert!(
+        ack.pending_sealed_under(&any_key, &ns),
+        "unknown keys block while the replay is pending"
+    );
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "published");
+    assert_eq!(
+        *md.seen.lock().unwrap(),
+        vec![(true, false)],
+        "answered, never lease-guarded"
+    );
+    ack.mark_replayed();
+    assert!(!ack.pending_sealed_under(&any_key, &ns));
+}
+
 /// S6.24 slice 1 (d): `md`'s head of `key` in BUCKET is generation `g`, committed at `at`.
 fn plant_head(md: &Md, key: &[u8], g: u8, at: i64) {
     md.heads.borrow_mut().insert(
@@ -4132,6 +4184,51 @@ fn s624_d_a_versioned_carrier_absent_under_an_older_or_no_head_is_published() {
             gen_id(1)
         );
     }
+}
+
+/// S6.24 slice 3 (XO ruling (B)), the start replay over the real `replay_one`: an older answered version of a versioned
+/// bucket's key that a writer lock refuses holds the key's newer record behind it in the same pass (both left
+/// unpublished, nothing kept, the floor held), and the next start, with the lock gone, publishes both in answer order:
+/// the newer ends current and nothing is ever kept. PRESERVE: in an unversioned bucket the newer record publishes at
+/// once, as before.
+#[test]
+fn s624_slice3_a_refused_older_version_holds_its_keys_newer_record_in_the_replay() {
+    let md = Md::default();
+    md.lock_refuses.set(1);
+    let metas = || vec![meta(BUCKET, b"k", 1, 100), meta(BUCKET, b"k", 2, 200)];
+    let n = run_on(&md, &versioned_live(), metas()).unwrap();
+    assert_eq!(
+        (n.refused, n.published, n.kept_versioned),
+        (2, 0, 0),
+        "the older refused, the newer held behind it, nothing kept"
+    );
+    assert!(
+        md.published.borrow().is_empty(),
+        "nothing published over the older version"
+    );
+    assert!(
+        !super::bench_replay::floor_may_advance(&n),
+        "both read again by the next start"
+    );
+    // the next start: the lock is gone
+    let n = run_on(&md, &versioned_live(), metas()).unwrap();
+    assert_eq!((n.published, n.refused, n.kept_versioned), (2, 0, 0));
+    let order: Vec<_> = md.published.borrow().iter().map(|p| p.1).collect();
+    assert_eq!(
+        order,
+        vec![gen_id(1), gen_id(2)],
+        "published in answer order"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(2),
+        "the newer version ends current"
+    );
+    // PRESERVE: unversioned, the newer record publishes at once
+    let md = Md::default();
+    md.lock_refuses.set(1);
+    let n = run(&md, metas()).unwrap();
+    assert_eq!((n.refused, n.published), (1, 1));
 }
 
 /// S6.24 slice 1 (d), marker Absent under a NEWER head: fail closed. DENY of a drop: the carrier is kept (counted,

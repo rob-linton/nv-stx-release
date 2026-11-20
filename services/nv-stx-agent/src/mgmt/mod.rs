@@ -48,7 +48,10 @@ pub(crate) mod racks_stream;
 pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
+// S2.13 PR-4: dev.bundles.capture, the card's typed repro-bundle contribution (a read)
+pub(crate) mod dev_bundles;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
+pub(crate) mod dev_dumps;
 pub(crate) mod installations;
 // S4.28 slice 1: node /capabilities integrations[] from the agent's own state (SEAM-26 §3.12; no vendor call)
 pub(crate) mod integrations;
@@ -60,6 +63,8 @@ pub(crate) mod kms_relay;
 pub(crate) mod kms_unseal;
 // Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
 pub(crate) mod launch_copy;
+// XO MAJOR 18 Nov 2026: the agent.mgmt leaf re-minted in-process when it no longer fits the clock
+pub(crate) mod leaf_renew;
 pub(crate) mod listener;
 pub(crate) mod local;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records

@@ -40,6 +40,7 @@ CREDENTIAL = bytes(range(0xC1, 0xD1))  # a CredentialId 0xC1..0xD0
 FP = bytes(range(0xE1, 0xE9))          # an 8-byte key fingerprint 0xE1..0xE8
 DIGEST = bytes(range(0x01, 0x21))      # a 32-byte binding digest 0x01..0x20
 AKD = bytes(range(0x31, 0x52))[:33]    # actor_key_digest bytes 0x31..0x51 (32 of them in the ok case)
+BD_TEXT = b"bd_" + b"0123456789abcdefghjkmnpqrs"  # a plugin binding ID's text form (field 6), fake
 AUTH_NODE, AUTH_CLUSTER, AUTH_CONSOLE = 1, 2, 3
 P_LOCAL_USER, P_SERVICE_ACCOUNT = 1, 2
 
@@ -282,6 +283,20 @@ CASES = [
     ("resp-600", "response", "reject", "status 600", response(status=600)),
     ("resp-truncated", "response", "reject", "body's length prefix 9 with 2 bytes left: malformed",
      f_varint(1, 200) + key(2, 2) + varint(9) + b"{}"),
+    # S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026), appended after S4.18 B3a's and S5.8 slice 1's
+    # cases, only what neither covers: the binding enable/disable routes' field 6 entry, an empty name, the R1 range
+    # (a space and 0x7F refused) and field 7's free form
+    ("req-path-param", "request", "ok",
+     "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
+     request(params=((b"plugin_binding_id", BD_TEXT),))),
+    ("req-path-param-name-empty", "request", "reject", "an empty name", request(params=((b"", b"v"),))),
+    ("req-path-param-value-space", "request", "reject", "a value with a space",
+     request(params=((b"a", b"bd x"),))),
+    ("req-path-param-value-del", "request", "reject", "a path parameter value with 0x7F (above the range)",
+     request(params=((b"a", b"bd\x7f"),))),
+    ("req-query-free-form", "request", "ok",
+     "field 6's charset, non-empty and uniqueness rules are not field 7's: an empty value, a repeated name, '/' and ' '",
+     request(query=((b"Q-1", b""), (b"Q-1", b"a b/c")))),
 ]
 
 

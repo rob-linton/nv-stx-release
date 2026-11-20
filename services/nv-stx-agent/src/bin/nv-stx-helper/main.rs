@@ -17,11 +17,17 @@
 //! | `core-update --queue /run/nv-stx/updater/queue` | the core updater's install step ([`core_update`]); that queue only | 0, 70 (transient) or 78 (refused) |
 //! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verbs `unit_control` (`unit_control.rs`), `install_release` and `activate_generation` (`install.rs`, S1.7), `install_unit` (`preset_dropin.rs`, S1.4 (a)) | 0, 70 (transient) or 78 (refused) |
 //! | `pool-readahead` | the storage unit's `ExecStartPre=-+`: the pool disks' `read_ahead_kb` (`pool_readahead.rs`, q121) | 0, 70 (failed) or 78 (refused) |
-//! | anything else, including no argument, `prepare <anything>`, `pool-readahead <anything>`, either queue verb with another queue path or any extra word | usage | 64 |
+//! | `dev-dump <cp_…>` | the dump writer of `nvstx-dev-dump@<capture>.service` (`dev_dump.rs`, S2.11 slice 2): reads only `/run/nv-stx/helper/dev-dump/<capture>.json`; the capture ID in its canonical text, nothing else | 0, 70 (transient) or 78 (refused) |
+//! | `dev-profile <cp_…>` | the profile writer of `nvstx-dev-profile@<capture>.service` (`dev_dump.rs`, S2.11 slice 3): reads only the same request file, which must carry a profile spec, then runs `perf record`; the capture ID in its canonical text, nothing else | 0, 70 (transient) or 78 (refused) |
+//! | anything else, including no argument, `prepare <anything>`, `pool-readahead <anything>`, either queue verb with another queue path, `dev-dump` or `dev-profile` without one canonical capture ID, or any extra word | usage | 64 |
+//!
+//! The drain-queue verbs `dev_dump` and `dev_profile` (`dev_dump.rs`) ask for a development dump or profile in
+//! development mode only.
 #![forbid(unsafe_code)]
 
 mod accounts;
 mod core_update;
+mod dev_dump;
 mod exec_start;
 mod fsview;
 mod install;
@@ -46,6 +52,7 @@ use std::process::ExitCode;
 
 use nv_stx_config::core_update::UPDATER_QUEUE_DIR;
 use nv_stx_config::helper::HELPER_QUEUE_DIR;
+use nv_stx_types::id::CaptureId;
 
 /// sysexits `EX_USAGE`: the argv is wrong, decided before any file is read; never restarted (SEAM-19 INV-DEP-30).
 pub(crate) const EX_USAGE: u8 = 64;
@@ -64,6 +71,10 @@ pub(crate) enum Verb {
     CoreUpdate,
     DrainQueue,
     PoolReadahead,
+    /// The dump writer of one capture (S2.11 slice 2).
+    DevDump(CaptureId),
+    /// The profile writer of one capture (S2.11 slice 3).
+    DevProfile(CaptureId),
     Usage,
 }
 
@@ -85,8 +96,18 @@ pub(crate) fn parse_argv(args: &[OsString]) -> Verb {
         }
         // q121: no argument, so no path or value reaches a root process; the disks come from storage's config only
         [v] if is(v, "pool-readahead") => Verb::PoolReadahead,
+        // S2.11 slice 2: one capture ID in its canonical text (never a path); the writer derives its one file from it
+        [v, c] if is(v, "dev-dump") => canonical(c).map_or(Verb::Usage, Verb::DevDump),
+        // S2.11 slice 3: the same rule for the profile writer
+        [v, c] if is(v, "dev-profile") => canonical(c).map_or(Verb::Usage, Verb::DevProfile),
         _ => Verb::Usage,
     }
+}
+
+/// A capture ID in its canonical text, never a path.
+fn canonical(c: &OsStr) -> Option<CaptureId> {
+    c.to_str()
+        .and_then(|t| t.parse::<CaptureId>().ok().filter(|id| id.to_string() == t))
 }
 
 #[allow(
@@ -107,25 +128,27 @@ fn print_version() {
 )]
 fn print_usage() {
     eprintln!(
-        "usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR} | drain-queue --queue {HELPER_QUEUE_DIR} | pool-readahead"
+        "usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR} | drain-queue --queue {HELPER_QUEUE_DIR} | pool-readahead | dev-dump <cp_…> | dev-profile <cp_…>"
     );
 }
 
 /// The real actions of the verbs that run one.
-pub(crate) struct Actions<P, C, D, R> {
+pub(crate) struct Actions<P, C, D, R, W> {
     pub(crate) prepare: P,
     pub(crate) core_update: C,
     pub(crate) drain: D,
     pub(crate) readahead: R,
+    pub(crate) dump: W,
 }
 
 /// Runs the verb; the [`Actions`] are the actions for their verbs (the real ones in production, counters in tests).
-pub(crate) fn dispatch<P, C, D, R>(args: &[OsString], a: Actions<P, C, D, R>) -> u8
+pub(crate) fn dispatch<P, C, D, R, W>(args: &[OsString], a: Actions<P, C, D, R, W>) -> u8
 where
     P: FnOnce() -> u8,
     C: FnOnce() -> u8,
     D: FnOnce() -> u8,
     R: FnOnce() -> u8,
+    W: FnOnce(dev_dump::Writer, CaptureId) -> u8,
 {
     match parse_argv(args) {
         Verb::Version => {
@@ -136,6 +159,8 @@ where
         Verb::CoreUpdate => (a.core_update)(),
         Verb::DrainQueue => (a.drain)(),
         Verb::PoolReadahead => (a.readahead)(),
+        Verb::DevDump(capture) => (a.dump)(dev_dump::Writer::Dump, capture),
+        Verb::DevProfile(capture) => (a.dump)(dev_dump::Writer::Profile, capture),
         Verb::Usage => {
             print_usage();
             EX_USAGE
@@ -154,6 +179,7 @@ fn main() -> ExitCode {
             core_update: core_update::run_system,
             drain: unit_control::run_system,
             readahead: pool_readahead::run_system,
+            dump: dev_dump::run_system,
         },
     ))
 }

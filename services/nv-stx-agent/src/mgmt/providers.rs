@@ -37,6 +37,9 @@
 //!   family `nv-stx.telemetry.v1` only (`exclusive`). With an [`IntegrationContext`] its session is served
 //!   ([`serve_integration`]): the one host method `integration_status`, whose report the context keeps for node
 //!   `/capabilities`. The agent links no adapter code; it knows only `nv_stx_platform::status`'s generic report.
+//! - [`NVI11BMC`] (S4.28 R2, operator q147 option A): the read-only BMC inventory adapter, the DTS
+//!   adapter's shape on `providers/nvi-11-bmc/nvpv.sock`, with its own [`IntegrationContext`]; its reports may carry
+//!   an inventory summary. Each of the two adapters reports only its own entry ([`integration_answer`]).
 //!
 //! Every instance's admitted releases come from the same rule and the same layout (SEAM-19 §3.9
 //! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
@@ -59,6 +62,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nv_stx_config::bootstrap::Providers;
+use nv_stx_config::dev_dump::DumpPolicy;
 use nv_stx_config::helper::HostedInstance;
 use nv_stx_config::installation_record::Teardown;
 use nv_stx_config::provider_run::{self, RunSource};
@@ -99,6 +103,11 @@ pub(crate) struct ProviderSpec {
     pub(crate) exclusive: bool,
     /// The supervisor thread's name.
     pub(crate) thread: &'static str,
+    /// Whether a development dump (`dev.dumps.capture`, S2.11 slice 2) may target this provider's process: the
+    /// positive marker of the XO's ruling of 18 November 2026 (a provider can hold key material itself). No default:
+    /// every spec states it, with its reason on the spec. The helper, which does not link these specs, checks the same
+    /// set through `nv_stx_config::dev_dump::NO_KEY_MATERIAL_PROVIDERS`; a test pins the two together.
+    pub(crate) dump: DumpPolicy,
 }
 
 /// CP-023, hosted by the agent itself on its `nvpv/1` socket (S1.18 slice 1; nv-stx6's ruling 1 for the family).
@@ -111,6 +120,9 @@ pub(crate) const CP023: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-023/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp023-supervisor",
+    // dumpable: admin, billing, limits and role bindings; its source handles no secret, credential or key (its
+    // `token` is the SEAM-12 grammar token)
+    dump: DumpPolicy::NoKeyMaterial,
 };
 
 /// CP-020's management session (WP-D3-21 slice 3): nv-stx-lb is its data host; the agent connects only to
@@ -129,6 +141,8 @@ pub(crate) const CP020: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-020/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp020-supervisor",
+    // never dumped: its data host is nv-stx-lb, a key-holding unit
+    dump: DumpPolicy::Refused,
 };
 
 /// The reference `AuthenticationProvider` (WP-D3-07 slice 4b), dialled by the node realm's login broker
@@ -145,6 +159,8 @@ pub(crate) const AUTHN_REF: ProviderSpec = ProviderSpec {
     unit_socket: "providers/authn-reference/nvpv.sock",
     exclusive: true,
     thread: "nvstx-authnref-broker",
+    // never dumped: an authentication provider (and not in HOSTED)
+    dump: DumpPolicy::Refused,
 };
 
 /// CP-006, the telemetry export provider (S4.22 S2a), hosted by the agent itself on its `nvpv/1` socket
@@ -162,6 +178,8 @@ pub(crate) const CP006: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-006/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp006-supervisor",
+    // never dumped: telemetry export may hold export endpoint credentials
+    dump: DumpPolicy::Refused,
 };
 
 /// CP-005's management session (S4.18 B4), CP-020's shape: nv-stx-storage is its data host (its `nvpv/1` session); the
@@ -179,6 +197,8 @@ pub(crate) const CP005: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-005/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp005-supervisor",
+    // never dumped: backup may hold repository credentials and keys
+    dump: DumpPolicy::Refused,
 };
 
 /// The read-only NVIDIA DTS adapter (S4.28 slice 1; SEAM-26 §3.14 `nv-stx-provider@nvi-06-dts`), hosted by the agent
@@ -195,14 +215,46 @@ pub(crate) const NVI06DTS: ProviderSpec = ProviderSpec {
     unit_socket: "providers/nvi-06-dts/nvpv.sock",
     exclusive: true,
     thread: "nvstx-nvi06-supervisor",
+    // dumpable: the read-only DTS telemetry adapter, no secret, credential or key
+    dump: DumpPolicy::NoKeyMaterial,
 };
 
+/// The read-only NVIDIA BMC inventory adapter (S4.28 R2, operator q147 option A; SEAM-26 §3.16
+/// `inventory.read`, `nv-stx-provider@nvi-11-bmc`), hosted by the agent itself on its `nvpv/1` socket
+/// `providers/nvi-11-bmc/nvpv.sock` (SEAM-12 0x0062), as the DTS adapter is. Its `HELLO` may list only the
+/// observe-only family `nv-stx.telemetry.v1` (`exclusive`), whose one host method is `integration_status`. Its admitted
+/// release follows the same rule: `installations/nvi-11-bmc/active -> ../../releases/<d>`, with
+/// `bin/nv-stx-nvi-11-bmc` in it. The agent never talks to the BMC: only the adapter dials it, under its E-16 grant.
+// SEAM-26 INV-NVP-40: an optional adapter; supervised only from its installation record, never by installation alone
+pub(crate) const NVI11BMC: ProviderSpec = ProviderSpec {
+    instance: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[5].0,
+    account: nv_stx_config::bootstrap::INTERIM_NVI11_ACCOUNT,
+    family: TELEMETRY_FAMILY,
+    release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[5],
+    socket: nv_stx_config::bootstrap::INTERIM_NVI11_SOCKET,
+    unit_socket: nv_stx_config::bootstrap::INTERIM_NVI11_SOCKET,
+    exclusive: true,
+    thread: "nvstx-nvi11-supervisor",
+    // never dumped: the adapter holds the BMC credential it dials with
+    dump: DumpPolicy::Refused,
+};
+
+/// The NVIDIA integration adapters whose sessions carry the host method `integration_status` (S4.28): each reports
+/// only its own entry ([`integration_answer`]).
+pub(crate) const INTEGRATION_ADAPTERS: [&ProviderSpec; 2] = [&NVI06DTS, &NVI11BMC];
+
+/// Whether `spec` is one of the [`INTEGRATION_ADAPTERS`].
+pub(crate) fn is_integration_adapter(spec: &ProviderSpec) -> bool {
+    INTEGRATION_ADAPTERS.contains(&spec)
+}
+
 /// How many instances the agent supervises ([`HOSTED`]).
-pub(crate) const HOSTED_N: usize = 5;
+pub(crate) const HOSTED_N: usize = 6;
 
 /// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
 /// also names [`AUTHN_REF`], dialled by the login broker instead).
-pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] = [&CP023, &CP020, &CP006, &CP005, &NVI06DTS];
+pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] =
+    [&CP023, &CP020, &CP006, &CP005, &NVI06DTS, &NVI11BMC];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
 #[cfg(test)]
@@ -386,7 +438,8 @@ pub(crate) struct SupervisorConfig {
     pub(crate) backoff: Backoff,
     /// What a CP-006 session serves (S4.22 S2b-2): `None` keeps the session idle, watched for its end only.
     pub(crate) export: Option<Arc<ExportContext>>,
-    /// What the DTS adapter's session serves (S4.28 slice 1): `None` keeps the session idle, watched for its end only.
+    /// What an integration adapter's session serves (S4.28 slice 1; R2 for the BMC adapter): `None` keeps the
+    /// session idle, watched for its end only.
     pub(crate) integration: Option<Arc<IntegrationContext>>,
 }
 
@@ -476,11 +529,12 @@ impl SupervisorConfig {
         self
     }
 
-    /// This configuration, serving `integration` when it is the DTS adapter's (every other instance ignores it).
+    /// This configuration, serving `integration` when it is one of the [`INTEGRATION_ADAPTERS`]' (every other instance
+    /// ignores it). The caller hands each adapter its own context.
     #[must_use]
     pub(crate) fn with_integration(mut self, integration: Option<Arc<IntegrationContext>>) -> Self {
-        // SEAM-26 INV-NVP-35: only the hosted adapter's own session carries its host method
-        if *self.spec == NVI06DTS {
+        // SEAM-26 INV-NVP-35: only a hosted adapter's own session carries its host method
+        if is_integration_adapter(self.spec) {
             self.integration = integration;
         }
         self
@@ -819,17 +873,19 @@ struct Restart {
 /// runs it on its own short-lived thread (S2.2 task 5d-b).
 pub(crate) type Stopper = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>;
 
-/// The least time between two `UnitControl Stop` requests for one instance ([`ProviderSet::stop_unwanted`]), so that a
-/// persistent refusal cannot spin the helper queue.
+/// The least time between two `UnitControl Stop` requests for one instance bound to the same record
+/// ([`ProviderSet::stop_unwanted`]), so that a persistent refusal cannot spin the helper queue. A newer record's Stop is
+/// never held back by an older record's (43r5 EX17-CANCEL).
 pub(crate) const STOP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One instance's owed Stop: whether one is in flight, when the last one was queued, and the seq of the record a Stop
-/// was executed for. An executed Stop is not asked again for the same record, even if a socket path outlives it (the
-/// template's `RemoveOnStop=yes` removes it, but a file left by an older template stays); a newer record clears it.
+/// One instance's owed Stop: whether one is in flight, when the last one was queued and the seq it was bound to, and
+/// the seq of the record a Stop was executed for. An executed Stop is not asked again for the same record, even if a
+/// socket path outlives it (the template's `RemoveOnStop=yes` removes it, but a file left by an older template stays);
+/// a newer record clears it.
 #[derive(Default)]
 struct Stopping {
     in_flight: Arc<AtomicBool>,
-    last: Option<Instant>,
+    last: Option<(Instant, u64)>,
     done: Arc<Mutex<Option<u64>>>,
     /// The teardown mode of a revoke or a removal this process journalled for the instance, keyed by that record's seq
     /// (S2.2 M3 [`ProviderSet::note_revoke`]; S2.2 task 5d-b-3 [`ProviderSet::note_removal`]): read only while that
@@ -1397,7 +1453,8 @@ impl ProviderSet {
         }
     }
 
-    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020, CP-006, CP-005): the same views the routes read.
+    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020, CP-006, CP-005, NVI-06, NVI-11): the same views
+    /// the routes read.
     pub(crate) fn statuses(&self) -> [ProviderStatus; HOSTED_N] {
         self.statuses.clone()
     }
@@ -1495,7 +1552,7 @@ impl ProviderSet {
                         // the Stop is taken now, bound to the record's seq
                         let on_end = st.held.take().and_then(|h| h.on_end);
                         st.in_flight.store(true, Ordering::SeqCst);
-                        st.last = Some(Instant::now());
+                        st.last = Some((Instant::now(), seq));
                         let sup = slot.take();
                         status.set(ProviderState::NotInstalled);
                         let ctl = Arc::new(DrainCtl::new(preempted == Some(spec.instance)));
@@ -1576,7 +1633,8 @@ impl ProviderSet {
     /// Queues the `UnitControl Stop` of every instance in `stop` (its current installation's latest `0x8032` record is
     /// desired disabled, failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's
     /// seq, unless one is in
-    /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
+    /// flight for it, the last for that same record was queued less than the Stop interval ago (none yet, or the last
+    /// was for another record: at once), or one was already
     /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
     /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
     /// fallback is not in `stop`), and nothing on `Err` (A1 mirror: an unreadable journal stops nothing).
@@ -1615,8 +1673,11 @@ impl ProviderSet {
             }
             *done = None;
             drop(done);
+            // SEAM-16 INV-EXT-13: the interval holds back only a repeat for this record; a newer one is stopped at once
             if st.in_flight.load(Ordering::SeqCst)
-                || st.last.is_some_and(|t| t.elapsed() < self.stop_interval)
+                || st
+                    .last
+                    .is_some_and(|(t, q)| q == seq && t.elapsed() < self.stop_interval)
                 || !socket_live(&(self.cfg)(spec).unit_socket)
             {
                 continue;
@@ -1625,7 +1686,7 @@ impl ProviderSet {
                 continue;
             };
             st.in_flight.store(true, Ordering::SeqCst);
-            st.last = Some(Instant::now());
+            st.last = Some((Instant::now(), seq));
             // S2.2 M3: the Stop is taken; a mode held for it is spent (here, cancel: no session is held), and a
             // removal's operation is told by this Stop (S2.2 task 5d-b-3)
             let on_end = st.held.take().and_then(|h| h.on_end);
@@ -2294,10 +2355,10 @@ fn snapshot_answer(ctx: &ExportContext, body: &[u8]) -> Result<Vec<u8>, &'static
     ))
 }
 
-/// How long one wait for the DTS adapter's next request lasts before the stop flag is looked at again.
+/// How long one wait for an integration adapter's next request lasts before the stop flag is looked at again.
 const INTEGRATION_WAIT: Duration = Duration::from_secs(1);
 
-/// Serves the DTS adapter's session until it ends or the supervisor stops (S4.28 slice 1): each `integration_status`
+/// Serves an integration adapter's session until it ends or the supervisor stops (S4.28 slice 1, R2): each `integration_status`
 /// request is answered by [`integration_answer`]; any other request is answered `ERR_UNSUPPORTED` by the session, and
 /// anything but a request ends it. Nothing is ever dispatched to the adapter. Returns why the session ended.
 fn serve_integration(spec: &ProviderSpec, ctx: &IntegrationContext, control: &Control) -> String {
@@ -2342,9 +2403,10 @@ fn serve_integration(spec: &ProviderSpec, ctx: &IntegrationContext, control: &Co
     "the supervisor stopped".to_owned()
 }
 
-/// The answer to one `integration_status` request: refused unless `spec` is the hosted DTS adapter and the body is a
-/// bounded [`ObservationReport`] of that integration; otherwise the report is kept for node `/capabilities` and the
-/// answer is an empty body.
+/// The answer to one `integration_status` request: refused unless `spec` is one of the hosted
+/// [`INTEGRATION_ADAPTERS`] and the body is a bounded [`ObservationReport`] of that same integration (an inventory
+/// summary only from the BMC adapter); otherwise the report is kept for node `/capabilities` and the answer is an
+/// empty body.
 ///
 /// # Errors
 /// `ERR_UNSUPPORTED` for any other provider (the method is not one of its host methods); `ERR_MALFORMED_MESSAGE` or
@@ -2354,15 +2416,16 @@ pub(crate) fn integration_answer(
     ctx: &IntegrationContext,
     body: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    // SEAM-26 INV-NVP-12: only the hosted adapter's own session reports its status; another provider never feeds it
-    if *spec != NVI06DTS {
+    // SEAM-26 INV-NVP-12: only a hosted adapter's own session reports its status; another provider never feeds it
+    if !is_integration_adapter(spec) {
         return Err("ERR_UNSUPPORTED");
     }
     let report = ObservationReport::decode(body).map_err(|e| match e {
         nv_stx_platform::status::ReportError::TooLarge => "ERR_LIMIT_EXCEEDED",
         _ => "ERR_MALFORMED_MESSAGE",
     })?;
-    if report.integration != spec.instance {
+    // each adapter reports only its own entry, and only the inventory adapter an inventory
+    if report.integration != spec.instance || (report.inventory.is_some() && *spec != NVI11BMC) {
         return Err("ERR_MALFORMED_MESSAGE");
     }
     ctx.keep(report);

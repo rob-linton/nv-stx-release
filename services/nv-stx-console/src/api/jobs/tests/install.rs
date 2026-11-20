@@ -19,23 +19,31 @@
 //! - **`GET /v1/operations/{id}`** (group `observe`) is SEAM-17 §3.7's `Operation`, channel-delegable on the card since
 //!   S2.2 task 5b (the binding's own operations only); the double settles the operation at its first read unless
 //!   scripted otherwise.
+//! - **`GET /v1/system/plugin-installations/{id}`** (group `observe`, channel-delegable) is the agent's
+//!   `InstallationView`: a plugin installation's effective state is `installed` (`state_reason: install_pending` until
+//!   its create's operation settled), a provider's `activating` until then and `active` after; `view_state` scripts
+//!   another settled state.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // a test module; SEAM-01 §3.11
 
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::envelope::ResponseHeader;
 use nv_stx_errors::mgt;
+use std::num::NonZeroU64;
+
+use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
-    INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate, STATE_INSTALLED,
-    plugin_change_warning,
+    INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate, InstallationView,
+    STATE_INSTALLED, STATE_REASON_INSTALL_PENDING, plugin_change_warning,
 };
+use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
     Operation, OperationKind, OperationRecord, OperationState, Origin,
 };
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{InstallationId, OperationId};
 
-use super::super::super::rollout::install::OPERATIONS_PATH;
+use super::super::super::rollout::install::{OPERATIONS_PATH, UNCERTAIN_RECHECK_MS};
 use super::*;
 
 const INSTANCE: &str = "cp-023";
@@ -56,6 +64,11 @@ struct Inst {
     instance: String,
     revision: u64,
     desired_state: &'static str,
+    /// The release its last create named, and whether that create's operation settled.
+    artifact: String,
+    settled: bool,
+    /// A plugin-form installation (S2.7 3e B1): its effective state is `installed`, never `active`.
+    plugin: bool,
 }
 
 /// One `plugin_installation` operation and what it does when it settles.
@@ -106,6 +119,9 @@ pub(super) struct InstallCard {
     pub(super) running_reads: u32,
     /// The staged releases the card's verified record calls `plugin` (the rest are providers).
     pub(super) plugin_releases: Vec<String>,
+    /// The effective state the installation view answers once its create settled, instead of the agent's (`installed`
+    /// for a plugin, `active` for a provider).
+    pub(super) view_state: Option<&'static str>,
 }
 
 impl InstallCard {
@@ -180,6 +196,38 @@ impl InstallCard {
     /// Sets `instance`'s current generation (another administrator's change, for a stale job).
     pub(super) fn set_generation(&mut self, n: u64) {
         self.generations.insert(INSTANCE.to_owned(), n);
+    }
+
+    /// The agent's `InstallationView` of installation `at`: a plugin installation is `installed` (`install_pending`
+    /// until its create settled), a provider's `activating` until then and `active` after; [`Self::view_state`]
+    /// replaces the settled state.
+    fn view(&self, at: usize) -> serde_json::Value {
+        let i = &self.installations[at];
+        let (state, reason) = match (i.settled, i.plugin) {
+            (true, _) if self.view_state.is_some() => (self.view_state.unwrap(), None),
+            (true, true) => (STATE_INSTALLED, None),
+            (true, false) => ("active", None),
+            (false, true) => (STATE_INSTALLED, Some(STATE_REASON_INSTALL_PENDING)),
+            (false, false) => ("activating", None),
+        };
+        let view = InstallationView {
+            installation_id: InstallationId::parse_text(&i.id).unwrap(),
+            target_instance: (!i.plugin).then(|| i.instance.clone()),
+            artifact_digest: i.artifact.parse().unwrap(),
+            generation: DesiredGeneration::new(
+                self.generations.get(&i.instance).copied().unwrap_or(0),
+            ),
+            state: state.to_owned(),
+            desired_state: i.desired_state.to_owned(),
+            current: true,
+            superseded_by: None,
+            revision: Revision::new(NonZeroU64::new(i.revision).unwrap()),
+            dep_code: None,
+            state_reason: reason.map(str::to_owned),
+            revocation_floor: None,
+            reason: None,
+        };
+        serde_json::to_value(&view).unwrap()
     }
 }
 
@@ -262,6 +310,7 @@ impl Card {
                             .find(|i| i.instance == instance)
                         {
                             i.revision += 1;
+                            i.settled = true;
                         }
                     }
                     Some(Effect::State(id, s)) => {
@@ -273,6 +322,18 @@ impl Card {
                     None => {}
                 }
                 return answer(200, &v);
+            }
+            // GET /v1/system/plugin-installations/{id} (group observe): the agent's InstallationView
+            if op.method.name() == "GET" {
+                assert_eq!(op.group, ActionGroup::Observe, "{}", op.path);
+                let id = op
+                    .path
+                    .strip_prefix(&format!("{INSTALLATIONS_PATH}/"))
+                    .unwrap_or_default();
+                return match card.installation(id) {
+                    Some(at) => answer(200, &card.view(at)),
+                    None => refusal(err::ERR_CONCEALED_NOT_FOUND),
+                };
             }
             assert_eq!(op.group, ActionGroup::Installations, "{}", op.path);
             let Some(key) = op.operation_key.clone() else {
@@ -311,12 +372,17 @@ impl Card {
                     if !staged.contains(&req.release.artifact_digest.to_string()) {
                         return refusal(err::ERR_CONCEALED_NOT_FOUND);
                     }
+                    let artifact = req.release.artifact_digest.to_string();
                     let id = match card
                         .installations
-                        .iter()
+                        .iter_mut()
                         .find(|i| i.instance == target_instance)
                     {
-                        Some(i) => i.id.clone(),
+                        Some(i) => {
+                            i.artifact = artifact;
+                            i.settled = false;
+                            i.id.clone()
+                        }
                         None => {
                             let id = InstallationId::from_bytes(card.mint()).unwrap().to_text();
                             card.installations.push(Inst {
@@ -324,6 +390,9 @@ impl Card {
                                 instance: target_instance.clone(),
                                 revision: 1,
                                 desired_state: "enabled",
+                                artifact,
+                                settled: false,
+                                plugin,
                             });
                             id
                         }
@@ -617,7 +686,8 @@ fn install_update_and_set_state_each_reach_active_with_their_card_state() {
 
 /// The XO's S2.6 MAJOR (17 Nov): a cached `plugin` release installs by the card's plugin form (S2.7 3e B1).
 /// ALLOW: the install job freezes no `target_instance`, stages the release, sends the create without one (exactly the
-/// card's plugin-form v1 body) and reaches `active` with the delivered digest and generation 1, the job `completed`.
+/// card's plugin-form v1 body) and reaches `installed`, the card's own state, with the delivered digest and generation 1,
+/// the job `completed`.
 /// DENY at create, nothing recorded and nothing sent: a plugin naming an instance (the card would refuse it), and a
 /// provider naming none. PRESERVE: a provider install on the same card still sends its hosted instance and reaches
 /// `active`.
@@ -721,7 +791,8 @@ fn a_plugin_release_installs_by_the_plugin_form_and_a_provider_keeps_its_instanc
             r.effective_generation,
             r.error_code.as_deref()
         ),
-        ("active", Some(plugin.artifact.as_str()), Some(1), None),
+        // the card's own state (40c MAJOR): its plugin create staged the release and activated nothing
+        ("installed", Some(plugin.artifact.as_str()), Some(1), None),
         "{r:?}"
     );
     assert!(r.installation_id.is_some(), "{r:?}");
@@ -753,6 +824,272 @@ fn a_plugin_release_installs_by_the_plugin_form_and_a_provider_keeps_its_instanc
         "{r:?}"
     );
     assert_eq!(card.inst.lock().unwrap().instance().0, 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 40c MAJOR (the card run of 19 November 2026: the card's installation read `installed`, the console's row `active`):
+/// the rollout takes the card's own installation state after its operation succeeded, never the operation alone.
+/// - A plugin install whose card answers `InstallationAccepted{state: installed}` and then `succeeded` ends
+///   `installed`, never `active`, with the delivered digest and generation 1; the job is `completed`, and the card's
+///   installation was read (group `observe`).
+/// - PRESERVE: a provider install whose card's installation reads `active` still ends `active`.
+/// - A provider update whose operation succeeded while its installation still reads `activating` is `waiting` with
+///   `ERR_OUTCOME_UNKNOWN`, never `active`; after a console restart, once the card reads `active`, the same rollout
+///   (its operation read again, nothing re-sent) ends `active` at generation 2.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_install_ends_installed_from_the_cards_state_never_active() {
+    let (d, c, admin) = served("install-card-state");
+    let nd = card_with(&c, 0xDB, &ALL);
+    let card = Card::default();
+    let mut plugin = cache(&c, &bytes(51));
+    plugin.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(plugin.clone())]);
+    card.inst
+        .lock()
+        .unwrap()
+        .plugin_releases
+        .push(plugin.artifact.clone());
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&install_body(&plugin.artifact, &nd, "install", "0")).unwrap();
+    body["create"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_instance");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_card_state_00000001",
+            &serde_json::to_vec(&body).unwrap(),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    // the card's answer said installed: recorded installing, not yet settled
+    let r = rollout(&c, &dj);
+    assert_eq!(r.state, "installing", "{r:?}");
+    let id = r.installation_id.clone().unwrap();
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation,
+            r.error_code.as_deref()
+        ),
+        ("installed", Some(plugin.artifact.as_str()), Some(1), None),
+        "the card's own state, never active: {r:?}"
+    );
+    assert_eq!(job_state(&c, &dj), "completed");
+    let views: Vec<Received> = card
+        .inst
+        .lock()
+        .unwrap()
+        .received
+        .iter()
+        .filter(|x| x.method == "GET" && x.path == format!("{INSTALLATIONS_PATH}/{id}"))
+        .cloned()
+        .collect();
+    assert_eq!(views.len(), 1, "the card's installation read once");
+    assert_eq!(views[0].group, ActionGroup::Observe);
+    // a later pass leaves the terminal row as it is
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "installed");
+
+    // PRESERVE: a provider whose installation reads active ends active
+    let first = cache(&c, &bytes(52));
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_card_state_00000002",
+            &install_body(&first.artifact, &nd, "install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.effective_generation),
+        ("active", Some(1)),
+        "{r:?}"
+    );
+    assert_eq!(job_state(&c, &dj), "completed");
+
+    // the operation succeeded, the installation still activating: unknown, never active
+    card.inst.lock().unwrap().view_state = Some("activating");
+    let second = cache(&c, &bytes(53));
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_card_state_00000003",
+            &install_body(&second.artifact, &nd, "update", "1"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.error_code.as_deref(),
+            r.loaded_digest.as_deref()
+        ),
+        ("waiting", Some("ERR_OUTCOME_UNKNOWN"), None),
+        "{r:?}"
+    );
+    assert_eq!(job_state(&c, &dj), "running");
+    let sent = mutations(&card).len();
+
+    // a console restart resumes from the store; the card now reads active
+    let mut aged = r.clone();
+    aged.updated_unix_ms = aged
+        .updated_unix_ms
+        .saturating_sub(UNCERTAIN_RECHECK_MS + 1_000);
+    seed(&c, vec![Rec::Rollout(aged)]);
+    drop(c);
+    let (c, _, _) = crate::prepare_serving(
+        &d,
+        "127.0.0.1:0".parse().unwrap(),
+        Some("localhost"),
+        PasswordPolicy::FLOOR,
+    )
+    .unwrap();
+    card.inst.lock().unwrap().view_state = None;
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation,
+            r.error_code.as_deref()
+        ),
+        ("active", Some(second.artifact.as_str()), Some(2), None),
+        "{r:?}"
+    );
+    assert_eq!(job_state(&c, &dj), "completed");
+    assert_eq!(mutations(&card).len(), sent, "nothing re-sent");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S2.6 (XO MAJOR M1, 17 Nov): the card serves a plugin at generation 0 only (agent `accept_plugin`, no plugin update
+/// route), so the console must never record a plugin update the card will refuse. DENY: an `update` of a cached plugin
+/// release (plugin form, n = 1) is `ERR_UNSUPPORTED` at create, nothing recorded and nothing sent, also after the
+/// plugin is installed. ALLOW: a provider update on the same card, n = 1, still reaches `active` at generation 2.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_update_is_refused_at_create_and_a_provider_update_still_runs() {
+    let (d, c, admin) = served("install-plugin-update");
+    let nd = card_with(&c, 0xDA, &ALL);
+    let card = Card::default();
+    let mut plugin = cache(&c, &bytes(41));
+    plugin.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(plugin.clone())]);
+    card.inst
+        .lock()
+        .unwrap()
+        .plugin_releases
+        .push(plugin.artifact.clone());
+    let plugin_body = |action: &str, expected: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&install_body(&plugin.artifact, &nd, action, expected)).unwrap();
+        v["create"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_instance");
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // DENY: a plugin update, before and after the plugin's install
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000001",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    assert_eq!(jobs(&c), 0, "nothing recorded");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000002",
+            &plugin_body("install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    // the card's own state for a plugin create (40c MAJOR): staged, never activated
+    assert_eq!(rollout(&c, &dj).state, "installed");
+    let (recorded, sent) = (jobs(&c), mutations(&card).len());
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000003",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    pass(&c, &card);
+    assert_eq!(
+        (jobs(&c), mutations(&card).len()),
+        (recorded, sent),
+        "nothing recorded, nothing sent"
+    );
+
+    // ALLOW: a provider install then update, n = 1 → 2, on the same card
+    let first = cache(&c, &bytes(42));
+    let second = cache(&c, &bytes(43));
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000004",
+            &install_body(&first.artifact, &nd, "install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "active");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000005",
+            &install_body(&second.artifact, &nd, "update", "1"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation
+        ),
+        ("active", Some(second.artifact.as_str()), Some(2)),
+        "{r:?}"
+    );
+    assert_eq!(card.inst.lock().unwrap().instance().0, 2);
     let _ = std::fs::remove_dir_all(&d);
 }
 

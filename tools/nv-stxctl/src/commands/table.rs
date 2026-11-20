@@ -1041,11 +1041,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "development.explain",
         &["development", "explain"],
         &[
-            Arg::req("--request", "request_id"),
+            Arg::opt("--request", "request_id").cond(),
+            Arg::opt("--job", "processing_job_id").cond(),
             Arg::req("--mount", "path"),
         ],
-        "A request's causal explanation, read from the local span spools (no route).",
-    ),
+        "A request's causal explanation (--request), or a processing job's attempts and origin request (--job), \
+         read from the local span spools (no route).",
+    )
+    .ex(&[
+        &[
+            "development",
+            "explain",
+            "--request",
+            "rq_0123456789abcdefghijklmnop",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+        &[
+            "development",
+            "explain",
+            "--job",
+            "jb_00000000000000000000000001",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+    ]),
     offline(
         "development.traces",
         &["development", "traces"],
@@ -1088,6 +1108,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["core", "disable"],
         &[],
         "Disables the core's units (root on the card; no route).",
+    ),
+    // S5.3 (WP-D4-03 task 2): SEAM-19 §3.15's target-independent steps over one .nvx, the console precheck path
+    offline(
+        "package.verify",
+        &["package", "verify"],
+        &[
+            Arg::pos("path"),
+            Arg::req("--trust-policy", "path"),
+            Arg::opt("--trust-timestamp", "path"),
+            OUTPUT,
+        ],
+        "Verifies a signed .nvx against a trust policy, offline (no node, no route): the signature, provenance, \
+         freshness and anti-rollback steps in production mode; steps 5-8 need a target and are left to the card.",
     ),
     local(
         MgmtLocal,
@@ -1848,6 +1881,49 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.dumps.capture",
+        &["console", "dev", "sessions", "dumps", "capture"],
+        &[D("dev.sessions.cards.dumps.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+        ],
+        "Captures a controlled core dump of an installation's provider process on a session card.",
+    ),
+    console(
+        "console.dev.sessions.profiles.start",
+        &["console", "dev", "sessions", "profiles", "start"],
+        &[D("dev.sessions.cards.profiles.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+            Arg::req("--seconds", "profile_seconds"),
+            Arg::opt("--hz", "hz"),
+        ],
+        "Takes a CPU profile (perf.data) of an installation's provider process on a session card; fetch it with dumps fetch.",
+    ),
+    console(
+        "console.dev.sessions.dumps.fetch",
+        &["console", "dev", "sessions", "dumps", "fetch"],
+        &[D("dev.sessions.cards.dumps.core.get")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::pos("capture_id"),
+            Arg::req("--out", "new_file"),
+        ],
+        "Fetches a controlled dump's core file into a new 0600 file, checked against the card's recorded SHA-256.",
+    ),
+    console(
+        "console.dev.sessions.dumps.list",
+        &["console", "dev", "sessions", "dumps", "list"],
+        &[D("dev.sessions.cards.dumps.list")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's controlled dumps, relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.processes",
         &["console", "dev", "sessions", "processes"],
         &[D("dev.sessions.cards.processes.get")],
@@ -1956,6 +2032,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[D("dev.sessions.bundles.get")],
         &[DS, SEQ],
         "One reproduction bundle.",
+    ),
+    console(
+        "console.dev.bundles.export",
+        &["console", "dev", "bundles", "export"],
+        &[D("dev.sessions.bundles.export")],
+        &[DS, SEQ],
+        "A captured bundle's document, after the console's canary scan.",
     ),
     console(
         "console.dev.core-bootstraps.record",
@@ -2220,6 +2303,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
     v(
+        "capture_id",
+        "a development capture ID (cp_…)",
+        "cp_00000000000000000000000001",
+    ),
+    v(
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",
         "observe",
@@ -2313,6 +2401,7 @@ pub(crate) const VALUES: &[Value] = &[
         "lab-cards",
     ),
     v("heartbeat", "driver or session", "driver"),
+    v("hz", "samples per second, 1..=999 (default 99)", "99"),
     v(
         "hex64",
         "64 lowercase hex digits",
@@ -2439,10 +2528,16 @@ pub(crate) const VALUES: &[Value] = &[
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
     ),
+    v(
+        "processing_job_id",
+        "a processing job ID (jb_ and 26 of [0-9a-z]): a hook delivery job",
+        "jb_00000000000000000000000001",
+    ),
     v("profile", "a profile name", "lab"),
+    v("profile_seconds", "whole seconds, 1..=5", "2"),
     v(
         "profile_install",
-        "<sha256:…>=<instance>: a pinned release and its provider instance",
+        "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(
@@ -2654,6 +2749,22 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("operations.get", "Operation"),
     ("search.query", "SearchPage"),
     ("namespaces.buckets.metadata_indexes.list", "IndexList"),
+    (
+        "namespaces.buckets.plugin_bindings.create",
+        "PluginBindingCreated",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.enable",
+        "PluginBindingChanged",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.disable",
+        "PluginBindingChanged",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.get",
+        "PluginBindingView",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
@@ -2677,12 +2788,17 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
+    (
+        "tenants.plugin_installations.create",
+        "TenantInstallationCreated",
+    ),
     ("tenants.usage.get", "UsageView"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
     ),
+    ("system.ingress_groups.update", "IngressGroupView"),
     ("system.membership.get", "MembershipView"),
     ("system.membership.members.declare", "MembershipDeclared"),
     ("system.membership.members.drain", "MembershipMemberChanged"),
@@ -2690,6 +2806,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.membership.members.remove",
         "MembershipMemberChanged",
     ),
+    ("system.role_bindings.create", "RoleBindingView"),
 ];
 
 /// A value form.

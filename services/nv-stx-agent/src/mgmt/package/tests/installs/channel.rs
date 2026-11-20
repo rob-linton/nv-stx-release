@@ -1010,6 +1010,8 @@ fn a_delegate_is_named_its_own_bindings_successor() {
     assert_eq!(admin["superseded_by"], successor.as_str(), "{admin}");
 }
 
+mod dev_bundles;
+mod dev_dumps;
 mod list;
 mod removal;
 mod revoke;

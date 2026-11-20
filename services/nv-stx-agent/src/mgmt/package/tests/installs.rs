@@ -12,6 +12,7 @@ use nv_stx_mgmt_api::installation::{
 };
 use nv_stx_telemetry::audit::kinds;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_types::id::InstallationId;
 
 use super::*;
 
@@ -240,13 +241,99 @@ fn create(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8]) -> (u16, Stri
     )
 }
 
-/// The journal's `0x8032` records, in order.
+/// The journal's `0x8032` records, in order (a record naming a provider this core does not host, which only the
+/// field row 43r3 tests journal, is left out, as the store leaves it out; any other refusal panics).
 fn installs(h: &Arc<ClaimHost>) -> Vec<InstallationRecord> {
     journal_frames(h)
         .iter()
         .filter(|f| f.record_type == irec::RECORD_TYPE)
-        .map(|f| irec::decode(&f.payload, f.payload_version).unwrap())
+        .filter_map(
+            |f| match irec::decode_classified(&f.payload, f.payload_version).unwrap() {
+                irec::Decoded::Known(r) => Some(r),
+                irec::Decoded::UnknownInstance(_) => None,
+            },
+        )
         .collect()
+}
+
+/// The record of installation `[id; 16]` on `cp-023` in `state` at `generation` of `artifact`, desired enabled, with no
+/// floor, removal or reason.
+fn cp023_record(
+    id: u8,
+    state: InstallationState,
+    generation: u64,
+    artifact: &ArtifactDigest,
+) -> InstallationRecord {
+    InstallationRecord {
+        installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
+        instance: irec::Instance::Hosted("cp-023".parse().unwrap()),
+        artifact: artifact.0,
+        generation,
+        state,
+        dep_code: None,
+        floor: None,
+        desired: irec::DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    }
+}
+
+/// Field row 43r3: `rec` (a `cp-023` record) as a newer core journals it for `nvi-99`, a provider this core does not
+/// host: written by encoding `rec` and renaming the one tstr of the same length, so no codec of this build produces it.
+fn unknown_record_payload(rec: &InstallationRecord) -> Vec<u8> {
+    let known = irec::encode(rec).unwrap();
+    let (from, to) = (b"\x66cp-023", b"\x66nvi-99");
+    let at: Vec<usize> = known
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, w)| *w == &from[..])
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "one instance tstr");
+    let mut out = known;
+    out.splice(at[0]..at[0] + to.len(), to.iter().copied());
+    assert_eq!(
+        irec::decode(&out, rec.payload_version()),
+        Err(irec::RecordError::UnknownInstance)
+    );
+    out
+}
+
+/// Appends the [`unknown_record_payload`]s of the [`cp023_record`]s `(id, state, generation)` of `artifact` to `h`'s
+/// journal, one batch.
+fn journal_unknown(
+    h: &Arc<ClaimHost>,
+    artifact: &ArtifactDigest,
+    recs: &[(u8, InstallationState, u64)],
+) {
+    let recs: Vec<_> = recs
+        .iter()
+        .map(|(id, state, generation)| cp023_record(*id, *state, *generation, artifact))
+        .collect();
+    journal_unknown_records(h, &recs);
+}
+
+/// Appends the [`unknown_record_payload`]s of `recs` (`cp-023` records journalled for `nvi-99`) to `h`'s journal, one
+/// batch.
+fn journal_unknown_records(h: &Arc<ClaimHost>, recs: &[InstallationRecord]) {
+    let batch: Vec<_> = recs
+        .iter()
+        .map(|r| {
+            (
+                irec::RECORD_TYPE,
+                r.payload_version(),
+                unknown_record_payload(r),
+            )
+        })
+        .collect();
+    h.packages
+        .as_ref()
+        .unwrap()
+        .journal
+        .lock()
+        .unwrap()
+        .append_batch(&batch)
+        .unwrap();
 }
 
 /// The `ext.installation.*` audit records' (kind, details code), in order.

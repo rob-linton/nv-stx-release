@@ -753,8 +753,8 @@ pub(crate) struct DevArtifact {
     pub(crate) created_unix_ms: u64,
 }
 
-/// A bundle's states. Slice T1 writes `requested`; the capture (`dev.bundles.capture` over the channel) moves the
-/// others.
+/// A bundle's states. The create writes `requested`; in an active session the capture (`dev.bundles.capture` over the
+/// channel, S2.13 PR-4) settles it `captured` or `failed`. `capturing` is not written yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BundleState {
@@ -780,12 +780,22 @@ pub(crate) struct DevBundle {
     /// `sha256:…`, a subset of the session's artifacts.
     pub(crate) artifact_digests: Vec<String>,
     pub(crate) state: BundleState,
-    /// The captured bundle's SHA-256, lowercase hex.
+    /// The captured document's digest, `sha256:` and the lowercase hex SHA-256 of its RFC 8785 JCS text.
     pub(crate) bundle_digest: Option<String>,
     /// The administrator who requested it, `pr_…`.
     pub(crate) requested_by: String,
     /// Unix milliseconds (the console's system clock).
     pub(crate) created_unix_ms: u64,
+    /// The captured `nv-stx.repro-bundle.v1` document, its RFC 8785 JCS text (at most 48 KiB, inside the journal's
+    /// 64 KiB frame). Left out of the JSON when absent, so a record written before the capture decodes with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) document: Option<String>,
+    /// A `failed` bundle's code name (the card's refusal, or the console's reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_code: Option<String>,
+    /// When the bundle was settled `captured` (Unix milliseconds, the console's system clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) captured_unix_ms: Option<u64>,
 }
 
 /// How the bootstrapped core package was verified before it was installed (SEAM-23 §3.20 "Bootstrap record"
@@ -1313,8 +1323,10 @@ pub(crate) struct ProfileDeployment {
 pub(crate) struct ProfileStep {
     /// `sha256:<hex>`, the pinned `ArtifactDigest`.
     pub(crate) artifact: String,
-    /// The hosted provider instance the step's `InstallationCreate` names.
-    pub(crate) target_instance: String,
+    /// The hosted provider instance the step's `InstallationCreate` names; absent for a plugin step (the card's plugin
+    /// form, S2.7 3e B1). A record written before plugin steps always carries one, and reads back the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_instance: Option<String>,
     /// The step's install job, `dj_…`; absent until the step starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) job: Option<String>,
