@@ -3614,7 +3614,12 @@ fn part_alg(req: &Owned) -> Option<nv_stx_cp_021_s3::checksum::Algorithm> {
     let head = wire(req);
     let p = a.parse_head(&conn.ctx(), &head).unwrap();
     let ev = a
-        .verify(&p, &conn.ctx(), &keys, &now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS))
+        .verify(
+            &p,
+            &conn.ctx(),
+            &keys,
+            &now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS),
+        )
         .unwrap();
     nv_stx_cp_021_s3::adapter::part_checksum_algorithm(&p, &ev).unwrap()
 }
@@ -3650,7 +3655,10 @@ fn ct_s3_49_upload_part_checksum_crc32c_is_compared_and_kept() {
     drain(&mut v, b"hello", 2, 3).unwrap();
     let fin = v.finish().unwrap();
     assert_eq!(fin.received_digest.as_crc32c(), Some(0x9A71_BB4C));
-    assert_eq!(fin.checksum.expect("kept").value(), &[0x9A, 0x71, 0xBB, 0x4C]);
+    assert_eq!(
+        fin.checksum.expect("kept").value(),
+        &[0x9A, 0x71, 0xBB, 0x4C]
+    );
     // the SDK's statement of the algorithm beside it
     let sdk = sha_req(
         PART_QUERY,
@@ -3677,7 +3685,12 @@ fn ct_s3_49_upload_part_checksum_crc32c_is_compared_and_kept() {
     assert_eq!((step, code(&e)), ("finish", "S3_CHECKSUM_MISMATCH"));
     // PRESERVE
     let plain = sha_req(PART_QUERY, Payload::Unsigned, &[]);
-    assert!(sha_put_through(&plain, b"hello").unwrap().checksum.is_none());
+    assert!(
+        sha_put_through(&plain, b"hello")
+            .unwrap()
+            .checksum
+            .is_none()
+    );
     assert_eq!(part_alg(&plain), None);
 }
 
@@ -3738,7 +3751,11 @@ fn ct_s3_49_upload_part_checksum_crc32c_refusals() {
         PART_QUERY,
         &[("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")],
     );
-    not_implemented("sha256", PART_QUERY, &[("x-amz-checksum-sha256", HELLO_B64)]);
+    not_implemented(
+        "sha256",
+        PART_QUERY,
+        &[("x-amz-checksum-sha256", HELLO_B64)],
+    );
     not_implemented(
         "sdk CRC32 beside",
         PART_QUERY,
