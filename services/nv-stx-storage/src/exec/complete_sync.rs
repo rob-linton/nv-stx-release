@@ -67,9 +67,16 @@ pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
 /// one-sync path at all: with the bench object-meta switch on (`object_meta`), no `object.pre-publish` gate bound
 /// (`pre_publish_bound`, WP-D2-02), and no folder pin (`pinned`: `CompleteTarget.expected_head` carried). A pinned
 /// Complete is never answered before its W6 transaction, which alone holds the head to the pin (SEAM-05 G3 `HeadIs`):
-/// it always takes two-sync. An unpinned Complete keeps today's early path unchanged.
-pub(crate) fn may_try_one_sync(object_meta: bool, pre_publish_bound: bool, pinned: bool) -> bool {
-    object_meta && !pre_publish_bound && !pinned
+/// it always takes two-sync. An unpinned Complete keeps today's early path unchanged. q150 P1 review M1: with metering on
+/// (`metered`) a Complete takes two-sync, whose publication charges the bucket's metered usage (the one-sync ordered
+/// publication carries no charge), so no Complete's bytes go missing from `/usage`.
+pub(crate) fn may_try_one_sync(
+    object_meta: bool,
+    pre_publish_bound: bool,
+    pinned: bool,
+    metered: bool,
+) -> bool {
+    object_meta && !pre_publish_bound && !pinned && !metered
 }
 
 /// q150 P1: whether a Complete on a start that keeps no NodeWindow rows (a product start; the bed's gate is

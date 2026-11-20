@@ -6922,6 +6922,7 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
             expected_head.is_some() || t.if_none_match_any,
+            super::route_put::metered(self.host.metering),
         ) && resolved.is_none()
         {
             let tmpl = CompleteRequest {

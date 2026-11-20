@@ -8910,9 +8910,14 @@ mod bed_rerun {
                     (false, false, false, false),
                 ] {
                     assert_eq!(
-                        may_try_one_sync(object_meta, gate, pinned),
+                        may_try_one_sync(object_meta, gate, pinned, false),
                         one_sync,
                         "object_meta {object_meta}, gate {gate}, pinned {pinned}"
+                    );
+                    // q150 P1 review M1: metering on never tries one-sync (two-sync charges the metered usage)
+                    assert!(
+                        !may_try_one_sync(object_meta, gate, pinned, true),
+                        "metered: object_meta {object_meta}, gate {gate}, pinned {pinned}"
                     );
                 }
                 let src = include_str!("serve.rs");
@@ -8925,7 +8930,7 @@ mod bed_rerun {
                     .expect("the bed arm asks may_try_one_sync");
                 assert!(
                     arm[gate..].starts_with(
-                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n        )"
+                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n            super::route_put::metered(self.host.metering),\n        )"
                     ),
                     "the bed arm passes the Complete's pin and its If-None-Match to the gate"
                 );
