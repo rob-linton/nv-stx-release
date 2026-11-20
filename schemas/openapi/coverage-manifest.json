@@ -197,6 +197,9 @@
         "Node-local accounts (S0.7 WP-M0-07 task 7): node.admin creates (node.operator and/or node.read-only only), lists and disables them through /v1/system/accounts and nv-stxctl accounts;",
         "deny tests: the restricted session, read-only and operator accounts creating, node.admin/kms-officer/unknown roles, a disabled account's session;",
         "allow: both accounts read their node, the operator its footprint.",
+        "Tenant users (S3.6 slice 2, EN-D2-07): POST /v1/tenants/{tenant_id}/users creates a user and its first S3 key in a namespace of the tenant, for a system-home super administrator only (the tenant administrator's grant is deferred); the secret once, a replay with secret null;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, no binding, another tenant's namespace, an inactive one, no sealing key, initial_s3_credential not true;",
+        "allow: the created key resolves through LookupCredential, and the replay.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -207,7 +210,8 @@
         "me.get",
         "system.accounts.create",
         "system.accounts.disable",
-        "system.accounts.list"
+        "system.accounts.list",
+        "tenants.users.create"
       ],
       "owner": {
         "provider": null,
@@ -235,6 +239,13 @@
         "node_accounts_are_node_admins_and_grant_only_operator_and_read_only",
         "only_the_grantable_roles_are_granted",
         "product_realm_login_fails_closed_and_node_login_still_works",
+        "s36u_a_super_admin_creates_a_user_and_its_first_key_once",
+        "s36u_another_tenants_or_an_inactive_namespace_is_concealed",
+        "s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_create",
+        "s36u_deny_initial_s3_credential_not_true_is_400_and_forwards_nothing",
+        "s36u_no_sealer_is_a_retryable_dependency_error_and_mints_nothing",
+        "s36u_only_a_system_home_super_admin_creates",
+        "s36u_the_created_credential_resolves_through_its_namespaces_endpoint_only",
         "the_accounts_verbs",
         "the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket",
         "the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in"
