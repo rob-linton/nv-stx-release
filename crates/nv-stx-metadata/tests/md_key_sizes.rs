@@ -368,12 +368,13 @@ fn every_family_builds_validates_and_counts_its_ids() {
     let rows = measure();
     assert_eq!(
         rows.len(),
-        151,
+        152,
         "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup, ReadLease 0x1A, D37 K2 RecordOwner 0x2B, \
          WP-D2-04 JobIdempotencyIndex 0x86, q90 NodeWindow 0x1B, P9 9b-1 administrative ClusterBootstrap 0x2B, \
          S6.23 C1 infrastructure MemberLease 0x21, S6.23 M2 infrastructure ClusterMembership 0x22, \
          S6.23 infrastructure NodeMdCapabilities 0x23, S6.23 (b2) UnstampedDeleteMark 0x1C, DeleteMarkFloor 0x24, \
          S4.2-C administrative SystemFirstGrant 0x2C, S4.19 UsageDelta 0x64, S4.2-D administrative SystemRoot 0x2D, \
+         S6.23 MAJOR-B HeldKeyMarker 0x1D, \
          S4.20 P1b-1 administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16, GapRecord 0x1A)"
     );
     for r in &rows {

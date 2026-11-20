@@ -2845,6 +2845,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingChanged",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config.get",
+        "PluginBindingConfig",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.config.update",
+        "PluginBindingConfig",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),
@@ -2877,6 +2885,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("tenants.usage.get", "UsageView"),
     ("tenants.billing.usage.get", "BillingUsageView"),
+    ("tenants.users.create", "TenantUserCreated"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
