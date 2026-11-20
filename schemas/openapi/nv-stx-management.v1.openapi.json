@@ -286,6 +286,25 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BucketIntegrityUpdate": {
+        "additionalProperties": false,
+        "description": "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity (q143 PR 3, API-B10; SEAM-03 BucketRecord field 12): true makes every later PUT into the bucket compute and store the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; false clears it and rewrites no object. An older release cannot read a bucket with this flag set; clear it before a rollback. Any other member is refused",
+        "properties": { "require_whole_sha256": { "type": "boolean" } },
+        "required": ["require_whole_sha256"],
+        "type": "object"
+      },
+      "BucketIntegrityView": {
+        "additionalProperties": false,
+        "description": "One bucket's integrity setting as recorded (q143 PR 3, API-B10): its namespace, its ID, require_whole_sha256 and its revision (the bucket's policy generation; the ETag is \"r<revision>\"), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "require_whole_sha256": { "type": "boolean" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["namespace_id", "bucket_id", "require_whole_sha256", "revision"],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -4825,6 +4844,108 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 512,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity": {
+      "get": {
+        "operationId": "namespaces.buckets.integrity.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityView" } }
+            },
+            "description": "The bucket's integrity setting and its revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One bucket's integrity setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. require_whole_sha256 true: every PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client. The ETag is \"r<bucket_policy_generation>\"",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.integrity.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B10",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "put": {
+        "operationId": "namespaces.buckets.integrity.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityUpdate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityView" } }
+            },
+            "description": "The bucket's integrity setting as recorded, with its revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Set or clear one bucket's \"requires whole SHA-256\" setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.update). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. Set: every later PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; nv-stx-lb refuses a PUT it cannot give a SHA-256 permit, never falling back to CRC. A change advances the bucket's policy generation and its stripes; the change, its idempotency record and its T1 audit row (mgt.bucket.integrity_updated) commit in one transaction (INV-MGT-12); asking for the state the bucket is already in changes nothing and advances nothing. Clearing it rewrites no object: each object keeps the checksum it stored. An older release cannot read a bucket with this flag set; clear it before a rollback. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key; a body member other than require_whole_sha256 is refused",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.integrity.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B10",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 4096,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }

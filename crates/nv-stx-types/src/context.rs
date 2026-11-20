@@ -1593,6 +1593,9 @@ pub enum NamespaceAdminOp {
     /// (S3.9 slice 5) `metadata.namespace_job.create`: a job request's idempotency record, T1 audit row and one
     /// `job.requested` outbox event (ScopePurpose 43).
     JobRequest,
+    /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
+    /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
+    BucketIntegrity,
 }
 
 impl NamespaceProfileGrant {
