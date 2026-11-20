@@ -1125,11 +1125,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker), S4.14 keys-list's GET N/keys (ProductDispatch to
-    // CP-023 with the KMS admin hop), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23 M9-2/M9-2b's membership
-    // read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant (ProductAdmin) and S2.7's plugin
-    // binding create, enable, disable and read (ProductAdmin). By name, one "METHOD path" per line in byte order, as
-    // SERVED above.
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
+    // (ProductAdmin) and S2.7's plugin binding create, enable, disable and read (ProductAdmin). By name, one
+    // "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
