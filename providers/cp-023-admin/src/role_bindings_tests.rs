@@ -246,3 +246,92 @@ fn s47_5_deny_a_create_without_its_audit_reference_is_outcome_unknown() {
     );
     assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
 }
+
+/// The answer of one request through CP-023's real route ([`crate::provider::route`]: its production
+/// [`crate::security_profile::TenantHomePrecheck`], no stand-in authorizer).
+fn routed(req: &DispatchRequest, f: &Fwd) -> DispatchResponse {
+    let raw = crate::provider::route(
+        0,
+        dispatch::METHOD_ROUTE,
+        &prost::Message::encode_to_vec(req),
+        f,
+    )
+    .unwrap();
+    prost::Message::decode(raw.as_slice()).unwrap()
+}
+
+/// S2.19 slice 11 (XO ruling (a)): the cross-tenant case through CP-023's own dispatch. DENY, nothing forwarded: a
+/// principal of another tenant (however valid its cluster session) naming this tenant's namespace, on the create
+/// (`namespace.admin`) and on the revoke, is the concealed `AUZ_DENIED`; and so is a system principal. ALLOW: the
+/// namespace's own tenant's principal grants and revokes `namespace.admin`, each forwarded once to CP-019 (which
+/// decides the tenant root in its transaction).
+#[test]
+fn s219_slice11_deny_another_tenants_grant_and_revoke_allow_the_own_tenants() {
+    let b = RoleBindingId::from_bytes(BINDING).unwrap();
+    let revoke_json = format!(r#"{{"role_binding_id":"{b}"}}"#);
+    let cases = [
+        (
+            CREATE_OPERATION,
+            create_json("namespace.admin"),
+            201,
+            "active",
+        ),
+        (REVOKE_OPERATION, revoke_json, 200, "revoked"),
+    ];
+    for (op, body, status, state) in &cases {
+        for (why, home, kind) in [
+            (
+                "another tenant's",
+                vec![0x62; 16],
+                dispatch::PrincipalKind::LocalUser,
+            ),
+            (
+                "a system",
+                Vec::new(),
+                dispatch::PrincipalKind::ServiceAccount,
+            ),
+        ] {
+            let mut req = request(op, body);
+            let p = req.principal.as_mut().unwrap();
+            p.home_tenant_id = home;
+            p.kind = kind as i32;
+            let f = Fwd::new(*status, 1, t1());
+            let r = routed(&req, &f);
+            assert_eq!(
+                (r.status, detail_code(&r).as_str()),
+                (403, "AUZ_DENIED"),
+                "{op}: {why} principal"
+            );
+            assert!(
+                f.seen.borrow().is_empty(),
+                "{op}: {why} principal: nothing forwarded"
+            );
+        }
+        // ALLOW: the namespace's own tenant's principal reaches CP-019 once
+        let f = Fwd::new(*status, 1, t1());
+        let r = routed(&request(op, body), &f);
+        assert_eq!(
+            r.status,
+            *status,
+            "{op}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(view(&r)["state"].as_str(), Some(*state), "{op}");
+        let seen = f.seen.borrow();
+        let [inner] = seen.as_slice() else {
+            panic!("{op}: one forward")
+        };
+        assert_eq!(
+            inner.operation,
+            if *op == CREATE_OPERATION {
+                INNER_CREATE
+            } else {
+                INNER_REVOKE
+            }
+        );
+        if *op == CREATE_OPERATION {
+            let sent: NamespaceRoleBinding = prost::Message::decode(inner.body.as_slice()).unwrap();
+            assert_eq!(sent.role_id, ROLE_NAMESPACE_ADMIN.to_vec());
+        }
+    }
+}

@@ -1446,6 +1446,40 @@ fn cli_calls_resolve_to_their_operations() {
             )
             .unwrap(),
         ),
+        // S2.19 slice 11: each cluster namespace write's request as run builds it
+        (
+            "namespace security-profile set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace security-profile set --namespace {} --file /p.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace role-bindings grant",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace role-bindings grant --namespace {} --principal pr_0000000000000000000000000z --role namespace.admin",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace role-bindings revoke",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace role-bindings revoke --namespace {} rb_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",

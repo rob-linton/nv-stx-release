@@ -239,7 +239,7 @@ use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
     BucketId, ConsoleBindingId, InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId,
-    PrincipalId, TenantId,
+    PrincipalId, RoleBindingId, TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -310,6 +310,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
+     namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
+     namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -476,6 +479,18 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     ("metrics", "namespaces.observability.metrics.get"),
+    (
+        "namespace security-profile set",
+        "namespaces.security_profile.update",
+    ),
+    (
+        "namespace role-bindings grant",
+        "namespaces.role_bindings.create",
+    ),
+    (
+        "namespace role-bindings revoke",
+        "namespaces.role_bindings.revoke",
+    ),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -798,6 +813,42 @@ pub(crate) enum Command {
     NsMetrics {
         /// The canonical `ns_…` text.
         namespace: String,
+    },
+    /// `namespace security-profile set --namespace <ns_…> --file <profile.json> --if-match <revision>
+    /// [--idempotency-key <key>]` (S2.19 slice 11): `PATCH /v1/namespaces/{namespace_id}/security-profile` of the file's
+    /// exact bytes under `If-Match: "r<revision>"`, at cluster authority only (CP-023 judges the body).
+    NsSecurityProfileSet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The profile document, sent as it is.
+        file: PathBuf,
+        /// The profile's revision the caller read, sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace role-bindings grant --namespace <ns_…> --principal <pr_…> --role namespace.admin|namespace.key-admin
+    /// [--idempotency-key <key>]` (S2.19 slice 11): `POST /v1/namespaces/{namespace_id}/role-bindings` with
+    /// `{"principal_id", "role"}`, at cluster authority only.
+    NsRoleBindingGrant {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `pr_…` text of the subject.
+        principal: String,
+        /// One of [`NS_ROLES`].
+        role: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace role-bindings revoke --namespace <ns_…> <rb_…> [--idempotency-key <key>]` (S2.19 slice 11): `POST
+    /// /v1/namespaces/{namespace_id}/role-binding-revocations` with `{"role_binding_id"}`, at cluster authority only.
+    NsRoleBindingRevoke {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `rb_…` text.
+        binding: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -2038,6 +2089,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::InstallationSetState { .. }
         | Command::InstallationRemove { .. }
         | Command::InstallationRevoke { .. }
+        | Command::NsSecurityProfileSet { .. }
+        | Command::NsRoleBindingGrant { .. }
+        | Command::NsRoleBindingRevoke { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2373,6 +2427,26 @@ fn installation_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not an installation ID (in_…)"))
 }
 
+/// An `--if-match` revision (S2.19 slices 9 and 11): at least 1, in SEAM-02's text form (decimal, no leading zero); sent
+/// as its ETag `"r<n>"`.
+fn revision_arg(g: &str) -> Result<u64, String> {
+    g.parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
+        .ok_or_else(|| format!("--if-match {g} is not a revision (a decimal, at least 1)"))
+}
+
+/// A cluster namespace verb's `--namespace` (S2.19 slice 11): required, the canonical `ns_…` text only.
+fn ns_arg(verb: &str, v: Option<&str>) -> Result<String, String> {
+    let n = v.ok_or_else(|| format!("namespace {verb} needs --namespace <namespace_id>"))?;
+    NamespaceId::parse_text(n)
+        .map(|_| n.to_owned())
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))
+}
+
+/// The built-in namespace roles `namespace role-bindings grant` may name (SEAM-14 §3.9; CP-023's create body).
+pub(crate) const NS_ROLES: [&str; 2] = ["namespace.admin", "namespace.key-admin"];
+
 /// A removal's `--teardown` or a revoke's `--mode` (S2.19 slice 9): `drain` (the default when absent) or `cancel`,
 /// the node's own words ([`nv_stx_mgmt_api::installation::REVOKE_MODES`]); anything else is refused before sending.
 fn teardown_word(flag: &str, v: Option<&str>) -> Result<&'static str, String> {
@@ -2476,6 +2550,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut su_kind, mut wait_timeout_s) = (None, None);
     // S2.19 slice 9: `plugins installations set-state|remove|revoke`'s own options
     let (mut desired, mut teardown, mut reason, mut revoke_mode) = (None, None, None, None);
+    // S2.19 slice 11: `namespace role-bindings grant`'s subject and role
+    let (mut ns_principal, mut ns_role) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -2608,6 +2684,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--teardown" => &mut teardown,
             "--reason" => &mut reason,
             "--mode" => &mut revoke_mode,
+            "--principal" => &mut ns_principal,
+            "--role" => &mut ns_role,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -2644,6 +2722,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
     {
         return Err("--reason and --mode belong to `plugins installations revoke` only".to_owned());
+    }
+    // S2.19 slice 11: the cluster namespace verbs' own options belong to them only
+    let ns_profile_set = matches!(words.as_slice(), ["namespace", "security-profile", "set"]);
+    let ns_grant = matches!(words.as_slice(), ["namespace", "role-bindings", "grant"]);
+    let ns_keyed = ns_profile_set
+        || ns_grant
+        || matches!(
+            words.as_slice(),
+            ["namespace", "role-bindings", "revoke", _]
+        );
+    if (ns_principal, ns_role) != (None, None) && !ns_grant {
+        return Err(
+            "--principal and --role belong to `namespace role-bindings grant` only".to_owned(),
+        );
     }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
@@ -2698,22 +2790,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     "set-state" | "remove" | "revoke",
                     _
                 ]
-        );
+        )
+        || ns_keyed;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
         && !calling
-        && ((file.is_some() && !validate)
-            || (if_match.is_some() && !set_state)
+        && ((file.is_some() && !validate && !ns_profile_set)
+            || (if_match.is_some() && !set_state && !ns_profile_set)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update`, `system observability apply`, `config apply` and `plugins \
-             installations set-state` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
+            "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
+             installations set-state` and `namespace security-profile set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate` and `namespace security-profile set`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
-             `plugins staged delete` and `plugins installations set-state|remove|revoke`"
+             `plugins staged delete`, `plugins installations set-state|remove|revoke` and `namespace security-profile set|role-bindings grant|role-bindings revoke`"
                 .to_owned(),
         );
     }
@@ -3111,14 +3204,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .to_owned(),
                 );
             };
-            let if_match = g
-                .parse::<u64>()
-                .ok()
-                // a revision is at least 1, in SEAM-02's text form (no leading zero); sent as its ETag `"r<n>"`
-                .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
-                .ok_or_else(|| {
-                    format!("--if-match {g} is not a revision (a decimal, at least 1)")
-                })?;
+            let if_match = revision_arg(g)?;
             Command::InstallationSetState {
                 installation: installation_id(id)?,
                 desired,
@@ -3142,6 +3228,44 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key: valid_key(key)?,
             }
         }
+        // S2.19 slice 11: the three cluster namespace writes (cluster authority only, profile.rs)
+        (["namespace", "security-profile", "set"], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "namespace security-profile set needs --file <profile.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            Command::NsSecurityProfileSet {
+                namespace: ns_arg("security-profile set", namespace)?,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "role-bindings", "grant"], None) => {
+            let (Some(p), Some(r)) = (ns_principal, ns_role) else {
+                return Err(
+                    "namespace role-bindings grant needs --principal <principal_id> and --role namespace.admin|namespace.key-admin"
+                        .to_owned(),
+                );
+            };
+            Command::NsRoleBindingGrant {
+                namespace: ns_arg("role-bindings grant", namespace)?,
+                principal: principal_id(p)?,
+                role: NS_ROLES.into_iter().find(|w| *w == r).ok_or_else(|| {
+                    format!("--role {r} is not namespace.admin or namespace.key-admin")
+                })?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "role-bindings", "revoke", id], None) => Command::NsRoleBindingRevoke {
+            namespace: ns_arg("role-bindings revoke", namespace)?,
+            binding: RoleBindingId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not a role binding ID (rb_…)"))?,
+            key: valid_key(key)?,
+        },
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -3391,7 +3515,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::NsMetrics { .. }
+        Command::RacksSnapshot { .. }
+            | Command::RacksWatch { .. }
+            | Command::NsMetrics { .. }
+            | Command::NsSecurityProfileSet { .. }
+            | Command::NsRoleBindingGrant { .. }
+            | Command::NsRoleBindingRevoke { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
@@ -3404,8 +3533,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch` and \
-             `metrics`, whose tenant is the caller's own)"
+             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics` and the \
+             `namespace` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
@@ -4908,7 +5037,21 @@ pub(crate) fn run_paced(
         Command::StagedDelete { key, .. }
         | Command::InstallationSetState { key, .. }
         | Command::InstallationRemove { key, .. }
-        | Command::InstallationRevoke { key, .. } => {
+        | Command::InstallationRevoke { key, .. }
+        | Command::NsSecurityProfileSet { key, .. }
+        | Command::NsRoleBindingGrant { key, .. }
+        | Command::NsRoleBindingRevoke { key, .. } => {
+            // S2.19 slice 11: the profile file's exact bytes, read (and held to the row's bound) before anything is sent
+            let file_body = match &command {
+                Command::NsSecurityProfileSet { file, .. } => match read_profile(file) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {e}");
+                        return EXIT_USAGE;
+                    }
+                },
+                _ => None,
+            };
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
                 Err(e) => {
@@ -4922,6 +5065,7 @@ pub(crate) fn run_paced(
             replay = Some(format!(
                 "idempotency key: {key} (replay: nv-stxctl ... {verb} --idempotency-key {key})"
             ));
+            let body = file_body.or(body);
             let len = body.as_ref().map(Vec::len);
             payload = body.unwrap_or_default();
             (
@@ -5289,6 +5433,24 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// The largest security profile document the route takes (its registry row's `BodyKind::Json { max_bytes }`; a test
+/// holds the two equal).
+pub(crate) const NS_PROFILE_MAX_BYTES: usize = 4096;
+
+/// `namespace security-profile set`'s file (S2.19 slice 11): its exact bytes, refused when unreadable or over
+/// [`NS_PROFILE_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
+fn read_profile(file: &Path) -> Result<Vec<u8>, String> {
+    let b = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    if b.len() > NS_PROFILE_MAX_BYTES {
+        return Err(format!(
+            "{} is {} bytes; the security profile route takes at most {NS_PROFILE_MAX_BYTES}",
+            file.display(),
+            b.len()
+        ));
+    }
+    Ok(b)
+}
+
 /// One S2.19 slice 9 verb's request (the key aside): its method, path, If-Match value (the revision's ETag `"r<n>"`,
 /// quotes included), body and the replay command
 /// (the verb as typed, less the key). `None` for every other command, or when the body does not encode.
@@ -5368,6 +5530,52 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             format!(
                 "plugins installations revoke {installation} --reason <retype the same reason> --mode {mode}"
             ),
+        ),
+        // S2.19 slice 11: the IDs were checked at parse (canonical `ns_…`, `pr_…`, `rb_…`), the role is one of NS_ROLES
+        Command::NsSecurityProfileSet {
+            namespace,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            format!("/v1/namespaces/{namespace}/security-profile"),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_profile)
+            None,
+            format!(
+                "namespace security-profile set --namespace {namespace} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::NsRoleBindingGrant {
+            namespace,
+            principal,
+            role,
+            ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/role-bindings"),
+            None,
+            Some(
+                serde_json::to_vec(&serde_json::json!({"principal_id": principal, "role": role}))
+                    .ok()?,
+            ),
+            format!(
+                "namespace role-bindings grant --namespace {namespace} --principal {principal} --role {role}"
+            ),
+        ),
+        Command::NsRoleBindingRevoke {
+            namespace, binding, ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/role-binding-revocations"),
+            None,
+            Some(serde_json::to_vec(&serde_json::json!({"role_binding_id": binding})).ok()?),
+            format!("namespace role-bindings revoke --namespace {namespace} {binding}"),
         ),
         _ => return None,
     })
