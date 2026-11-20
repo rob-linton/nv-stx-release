@@ -358,6 +358,10 @@ fn cfg_test_ranges(code: &[char]) -> Vec<(usize, usize)> {
                 '(' | '[' => depth += 1,
                 ')' | ']' => depth -= 1,
                 ';' if depth == 0 => break j + 1,
+                // a test-only struct field, enum variant or initialiser ends at its `,`, or at the `}` that closes the
+                // enclosing item; the skip never runs on into the next item (pilot review H1: it hid whole impls)
+                ',' if depth == 0 => break j + 1,
+                '}' if depth == 0 => break j,
                 '{' if depth == 0 => {
                     let mut braces = 0i64;
                     while j < n {
@@ -754,4 +758,19 @@ fn a_cfg_test_block_is_not_production() {
     // comments and string contents name no site
     let quiet = "// Command::new(x)\n/* execve( */ fn f() { let s = \"posix_spawn(\"; }\n";
     assert!(scan_source(quiet).is_empty(), "{:?}", scan_source(quiet));
+}
+
+/// DENY (pilot review H1): a `#[cfg(test)]` on one struct field or enum variant hides only that field or variant, never
+/// the production `impl` after it.
+#[test]
+fn a_cfg_test_field_or_variant_hides_nothing_after_it() {
+    let field = "struct S {\n    a: u8,\n    #[cfg(test)]\n    hook: Option<u8>,\n    b: u8,\n}\n\
+                 impl S {\n    fn run() { let _ = Command::new(\"/usr/bin/x\"); }\n}\n";
+    assert_eq!(scan_source(field), [(8, "Command::new".to_owned())]);
+    let last_field =
+        "struct S {\n    #[cfg(test)]\n    hook: u8\n}\nfn run() { let _ = Command::new(P); }\n";
+    assert_eq!(scan_source(last_field), [(5, "Command::new".to_owned())]);
+    let variant = "enum E {\n    Real,\n    #[cfg(test)]\n    Fixed(Vec<u8>),\n}\n\
+                   impl E {\n    fn run() { let _ = Command::new(\"/usr/bin/x\"); }\n}\n";
+    assert_eq!(scan_source(variant), [(7, "Command::new".to_owned())]);
 }
