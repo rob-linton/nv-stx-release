@@ -39,6 +39,27 @@ VENDOR_FILES = ["vendor/nvidia/packages/cuobjserver/2.0.0/local_installers/SHA25
                 "vendor/nvidia/INDEX.md",
                 "vendor/nvidia/upstream/github.com/openucx/ucx/releases/download/v1.22.0/ucx-1.22.0.tar.gz",
                 "vendor/nvidia/upstream/github.com/ai-dynamo/nixl/archive/refs/tags/v1.5.2.tar.gz"]
+# S0.9 task 4: the NIXL 1.5.2 build inputs make-sysroot.sh --with-nixl checks against INDEX.md (its WHEELS, SUBP_FILES
+# and SUBP_GIT lists; tools/test_builder_qualify.py proves the two lists name the same files)
+NIXL_VENDOR_FILES = [
+    "vendor/nvidia/upstream/files.pythonhosted.org/packages/57/99/36cd25f9598eef70db97577440a70a360af505f6f01c2338a18d1556079c/"
+    "meson-1.12.1-py3-none-any.whl",
+    "vendor/nvidia/upstream/files.pythonhosted.org/packages/35/54/7368ce188625e39acc03ee362bb86cc9bfa6ad15e25c50889ae36e2889b3/"
+    "ninja-1.13.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+    "vendor/nvidia/upstream/files.pythonhosted.org/packages/33/fd/8762f7ee3e4e4be6d1d846cffb4916dd9bb02b2f800d3603718a0efe494c/"
+    "pybind11-3.1.0-py3-none-any.whl",
+    "vendor/nvidia/upstream/files.pythonhosted.org/packages/da/46/7d84138a60a8bd796825b2d38ebe92d0d16501ca57d501b7c5d677401bbc/"
+    "tomlkit-0.15.2-py3-none-any.whl",
+    "vendor/nvidia/upstream/github.com/abseil/abseil-cpp/releases/download/20250814.1/abseil-cpp-20250814.1.tar.gz",
+    "vendor/nvidia/upstream/wrapdb.mesonbuild.com/v2/abseil-cpp_20250814.1-1/get_patch/abseil-cpp_20250814.1-1_patch.zip",
+    "vendor/nvidia/upstream/github.com/mesonbuild/wrapdb/releases/download/asio_1.30.2-2/asio-1.30.2.tar.gz",
+    "vendor/nvidia/upstream/wrapdb.mesonbuild.com/v2/asio_1.30.2-2/get_patch/asio_1.30.2-2_patch.zip",
+    "vendor/nvidia/upstream/github.com/axboe/liburing/archive/refs/tags/liburing-2.14.tar.gz",
+    "vendor/nvidia/upstream/github.com/marzer/tomlplusplus/archive/v3.4.0.tar.gz",
+    "vendor/nvidia/upstream/github.com/jupp0r/prometheus-cpp/snapshot/v1.3.0/prometheus-cpp-1.3.0-e5fada43131d.tar.gz",
+    "vendor/nvidia/upstream/github.com/taskflow/taskflow/snapshot/v3.10.0/taskflow-3.10.0-2dfa50a567d4.tar.gz",
+]
+VENDOR_FILES += NIXL_VENDOR_FILES
 
 
 def upload_files():

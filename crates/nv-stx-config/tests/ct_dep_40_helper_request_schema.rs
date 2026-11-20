@@ -297,8 +297,9 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
-    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134) and lb (S4.22)
-    for role in ["kms", "storage", "lb"] {
+    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134), lb (S4.22), and the TiKV and
+    // PD members (OQ-D0-17 (B) slice 2)
+    for role in ["kms", "storage", "lb", "metadata-tikv", "metadata-pd"] {
         let mut v = activate_fixture();
         v["action"]["target"] = json!({ "role": role });
         assert_eq!(both(&v), (Ok(()), true), "{role}");
@@ -482,6 +483,75 @@ fn s211_dev_dump_validates_and_parses_and_refuses_like_the_parser() {
     let mut v = dev_dump_fixture();
     v["action"].as_object_mut().unwrap().remove("capture_id");
     cases.push(("missing capture_id", v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+}
+
+fn dev_profile_fixture() -> Value {
+    with_action(
+        json!({"verb": "dev_profile", "installation_id": "in_01h00000000000000000000000", "instance": "cp-023",
+               "capture_id": "cp_01h00000000000000000000000", "session": "ds_01h00000000000000000000000",
+               "seconds": 5, "hz": 99}),
+    )
+}
+
+/// S2.11 slice 3: `dev_profile` declares exactly the parser's members and the closed instance list, validates and
+/// parses at its bounds, and refuses like the parser seconds or hz out of range, an off-list instance, a pid member and
+/// a missing member.
+#[test]
+fn s211_dev_profile_validates_and_parses_and_refuses_like_the_parser() {
+    let s = schema();
+    let mut keys: Vec<String> = s["$defs"]["dev_profile"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "capture_id",
+            "hz",
+            "installation_id",
+            "instance",
+            "seconds",
+            "session",
+            "verb"
+        ]
+    );
+    let instances: Vec<&str> = s["$defs"]["dev_profile"]["properties"]["instance"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(instances, HOSTABLE_PROVIDERS);
+    for (sec, hz) in [(1, 1), (5, 999)] {
+        let mut v = dev_profile_fixture();
+        v["action"]["seconds"] = json!(sec);
+        v["action"]["hz"] = json!(hz);
+        assert_eq!(both(&v), (Ok(()), true), "{sec} {hz}");
+    }
+    let mut cases: Vec<(String, Value)> = Vec::new();
+    for (k, val) in [
+        ("seconds", json!(0)),
+        ("seconds", json!(6)),
+        ("hz", json!(0)),
+        ("hz", json!(1000)),
+        ("instance", json!("kms")),
+        ("pid", json!(1234)),
+    ] {
+        let mut v = dev_profile_fixture();
+        v["action"][k] = val.clone();
+        cases.push((format!("{k}={val}"), v));
+    }
+    let mut v = dev_profile_fixture();
+    v["action"].as_object_mut().unwrap().remove("hz");
+    cases.push(("missing hz".to_owned(), v));
     for (name, v) in cases {
         let (schema_ok, parsed) = both(&v);
         assert!(schema_ok.is_err(), "{name}: the schema accepted it");

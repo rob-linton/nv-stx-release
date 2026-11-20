@@ -306,6 +306,7 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -324,7 +325,11 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
         (kinds::EXT_BINDING_ENABLED, &LEAF),
         (kinds::EXT_BINDING_DISABLED, &LEAF),
+        (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_FINISHED, &LEAF),
+        (kinds::EXT_HOOK_DENIED, &LEAF),
+        (kinds::EXT_JOB_REPLAYED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -371,6 +376,8 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
+        (kinds::TEL_CAPTURE_CREATED, &MGT_MEMBER),
+        (kinds::TEL_PROFILE_CREATED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
         (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
@@ -425,6 +432,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -443,7 +451,11 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
         Details::ExtBindingEnabled(_) => kinds::EXT_BINDING_ENABLED,
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
+        Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
+        Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
+        Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -492,6 +504,8 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
+        Details::TelCaptureCreated(_) => kinds::TEL_CAPTURE_CREATED,
+        Details::TelProfileCreated(_) => kinds::TEL_PROFILE_CREATED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
         Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
@@ -586,6 +600,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// An access key ID's text (SEAM-14 §3.8): `NX` and 18 characters of the RFC 4648 base32 alphabet (`A-Z`, `2-7`).
+fn access_key_id_text(k: &str) -> bool {
+    k.len() == 20
+        && k.starts_with("NX")
+        && k.bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
@@ -964,6 +987,96 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
     )
 }
 
+/// `ExtJobFinished` (S3.7 task 4a): a 16-byte job ID that is not all-zero, a catalogue hook name (1-64 bytes,
+/// `[a-z][a-z0-9.-]*`), an outcome that is not `Unspecified`, an outcome code that is a SEAM-20 code name for a
+/// dead-letter and empty otherwise, a binding ID of 16 bytes with a generation of at least 1 or neither, and an input
+/// commit and output generation each empty or 16 bytes. Nothing else (CT-TEL-12: no key, metadata or payload).
+fn job_finished_ok(j: &proto::ExtJobFinished) -> Result<(), AuditCodecError> {
+    ensure(id16(&j.job_id), "details.job_id")?;
+    ensure(job_hook_ok(&j.hook), "details.hook")?;
+    let dead = match proto::ExtJobOutcome::try_from(j.outcome) {
+        Ok(proto::ExtJobOutcome::DeadLetter) => true,
+        Ok(proto::ExtJobOutcome::Succeeded | proto::ExtJobOutcome::Cancelled) => false,
+        _ => return Err(AuditCodecError::Invalid("details.outcome")),
+    };
+    ensure(
+        if dead {
+            error_code_ok(&j.outcome_code)
+        } else {
+            j.outcome_code.is_empty()
+        },
+        "details.outcome_code",
+    )?;
+    ensure(
+        binding_pair_ok(&j.binding_id, j.binding_generation),
+        "details.binding_id",
+    )?;
+    ensure(
+        j.input_commit_id.is_empty() || id16(&j.input_commit_id),
+        "details.input_commit_id",
+    )?;
+    ensure(
+        j.output_generation.is_empty() || id16(&j.output_generation),
+        "details.output_generation",
+    )
+}
+
+/// A job's catalogue hook name: 1-64 bytes of `[a-z][a-z0-9.-]*`.
+fn job_hook_ok(hook: &str) -> bool {
+    let h = hook.as_bytes();
+    (1..=64).contains(&h.len())
+        && h.first().is_some_and(u8::is_ascii_lowercase)
+        && h.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-')
+}
+
+/// A job's binding pair: a 16-byte binding ID with a generation of at least 1, or neither.
+fn binding_pair_ok(binding_id: &[u8], generation: u64) -> bool {
+    if binding_id.is_empty() {
+        generation == 0
+    } else {
+        id16(binding_id) && generation >= 1
+    }
+}
+
+/// `ExtJobReplayed` (S3.7, nv-stx3's SEAM-18 ruling R45): a 16-byte job ID that is not all-zero, a catalogue hook name,
+/// a replays count of at least 1 (the count after the replay), a kept fence of at least 1 (a job whose attempts were
+/// spent was claimed), a last outcome code that is a SEAM-20 code name, and a binding ID of 16 bytes with a generation
+/// of at least 1 or neither. Nothing else (CT-TEL-12: no key, metadata or payload).
+fn job_replayed_ok(j: &proto::ExtJobReplayed) -> Result<(), AuditCodecError> {
+    ensure(id16(&j.job_id), "details.job_id")?;
+    ensure(job_hook_ok(&j.hook), "details.hook")?;
+    ensure(j.replays >= 1, "details.replays")?;
+    ensure(j.lease_fence >= 1, "details.lease_fence")?;
+    ensure(
+        error_code_ok(&j.last_outcome_code),
+        "details.last_outcome_code",
+    )?;
+    ensure(
+        binding_pair_ok(&j.binding_id, j.binding_generation),
+        "details.binding_id",
+    )
+}
+
+/// The hooks whose refusals `ext.hook.denied` records (S3.7 task 4b): the PUT's metadata gates.
+const HOOK_DENIED_HOOKS: [&str; 2] = ["put.admit", "object.pre-publish"];
+
+/// `ExtHookDenied` (S3.7 task 4b): a hook of [`HOOK_DENIED_HOOKS`], a refusal code that is a SEAM-20 code name, and a
+/// bucket ID of 16 bytes that is not all-zero, or empty exactly on an overflow record. Nothing else (CT-TEL-12: no key,
+/// metadata or payload).
+fn hook_denied_ok(h: &proto::ExtHookDenied) -> Result<(), AuditCodecError> {
+    ensure(HOOK_DENIED_HOOKS.contains(&h.hook.as_str()), "details.hook")?;
+    ensure(error_code_ok(&h.refusal_code), "details.refusal_code")?;
+    ensure(
+        if h.overflow {
+            h.bucket_id.is_empty()
+        } else {
+            id16(&h.bucket_id)
+        },
+        "details.bucket_id",
+    )
+}
+
 /// `ExtInstallationRevoked` (the revoke writer): a 16-byte installation ID that is not all-zero, a 32-byte digest, a
 /// prior state of `Active` (the only revocable state), a revocation floor of at least 1 and a mode of `Drain` or
 /// `Cancel`. Nothing else.
@@ -1022,6 +1135,27 @@ fn binding_changed_ok(
     ensure(to_states.contains(&to), "details.to_state")?;
     ensure(generation >= 1, "details.binding_generation")?;
     ensure(set_generation >= 1, "details.binding_set_generation")
+}
+
+/// The most paths one configuration PATCH names (SEAM-17 §3.16.6; `nv_stx_mgmt_api::pcfg::settings::MAX_CHANGES`).
+const MAX_CONFIG_CHANGED_COUNT: u32 = 256;
+
+/// `ExtBindingConfigUpdated` (S2.7 task 3 slice 4; ruling R27): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), both generations at least 1, and a changed count of at most
+/// 256 (0: nothing changed). Nothing else: no value, JSON Pointer or schema text has a field.
+fn binding_config_updated_ok(b: &proto::ExtBindingConfigUpdated) -> Result<(), AuditCodecError> {
+    ensure(id16(&b.binding_id), "details.binding_id")?;
+    ensure(id16(&b.installation_id), "details.installation_id")?;
+    ensure(digest32(&b.release_digest), "details.release_digest")?;
+    ensure(b.binding_generation >= 1, "details.binding_generation")?;
+    ensure(
+        b.binding_set_generation >= 1,
+        "details.binding_set_generation",
+    )?;
+    ensure(
+        b.changed_count <= MAX_CONFIG_CHANGED_COUNT,
+        "details.changed_count",
+    )
 }
 
 /// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
@@ -1363,6 +1497,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
         }
+        Details::AuzPrincipalCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S4.2-C) the granted principal and the role by their 16-byte IDs, never a name
@@ -1636,6 +1781,65 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.audit_sink_count",
             )
         }
+        Details::TelCaptureCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // one ELF64 header at least
+            ensure(m.core_size >= 64, "details.core_size")?;
+            ensure(hex64(&m.core_sha256), "details.core_sha256")?;
+            // a process image may hold any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-capture", "details.class")
+        }
+        Details::TelProfileCreated(m) => {
+            let hex64 = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.capture_id), "details.capture_id")?;
+            ensure(id16(&m.installation_id), "details.installation_id")?;
+            ensure(
+                !m.instance.is_empty()
+                    && m.instance.len() <= 32
+                    && m.instance
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "details.instance",
+            )?;
+            ensure(id16(&m.dev_session_id), "details.dev_session_id")?;
+            ensure(m.development_epoch >= 1, "details.development_epoch")?;
+            ensure(m.journal_seq >= 1, "details.journal_seq")?;
+            ensure(hex64(&m.release_sha256), "details.release_sha256")?;
+            // a perf.data file is never empty
+            ensure(m.profile_size >= 1, "details.profile_size")?;
+            ensure(hex64(&m.profile_sha256), "details.profile_sha256")?;
+            ensure((1..=5).contains(&m.seconds), "details.seconds")?;
+            ensure((1..=999).contains(&m.frequency_hz), "details.frequency_hz")?;
+            // samples_lost: any value when present; absent means not read
+            // stacks of a process may name any secret the process held (SEAM-18 §3 capture label)
+            ensure(m.may_contain_secrets, "details.may_contain_secrets")?;
+            ensure(m.class == "dev-profile", "details.class")
+        }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
                 !matches!(
@@ -1710,6 +1914,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtBindingCreated(b) => binding_created_ok(b),
         Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
+        Details::ExtJobFinished(j) => job_finished_ok(j),
+        Details::ExtHookDenied(h) => hook_denied_ok(h),
+        Details::ExtJobReplayed(j) => job_replayed_ok(j),
         Details::ExtBindingEnabled(b) => binding_changed_ok(
             (&b.binding_id, &b.installation_id, &b.release_digest),
             (b.from_state, b.to_state),
@@ -1722,6 +1929,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             (b.binding_generation, b.binding_set_generation),
             &[3, 4, 5, 6],
         ),
+        Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
@@ -1969,10 +2177,71 @@ fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `ext.hook.denied` (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition, the
+/// outcome denied with the details' `refusal_code`, storage's own system actor and the refused request's `RequestId`.
+/// A key's record has the namespace's scope on its stream and target (the forwarder's T1 stream); an overflow record
+/// counts refusals of many namespaces, so its stream and target are the node's and it names no bucket. The bucket is in
+/// the details only: no resource on the target.
+fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let denied = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::ExtHookDenied(h)) => h,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    let want = if denied.overflow {
+        proto::ScopeKind::Node
+    } else {
+        proto::ScopeKind::Namespace
+    };
+    let scoped = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| proto::ScopeKind::try_from(s.kind) == Ok(want))
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        scoped(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        scoped(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => ensure(d.reason == denied.refusal_code, "outcome.reason")?,
+        _ => return Err(AuditCodecError::Invalid("outcome")),
+    }
+    ensure(id16(&ev.request_id), "request_id")?;
+    ensure(
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "nv-stx-storage"
+        ),
+        "actor",
+    )
+}
+
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
+    }
+    if ev.kind_code == kinds::EXT_HOOK_DENIED {
+        return hook_denied_rules(ev);
     }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());

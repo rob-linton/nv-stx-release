@@ -8,16 +8,37 @@
 //!
 //! The directive spellings follow §3.10.2's illustrative rendering; each is qualified in M0 against the pinned HAProxy
 //! release (OD-NET-02, OD-NET-03) before the golden fixtures freeze. Delivery and reload are §3.10.4's, not here.
+//!
+//! The readiness check is HTTPS with mTLS (OD-NET-02 interim (a)): ALPN `http/1.1`, the group's `frontend` client
+//! certificate at the fixed path [`readiness_client_pem`] builds, and server verification against the service-plane CA
+//! bundle [`READINESS_CA_FILE`]. There is no `verifyhost`: the lb's `tls.service` leaf carries a URI SAN, not a DNS
+//! name, so the check authenticates the plane, not the member (S5.8 slice 5, SEAM-13 ruling of 19 November 2026).
 
 use core::net::SocketAddr;
 
 use nv_stx_errors::{ErrorCode, net};
 use nv_stx_types::generation::IngressRevision;
+use nv_stx_types::id::IngressGroupId;
 
 use crate::endpoint::AliasName;
 
 /// The render schema written in the header.
 pub const RENDER_SCHEMA: u16 = 1;
+/// The directory `nvstx-frontend` owns for its readiness client keys (SEAM-19 users and permissions table).
+pub const FRONTEND_KEYS_DIR: &str = "/var/lib/nv-stx/keys/frontend";
+/// The public service-plane CA bundle the readiness check verifies the lb's `tls.service` leaf against (0644).
+pub const READINESS_CA_FILE: &str = "/var/lib/nv-stx/keys/frontend/trust/service-ca.pem";
+/// The ALPN the readiness check offers: `lb.readiness` answers HTTP/1.1 only.
+pub const READINESS_ALPN: &str = "http/1.1";
+
+/// The readiness client certificate file of `group`'s frontends: certificate, chain and key in one PEM, 0600
+/// `nvstx-frontend` (SEAM-13 INV-ID-48: the `frontend` leaf is presented on `lb.readiness` only). The only builder of
+/// this path. The group comes typed, so its text form (`ig_` and 26 base32 digits) can carry no `/` or `..`; the
+/// path is fixed by SEAM-19 and never read from the record (records carry only `frontends[].identity_ref`).
+#[must_use]
+pub fn readiness_client_pem(group: &IngressGroupId) -> String {
+    format!("{FRONTEND_KEYS_DIR}/{group}/readiness-client.pem")
+}
 /// The empty backend unknown or missing SNI routes to.
 pub const REJECT_BACKEND: &str = "be_reject";
 /// The capacity weight range (equal weights by default).
@@ -129,6 +150,8 @@ pub struct ServerModel {
 /// The readiness check (§3.10.2; OD-NET-02).
 #[derive(Clone, Debug)]
 pub struct CheckModel {
+    /// The ingress group whose readiness client certificate the check presents ([`readiness_client_pem`]).
+    pub group: IngressGroupId,
     /// The readiness pool in the probe path (`/readiness/v1/pools/<pool>`).
     pub pool: Token,
     /// The members' `lb.readiness` port (SEAM-12 §3.3 0x0012, default 7444), never the S3 port.
@@ -304,11 +327,21 @@ pub fn render(m: &FrontendModel) -> Result<RenderedConfig, RenderError> {
         );
         w(&mut out, "    http-check expect status 200");
         w(&mut out, "    http-check disable-on-404");
+        // SEAM-12 INV-NET-10 OD-NET-02: the check is HTTPS with mTLS to lb.readiness. `check-ssl` makes the check use
+        // the server's `crt`, `ca-file` and `verify` without making the S3 traffic TLS (no `ssl`: INV-NET-07). Never
+        // `verify none`; no `verifyhost` (the lb leaf has a URI SAN only). A missing file fails HAProxy's load, which
+        // is fail-closed. Keyword spellings are qualified in M0 on the pinned HAProxy (OD-NET-02, OD-NET-03).
+        // SEAM-13 INV-ID-48: the frontend leaf is presented only here, on lb.readiness.
         w(
             &mut out,
             &format!(
-                "    default-server check check-ssl port {} inter {}s fall {} rise {} slowstart {}s",
-                c.port, c.inter_s, c.fall, c.rise, c.slowstart_s
+                "    default-server check check-ssl check-alpn {READINESS_ALPN} crt {} ca-file {READINESS_CA_FILE} verify required port {} inter {}s fall {} rise {} slowstart {}s",
+                readiness_client_pem(&c.group),
+                c.port,
+                c.inter_s,
+                c.fall,
+                c.rise,
+                c.slowstart_s
             ),
         );
         for s in servers {
@@ -353,6 +386,11 @@ pub enum LintRule {
     RejectBackend,
     /// A server whose check is missing or targets its own (S3) port.
     ReadinessCheck,
+    /// A server whose readiness check lacks a client certificate (`crt`), a CA bundle (`ca-file`) or
+    /// `verify required`.
+    CheckTls,
+    /// `verify none` (or `ssl-server-verify none`) on any line.
+    VerifyNone,
     /// A persistence, affinity or hashing directive.
     Affinity,
     /// `backup` on a server or `option allbackups`.
@@ -383,6 +421,7 @@ struct Section<'a> {
     default_backend: Option<(&'a str, usize)>,
     default_check: bool,
     default_port: Option<u16>,
+    default_toks: Vec<&'a str>,
     servers: Vec<(usize, Vec<&'a str>)>,
 }
 
@@ -392,6 +431,14 @@ fn after<'a>(toks: &[&'a str], key: &str) -> Option<&'a str> {
         .position(|t| *t == key)
         .and_then(|i| toks.get(i.checked_add(1)?))
         .copied()
+}
+
+/// Whether a server's readiness check, its own keywords `own` over its section's `default-server` keywords `def`,
+/// presents a client certificate, carries a CA bundle and requires server verification (the server's own value of a
+/// keyword wins over the default's, as in HAProxy).
+fn check_tls(def: &[&str], own: &[&str]) -> bool {
+    let value = |key| after(own, key).or_else(|| after(def, key));
+    value("crt").is_some() && value("ca-file").is_some() && value("verify") == Some("required")
 }
 
 /// §3.10.3 over a configuration text: every violation, or `Ok`. A line's `#` comment is ignored.
@@ -430,6 +477,13 @@ pub fn lint(text: &str) -> Result<(), Vec<LintViolation>> {
         }
         if pair == ("option", "allbackups") {
             flag(LintRule::Backup);
+        }
+        // SEAM-12 INV-NET-10 OD-NET-02: no TLS check or connection ever skips server verification
+        if toks
+            .windows(2)
+            .any(|p| matches!(p, ["verify" | "ssl-server-verify", "none"]))
+        {
+            flag(LintRule::VerifyNone);
         }
         // SEAM-12 INV-NET-07: no TLS termination or origination, no HTTP mode, no request or response change
         if pair == ("mode", "http")
@@ -470,6 +524,7 @@ pub fn lint(text: &str) -> Result<(), Vec<LintViolation>> {
                 if first == "default-server" {
                     s.default_check |= toks.contains(&"check");
                     s.default_port = after(&toks, "port").and_then(|p| p.parse().ok());
+                    s.default_toks.clone_from(&toks);
                 } else {
                     s.servers.push((line, toks.clone()));
                 }
@@ -511,6 +566,12 @@ pub fn lint(text: &str) -> Result<(), Vec<LintViolation>> {
                 .map(|a| a.port());
             if !check || port.is_none() || port == own {
                 flag(&mut v, *line, LintRule::ReadinessCheck);
+            }
+            // SEAM-12 INV-NET-10 OD-NET-02: the check presents the frontend leaf (SEAM-13 INV-ID-48) and verifies the
+            // lb's service-plane leaf; lb.readiness refuses a check without the one, and a check without the other
+            // trusts any server
+            if !check_tls(&s.default_toks, toks) {
+                flag(&mut v, *line, LintRule::CheckTls);
             }
         }
     }

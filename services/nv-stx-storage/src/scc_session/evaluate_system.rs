@@ -16,8 +16,13 @@
 //!   namespace path); otherwise SEAM-14's [`system_permission`] (assurance 1, no reason; `rbac::effective_permission`
 //!   and `evaluate_permits` unchanged) over the subject's own `Active` System-scope bindings, the Active filtering done
 //!   here, not in the store (nv-stx5's item (e)); a Revoked row, another principal's, a group's (membership is not
-//!   read) and a non-System row grant nothing. The system-home root ([`SessionResolveDeps::system_root`]) holds an
-//!   implicit `system.infrastructure-admin` (`Grounds::ImplicitSystemRoot`). Time-limited bindings count as on the
+//!   read) and a non-System row grant nothing. The system-home root ([`SessionResolveDeps::system_root`]) holds only
+//!   its closed implicit set, the single-use first grant `mgmt:system.role_bindings.create`
+//!   (`rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, `Grounds::ImplicitSystemRoot`; S4.2-D, nv-stx7's SEAM-14 ruling of 18
+//!   November 2026, superseding OD-AUZ-30 part I's implicit `system.infrastructure-admin`): every other System action,
+//!   the ingress-group reads included, needs an explicit binding. That one action is decided only inside the grant's
+//!   write ([`decide_timed`] with the root named), whose own transaction opens it while the first-grant marker is
+//!   absent; `internal.auz.evaluate` names no root, so the root's evaluate stands on its bindings alone. Time-limited bindings count as on the
 //!   namespace path: only on qualified time, at both ends of the reading.
 //! - **Generation token (STALE, nv-stx5).** No System policy stripe exists, so an `ALLOW` carries the read's snapshot TSO
 //!   and CP-019's facts digest (the `(binding_id, record_revision)` of every System `0x06` row read and the subject's
@@ -141,7 +146,11 @@ pub(crate) fn decide<D: SessionResolveDeps>(
             return unavailable(e.code());
         }
     };
-    decide_on(rq, &facts, now.as_ref(), deps.system_root())
+    // SEAM-14 INV-AUZ-17: (S4.2-D; the XO's least-privilege ruling, nv-stx7's of 18 November 2026) the evaluate never
+    // applies the system root's implicit set: its one member, the single-use first grant, is decided only inside the
+    // grant's own write, which reads the first-grant marker; this read cannot, so the root here holds only what its
+    // explicit bindings give it
+    decide_on(rq, &facts, now.as_ref(), None)
 }
 
 /// The decision on what was read (module docs, "Decision"); pure. A time-limited binding that only qualified time could
@@ -202,7 +211,8 @@ pub(crate) fn decide_timed(
         .collect();
     let (timeless, timed): (Vec<HeldBinding>, Vec<HeldBinding>) =
         held.into_iter().partition(|h| !time_limited(h));
-    // SEAM-14 OD-AUZ-30: (nv-stx7's part I interim) the root as an authority record names it, never by name or login
+    // SEAM-14 INV-AUZ-17: the root as an authority record names it, never by name or login; (S4.2-D) it holds only the
+    // closed implicit set `system_permission` applies
     let root = system_root == Some(rq.principal);
     let allows = |bindings: &[HeldBinding], at_ns: u64| {
         matches!(

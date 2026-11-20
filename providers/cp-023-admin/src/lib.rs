@@ -25,5 +25,7 @@ pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
 pub mod tenant_installation;
+/// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
+pub mod tenant_users;
 
 pub use provider::serve_listener;

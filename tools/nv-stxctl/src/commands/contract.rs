@@ -348,6 +348,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          slice 11",
     ),
+    // S3.6 slice 2: the tenant user's create, cluster authority only (421 on agent.mgmt), reachable through `api call
+    // --authority cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
+    allow(
+        Registry,
+        "tenants.users.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "tenants.usage.get",
@@ -430,6 +440,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.config.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         read, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         PATCH, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.get",
         ApiCallOnly,
         Some("a later slice"),
@@ -444,14 +470,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 12
+    // /dev/v1: 11
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),
     dev("dev.sessions.checkpoints.restore", "slice 7"),
     dev("dev.sessions.checkpoints.export", "slice 7"),
     dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.bundles.export", "slice 7"),
     dev("dev.sessions.requests.explanation.get", "slice 7"),
     dev("dev.sessions.jobs.explanation.get", "slice 7"),
     dev("dev.sessions.traces.query", "slice 7"),
