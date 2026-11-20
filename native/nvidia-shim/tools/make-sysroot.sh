@@ -158,10 +158,25 @@ check_upstream_row() {  # check_upstream_row REL_UNDER_UPSTREAM: the file's SHA-
   have=$(sha256sum "$REPO/vendor/nvidia/upstream/$rel" | cut -d' ' -f1)
   [ "$want" = "$have" ] || die "upstream/$rel does not match its INDEX.md row"
 }
+# UCX's <sysconfdir>: a root-owned path nv-stx never creates, so the compiled-in UCX_CONFIG_DIR (<sysconfdir>/ucx) is
+# never a builder path a card user could write a ucx.conf under (pilot review M1, XO ruling of 20 Nov 2026: MAJOR).
+UCX_SYSCONFDIR=/etc/nv-stx/ucx-none
+# check_ucx_config_dir UCX_PREFIX: libucs carries UCX_CONFIG_DIR as a string (-DUCX_CONFIG_DIR in src/ucs/Makefile.am:17;
+# `ucx_info -b` prints only config.h, so it cannot show it). Require $UCX_SYSCONFDIR/ucx in the installed libucs and
+# refuse one that still names the prefix's own etc/ucx (the default <sysconfdir>, a builder path). Fails closed.
+check_ucx_config_dir() {
+  local lib
+  lib=$(readlink -f "$1/lib/libucs.so.0") || die "no libucs.so.0 under $1/lib"
+  [ -f "$lib" ] || die "no libucs.so.0 under $1/lib"
+  grep -qaF "$UCX_SYSCONFDIR/ucx" "$lib" || die "libucs does not carry the config directory $UCX_SYSCONFDIR/ucx"
+  if grep -qaF "$1/etc/ucx" "$lib"; then die "libucs carries the builder path $1/etc/ucx: UCX would read a ucx.conf there"; fi
+  echo "UCX config directory: $UCX_SYSCONFDIR/ucx (root-owned, never created; no builder path in libucs)"
+}
 # check_no_ucx_conf UCX_PREFIX: UCX 1.22.0 reads two install-relative config files the process-pin verifier cannot see
 # (src/ucs/config/parser.c:2001-2039): <sysconfdir>/ucx/ucx.conf, compiled in as UCX_CONFIG_DIR, and
-# <libdir>/../etc/ucx/ucx.conf. With --prefix=P both are P/etc/ucx/ucx.conf. Fail the build if the sysroot holds one
-# (a file or any link): the UCX packaged with the shim carries no ucx.conf (XO ruling of 20 Nov 2026 (c)).
+# <libdir>/../etc/ucx/ucx.conf. With --prefix=P the second is P/etc/ucx/ucx.conf (the first is $UCX_SYSCONFDIR/ucx,
+# check_ucx_config_dir). Fail the build if the sysroot holds one (a file or any link): the UCX packaged with the shim
+# carries no ucx.conf (XO ruling of 20 Nov 2026 (c)).
 check_no_ucx_conf() {
   local f="$1/etc/ucx/ucx.conf"
   if [ -e "$f" ] || [ -L "$f" ]; then die "$f exists: UCX would read it (install-relative ucx.conf)"; fi
@@ -212,7 +227,7 @@ if [ "$WITH_UCX" = 1 ]; then
   LIBDIR="$OUT/usr/lib/aarch64-linux-gnu"
   # UCX looks for verbs/rdmacm libraries under DIR/lib or DIR/lib64 only (config/m4/ib.m4); the sysroot is Debian
   # multiarch, so the library directory is given explicitly (plan P1 amendment). No network is used.
-  ( cd "$WORK/ucx-build" && "$WORK/ucx-1.22.0/configure" --prefix="$OUT/opt/ucx" \
+  ( cd "$WORK/ucx-build" && "$WORK/ucx-1.22.0/configure" --prefix="$OUT/opt/ucx" --sysconfdir="$UCX_SYSCONFDIR" \
       --without-cuda --without-rocm --without-java --without-go --disable-doxygen-doc \
       --with-verbs="$OUT/usr" --with-rdmacm="$OUT/usr" \
       CPPFLAGS="-I$OUT/usr/include" LDFLAGS="-L$LIBDIR -Wl,-rpath-link,$LIBDIR" ) > "$WORK/ucx-configure.log" 2>&1 \
@@ -227,6 +242,7 @@ if [ "$WITH_UCX" = 1 ]; then
   ( cd "$WORK/ucx-build" && make -j "$UCX_JOBS" >/dev/null && make install conf_files_DATA= >/dev/null ) \
     2> "$WORK/ucx-make.err" || { tail -30 "$WORK/ucx-make.err"; die "UCX build failed"; }
   check_no_ucx_conf "$OUT/opt/ucx"
+  check_ucx_config_dir "$OUT/opt/ucx"
   echo "built UCX 1.22.0 into $OUT/opt/ucx (no install-relative ucx.conf)"
 fi
 

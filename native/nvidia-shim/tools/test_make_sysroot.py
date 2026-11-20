@@ -37,10 +37,12 @@ OLD = [
 
 
 def functions(text: str) -> str:
-    out = []
+    m = re.search(r"^UCX_SYSCONFDIR=\S+$", text, re.M)  # the one constant check_ucx_config_dir reads
+    assert m, "UCX_SYSCONFDIR not found in make-sysroot.sh"
+    out = [m.group()]
     for name in ("die", "check_index", "index_sha_for", "ucx_has_transports", "check_index_row",
-                 "index_sha_upstream", "check_upstream_row", "check_no_ucx_conf", "check_origin_runpaths",
-                 "replace_line_once"):
+                 "index_sha_upstream", "check_upstream_row", "check_no_ucx_conf", "check_ucx_config_dir",
+                 "check_origin_runpaths", "replace_line_once"):
         # a one-line definition first (`die() { …; }`), else the body up to the first `}` at column 0
         m = (re.search(r"^" + name + r"\(\) \{[^\n]*\}$", text, re.M)
              or re.search(r"^" + name + r"\(\) \{.*?^\}$", text, re.S | re.M))
@@ -146,6 +148,33 @@ class MakeSysrootChecks(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         conf.unlink()
         conf.symlink_to(self.td / "nowhere")  # DENY: a dangling link too
+        self.assertEqual(self.bash(SCRIPT.read_text(), body).returncode, 1)
+
+    # --- S0.9 task 4, pilot review M1 (XO: MAJOR): UCX's compiled-in config directory is never a builder path ---
+    def test_check_ucx_config_dir_allow_and_deny(self):
+        prefix = self.td / "opt/ucx"
+        (prefix / "lib").mkdir(parents=True)
+        real = prefix / "lib/libucs.so.0.0.0"
+        (prefix / "lib/libucs.so.0").symlink_to("libucs.so.0.0.0")
+        body = f'check_ucx_config_dir "{prefix}"'
+        # ALLOW: libucs names only the root-owned, never-created directory
+        real.write_bytes(b"\x7fELF\0junk\0/etc/nv-stx/ucx-none/ucx\0more\0")
+        r = self.bash(SCRIPT.read_text(), body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("UCX config directory: /etc/nv-stx/ucx-none/ucx", r.stdout)
+        # DENY: the default <sysconfdir>, the builder prefix's own etc/ucx (what UCX compiled in before the fix)
+        real.write_bytes(b"\x7fELF\0" + f"{prefix}/etc/ucx".encode() + b"\0")
+        r = self.bash(SCRIPT.read_text(), body)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not carry the config directory /etc/nv-stx/ucx-none/ucx", r.stderr)
+        # DENY: both strings present (a builder path still compiled in) is refused too
+        real.write_bytes(b"\x7fELF\0/etc/nv-stx/ucx-none/ucx\0" + f"{prefix}/etc/ucx".encode() + b"\0")
+        r = self.bash(SCRIPT.read_text(), body)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("carries the builder path", r.stderr)
+        # DENY: no libucs at all (fail closed)
+        (prefix / "lib/libucs.so.0").unlink()
+        real.unlink()
         self.assertEqual(self.bash(SCRIPT.read_text(), body).returncode, 1)
 
     # --- S0.9 task 4, XO ruling (d): check_origin_runpaths (no build path in a NIXL RUNPATH/RPATH) ---
