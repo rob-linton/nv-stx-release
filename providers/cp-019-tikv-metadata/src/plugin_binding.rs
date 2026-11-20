@@ -18,6 +18,10 @@
 //!   Not `Enabled`, a revocation floor, another release, or a subscribed hook outside its allowed hooks:
 //!   `MGT_FIELD_INVALID` (422: the request names an installation it cannot pin, a client-correctable value). Nothing
 //!   is written.
+//! - **Output grant** (S3.5 (b)). A request naming `output.destination_grant` has its DestinationGrant `0x44` read
+//!   with a lock under the scope's own namespace: absent, unreadable or another namespace's is
+//!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another bucket or release, without `nvstx:derived.create` or tied
+//!   to a binding is `MGT_FIELD_INVALID`. The binding stores it as field 17 (`md.binding-output` in its header).
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
 //!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
@@ -56,19 +60,22 @@
 
 use nv_stx_errors::{ErrorCode, NvStxError, err, md};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
-    OutboxEventDraft, OutboxPosition, PluginBindingKey, ScopePurpose, ScopedRange,
-    TenantInstallationKey, TxnMode, TxnOptions, Versioned,
+    BucketRecordKey, DestinationGrantKey, GuardedTxn, IdempotencyRecordKey, MdError,
+    MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition, PluginBindingKey,
+    ScopePurpose, ScopedRange, TenantInstallationKey, TxnMode, TxnOptions, Versioned,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::plugin_binding::{
-    BindingChanged, BindingSetHead, DesiredState, DisableMode, EffectiveState, PluginBinding,
-    Subscription,
+    BindingChanged, BindingOutput, BindingSetHead, DesiredState, DisableMode, EffectiveState,
+    PluginBinding, Subscription,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::tenant_installation::TenantInstallation;
-use nv_stx_types::id::{BindingId, BucketId, InstallationId, OutboxEventId, PrincipalId};
+use nv_stx_types::id::{
+    BindingId, BucketId, DestinationGrantId, InstallationId, OutboxEventId, PrincipalId,
+};
 
 /// DEV-1 reconciler hook (S3.6 replaces it; nv-stx3's condition i): whether `release` is staged on this node. In
 /// memory only (no I/O, no await: it is asked inside the transaction). A build with no staged release answers `false`
@@ -110,6 +117,9 @@ pub struct BindingCreate {
     /// The schema digest `settings` were validated against (S2.7 task 3 slice 2); must equal the installation's, so a
     /// binding never stores values checked against another schema than the one it pins.
     pub schema_digest: [u8; 32],
+    /// (S3.5 (b)) The binding's output grant (field 17 `output.destination_grant`), or `None`: no derived output. It
+    /// must name a live DestinationGrant `0x44` of the scope's namespace covering this bucket and release.
+    pub output: Option<DestinationGrantId>,
 }
 
 /// The route's idempotency binding as the agent filled it (SEAM-17 §3.2.1 fields 4 and 9): never the key itself.
@@ -177,6 +187,39 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
     FAULTS.contains(&e.code())
 }
 
+/// (S3.5 (b)) The output grant check: `grant`'s DestinationGrant `0x44` row, read with a lock under the scope's own
+/// namespace, must exist, decode and cover an output of `release` into `bucket` at `now_ms` (live, unexpired, this
+/// bucket and release, `nvstx:derived.create`; SEAM-14 §3.16), and name no binding (a grant tied to a binding is that
+/// binding's, and the created binding's ID is fresh). Absent, unreadable or another namespace's (whose key the scope
+/// cannot build, so the read finds nothing) is `ERR_CONCEALED_NOT_FOUND`; any other refusal is `MGT_FIELD_INVALID`.
+async fn output_grant<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+    grant: DestinationGrantId,
+    release: &[u8; 32],
+    now_unix_ms: i64,
+) -> Result<(), MdError> {
+    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    let Some(row) = txn
+        .get_for_update::<DestinationGrant>(&DestinationGrantKey { grant })
+        .await
+        .map_err(fault)?
+    else {
+        tracing::info!("binding create refused: the output grant is not this namespace's");
+        return Err(concealed());
+    };
+    let now_ms = u64::try_from(now_unix_ms).unwrap_or(0);
+    if let Err(why) = row.record.covers(bucket.as_bytes(), release, now_ms) {
+        tracing::info!(why = ?why, "binding create refused: the output grant does not cover this binding");
+        return Err(prerequisite());
+    }
+    if !row.record.binding_id.is_empty() {
+        tracing::info!("binding create refused: the output grant is tied to another binding");
+        return Err(prerequisite());
+    }
+    Ok(())
+}
+
 /// The one scope check of every binding operation (create, enable, disable and the read): a self-marked
 /// `BindingAdmin` scope (built only from a kernel-minted `BucketBindingGrant`) with a bucket, whose actor is `actor`,
 /// the dispatch's principal. Answers the grant's bucket.
@@ -209,7 +252,8 @@ enum OwnerRead {
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `BindingAdmin` scope with a bucket whose actor is `idem.actor`.
-/// - `ERR_CONCEALED_NOT_FOUND`: the bucket or the installation is absent, unreadable or not the actor's to bind.
+/// - `ERR_CONCEALED_NOT_FOUND`: the bucket, the installation or (S3.5 (b)) the output grant is absent, unreadable or
+///   not the actor's to bind.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`, `MGT_FIELD_INVALID` (module docs); nothing is written.
 /// - `MD_VALUE_MALFORMED`: the binding fails R22, or a stored row fails its read; the audit closure's refusal.
 /// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the scope's CommitId, or the store's failure class.
@@ -299,6 +343,22 @@ where
         staging,
     )
     .await?;
+    // SEAM-14 INV-AUZ-36: (S3.5 (b)) the output grant, read with a lock under the scope's own namespace (so a
+    // concurrent revoke conflicts with this commit)
+    let output = match req.output {
+        Some(grant) => {
+            output_grant(
+                txn,
+                bucket,
+                grant,
+                &req.release_digest,
+                idem.committed_unix_ms,
+            )
+            .await?;
+            Some(BindingOutput::of(grant))
+        }
+        None => None,
+    };
     let hk = PluginBindingKey::head(bucket);
     let head = txn.get_for_update::<BindingSetHead>(&hk).await?;
     let (current, head_revision) = head.as_ref().map_or((0, None), |h| {
@@ -322,6 +382,10 @@ where
         reason: 0,
         subscriptions: req.subscriptions.clone(),
         order: 1,
+        output,
+        // field 30: the verified dispatch's principal (the scope's own actor, checked above), set once here; every
+        // later generation carries it unchanged
+        created_by: Some(idem.actor.as_bytes().to_vec()),
         settings: req.settings.clone(),
     };
     // SEAM-03 INV-MD-38: R22/R23, the new binding inserted (never over another) with its bucket's head row advanced from

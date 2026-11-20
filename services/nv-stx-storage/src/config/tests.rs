@@ -2897,6 +2897,65 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     assert!(parse_t(&file(v, ROLE)).is_err());
 }
 
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`. ALLOW: destinations with absolute paths, an `ns_`
+/// namespace and trust anchors, read as `[dev_worker]`'s are; absent or empty, none. DENY (exit 78, keyed to the table):
+/// a destination without trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one
+/// name; an unknown key refuses the file.
+#[cfg(feature = "data-path")]
+#[test]
+fn s423_the_product_webhook_egress_table_is_checked() {
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    let mut v = values("we-ok");
+    v["webhook_egress"] = json!({
+        "webhook_trust_anchors": anchors,
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    });
+    let h = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .webhook_egress
+        .expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    for absent in [None, Some(json!({}))] {
+        let mut v = values("we-none");
+        if let Some(t) = absent {
+            v["webhook_egress"] = t;
+        }
+        assert!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .webhook_egress
+                .is_none()
+        );
+    }
+    for bad in [
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("we-bad");
+        v["webhook_egress"] = bad.clone();
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == WEBHOOK_EGRESS_KEY),
+            "{bad} was accepted"
+        );
+    }
+    let mut v = values("we-unknown");
+    v["webhook_egress"] = json!({"webhook_trust_anchors": anchors, "capabilities": ["log.emit"]});
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
 /// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
 /// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
 /// whole config (exit 78).

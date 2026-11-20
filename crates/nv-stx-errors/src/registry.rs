@@ -514,8 +514,9 @@ mod tests {
                 "DEP_",
                 0x13,
                 // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25, then DEP_MODE_EPOCH_STALE (27), code first,
-                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5)
-                28,
+                // then DEP_GENERATION_CONFLICT (28), S1.7 code first (SEAM-19 owner ruling Q5), then
+                // DEP_ROLL_QUORUM_UNSAFE (29), OQ-D0-17 (B) slice 1 code first (XO approval, 20 November 2026)
+                29,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),
