@@ -2491,10 +2491,10 @@ impl ScopeGate {
             | ScopePurpose::IngressGroups
             // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
             | ScopePurpose::IngressGroupsWrite
-            // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
-            | ScopePurpose::HeldKeyMarker
             // (S3.6 slice 1a) the tenant create's commit is self-marked (its AdminIdempotency record names the CommitId)
             | ScopePurpose::TenantCreate
+            // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
+            | ScopePurpose::HeldKeyMarker
             // (S3.6 slice 1b) and the namespace create's likewise
             | ScopePurpose::NamespaceCreate => Err(violation()),
             ScopePurpose::FeedDelivery
