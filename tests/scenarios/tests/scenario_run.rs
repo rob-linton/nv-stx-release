@@ -116,6 +116,9 @@ struct Faults {
     cross_binding_refusal: Option<(&'static str, &'static str)>,
     /// Two-host double: every host shares one object store (a leaking double).
     shared_namespace: bool,
+    /// A required put gate (S3.3): a PUT without the user metadata `x-amz-meta-<this>` is refused `403 AccessDenied`
+    /// with `x-nv-stx-error-code: EXT_HOOK_DENIED` and stores nothing, as the required CP-007 `put.admit` binding does.
+    require_meta: Option<&'static str>,
 }
 
 struct Double {
@@ -124,6 +127,8 @@ struct Double {
     tls: Arc<rustls::ServerConfig>,
     /// Every request line served, in order.
     log: Mutex<Vec<String>>,
+    /// Every request head served, in order, its headers as received.
+    heads: Mutex<Vec<http1::RequestHead>>,
     /// Two-host double: host (the namespace's endpoint name) -> the access key bound to its namespace. Empty: the
     /// single-namespace double. Non-empty: each host is its own namespace, its objects keyed `<host>/<key>`.
     tenants: BTreeMap<String, String>,
@@ -161,6 +166,7 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             .lock()
             .unwrap()
             .push(format!("{} {}", req.method, req.target));
+        d.heads.lock().unwrap().push(req.clone());
         let mut body = Vec::new();
         let fr = http1::framing(&req.headers, false)?;
         http1::read_body(&mut c, fr, 8 << 20, |b| body.extend_from_slice(b)).await?;
@@ -226,6 +232,23 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
         if let (Some(status), "PUT") = (d.faults.fail_put, req.method.as_str()) {
             let e = s3_error("Refused");
             respond(&mut c, status, e.len(), &e).await?;
+            continue;
+        }
+        if let (Some(m), "PUT") = (d.faults.require_meta, req.method.as_str())
+            && http1::header(&req.headers, &format!("x-amz-meta-{m}")).is_none()
+        {
+            let e = s3_error("AccessDenied");
+            http1::write_head(
+                &mut c,
+                "HTTP/1.1 403 Forbidden",
+                &[
+                    ("x-nv-stx-error-code".into(), "EXT_HOOK_DENIED".into()),
+                    ("content-length".into(), e.len().to_string()),
+                ],
+            )
+            .await?;
+            c.write_all(&e).await?;
+            c.flush().await?;
             continue;
         }
         let found = key
@@ -318,6 +341,7 @@ fn serve(
         faults,
         tls: tls::server(chain, key).unwrap(),
         log: Mutex::new(Vec::new()),
+        heads: Mutex::new(Vec::new()),
         tenants,
     });
     let l = rt
@@ -361,6 +385,8 @@ fn opts() -> Options {
         host_probes: None,
         fault_controller: None,
         dry_run_faults: false,
+        nvstxctl: None,
+        nvstxctl_args: Vec::new(),
     }
 }
 
@@ -1414,6 +1440,9 @@ struct MgmtFaults {
     code_override: Option<&'static str>,
     /// Serve another tenant's route to `t1`'s token (a leaking stub).
     foreign_allowed: bool,
+    /// S3.3's bind answers `"effective_state": <this>` (nv-stx's effective_state PR); `None` answers #2581's body
+    /// without it.
+    effective_state: Option<&'static str>,
 }
 
 /// One request the stub served.
@@ -1461,7 +1490,35 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
         return (200, Some(json!({ "status": "pass" })));
     }
+    // SEAM-17 INV-MGT-02: §3.11 readiness, for the management-only example `dep/agent-cycle-dry-run`
+    if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/readiness") {
+        return (200, Some(json!({ "management_ready": true })));
+    }
     let parts: Vec<&str> = q.target.split('/').collect();
+    // S3.3's bind (#2581 shape: no If-Match, an Idempotency-Key, an installation this stub made, `{"binding_id",
+    // "generation":"1"}`, plus `effective_state` when the stub has one: nv-stx's effective_state PR)
+    if let ["", "v1", "namespaces", _, "buckets", _, "plugin-bindings"] = parts[..] {
+        let installation = q
+            .body
+            .as_ref()
+            .and_then(|b| b.get("installation_id"))
+            .and_then(Value::as_str);
+        let mut created = json!({ "binding_id": "pb_1", "generation": "1" });
+        if let Some(st) = d.faults.effective_state {
+            created["effective_state"] = json!(st);
+        }
+        return match q.method.as_str() {
+            "POST" if q.if_match.is_some() => problem(412, "ERR_REVISION_CONFLICT", None),
+            "POST" if q.idempotency_key.is_none() => {
+                problem(428, "ERR_IDEMPOTENCY_KEY_REQUIRED", None)
+            }
+            "POST" if installation.is_some_and(|i| d.installs.lock().unwrap().contains_key(i)) => {
+                (201, Some(created))
+            }
+            "POST" => problem(422, "MGT_FIELD_INVALID", Some("/installation_id")),
+            _ => problem(404, "not_found", None),
+        };
+    }
     let [
         "",
         "v1",
@@ -1479,6 +1536,24 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     let view = |id: &str, (plugin, settings, version): &(String, Value, u64)| json!({ "id": id, "plugin": plugin, "settings": settings, "version": version });
     let mut m = d.installs.lock().unwrap();
     match (q.method.as_str(), rest) {
+        // S3.3's install (#2581 shape: a `release_digest`, `{"installation_id","generation":"1"}`)
+        ("POST", [])
+            if q.body
+                .as_ref()
+                .and_then(|b| b.get("release_digest"))
+                .is_some() =>
+        {
+            let id = format!("in_{}", m.len() + 1);
+            let release = q.body.as_ref().map(|b| b["release_digest"].clone());
+            m.insert(
+                id.clone(),
+                ("cp-007".to_owned(), release.unwrap_or_default(), 1),
+            );
+            (
+                201,
+                Some(json!({ "installation_id": id, "generation": "1" })),
+            )
+        }
         ("POST", []) => {
             let Some(plugin) = q
                 .body
@@ -2066,6 +2141,69 @@ impl Drop for Ctl {
     }
 }
 
+/// The bound nv-stxctl profile name the tests pass with `--nvstxctl-arg` (never recorded).
+const NV_PROFILE: &str = "lab-profile-x7";
+
+/// The fake nv-stxctl: logs its argv; `hang` makes it sleep; `exit-<w1>-<w2>` (else `exit`) holds the code it exits
+/// with, else 0; `probe` (the test's own readiness check) exits 0 unlogged.
+const FAKE_NVSTXCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = probe ] && exit 0
+printf '%s\n' "$*" >> "$d/log"
+[ -e "$d/hang" ] && exec sleep 30
+[ -e "$d/exit-$1-$2" ] && exit "$(cat "$d/exit-$1-$2")"
+[ -e "$d/exit" ] && exit "$(cat "$d/exit")"
+exit 0
+"#;
+
+struct Nvstxctl {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Nvstxctl {
+    fn new(tag: &str) -> Nvstxctl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nv-stxctl");
+        std::fs::write(&path, FAKE_NVSTXCTL).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // ETXTBSY from a fork elsewhere in this process: wait it out, as for the fake controller
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Ok(s) if s.success() => return Nvstxctl { dir, path },
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("HARNESS: the fake nv-stxctl never ran");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn set(&self, name: &str, text: &str) {
+        std::fs::write(self.dir.join(name), text).unwrap();
+    }
+
+    fn clear(&self) {
+        for f in ["log", "hang", "exit"] {
+            let _ = std::fs::remove_file(self.dir.join(f));
+        }
+    }
+}
+
+impl Drop for Nvstxctl {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The shipped tier-B example with its waits cut to 1 ms.
 fn tier_b_example() -> Scenario {
     let mut sc = Scenario::load(Path::new(TIER_B_EXAMPLE)).unwrap();
@@ -2077,11 +2215,20 @@ fn tier_b_example() -> Scenario {
     sc
 }
 
-fn tier_b_opts(binding: &run::MgmtBinding, ctl: Option<&Ctl>, dry_run: bool) -> Options {
+/// The tier-B example's binding: its management endpoint, its fault controller and the fake nv-stxctl its ctl step
+/// (`readiness show`) runs.
+fn tier_b_opts(
+    binding: &run::MgmtBinding,
+    ctl: Option<&Ctl>,
+    nv: &Nvstxctl,
+    dry_run: bool,
+) -> Options {
     Options {
         mgmt: vec![binding.clone()],
         fault_controller: ctl.map(|c| c.path.clone()),
         dry_run_faults: dry_run,
+        nvstxctl: Some(nv.path.clone()),
+        nvstxctl_args: vec!["--profile".to_owned(), NV_PROFILE.to_owned()],
         ..opts()
     }
 }
@@ -2099,10 +2246,11 @@ fn a_matching_precheck_fires_the_fault_and_records_it() {
     let b = bed(Faults::default());
     let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
     let ctl = Ctl::new("tierb-fire", "running");
+    let nv = Nvstxctl::new("tierb-fire-nv");
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, Some(&ctl), false),
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
     ));
     assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
     assert!(
@@ -2132,8 +2280,10 @@ fn a_matching_precheck_fires_the_fault_and_records_it() {
         format!("os-service stop {SERVICE}; os-service start {SERVICE}")
     );
     assert_eq!(fi.positive_precheck, "get-before");
-    // the faults are no assertions: put, get, health, get-after, health-after, delete
-    assert_eq!(o.record.assertions.len(), 6);
+    // the faults are no assertions: put, get, health, get-after, health-after, readiness-after (ctl), delete
+    assert_eq!(o.record.assertions.len(), 7);
+    // the ctl step ran the bound nv-stxctl once, its words first, then the bound arguments
+    assert_eq!(nv.log(), [format!("readiness show --profile {NV_PROFILE}")]);
     assert_eq!(stub.log.lock().unwrap().len(), 2, "both health checks");
     let (_, verdict) = validated(&o, "tierb-fire");
     assert!(verdict.no_data_reasons.is_empty());
@@ -2184,10 +2334,11 @@ fn a_precheck_mismatch_fires_nothing() {
     let b = bed(Faults::default());
     let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
     let ctl = Ctl::new("tierb-mismatch", "stopped");
+    let nv = Nvstxctl::new("tierb-mismatch-nv");
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, Some(&ctl), false),
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
     assert_eq!(ctl.log(), [line("status")], "only the precheck ran");
@@ -2230,10 +2381,11 @@ fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
     let b = bed(Faults::default());
     let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
     let ctl = Ctl::new("tierb-dry", "running");
+    let nv = Nvstxctl::new("tierb-dry-nv");
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, Some(&ctl), true),
+        &tier_b_opts(&binding, Some(&ctl), &nv, true),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
     // XO 17 Nov (#2902 M2): the record itself says it was a dry run
@@ -2258,8 +2410,8 @@ fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
         (o.steps[3].result, o.steps[5].result),
         (StepResult::DryRun, StepResult::DryRun)
     );
-    // the S3 and mgmt steps all ran and held; the outcome is still no Pass
-    assert_eq!(o.record.assertions.len(), 6);
+    // the S3, mgmt and ctl steps all ran and held; the outcome is still no Pass
+    assert_eq!(o.record.assertions.len(), 7);
     assert!(o.record.assertions.iter().all(|a| a.passed));
     assert_eq!(o.deciding_step().unwrap().step, 4);
     let raw = raw_steps(&o);
@@ -2289,7 +2441,7 @@ fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, Some(&ctl), true),
+        &tier_b_opts(&binding, Some(&ctl), &nv, true),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
     assert_eq!(
@@ -2303,11 +2455,12 @@ fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
 fn no_controller_or_a_failing_controller_records_no_fault() {
     let b = bed(Faults::default());
     let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let nv = Nvstxctl::new("tierb-unbound-nv");
     // no controller bound: nothing is fired
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, None, false),
+        &tier_b_opts(&binding, None, &nv, false),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
     assert_eq!(o.deciding_step().unwrap().result, StepResult::NotSent);
@@ -2319,7 +2472,7 @@ fn no_controller_or_a_failing_controller_records_no_fault() {
     let o = b.rt.block_on(run::run(
         &tier_b_example(),
         &b.ep,
-        &tier_b_opts(&binding, Some(&ctl), false),
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
     let d = o.deciding_step().unwrap();
@@ -2339,7 +2492,7 @@ fn no_controller_or_a_failing_controller_records_no_fault() {
         &b.ep,
         &Options {
             step_timeout: Duration::from_secs(2),
-            ..tier_b_opts(&binding, Some(&ctl), false)
+            ..tier_b_opts(&binding, Some(&ctl), &nv, false)
         },
     ));
     assert_eq!(o.record.outcome, Outcome::HarnessFailure);
@@ -2391,6 +2544,7 @@ fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
     let b = bed(Faults::default());
     let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
     let ctl = Ctl::new("cli-tierb-ctl", "running");
+    let nv = Nvstxctl::new("cli-tierb-nv");
     let dir = scratch("cli-tierb");
     let sc_dir = dir.join("io").join("storage-restart-read-back");
     std::fs::create_dir_all(&sc_dir).unwrap();
@@ -2447,7 +2601,25 @@ fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
             .output()
             .unwrap()
     };
-    let mgmt = ["--mgmt".to_owned(), format!("{url},{}", token.display())];
+    // the bound nv-stxctl arguments include `--ca` and `--endpoint`, this command's own flag names: they are taken
+    // out before its flags are read, so they reach nv-stxctl only
+    let nv_bound = [
+        "--profile",
+        NV_PROFILE,
+        "--endpoint",
+        "nv-endpoint-x7",
+        "--ca",
+        "nv-ca-x7",
+    ];
+    let mut mgmt = vec![
+        "--mgmt".to_owned(),
+        format!("{url},{}", token.display()),
+        "--nvstxctl".to_owned(),
+        nv.path.to_str().unwrap().to_owned(),
+    ];
+    for a in nv_bound {
+        mgmt.extend(["--nvstxctl-arg".to_owned(), a.to_owned()]);
+    }
     let with = |more: &[&str]| -> Vec<String> {
         mgmt.iter()
             .cloned()
@@ -2479,6 +2651,22 @@ fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
             .unwrap();
     assert_eq!(rec["labels"], serde_json::json!(["fault-dry-run"]));
     assert_eq!(stub.log.lock().unwrap().len(), 2);
+    assert_eq!(
+        nv.log(),
+        [format!("readiness show {}", nv_bound.join(" "))],
+        "the ctl step ran with the bound arguments after its words"
+    );
+    for f in [run::RECORD_FILE, run::STEPS_RAW] {
+        let text = std::fs::read_to_string(dir.join("dry").join(f)).unwrap();
+        for v in [
+            NV_PROFILE,
+            "nv-endpoint-x7",
+            "nv-ca-x7",
+            nv.dir.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(v), "{f} holds a bound nv-stxctl value");
+        }
+    }
     // DENY (XO 17 Nov, #2902 M2 MAJOR): a misspelt --dry-run-faults is refused before anything runs; the controller
     // is never called (not even `status`) and nothing reaches the endpoints
     let before = (ctl.log().len(), stub.log.lock().unwrap().len());
@@ -2535,10 +2723,1122 @@ fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("--dry-run-faults needs --fault-controller")
     );
+    // DENY: a ctl scenario without --nvstxctl, --nvstxctl for a scenario with no ctl step, --nvstxctl-arg without
+    // --nvstxctl and a non-executable --nvstxctl are usage errors; nothing runs
+    let fault_bound = [
+        "--mgmt".to_owned(),
+        format!("{url},{}", token.display()),
+        "--fault-controller".to_owned(),
+        ctl_path.to_owned(),
+        "--dry-run-faults".to_owned(),
+    ];
+    let o = cli(&sc_file, "nv-unbound", &fault_bound);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bind nv-stxctl with --nvstxctl"));
+    let nv_path = nv.path.to_str().unwrap().to_owned();
+    let o = cli(
+        shipped,
+        "nv-no-ctl",
+        &["--nvstxctl".to_owned(), nv_path.clone()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the scenario has no ctl step"));
+    let o = cli(
+        shipped,
+        "nv-arg-alone",
+        &["--nvstxctl-arg".to_owned(), "--profile".to_owned()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--nvstxctl-arg needs --nvstxctl"));
+    let mut not_exec = fault_bound.to_vec();
+    not_exec.extend(["--nvstxctl".to_owned(), ca.to_str().unwrap().to_owned()]);
+    let o = cli(&sc_file, "nv-not-exec", &not_exec);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--nvstxctl: not an executable file"));
     assert_eq!(
-        (ctl.log().len(), stub.log.lock().unwrap().len()),
-        before,
+        (
+            ctl.log().len(),
+            stub.log.lock().unwrap().len(),
+            nv.log().len()
+        ),
+        (before.0, before.1, 1),
         "the refused runs sent nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The tier-B `ctl` step (WP-D4-02 task 3; XO ruling, 17 November 2026): an allowlisted nv-stxctl command runs through
+// the bound program, here a fake one written at test time, and is judged on its exit code; nothing else of it reaches
+// the evidence.
+
+const CTL_SCENARIO: &str = r#"
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "mgt"
+name    = "ctl"
+seed    = 1
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id  = "ready"
+op  = "ctl"
+ctl = ["readiness", "show"]
+
+[[step]]
+op  = "ctl"
+ctl = ["node", "show", "{node}"]
+
+[[step]]
+op     = "ctl"
+ctl    = ["backup", "status"]
+expect = { exit = 9 }
+"#;
+
+/// A node ID value the scenario fills from `--var`: an argument value, never recorded.
+const NODE_VALUE: &str = "nd_value_q9z";
+
+fn ctl_opts(nv: Option<&Nvstxctl>, node: &str) -> Options {
+    Options {
+        nvstxctl: nv.map(|n| n.path.clone()),
+        nvstxctl_args: vec!["--profile".to_owned(), NV_PROFILE.to_owned()],
+        vars: [("node".to_owned(), node.to_owned())].into_iter().collect(),
+        ..opts()
+    }
+}
+
+/// ALLOW: each allowlisted command runs as `<words> <bound args> <step args>`, with its placeholder filled, and an
+/// expected non-zero exit (9) holds; the run passes with one positive assertion per ctl step. The record and
+/// `steps.json.raw` keep the words, counts, exits and times, never an argument value, a bound argument or the path.
+#[test]
+fn an_allowlisted_ctl_command_runs_and_its_exit_is_judged() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-allow");
+    nv.set("exit-backup-status", "9");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), NODE_VALUE)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(
+        nv.log(),
+        [
+            format!("readiness show --profile {NV_PROFILE}"),
+            format!("node show --profile {NV_PROFILE} {NODE_VALUE}"),
+            format!("backup status --profile {NV_PROFILE}"),
+        ]
+    );
+    let ids: Vec<_> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["ready", "step-2-ctl", "step-3-ctl"]);
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    let (record, _) = validated(&o, "ctl-allow");
+    let raw = raw_steps(&o);
+    let s2 = &raw["steps"][1];
+    assert_eq!(
+        (&s2["op"], &s2["key"]),
+        (&serde_json::json!("ctl"), &serde_json::json!("node show"))
+    );
+    let c = &s2["ctl"];
+    assert_eq!(
+        (
+            &c["program"],
+            &c["words"],
+            &c["args"],
+            &c["bound_args"],
+            &c["expected_exit"],
+            &c["exit"]
+        ),
+        (
+            &serde_json::json!("<nvstxctl>"),
+            &serde_json::json!(["node", "show"]),
+            &serde_json::json!(1),
+            &serde_json::json!(2),
+            &serde_json::json!(0),
+            &serde_json::json!(0)
+        )
+    );
+    assert!(c["started_utc"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(raw["steps"][2]["ctl"]["exit"], 9);
+    let text = String::from_utf8_lossy(&o.steps_raw).into_owned() + &record.to_string();
+    for v in [
+        NODE_VALUE,
+        NV_PROFILE,
+        "--profile",
+        nv.dir.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(v), "the evidence holds `{v}`");
+    }
+}
+
+/// The exit judgement on a real run: an unexpected exit is ProductFailure (4), Unsupported (9) or HarnessFailure
+/// (2, a usage error; 13, transport; a hang killed at the step timeout; a program that does not start), and the run
+/// stops at that step.
+#[test]
+fn ctl_exits_map_to_outcomes() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-exits");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    for (code, outcome, result) in [
+        ("4", Outcome::ProductFailure, StepResult::Mismatch),
+        ("1", Outcome::ProductFailure, StepResult::Mismatch),
+        ("9", Outcome::Unsupported, StepResult::Unsupported),
+        ("2", Outcome::HarnessFailure, StepResult::CtlFailed),
+        ("13", Outcome::HarnessFailure, StepResult::NotReached),
+    ] {
+        nv.clear();
+        nv.set("exit", code);
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), NODE_VALUE)));
+        assert_eq!(o.record.outcome, outcome, "exit {code}: {:?}", o.steps);
+        let d = o.deciding_step().unwrap();
+        assert_eq!((d.step, d.result), (1, result), "exit {code}");
+        assert_eq!(nv.log().len(), 1, "exit {code}: the run stops at the step");
+        assert!(o.steps[1..].iter().all(|s| s.result == StepResult::NotRun));
+        validated(&o, &format!("ctl-exit-{code}"));
+    }
+    nv.clear();
+    nv.set("hang", "");
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            step_timeout: Duration::from_secs(2),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::CtlFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not exit within"),
+        "{d:?}"
+    );
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("step 1 (ctl readiness show): nv-stxctl:"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    // a program that does not exist: nothing ran, a harness failure, its path in no record
+    let missing = nv.dir.join("no-such-nv-stxctl");
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            nvstxctl: Some(missing),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::CtlFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not start"),
+        "{d:?}"
+    );
+    let (record, _) = validated(&o, "ctl-missing");
+    assert!(!record.to_string().contains(nv.dir.to_str().unwrap()));
+}
+
+/// DENY: with no nv-stxctl bound, or a placeholder that fills a target flag, a `/dev/v1` route or a failpoint, or has
+/// no value, nothing is run and the run is HarnessFailure (`NotSent`); the detail never holds the filled value.
+#[test]
+fn no_nvstxctl_or_a_refused_filled_argument_runs_nothing() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-deny");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(None, NODE_VALUE)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (1, StepResult::NotSent));
+    assert!(
+        d.detail
+            .as_deref()
+            .unwrap()
+            .contains("no --nvstxctl is bound")
+    );
+    assert!(o.record.assertions.is_empty());
+    validated(&o, "ctl-unbound");
+    for value in [
+        "--endpoint",
+        "--profile=other",
+        "/dev/v1/sessions",
+        "io.w6.before_commit",
+        "--secret",
+    ] {
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), value)));
+        assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{value}");
+        let d = o.deciding_step().unwrap();
+        assert_eq!((d.step, d.result), (2, StepResult::NotSent), "{value}");
+        let detail = d.detail.as_deref().unwrap();
+        assert!(
+            detail.starts_with("ctl argument 1 as filled is refused"),
+            "{detail}"
+        );
+        assert!(!detail.contains(value), "{detail}");
+        assert!(
+            !o.steps_raw
+                .windows(value.len())
+                .any(|w| w == value.as_bytes())
+        );
+    }
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            vars: BTreeMap::new(),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (2, StepResult::NotSent));
+    assert_eq!(
+        d.detail.as_deref(),
+        Some("ctl argument 1: placeholder `{node}` has no value")
+    );
+    // only the first step's readiness show ran, once per run that reached it
+    assert!(nv.log().iter().all(|l| l.starts_with("readiness show")));
+}
+
+// A scenario with no S3 step (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3): it runs with
+// no S3 binding and probes its management endpoint (`mgmt-endpoint-reachable`). PRESERVE: the reachable stub gives
+// `Pass` with the probe recorded and a `mgmt-endpoint` topology; a scenario with S3 steps keeps requiring its S3
+// flags. DENY: a closed management port is `NoData` with no step run; a listed probe with nothing bound for it, and an
+// S3 flag that would bind nothing, are refused before anything is sent.
+
+const MGMT_ONLY: &str = r#"schema  = "nv-stx.scenario.v1"
+code    = "mgt"
+name    = "readiness-only"
+seed    = 20261117
+purpose = "the management endpoint answers readiness, with no S3 endpoint at all"
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+[[step]]
+id     = "readiness"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/readiness"
+expect = { status = 200 }
+"#;
+
+const MGMT_ONLY_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/dep/agent-cycle-dry-run/scenario.toml"
+);
+
+#[test]
+fn a_mgmt_only_scenario_runs_without_s3_and_records_its_mgmt_probe() {
+    let b = bed(Faults::default());
+    let (stub, ca, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let sc = Scenario::parse(MGMT_ONLY).unwrap();
+    assert!(!sc.has_s3_step());
+    let o =
+        b.rt.block_on(run::run_mgmt_only(&sc, &mgmt_opts(&binding, &[])))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    for list in [&o.record.health_pre, &o.record.health_post] {
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "mgmt-endpoint-reachable");
+        assert!(matches!(list[0].result, ProbeResult::Healthy {}));
+    }
+    // the topology names the management endpoint, never an S3 endpoint the run never had
+    assert_eq!(o.record.topology.len(), 1);
+    assert_eq!(
+        (
+            o.record.topology[0].card.as_str(),
+            o.record.topology[0].role.as_str()
+        ),
+        ("mgmt-endpoint", "mgmt-endpoint")
+    );
+    assert!(o.cleanup.is_empty(), "no S3 key, nothing to clean up");
+    assert_eq!(raw_steps(&o)["endpoint"], serde_json::Value::Null);
+    assert_eq!(stub.log.lock().unwrap().len(), 1, "only the GET was sent");
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "nothing reached S3"
+    );
+    let (v, _) = validated(&o, "mgmt-only");
+    assert_eq!(v["topology"][0]["card"], "mgmt-endpoint");
+    no_mgmt_secret_or_value(&o);
+
+    // per actor: recorded `mgmt-endpoint-reachable:<actor>`
+    let with_actor = MGMT_ONLY.replace(
+        "[[step]]\nid",
+        "[[actor]]\nname = \"a\"\n\n[[step]]\nactor  = \"a\"\nid",
+    );
+    let sc_a = Scenario::parse(&with_actor).unwrap();
+    let opts_a = Options {
+        mgmt: vec![run::MgmtBinding {
+            actor: Some("a".into()),
+            client: binding.client.clone(),
+        }],
+        ..opts()
+    };
+    let o = b.rt.block_on(run::run_mgmt_only(&sc_a, &opts_a)).unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(o.record.health_pre[0].name, "mgmt-endpoint-reachable:a");
+
+    // DENY: the management endpoint down is NoData, and no step runs
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let down = run::MgmtBinding {
+        actor: None,
+        client: Arc::new(nv_stx_scenarios::mgmt::HttpsClient::new(
+            nv_stx_scenarios::mgmt::Endpoint::parse(&format!("https://localhost:{port}")).unwrap(),
+            tls::client(vec![ca]).unwrap(),
+            nv_stx_scenarios::mgmt::Secret::new(MGMT_TOKEN.into()).unwrap(),
+        )),
+    };
+    let sent = stub.log.lock().unwrap().len();
+    let o =
+        b.rt.block_on(run::run_mgmt_only(&sc, &mgmt_opts(&down, &[])))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert!(matches!(
+        o.record.health_pre[0].result,
+        ProbeResult::Unreachable { .. }
+    ));
+    assert_eq!(results(&o), [StepResult::NotRun]);
+    assert!(o.record.assertions.is_empty());
+    assert_eq!(stub.log.lock().unwrap().len(), sent, "nothing was sent");
+    let (_, verdict) = validated(&o, "mgmt-only-down");
+    assert!(
+        verdict
+            .no_data_reasons
+            .iter()
+            .any(|r| r.contains("pre-run probe mgmt-endpoint-reachable")),
+        "{:?}",
+        verdict.no_data_reasons
+    );
+
+    // DENY: refused before anything is sent: an S3 step, `s3-endpoint-reachable` and an unbound mgmt probe
+    let e =
+        b.rt.block_on(run::run_mgmt_only(&shipped(), &opts()))
+            .err()
+            .unwrap();
+    assert!(e.contains("is an S3 step"), "{e}");
+    let s3_probe = Scenario::parse(
+        &MGMT_ONLY.replace("\"mgmt-endpoint-reachable\"", "\"s3-endpoint-reachable\""),
+    )
+    .unwrap();
+    let e =
+        b.rt.block_on(run::run_mgmt_only(&s3_probe, &mgmt_opts(&binding, &[])))
+            .err()
+            .unwrap();
+    assert!(e.contains("lists s3-endpoint-reachable"), "{e}");
+    let e = run::check_probes(&sc, false, &[]).unwrap_err();
+    assert!(e.contains("lists mgmt-endpoint-reachable"), "{e}");
+    assert_eq!(
+        stub.log.lock().unwrap().len(),
+        sent,
+        "the refusals sent nothing"
+    );
+}
+
+#[test]
+fn the_cli_runs_a_mgmt_only_scenario_without_s3_flags() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let dir = scratch("cli-mgmt-only");
+    let write_sc = |code: &str, name: &str, text: &str| {
+        let d = dir.join(code).join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("scenario.toml");
+        std::fs::write(&f, text).unwrap();
+        f
+    };
+    let sc_file = write_sc("mgt", "readiness-only", MGMT_ONLY);
+    let s3_probe = write_sc(
+        "mgt",
+        "s3-probe",
+        &MGMT_ONLY
+            .replace("readiness-only", "s3-probe")
+            .replace("\"mgmt-endpoint-reachable\"", "\"s3-endpoint-reachable\""),
+    );
+    // a mgmt probe and no mgmt step: only the probe needs --mgmt
+    let probe_only = write_sc(
+        "mgt",
+        "probe-only",
+        &format!(
+            "{}[[step]]\nop = \"wait\"\nms = 1\n",
+            MGMT_ONLY
+                .replace("readiness-only", "probe-only")
+                .split("[[step]]")
+                .next()
+                .unwrap()
+        ),
+    );
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        pem("CERTIFICATE", &b.ca) + &pem("CERTIFICATE", &mgmt_ca),
+    )
+    .unwrap();
+    let private = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let creds = private(
+        "creds",
+        &format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n"),
+    );
+    let token = private("token", &format!("{MGMT_TOKEN}\n"));
+    let bind = ["--mgmt".to_owned(), format!("{url},{}", token.display())];
+    let cli = |file: &Path, out: &str, extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run"])
+            .arg(file)
+            .arg("--ca")
+            .arg(&ca)
+            .args(["--level", "unit", "--source-revision", REVISION])
+            .arg("--out")
+            .arg(dir.join(out))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let o = cli(&sc_file, "out", &bind);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario mgt/readiness-only: Pass; record"),
+        "{stdout}"
+    );
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("out").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(rec["health_pre"][0]["name"], "mgmt-endpoint-reachable");
+    assert_eq!(rec["health_post"][0]["name"], "mgmt-endpoint-reachable");
+    assert_eq!(rec["topology"][0]["role"], "mgmt-endpoint");
+    let sent = stub.log.lock().unwrap().len();
+    assert_eq!(sent, 1);
+    let refused = |file: &Path, out: &str, extra: &[String], why: &str| {
+        let o = cli(file, out, extra);
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{why}: {stderr}");
+        assert!(stderr.contains(why), "expected `{why}`: {stderr}");
+        assert!(!stderr.contains(MGMT_TOKEN));
+        assert!(!dir.join(out).exists(), "{why}: no record was written");
+    };
+    // DENY: mgmt-endpoint-reachable with no --mgmt is a usage error
+    refused(
+        &probe_only,
+        "no-mgmt",
+        &[],
+        "lists mgmt-endpoint-reachable but no management endpoint is bound",
+    );
+    // DENY: s3-endpoint-reachable with no S3 binding is refused
+    refused(
+        &s3_probe,
+        "s3-probe",
+        &bind,
+        "lists s3-endpoint-reachable but no S3 endpoint is bound",
+    );
+    // DENY: an S3 flag that would bind nothing, with no --endpoint, is refused as unused
+    for (flag, value) in [
+        ("--bucket", "scen".to_owned()),
+        ("--creds", creds.display().to_string()),
+        ("--host", "localhost".to_owned()),
+        ("--region", "us-east-1".to_owned()),
+    ] {
+        let mut extra = bind.to_vec();
+        extra.extend([flag.to_owned(), value]);
+        refused(
+            &sc_file,
+            &format!("unused{flag}"),
+            &extra,
+            &format!("{flag} is unused"),
+        );
+    }
+    // PRESERVE: a scenario with S3 steps still requires --endpoint, --creds and --bucket
+    let s3 = |omit: &str| -> Vec<String> {
+        [
+            ("--endpoint", b.ep.addr.to_string()),
+            ("--host", "localhost".to_owned()),
+            ("--creds", creds.display().to_string()),
+            ("--bucket", "scen".to_owned()),
+        ]
+        .into_iter()
+        .filter(|(f, _)| *f != omit)
+        .flat_map(|(f, v)| [f.to_owned(), v])
+        .collect()
+    };
+    for flag in ["--endpoint", "--creds", "--bucket"] {
+        refused(
+            Path::new(SHIPPED),
+            &format!("s3-without{flag}"),
+            &s3(flag),
+            &format!("{flag} is required"),
+        );
+    }
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "the refused runs sent nothing to S3"
+    );
+    assert_eq!(
+        stub.log.lock().unwrap().len(),
+        sent,
+        "the refused runs sent nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_mgmt_only_example_loads_and_dry_runs_through_the_cli() {
+    use nv_stx_scenarios::scenario::{Class, Op, Probe};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sc = Scenario::load(Path::new(MGMT_ONLY_EXAMPLE)).unwrap();
+    assert_eq!(sc.class, Some(Class::TierB));
+    assert_eq!(sc.health.probes, [Probe::MgmtEndpointReachable]);
+    assert!(!sc.has_s3_step());
+    assert_eq!(
+        sc.steps.iter().map(|s| s.op).collect::<Vec<_>>(),
+        [
+            Op::Mgmt,
+            Op::Ctl,
+            Op::Fault,
+            Op::Wait,
+            Op::Fault,
+            Op::Wait,
+            Op::Mgmt
+        ]
+    );
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("cli-mgmt-only-ctl", "running");
+    let nv = Nvstxctl::new("cli-mgmt-only-nv");
+    let dir = scratch("cli-mgmt-only-example");
+    let sc_dir = dir.join("dep").join("agent-cycle-dry-run");
+    std::fs::create_dir_all(&sc_dir).unwrap();
+    let sc_file = sc_dir.join("scenario.toml");
+    let text = std::fs::read_to_string(MGMT_ONLY_EXAMPLE)
+        .unwrap()
+        .replace("ms = 5000", "ms = 1")
+        .replace("ms = 15000", "ms = 1");
+    std::fs::write(&sc_file, text).unwrap();
+    // the management CA only: there is no S3 endpoint
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pem("CERTIFICATE", &mgmt_ca)).unwrap();
+    let token = dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token)
+        .unwrap()
+        .write_all(format!("{MGMT_TOKEN}\n").as_bytes())
+        .unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+        .args(["scenario", "run"])
+        .arg(&sc_file)
+        .arg("--ca")
+        .arg(&ca)
+        .arg("--mgmt")
+        .arg(format!("{url},{}", token.display()))
+        .arg("--fault-controller")
+        .arg(&ctl.path)
+        .arg("--dry-run-faults")
+        .arg("--nvstxctl")
+        .arg(&nv.path)
+        .args(["--nvstxctl-arg", "--profile", "--nvstxctl-arg", NV_PROFILE])
+        .args(["--level", "unit", "--source-revision", REVISION])
+        .arg("--out")
+        .arg(dir.join("dry"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario dep/agent-cycle-dry-run: HarnessFailure (step 3 fault"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("DryRun"), "{stdout}");
+    assert!(!stdout.contains(MGMT_TOKEN) && !stderr.contains(MGMT_TOKEN));
+    // every precheck ran, nothing fired
+    let status = "status os-service nv-stx-agent.service".to_owned();
+    assert_eq!(ctl.log(), [status.clone(), status]);
+    assert_eq!(ctl.state(), "running");
+    assert_eq!(nv.log(), [format!("readiness show --profile {NV_PROFILE}")]);
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "both readiness GETs ran");
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "nothing reached S3"
+    );
+    let rec_v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    let rec = evidence::parse(&rec_v).unwrap();
+    assert!(evidence::validate(&rec).is_valid());
+    schema_check(&rec_v);
+    assert_eq!(rec.outcome, Outcome::HarnessFailure);
+    assert_eq!(rec.labels, [run::FAULT_DRY_RUN_LABEL]);
+    assert!(rec.fault_injection.is_none(), "no fault happened");
+    assert!(
+        rec.harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("dry run (--dry-run-faults): 2 fault step(s) prechecked and never fired"),
+        "{:?}",
+        rec.harness_failure
+    );
+    assert_eq!(rec.health_pre[0].name, "mgmt-endpoint-reachable");
+    assert_eq!(rec.topology[0].card, "mgmt-endpoint");
+    assert_eq!(rec.assertions.len(), 3, "two GETs and the ctl step");
+    assert!(rec.assertions.iter().all(|a| a.passed));
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::STEPS_RAW)).unwrap())
+            .unwrap();
+    assert_eq!(raw["fault_dry_run"], true);
+    assert_eq!(raw["cleanup"], serde_json::json!([]));
+    for f in [run::RECORD_FILE, run::STEPS_RAW] {
+        let text = std::fs::read_to_string(dir.join("dry").join(f)).unwrap();
+        assert!(
+            !text.contains(MGMT_TOKEN) && !text.contains(NV_PROFILE),
+            "{f}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// S3.3: a put's `meta` and the shipped required-gate scenario `ext/receipts-required-gates`, against the double with a
+// required put gate (`Faults::require_meta`) and the management stub's #2581-shaped install and bind.
+
+const GATE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/ext/receipts-required-gates/scenario.toml"
+);
+const RELEASE: &str = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const GATE_VARS: [(&str, &str); 4] = [
+    ("tenant_id", "t1"),
+    ("namespace_id", "ns_01h00000000000000000000035"),
+    ("bucket_id", "bk_01h00000000000000000000035"),
+    ("release_digest", RELEASE),
+];
+const ALLOWED: &str = "scenarios/ext/receipts-required-gates/allowed-1";
+const DENIED: &str = "scenarios/ext/receipts-required-gates/denied-1";
+
+fn gate_double() -> Faults {
+    Faults {
+        require_meta: Some("dataset-id"),
+        ..Faults::default()
+    }
+}
+
+/// The management stub whose bind answers `effective_state` = `state` (`None`: #2581's body without it).
+fn bind_state(state: Option<&'static str>) -> MgmtFaults {
+    MgmtFaults {
+        effective_state: state,
+        ..MgmtFaults::default()
+    }
+}
+
+/// The independent check of the wire: the request's `Authorization` is re-derived from the headers the double
+/// RECEIVED, the ones its `SignedHeaders` names, with the AWS-vector-checked signer and the shared secret. A header
+/// sent but not signed, or signed with another value than sent, does not reproduce it.
+fn wire_signature_holds(method: &str, target: &str, h: &[(String, String)]) -> bool {
+    use nv_stx_scenarios::sigv4::{Payload, Request, SigningParams, UriMode, sign};
+    let (Some(auth), Some(date)) = (
+        http1::header(h, "authorization"),
+        http1::header(h, "x-amz-date"),
+    ) else {
+        return false;
+    };
+    if http1::header(h, "x-amz-content-sha256") != Some("UNSIGNED-PAYLOAD") {
+        return false;
+    }
+    let names: Vec<&str> = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+        .unwrap_or_default()
+        .split(';')
+        .collect();
+    // `sign` adds and signs x-amz-date and x-amz-content-sha256 itself
+    let signed: Vec<(String, String)> = h
+        .iter()
+        .filter(|(k, _)| {
+            names.contains(&k.as_str()) && k != "x-amz-date" && k != "x-amz-content-sha256"
+        })
+        .cloned()
+        .collect();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let s = sign(
+        &Request {
+            method,
+            path,
+            query,
+            headers: &signed,
+            payload: Payload::Unsigned,
+        },
+        &SigningParams {
+            region: "us-east-1",
+            service: "s3",
+            amz_date: date,
+            uri_mode: UriMode::S3,
+            content_sha256_header: true,
+            omit_session_token: false,
+        },
+        &Credentials::new(ACCESS_KEY, SECRET),
+    )
+    .unwrap();
+    s.authorization_header == auth
+}
+
+/// The double's received PUT of `key`: its headers.
+fn received_put(b: &Bed, key: &str) -> Vec<(String, String)> {
+    let target = format!("/scen/{key}");
+    b.double
+        .heads
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.method == "PUT" && r.target == target)
+        .map(|r| r.headers.clone())
+        .unwrap()
+}
+
+/// ALLOW: a put's `meta` reaches the server as signed `x-amz-meta-*` headers (the wire signature reproduces from the
+/// received headers), the body is the seeded bytes (the GET is `same-as-put`), and `steps.json.raw` names the keys,
+/// never a value. DENY: the same request with a meta header changed on the wire no longer verifies.
+#[test]
+fn put_meta_is_sent_signed_and_recorded_by_name_only() {
+    let sc = Scenario::parse(
+        r#"
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "meta"
+seed    = 7
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+op   = "put"
+key  = "m/object-1"
+size = 70000
+meta = { dataset-id = "{ds}", classification = "internal-value-x" }
+
+[[step]]
+op     = "get"
+key    = "m/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+op     = "delete"
+key    = "m/object-1"
+"#,
+    )
+    .unwrap();
+    let b = bed(Faults::default());
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            vars: [("ds".to_owned(), "dataset-value-y".to_owned())].into(),
+            ..opts()
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    let h = received_put(&b, "m/object-1");
+    assert_eq!(
+        http1::header(&h, "x-amz-meta-dataset-id"),
+        Some("dataset-value-y")
+    );
+    assert_eq!(
+        http1::header(&h, "x-amz-meta-classification"),
+        Some("internal-value-x")
+    );
+    let auth = http1::header(&h, "authorization").unwrap();
+    let signed: Vec<&str> = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+        .unwrap()
+        .split(';')
+        .collect();
+    for name in ["x-amz-meta-classification", "x-amz-meta-dataset-id"] {
+        assert!(signed.contains(&name), "{name} not signed: {auth}");
+    }
+    assert!(wire_signature_holds("PUT", "/scen/m/object-1", &h));
+    let mut tampered = h.clone();
+    for (k, v) in &mut tampered {
+        if k == "x-amz-meta-dataset-id" {
+            *v = "ds-other".to_owned();
+        }
+    }
+    assert!(!wire_signature_holds("PUT", "/scen/m/object-1", &tampered));
+    assert_eq!(o.steps[0].meta, ["classification", "dataset-id"]);
+    let raw: serde_json::Value = serde_json::from_slice(&o.steps_raw).unwrap();
+    assert_eq!(
+        raw["steps"][0]["meta"],
+        serde_json::json!(["classification", "dataset-id"])
+    );
+    let text = String::from_utf8(o.steps_raw.clone()).unwrap();
+    for v in ["dataset-value-y", "internal-value-x"] {
+        assert!(!text.contains(v), "a meta value reached steps.json.raw");
+    }
+    // PRESERVE: a step without meta records no `meta` and sends no x-amz-meta-*
+    assert!(raw["steps"][1].get("meta").is_none(), "{raw}");
+    let heads = b.double.heads.lock().unwrap().clone();
+    let get = heads.iter().find(|r| r.method == "GET").unwrap();
+    assert!(
+        !get.headers
+            .iter()
+            .any(|(k, _)| k.starts_with("x-amz-meta-"))
+    );
+    let (v, _) = validated(&o, "meta");
+    assert!(
+        !serde_json::to_string(&v)
+            .unwrap()
+            .contains("dataset-value-y")
+    );
+}
+
+/// The shipped scenario: ALLOW (PRESERVE) against a gate that refuses a PUT without `dataset-id` and a bind answering
+/// `effective_state` "active": Pass, the install's and bind's #2581 shapes sent, the allowed PUT signed with its three
+/// meta headers, the denied one refused by `AccessDenied` and never stored, and nothing left behind.
+#[test]
+fn the_required_gate_scenario_passes_against_a_required_gate() {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(gate_double());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    let observed: Vec<Option<u16>> = o.steps.iter().map(|s| s.observed_status).collect();
+    assert_eq!(observed, [201, 201, 200, 200, 403, 404, 204].map(Some));
+    let log = stub.log.lock().unwrap().clone();
+    assert_eq!(
+        log.iter()
+            .map(|q| format!("{} {}", q.method, q.target))
+            .collect::<Vec<_>>(),
+        [
+            "POST /v1/tenants/t1/plugin-installations",
+            "POST /v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings",
+        ]
+    );
+    assert_eq!(
+        log[0].body,
+        Some(serde_json::json!({
+            "release_digest": RELEASE,
+            "allowed_hooks": ["put.admit", "object.pre-publish"],
+            "automatic_bucket_activation": false,
+        }))
+    );
+    assert_eq!(
+        log[1].body,
+        Some(serde_json::json!({
+            "installation_id": "in_1",
+            "release_digest": RELEASE,
+            "subscriptions": [{ "hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 2000 }],
+        }))
+    );
+    assert!(log.iter().all(|q| q.if_match.is_none()));
+    for (q, prefix) in log.iter().zip(["s33-install-", "s33-bind-"]) {
+        let k = q.idempotency_key.as_deref().unwrap();
+        // SEAM-20 INV-ERR-24: §3.16 key is 16-128 of [A-Za-z0-9._~-]
+        assert!(
+            k.starts_with(prefix) && (16..=128).contains(&k.len()),
+            "{k}"
+        );
+        assert!(
+            k.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+        );
+    }
+    assert_eq!(o.steps[0].saved, ["installation_id"]);
+    assert_eq!(o.steps[1].saved, ["binding_id"]);
+    assert!(o.record.harness_failure.is_none());
+    let allowed = received_put(&b, ALLOWED);
+    for (k, v) in [
+        ("x-amz-meta-dataset-id", "ds-7"),
+        ("x-amz-meta-classification", "internal"),
+        ("x-amz-meta-record-count", "42"),
+    ] {
+        assert_eq!(http1::header(&allowed, k), Some(v));
+    }
+    assert!(wire_signature_holds(
+        "PUT",
+        &format!("/scen/{ALLOWED}"),
+        &allowed
+    ));
+    let denied = received_put(&b, DENIED);
+    assert_eq!(http1::header(&denied, "x-amz-meta-dataset-id"), None);
+    assert_eq!(
+        http1::header(&denied, "x-amz-meta-classification"),
+        Some("public")
+    );
+    assert!(wire_signature_holds(
+        "PUT",
+        &format!("/scen/{DENIED}"),
+        &denied
+    ));
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "put-denied")
+        .unwrap();
+    assert_eq!(neg.polarity, evidence::Polarity::Negative);
+    assert_eq!(
+        (neg.expected_guard.as_deref(), neg.observed_guard.as_deref()),
+        (Some("AccessDenied"), Some("AccessDenied"))
+    );
+    assert_eq!(neg.paired_positive.as_deref(), Some("put-allowed"));
+    assert_eq!(
+        neg.falsified_by,
+        Some(evidence::Falsification::DeliberateOmission)
+    );
+    assert!(neg.passed);
+    assert!(b.double.objects.lock().unwrap().is_empty());
+    assert!(o.cleanup.is_empty(), "{:?}", o.cleanup);
+    let raw = String::from_utf8(o.steps_raw.clone()).unwrap();
+    assert!(!raw.contains("ds-7") && !raw.contains(RELEASE) && !raw.contains("in_1"));
+    let (_, verdict) = validated(&o, "gate-pass");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// DENY: with no gate (the binding not enforced), the shipped scenario's denied PUT is accepted: a failed negative
+/// assertion observed accepted, `ProductFailure` (never NO DATA), stopped there; cleanup deletes both keys this run
+/// wrote.
+#[test]
+fn the_required_gate_scenario_fails_when_the_gate_admits_the_omission() {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:#?}", o.steps);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.result, d.observed_status),
+        (Some("put-denied"), StepResult::Mismatch, Some(200))
+    );
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "put-denied")
+        .unwrap();
+    assert_eq!(
+        neg.observed_guard.as_deref(),
+        Some(evidence::OBSERVED_ACCEPTED)
+    );
+    assert!(!neg.passed);
+    let mut cleaned: Vec<&str> = o.cleanup.iter().map(|c| c.key.as_str()).collect();
+    cleaned.sort_unstable();
+    assert_eq!(cleaned, [ALLOWED, DENIED]);
+    assert!(o.cleanup.iter().all(|c| c.deleted));
+    let (_, verdict) = validated(&o, "gate-accepted");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// The shipped scenario against a bind answering `state` (`None`: no `effective_state`): the run stops at the bind
+/// (step 2) as HarnessFailure naming `reason`, every later step not run, and the S3 double served ZERO requests (its
+/// probes only connect); nothing to clean up. Returns the record's `harness_failure`.
+fn gate_stops_at_the_bind(state: Option<&'static str>, tag: &str) -> String {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(gate_double());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(state));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:#?}", o.steps);
+    assert_eq!(
+        results(&o),
+        [
+            StepResult::AsExpected,
+            StepResult::PreconditionFailed,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+        ]
+    );
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.observed_status),
+        (Some("bind"), Some(201))
+    );
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "an S3 request was sent after the precondition failed"
+    );
+    assert!(b.double.heads.lock().unwrap().is_empty());
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "install and bind only");
+    assert!(o.cleanup.is_empty());
+    // the install's assertion only: the bind records none, the rest never ran
+    let ids: Vec<&str> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["install"]);
+    let why = o.record.harness_failure.clone().unwrap();
+    assert!(
+        why.starts_with("step 2 (mgmt /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings): precondition not met"),
+        "{why}"
+    );
+    let (_, verdict) = validated(&o, tag);
+    assert!(verdict.is_valid());
+    why
+}
+
+/// DENY: a Pending binding (its release not staged) is a setup problem, never a product failure: HarnessFailure with
+/// the scenario's reason, and no S3 request.
+#[test]
+fn a_pending_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("pending"), "gate-pending");
+    assert!(
+        why.contains(
+            "binding not active (pending: staged release != CP-007 digest): precondition `/effective_state` is \
+             not the required value"
+        ),
+        "{why}"
+    );
+}
+
+/// DENY: any state but active stops the run the same way (a suspended binding).
+#[test]
+fn a_suspended_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("suspended"), "gate-suspended");
+    assert!(why.contains("binding not active"), "{why}");
+    assert!(
+        !why.contains("suspended"),
+        "the observed value reached the record: {why}"
+    );
+}
+
+/// DENY: a server without nv-stx's effective_state PR (#2581's body, no `effective_state`) never counts as active:
+/// HarnessFailure with the `absent` reason, and no S3 request.
+#[test]
+fn an_absent_effective_state_stops_the_gate_scenario_with_the_absent_reason() {
+    let why = gate_stops_at_the_bind(None, "gate-absent");
+    assert!(
+        why.contains(
+            "effective_state absent: server lacks the effective_state PR (#2919): precondition `/effective_state` \
+             is absent"
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("binding not active"), "{why}");
 }

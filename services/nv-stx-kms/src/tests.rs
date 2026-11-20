@@ -2202,6 +2202,8 @@ fn corrupted_share_set_stays_sealed_and_zeroizes_held_shares() {
         );
     });
     assert!(b.svc().authority.get().is_some());
+    // SEAM-22 OD-KMS-05: the bed runs under peer_unseal = false (no `values.peer`), so the ceremony kept no ARR
+    assert!(b.svc().held_arr.get().is_none());
 }
 
 /// ALLOW (SEAM-22 §3.14 U2): k = 2 valid shares over the supervisor socket unseal the member: the completing answer and
@@ -2701,4 +2703,288 @@ fn s16_kms_parses_the_agent_installed_current_json_fixture() {
     let loaded = crate::config::load(&dir.0.join(nv_stx_runtime::effective_file::CURRENT))
         .expect("kms starts from the installed current.json");
     assert_eq!(loaded, a);
+}
+
+// ---- S5.7 slice 4b: kms.peer and U1 peer unseal ----------------------------------------------------------------
+
+/// The peer identity set as flags.
+const PEER_IDENTITY: [&str; 12] = [
+    "--member-id",
+    "0123456789abcdef0123456789abcdef",
+    "--peer-cert-chain",
+    "/p/chain.pem",
+    "--peer-key-file",
+    "/p/key.pem",
+    "--peer-ca",
+    "/p/ca.pem",
+    "--peer-admission-result",
+    "/p/decision.cbor",
+    "--peer-members",
+    "/p/members.json",
+];
+
+/// A valid flag base: unsealed with a share descriptor, or sealed with an agent uid.
+fn peer_base(sealed: bool, extra: &[&str]) -> Vec<String> {
+    let mut v: Vec<&str> = vec![
+        "--state-dir",
+        "/s",
+        "--ausk-public",
+        "/a",
+        "--separation",
+        "dpu",
+        "--cert-chain",
+        "/c",
+        "--key-file",
+        "/k",
+        "--client-ca",
+        "/ca",
+        "--client-uid",
+        "1001",
+    ];
+    v.extend(if sealed {
+        ["--agent-uid", "990"]
+    } else {
+        ["--share-fd", "3"]
+    });
+    v.extend(extra);
+    v.into_iter().map(str::to_owned).collect()
+}
+
+/// The `kms.peer` flag sets (S5.7 slice 4b, SEAM-22 INV-KMS-09). ALLOW: a giver (identity set, listener pair,
+/// `--peer-unseal true`) on an unsealed start, and a receiver (identity set, giver pair) on a sealed start; no peer
+/// flag at all leaves the member out of peer unseal with `peer_unseal` false (the OD-KMS-05 switch's default). DENY
+/// (usage, exit 64): every partial or contradictory set.
+#[test]
+fn peer_flag_sets_are_whole_or_refused() {
+    let with = |sealed: bool, extra: &[&str]| -> Vec<String> {
+        let mut e: Vec<&str> = PEER_IDENTITY.to_vec();
+        e.extend(extra);
+        peer_base(sealed, &e)
+    };
+    let giver = serve::parse_args(&with(
+        false,
+        &[
+            "--peer-listen",
+            "10.0.0.1:7461",
+            "--peer-interface",
+            "p0",
+            "--peer-unseal",
+            "true",
+        ],
+    ))
+    .unwrap();
+    assert!(giver.peer.peer_unseal);
+    assert_eq!(giver.peer.listen.as_deref(), Some("10.0.0.1:7461"));
+    assert_eq!(giver.peer.members, Some(PathBuf::from("/p/members.json")));
+    let receiver = serve::parse_args(&with(
+        true,
+        &[
+            "--peer-unseal-from",
+            "10.0.0.2:7461",
+            "--peer-unseal-from-uri",
+            "nvstx://dev-x/cl/node/nd/role/kms",
+        ],
+    ))
+    .unwrap();
+    assert!(!receiver.peer.peer_unseal, "peer_unseal defaults to false");
+    assert_eq!(receiver.peer.unseal_from.as_deref(), Some("10.0.0.2:7461"));
+    let none = serve::parse_args(&peer_base(false, &[])).unwrap();
+    assert_eq!(none.peer, crate::peer::PeerArgs::default());
+    assert!(!none.peer.peer_unseal);
+    let listen = ["--peer-listen", "10.0.0.1:7461", "--peer-interface", "p0"];
+    let from = [
+        "--peer-unseal-from",
+        "10.0.0.2:7461",
+        "--peer-unseal-from-uri",
+        "nvstx://dev-x/cl/node/nd/role/kms",
+    ];
+    let mut partial_identity: Vec<&str> = PEER_IDENTITY[2..].to_vec();
+    partial_identity.extend(listen);
+    let cases: Vec<(bool, Vec<&str>)> = vec![
+        // the identity set without one of its six
+        (false, partial_identity),
+        // the listener without its interface, the giver without its URI
+        (false, [&PEER_IDENTITY[..], &listen[..2]].concat()),
+        (true, [&PEER_IDENTITY[..], &from[..2]].concat()),
+        // the identity set alone (no listener, no giver)
+        (false, PEER_IDENTITY.to_vec()),
+        // a listener without the identity set
+        (false, listen.to_vec()),
+        // peer_unseal true without a listener (ARR kept for nobody)
+        (
+            true,
+            [
+                &PEER_IDENTITY[..],
+                &from[..],
+                &["--peer-unseal", "true"][..],
+            ]
+            .concat(),
+        ),
+        // a giver on an unsealed start
+        (false, [&PEER_IDENTITY[..], &from[..]].concat()),
+        // not a boolean
+        (
+            false,
+            [
+                &PEER_IDENTITY[..],
+                &listen[..],
+                &["--peer-unseal", "yes"][..],
+            ]
+            .concat(),
+        ),
+    ];
+    for (sealed, extra) in cases {
+        let e = serve::parse_args(&peer_base(sealed, &extra));
+        assert!(e.is_err(), "{extra:?} sealed={sealed}");
+    }
+}
+
+/// `values.peer` follows the flag form's rules (78 on refusal): the whole set with a giver parses into the same
+/// `PeerArgs`, and a set without listener or giver is refused.
+#[test]
+fn values_peer_follows_the_flag_rules() {
+    let s = Scratch::new("values-peer");
+    let pki = pki(&s.0, &NodeId::from_bytes(random16()).unwrap());
+    let run = s.0.join("run");
+    let mut values = kms_values(&s.0.join("st"), &s.0.join("a.pub"), &pki, &run, 1001, 990);
+    let identity = serde_json::json!({
+        "member_id": "0123456789abcdef0123456789abcdef",
+        "cert_chain": "/p/chain.pem",
+        "key_file": "/p/key.pem",
+        "ca": "/p/ca.pem",
+        "admission_result": "/p/decision.cbor",
+        "members": "/p/members.json",
+    });
+    let mut peer = identity.clone();
+    peer["unseal_from"] = serde_json::json!({
+        "address": "10.0.0.2:7461",
+        "uri": "nvstx://dev-x/cl/node/nd/role/kms",
+    });
+    values["peer"] = peer;
+    let a = crate::config::parse(&effective_config(values.clone())).unwrap();
+    assert_eq!(a.peer.unseal_from.as_deref(), Some("10.0.0.2:7461"));
+    assert_eq!(a.peer.ca, Some(PathBuf::from("/p/ca.pem")));
+    assert!(!a.peer.peer_unseal);
+    values["peer"] = identity;
+    let e = crate::config::parse(&effective_config(values)).unwrap_err();
+    assert!(e.contains("values.peer"), "{e}");
+}
+
+/// SEAM-22 OD-KMS-05 (a), INV-KMS-31/41: the start's and the ceremony's open keep ARR only under `peer_unseal = true`.
+/// DENY: under false nothing is held. ALLOW: under true the held ARR is the manifest's recovery generation's, and the
+/// store opens the same either way.
+#[test]
+fn arr_is_held_only_under_peer_unseal_true() {
+    let s = Scratch::new("keep-arr");
+    let state_dir = s.0.join("state-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let f = genesis(&state_dir, DEV);
+    let (a, held) = serve::open_authority_keep(
+        &state_dir,
+        &f.ausk_public,
+        &f.all_shares(),
+        Separation::Dpu,
+        false,
+    )
+    .unwrap();
+    assert!(held.is_none(), "peer_unseal = false holds nothing");
+    assert_eq!(a.authority_id().as_bytes(), &f.authority);
+    // the opened store holds the file lock: release it before the second open
+    drop(a);
+    let (a, held) = serve::open_authority_keep(
+        &state_dir,
+        &f.ausk_public,
+        &f.all_shares(),
+        Separation::Dpu,
+        true,
+    )
+    .unwrap();
+    let m = UnsealManifest::from_cbe_bytes(&fs::read(manifest_path(&state_dir)).unwrap()).unwrap();
+    assert_eq!(
+        held.expect("peer_unseal = true holds ARR")
+            .recovery_generation(),
+        m.recovery_generation
+    );
+    assert_eq!(a.authority_id().as_bytes(), &f.authority);
+}
+
+/// The ceremony under `peer_unseal = true`: k shares unseal the member and ARR is held beside the authority (the
+/// switch publishes both); the same ceremony under false holds none (`k_shares_..._sealed_...` above).
+#[test]
+fn the_ceremony_keeps_arr_under_peer_unseal_true() {
+    let s = Scratch::new("ceremony-keep-arr");
+    let state_dir = s.0.join("state-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let f = genesis(&state_dir, DEV);
+    let pki = pki(&s.0, &NodeId::from_bytes(f.node).unwrap());
+    let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
+    let facts = serve::check_sealed(&state_dir, &f.ausk_public).unwrap();
+    let ceremony = crate::ceremony::Ceremony::sealed(
+        facts.k,
+        crate::ceremony::Unsealer {
+            state_dir: state_dir.clone(),
+            ausk_public: f.ausk_public.clone(),
+            separation: Separation::Dpu,
+            officers: facts.officers.clone(),
+            peer_unseal: true,
+        },
+    )
+    .unwrap();
+    let svc = Service::sealed(
+        Arc::new(tls),
+        ceremony,
+        vec![1001],
+        990,
+        proc_ids::current().unwrap(),
+    );
+    assert!(svc.held_arr.get().is_none());
+    let p = crate::ceremony::handle(&svc, submit(&f.shares[0]));
+    progress_is(&p, 0, SealState::Unsealed, UnsealRefusal::None);
+    assert!(svc.authority.get().is_some());
+    assert!(
+        svc.held_arr.get().is_some(),
+        "ARR held under peer_unseal = true"
+    );
+}
+
+/// A product build (no `dev-admission-signers`) has no peer membership source: loading a peer set naming the members
+/// file is refused (78 at start), the refusal names the missing feature, and no file is read for it.
+#[cfg(not(feature = "dev-admission-signers"))]
+#[test]
+fn a_product_build_refuses_the_peer_members_file() {
+    let s = Scratch::new("peer-product");
+    let state_dir = s.0.join("state-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let f = genesis(&state_dir, DEV);
+    let facts = serve::check_sealed(&state_dir, &f.ausk_public).unwrap();
+    let a = serve::parse_args(&peer_base(
+        false,
+        &[
+            &PEER_IDENTITY[..],
+            &["--peer-listen", "127.0.0.1:7461", "--peer-interface", "lo"][..],
+        ]
+        .concat(),
+    ))
+    .unwrap();
+    let e = crate::peer::load(
+        &a.peer,
+        &Admission::NotConfigured,
+        &facts,
+        crate::peer::OpenInputs {
+            state_dir,
+            ausk_public: f.ausk_public.clone(),
+            separation: Separation::Dpu,
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains(crate::peer::MEMBERS_FEATURE), "{e}");
 }

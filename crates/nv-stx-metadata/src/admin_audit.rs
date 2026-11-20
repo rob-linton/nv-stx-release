@@ -53,6 +53,17 @@ pub fn is_admin_audit(purpose: ScopePurpose) -> bool {
     )
 }
 
+/// (S5.8 slice 2) Whether (`domain`, `family`) is one of the three T2 audit families (Administrative AuditEvent `0x20`,
+/// AuditHead `0x21`, AuditBatch `0x22`): the rows a transaction with a joined audit scope
+/// (`GuardedTxn::join_admin_audit`) builds, gates and decodes under that scope.
+pub fn is_admin_audit_family(domain: DomainClass, family: u8) -> bool {
+    domain == DomainClass::Administrative
+        && matches!(
+            family,
+            FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_HEAD | FAMILY_ADMIN_AUDIT_BATCH
+        )
+}
+
 /// (S4.2-B, WP-D3-02 task 5) Whether `scope` is a tenant target's `LimitsAdmin` scope: Administrative, its tenant named,
 /// no namespace. Such a scope appends its change's T2 event in its own transaction (`append_admin_audit`), so it builds
 /// the AuditEvent `0x20` and AuditHead `0x21` keys and the AuditBatch `0x22` range of its own tenant, and nothing else of
@@ -66,14 +77,31 @@ pub fn is_tenant_limits_admin(scope: &MetadataScope) -> bool {
         && scope.limits_namespace().is_none()
 }
 
+/// (S4.2-C) Whether `scope` is a `SystemRoleBindingAdmin` scope (purpose 38): Administrative, no tenant, no namespace,
+/// an actor and a subject named. Such a scope appends its grant's T2 event to the SYSTEM's administrative stream in its
+/// own transaction, so it builds the system's AuditEvent `0x20` and AuditHead `0x21` keys and AuditBatch `0x22` range,
+/// and nothing of any tenant's.
+#[must_use]
+pub fn is_system_role_binding_admin(scope: &MetadataScope) -> bool {
+    scope.purpose() == ScopePurpose::SystemRoleBindingAdmin
+        && scope.domain() == DomainClass::Administrative
+        && scope.tenant_id().is_none()
+        && scope.namespace_id().is_none()
+        && scope.profile_actor().is_some()
+        && scope.binding_subject().is_some()
+}
+
 /// The Administrative scope of an Administrative audit scope: its tenant's, or the system's when it names no tenant.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` for any other purpose, a non-Administrative scope or one that names a namespace.
 // SEAM-03 INV-MD-02: only the two audit purposes, Administrative and namespace-free, build these keys; the tenant comes
-// from the scope, never from the key's caller. (S4.2-B) A tenant target's LimitsAdmin scope too, its tenant's only
+// from the scope, never from the key's caller. (S4.2-B) A tenant target's LimitsAdmin scope too, its tenant's only;
+// (S4.2-C) a SystemRoleBindingAdmin scope too, the system's only (it names no tenant)
 pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
-    if !(is_admin_audit(scope.purpose()) || is_tenant_limits_admin(scope))
+    if !(is_admin_audit(scope.purpose())
+        || is_tenant_limits_admin(scope)
+        || is_system_role_binding_admin(scope))
         || scope.domain() != DomainClass::Administrative
         || scope.namespace_id().is_some()
     {

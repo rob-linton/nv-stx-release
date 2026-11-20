@@ -24,6 +24,7 @@
 
 use core::fmt;
 
+use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_kms_proto::frame::Flags;
 use nv_stx_types::id::{KeyAuthorityId, KmsMemberId};
 
@@ -347,8 +348,10 @@ pub struct PeerMemberView {
     pub member_id: KmsMemberId,
     /// SHA-256 of the member's `kms`-plane certificate SPKI (`MemberRecord.kms_cert_spki_sha256`).
     pub kms_cert_spki_sha256: [u8; 32],
-    /// The committed hardening record digest (`MemberRecord.hardening_digest`, SEAM-19 `CardHardeningRecord`).
-    pub hardening_digest: [u8; 32],
+    /// The committed hardening record digest (`MemberRecord.hardening_digest`, SEAM-19 `CardHardeningRecord`). A
+    /// committed `MemberRecord` always carries one; `None` only in a development (`dev-*`) membership stand-in, where
+    /// check 8 accepts an absent presented digest ([`check_peer_admission`]).
+    pub hardening_digest: Option<[u8; 32]>,
     /// The admission the member joined under (`MemberRecord.admission_id`, SEAM-22 §3.12).
     pub admission_id: [u8; 16],
 }
@@ -390,6 +393,10 @@ pub struct PeerHelloView {
     pub member_id: KmsMemberId,
     /// Its trust domain.
     pub trust_domain: TrustDomain,
+    /// The signed SEAM-13 service decision for the sender's `kms` leaf (§3.13 hello `admission_result`), as sent: the
+    /// receiver verifies it and binds it to its own TLS session's peer leaf before it fills
+    /// [`PeerAdmissionFacts::admission`]; empty when the sender holds none (then there is no decision, check 2).
+    pub admission_result: Vec<u8>,
 }
 
 /// Everything the §3.13 peer admission checks read, gathered by the caller from the TLS session, the verifier
@@ -516,7 +523,10 @@ impl std::error::Error for PeerAdmitError {}
 /// 5. the same `authority_id` and `AuthorityEpoch`;
 /// 6. the same trust domain;
 /// 7. the negotiated TLS profile was verified;
-/// 8. the hardening digest equals the member's record.
+/// 8. the hardening digest equals the member's record. [PROPOSED reading of §3.13 check 8, from INV-KMS-38 (a
+///    production member needs a passing hardening record) and INV-KMS-27 (the colocated development profile is a
+///    development boundary)]: when this member's trust domain is `dev-*`, an absent presented digest is accepted (a
+///    present one must still equal the record's); in any other domain an absent digest is refused.
 ///
 /// # Errors
 /// The first check that fails.
@@ -575,7 +585,16 @@ pub fn check_peer_admission(
     if !f.tls_profile_verified {
         return Err(PeerAdmissionRefusal::TlsProfileUnverified);
     }
-    if f.presented_hardening_digest != Some(member.hardening_digest) {
+    let hardening_ok = match (f.presented_hardening_digest, member.hardening_digest) {
+        // a presented digest must equal the member's record, in every trust domain
+        (Some(presented), Some(recorded)) => presented == recorded,
+        // SEAM-22 INV-KMS-38: hardening is a production-membership requirement (INV-KMS-27); dev-* is a development
+        // boundary. In a dev-* domain an absent presented digest is accepted (no source produces one yet); in any
+        // other domain it is refused (fail closed until the SEAM-19 CardHardeningRecord lands)
+        (None, _) => is_dev_trust_domain(f.trust_domain.as_str()),
+        (Some(_), None) => false,
+    };
+    if !hardening_ok {
         return Err(PeerAdmissionRefusal::HardeningMismatch);
     }
     Ok(PeerAdmitted {
@@ -603,6 +622,8 @@ pub struct PeerSession {
     admitted: bool,
     /// The peer was admitted as an approved pending join, not a committed member: no unseal frame either way.
     pending_join: bool,
+    /// The member the admission checks admitted on this session.
+    peer: Option<KmsMemberId>,
     /// This side sent an `UNSEAL_REQUEST` that no `UNSEAL_TRANSFER` has answered yet.
     request_sent: bool,
     /// The peer sent an `UNSEAL_REQUEST` that this side has not answered yet.
@@ -619,6 +640,7 @@ impl PeerSession {
             hello_received: false,
             admitted: false,
             pending_join: false,
+            peer: None,
             request_sent: false,
             request_received: false,
             closed: false,
@@ -633,6 +655,18 @@ impl PeerSession {
     /// Whether the peer admission checks passed for this session.
     pub const fn admitted(&self) -> bool {
         self.admitted
+    }
+
+    /// The member an `UNSEAL_TRANSFER` may go to now (SEAM-22 INV-KMS-10): `Some` only while the session is open, its
+    /// peer passed admission as a member of the committed membership (never an approved pending join), and the peer's
+    /// `UNSEAL_REQUEST` was received and not yet answered. The member is the one admission checked, never a caller's
+    /// claim.
+    pub const fn unseal_requester(&self) -> Option<KmsMemberId> {
+        if self.closed || !self.admitted || self.pending_join || !self.request_received {
+            None
+        } else {
+            self.peer
+        }
     }
 
     /// Runs the §3.13 peer admission checks ([`check_peer_admission`]) on `facts` for the peer of this session and,
@@ -656,6 +690,7 @@ impl PeerSession {
             Ok(a) => {
                 self.admitted = true;
                 self.pending_join = a.pending_join;
+                self.peer = Some(a.member_id);
                 Ok(a)
             }
             Err(e) => {
@@ -796,4 +831,4 @@ impl PeerSession {
 
 #[cfg(test)]
 #[path = "peer_tests.rs"]
-mod tests;
+pub(crate) mod tests;

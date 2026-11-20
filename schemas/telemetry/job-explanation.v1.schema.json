@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.dev/schemas/telemetry/job-explanation.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-18",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx.job-explanation.v1",
+  "description": "SEAM-18 §3.14 / SEAM-17 dev.jobs.explain (S3.7, WP-D2-07 task 2), offline form: one processing job's attempts as the storage span spool recorded them (`nv-stxctl development explain --job <jb_…> --mount <pool mount>`). `attempts` are the job's `object.committed` delivery `ext.hook` lines by start, each a step of causal-explanation.v1 (its hook names the job, the lease fence and the attempt). `version_generation` is the version the job delivered; `origin` is the request whose publication line names that version (null when the spool no longer holds it); `latest_outcome` is the last attempt's hook outcome. `lease_steps` (S3.7, WP-D2-07 task 1) are the steps the job took under its leases, from the spool's `ext.job.<step>` lines, by start: the step, who asked (the committed feed or the job's worker), its timing and status, the registered code of a refusal, and the lease's fence and attempt. [PROPOSED]",
+  "type": "object",
+  "required": ["schema", "job_id", "version_generation", "origin", "latest_outcome", "attempts", "lease_steps", "instrumentation"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "nv-stx.job-explanation.v1" },
+    "job_id": { "type": "string", "pattern": "^jb_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
+    "version_generation": { "oneOf": [{ "type": "string", "pattern": "^[0-9a-f]{32}$" }, { "type": "null" }] },
+    "origin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["request_id", "trace_id"],
+          "additionalProperties": false,
+          "properties": {
+            "request_id": { "type": "string" },
+            "trace_id": { "type": "string" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "latest_outcome": { "type": ["string", "null"] },
+    "attempts": { "type": "array", "items": { "$ref": "causal-explanation.v1.schema.json#/$defs/step" } },
+    "lease_steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["step", "by", "start_unix_ns", "duration_ns", "status", "code", "lease_fence", "attempt"],
+        "additionalProperties": false,
+        "properties": {
+          "step": { "enum": ["lease", "heartbeat", "checkpoint", "output", "finish"] },
+          "by": { "enum": ["feed", "worker"] },
+          "start_unix_ns": { "type": "integer", "minimum": 0 },
+          "duration_ns": { "type": "integer", "minimum": 0 },
+          "status": { "enum": ["OK", "FAILED"] },
+          "code": { "oneOf": [{ "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }, { "type": "null" }] },
+          "lease_fence": { "type": "integer", "minimum": 0 },
+          "attempt": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "instrumentation": {
+      "type": "object",
+      "required": ["sampling", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "sampling": { "const": "all" },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["svc", "state"],
+            "additionalProperties": false,
+            "properties": {
+              "svc": { "const": "storage" },
+              "state": { "enum": ["read", "missing", "unreadable"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

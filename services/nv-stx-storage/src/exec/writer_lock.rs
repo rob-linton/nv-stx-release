@@ -44,8 +44,8 @@ use super::credits::{CreditClass, GrantFor, GrantSlot};
 use super::lock_fp::LockFpMatched;
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
-    capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
-    revalidate_refusal, stale, structure,
+    capability_refusal, concealed, envelope_scope, holder_ctx, id16, refused, revalidate_refusal,
+    stale, structure,
 };
 
 /// The HKDF `info` label of the bed lock-token key (SEAM-06 INV-LK-15; SEAM-13 §3.19's `lock-token` ring is owed).
@@ -266,17 +266,16 @@ pub(crate) fn admit_writer_lock(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s.session.and_then(|session| match credit {
-        px::credit_ref::Kind::GrantId(g) => {
-            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
-        }
-        // OD-RPC-15 (b), bit 12: reserved here, declined before any work
-        px::credit_ref::Kind::ReserveInline(_) => {
-            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
-        }
-    }) else {
-        return Err(overload(AdmitCheck::Credit));
-    };
+    // OD-RPC-15 (b), bit 12: a ReserveInline credit is reserved here, declined before any work
+    let grant = super::take_credit(
+        &s.credits,
+        s.session,
+        credit,
+        what,
+        received_at,
+        "writer_lock.credit",
+        None,
+    )?;
     // the SEAM-14 owner's condition (c): step 5 of `verify_writer_lock` compared `token_fp` (over these bytes) with the
     // capability's, so these bytes are the ones the capability names
     let presented =
@@ -511,8 +510,13 @@ pub(crate) fn open_presented(
 /// to drain; a heartbeat held up by a busy bucket elsewhere would only orphan a live lock.
 ///
 /// S6.23 M3: the other nodes are every node with a NodeWindow row in the namespace, read from `windows` (CP-019's
-/// fresh scan on a bed), never the bed's static `holders[]`; `None` (a product start, which keeps no window): the
-/// transaction alone. `own` is this node's service identity (the issuer's node), never its window: a node with no
+/// fresh scan on a bed), never the bed's static `holders[]`; `None` (a lone product node, which keeps no window): the
+/// transaction alone, no NodeWindow or ClusterMembership read. S6.29-P4b: a multi-holder product node passes its
+/// window's rows too, with `membership`: step 3 then also point-reads the ClusterMembership `0x22` record locked in the
+/// lock transaction, after the bucket record's lock and before the fresh scan, and skips the rows of members in a state
+/// that holds no ack (Fenced, Removed, Drained, Declared-api: the set `super::membership::activate` lets pass); with no
+/// record every row counts. A bed passes `membership` off (every row counts, as before). `own` is this node's service
+/// identity (the issuer's node), never its window: a node with no
 /// window of its own (two-sync at its start, or one-sync off, so no `BenchAck` or no window) still runs steps 3 and 4
 /// against the others, skipping only its own barrier half (pilot review HIGH-1: the other nodes' answered one-sync PUTs
 /// are not this node's to see). `deadline` is the request's.
@@ -529,13 +533,14 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
     rt: &tokio::runtime::Handle,
     bench: Option<&Arc<super::bench_ack::BenchAck>>,
     windows: Option<&dyn FreshWindows>,
+    membership: bool,
     own: Option<nv_stx_types::id::NodeId>,
     deadline: Deadline,
     req: LockRequest<'_>,
     op: &LockOp<'_>,
 ) -> Result<LockOutcome, NvStxError> {
     let cross = match (op, windows) {
-        // a heartbeat, or a product start (no window anywhere): the transaction alone, no window row read (PRESERVE)
+        // a heartbeat, or a lone product node (no window): the transaction alone, no window row read (PRESERVE)
         (LockOp::Heartbeat { .. }, _) | (_, None) => None,
         // every state change drains, slice 3's reconcile and break included. For those two it is redundant today (both
         // start from an active or orphaned lock, whose permit view refuses every one-sync PUT of the key, and a
@@ -576,6 +581,7 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
                 own: *own,
                 others,
                 fresh: Some(*fresh),
+                membership,
             },
             deadline,
             &req,
@@ -595,23 +601,21 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
     }
 }
 
-/// S6.23 M3: a bed's [`FreshWindows`]: CP-019's `bed_node_windows` (every NodeWindow row of `ns`, at one fresh
-/// snapshot taken by the call, paged and bounded).
-#[cfg(feature = "bed-config-source")]
-pub(crate) struct BedWindows<'a> {
+/// S6.23 M3: the [`FreshWindows`] of a node that keeps a window (a bed node; S6.29-P4b: a multi-holder product node):
+/// CP-019's `bed_node_windows` (every NodeWindow row of `ns`, at one fresh snapshot taken by the call, paged and
+/// bounded).
+pub(crate) struct MetaWindows<'a> {
     pub(crate) meta: &'a nv_stx_cp_019_tikv_metadata::authority::TikvAuthority,
     pub(crate) ns: NamespaceScope,
 }
 
-#[cfg(feature = "bed-config-source")]
-impl core::fmt::Debug for BedWindows<'_> {
+impl core::fmt::Debug for MetaWindows<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BedWindows").finish_non_exhaustive()
+        f.debug_struct("MetaWindows").finish_non_exhaustive()
     }
 }
 
-#[cfg(feature = "bed-config-source")]
-impl FreshWindows for BedWindows<'_> {
+impl FreshWindows for MetaWindows<'_> {
     fn rows(
         &self,
     ) -> core::pin::Pin<
@@ -682,12 +686,8 @@ fn drain_and_change<Md: MetadataAuthority>(
                     return Err(e);
                 }
                 // a fresh barrier round after one row period (the other node's next rewrite), never a tight loop
-                #[cfg(feature = "bed-config-source")]
-                let period = super::node_window::ROW_PERIOD;
-                // no window outside a bed (a product start passes no rows source, so no drain reaches here): the bound
-                #[cfg(not(feature = "bed-config-source"))]
-                let period = left;
-                std::thread::sleep(period.min(left));
+                // (S6.29-P4b: a multi-holder product node's too)
+                std::thread::sleep(super::node_window::ROW_PERIOD.min(left));
             }
             done => return done,
         }

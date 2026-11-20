@@ -1,0 +1,84 @@
+# A bucket binding's effective state at create (Active on one node), read from the create's 201 and from its replay
+# (S2.9 part A, WP-D1-09 §9.5.17 configuration scenarios; S3.3 #2919: the create's 201 is
+# {"binding_id","generation":"1","effective_state"}, and a replay reads the stored binding's current state).
+# Format: tests/scenarios/src/scenario/mod.rs (`mgmt` steps). Routes (SEAM-17 API-B29, cluster authority):
+#   POST /v1/tenants/{tenant_id}/plugin-installations
+#   POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings
+# On a single serving node (the DEV-1 bed) the answer is always `active` (storage scc_metadata/plugin_binding.rs, the
+# staged-release choice before the settings check): with `[dev_gate] release_digest` set, the installation create
+# accepts only that release and CP-019's pin makes the binding's release the installation's, so it is the staged one;
+# without it (S2.7 3e) storage stages the binding's own release digest from its installed tree. Either way CP-019's
+# `StagedRelease::staged_here` is true, and a release that cannot be staged is refused (EXT_PROVIDER_MISSING, 503),
+# never created `pending`. `pending` needs the bind to land on a serving node that has not staged the installation's
+# release (a second node), which this scenario cannot arrange; it is not checked here (pilot review HIGH-1).
+# Enable and disable are not in this scenario: main has no route that changes a tenant installation's or a bucket
+# binding's state (the route registry has only the two creates above).
+# Bed preconditions (pilot review of #3094):
+#   - actor `a`'s management session is tenant A's ACTIVE ROOT principal, and `{bucket_id}` is a bucket that principal
+#     OWNS (an installation is accepted only from the tenant root, a binding only from the bucket's owner principal;
+#     on the standard bed the seeded bucket's owner is another principal, so seed this bucket with the root as owner);
+#   - `{bucket_id}` is a THROWAWAY bucket made for this run: no route deletes a binding, and the required sync
+#     `put.admit` binding this run creates stays on the bucket, gating every later PUT to it;
+#   - the release needs no required binding settings (the body carries no `settings`);
+#   - `{run}` is unique per run, so an earlier run's idempotency keys never replay into this one.
+# Actor `b` is tenant B's admin: its create on tenant A's bucket is answered as an absent target (404 `not_found`).
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket-a> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket-b>
+#      --mgmt-actor a=<https://host[:port]>,<root token-a 0600 file> --mgmt-actor b=<https://host[:port]>,<token-b 0600 file>
+#      --var tenant=<tenant A id> --var namespace=<namespace A id> --var bucket_id=<throwaway bucket A id>
+#      --var release_digest=<sha256:...> --var run=<unique slug>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "plugin-binding-state"
+seed    = 20261119
+purpose = "A tenant root binds a plugin release to its own throwaway bucket; the create's 201 and its replay both report the binding as active (one serving node with its release staged), and another tenant's admin sees no bucket."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+actor           = "a"
+id              = "install"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations"
+body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
+idempotency_key = "ext-state-install-{run}"
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation = "/installation_id" }
+
+[[step]]
+actor           = "a"
+id              = "bind"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
+idempotency_key = "ext-state-bind-{run}"
+expect          = { status = 201, json = { "/generation" = "1", "/effective_state" = "active" } }
+save            = { binding = "/binding_id" }
+
+[[step]]
+actor           = "a"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
+idempotency_key = "ext-state-bind-{run}"
+expect          = { status = 201, json = { "/binding_id" = "{binding}", "/effective_state" = "active" } }
+
+[[step]]
+actor           = "b"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
+idempotency_key = "ext-state-bind-foreign-{run}"
+expect          = { status = 404 }
+negative        = { paired_positive = "bind", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
