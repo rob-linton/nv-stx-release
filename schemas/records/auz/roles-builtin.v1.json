@@ -54,6 +54,7 @@
         "mgmt:tenants.list",
         "mgmt:tenants.namespaces.list",
         "mgmt:namespaces.get",
+        "mgmt:tenants.users.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write"
       ],

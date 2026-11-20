@@ -27,6 +27,8 @@ pub mod tenant_installation;
 /// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
 pub mod tenant_namespaces;
 /// S4.19 task 1 slice 3: the tenant user reads (`tenants.users.get`, `.list`), decided by CP-019.
+pub mod tenant_user_reads;
+/// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
 pub mod tenant_users;
 /// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
 pub mod tenants;

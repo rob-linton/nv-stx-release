@@ -174,6 +174,9 @@ pub const CODES: &[(u32, &str)] = &[
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
     (145, "dev.sessions.bundles.capture"),
+    // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
+    // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
+    (146, "tenants.users.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

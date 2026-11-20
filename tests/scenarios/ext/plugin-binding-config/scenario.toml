@@ -28,6 +28,7 @@
 #   - storage is a `dev-gate` build with `[dev_gate] release_digest` = `{release_digest}`, pdk-probe's release, and
 #     `[dev_gate] descriptor` = that release's packed `config/descriptor.json` (without a descriptor the binding pins the
 #     configless schema and every change is MGT_FIELD_INVALID; with another release's, EXT_PROVIDER_MISSING, 503);
+#     on a bed: `bed-meta.py arm --dev-gate SOCKET,DIGEST,UID[,...],+descriptor=/ABS/PATH`, a path on the storage host;
 #     `{schema_digest}` is that descriptor's `schema_digest` (sha256:...), the digest the binding must pin;
 #   - actor `a`'s management session is tenant A's ACTIVE ROOT principal, and `{bucket_id}` is a THROWAWAY bucket that
 #     principal OWNS (no route deletes a binding: the required sync `put.admit` binding stays on the bucket);

@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65541, 65542, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -567,6 +567,9 @@ pub mod audit_details {
     /// The `details` oneof.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Details {
+        /// 0x00010007 `auz.principal.created` (SEAM-14; S3.6 slice 2).
+        #[prost(message, tag = "65543")]
+        AuzPrincipalCreated(super::AuzPrincipalCreated),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -1080,6 +1083,25 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `AuzPrincipalCreated` (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
+/// its first S3 credential, created by CP-019 in the create's own transaction (T1). The IDs and the access key ID only,
+/// never the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzPrincipalCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the new principal, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: its first credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,

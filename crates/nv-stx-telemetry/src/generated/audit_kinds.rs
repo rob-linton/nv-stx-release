@@ -22,6 +22,9 @@ pub const AUZ_SYSTEM_READ_ALLOWED: u32 = 0x0001_0005;
 /// `auz.system_read.denied` (owner SEAM-14).
 pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
 
+/// `auz.principal.created` (owner SEAM-14).
+pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -409,6 +412,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A2,
         details_schema: "audit-event.v1.proto#AuzSystemReadDenied",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_PRINCIPAL_CREATED,
+        name: "auz.principal.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
