@@ -1133,6 +1133,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
@@ -1172,6 +1173,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials",
         // S3.6 slice 4: a tenant user's S3 key revoke (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke",
+        "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",

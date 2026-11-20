@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// q143 PR 3: one bucket's integrity setting (`get`, `update`)
+pub mod bucket_integrity;
 // S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
 pub mod kms_admin;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)

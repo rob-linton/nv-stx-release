@@ -864,6 +864,16 @@ impl Flat {
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
+                Some(Details::MgtBucketIntegrityUpdated(x)) => {
+                    let p = f.m("details.mgt_bucket_integrity_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.t(&format!("{p}require_whole_sha256"), x.require_whole_sha256);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtSystemIngressGroupUpdated(x)) => {
                     let p = f.m("details.mgt_system_ingress_group_updated");
                     if let Some(c) = &x.common {
