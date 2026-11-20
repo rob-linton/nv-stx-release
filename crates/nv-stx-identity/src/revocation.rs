@@ -52,6 +52,9 @@ const MAX_TRUST_DOMAIN: usize = 64;
 
 /// Entry reason: a newer admission of the same subject superseded it (the development verifier's re-admission).
 pub const REASON_SUPERSEDED: u64 = 1;
+/// (S5.4 P4) Entry reason: the node was replaced by a new card (SEAM-13 §3.22 step 1): a `Node` entry with no
+/// `below_key_epoch`, every decision of the old `NodeId`; the node stays quarantined if it returns (INV-ID-34).
+pub const REASON_NODE_REPLACED: u64 = 2;
 
 // Payload keys (§3.16 table).
 const K_VERSION: u64 = 1;

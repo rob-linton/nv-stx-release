@@ -176,6 +176,9 @@ pub(crate) struct Double {
     pub(crate) lineage_aware: Mutex<Vec<bool>>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// (S6.23 MAJOR-B) With `serves_plan`: the `ResolveRead` calls (0-based) refused with this whole error instead
+    /// (checked before `resolve_refusals`).
+    pub(crate) resolve_errors: Vec<(usize, NvStxError)>,
     /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
     pub(crate) serves_marker_only: bool,
     /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
@@ -202,6 +205,9 @@ pub(crate) struct Double {
     /// (WP-M0-20 4c slice 2b) The names of the buckets answered with an encrypted profile (AES-256-GCM v1) instead of
     /// the golden answer's `none`.
     pub(crate) encrypted: Vec<Vec<u8>>,
+    /// (S4.8 task 3) The names of the buckets answered with the built-in CP-010 compression selected instead of the
+    /// golden answer's `none`.
+    pub(crate) compressed: Vec<Vec<u8>>,
     /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
     pub(crate) folders: Vec<FolderRow>,
     /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
@@ -552,7 +558,11 @@ pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
 /// `code`'s kind for `method` (`meta_status_for`: a `ResolveRead` miss is `NOT_FOUND`), carrying `code`'s
 /// `ErrorStatus`.
 pub(crate) fn refusal(method: u32, code: ErrorCode) -> Vec<u8> {
-    let e = NvStxError::builder(code).build();
+    refusal_of(method, &NvStxError::builder(code).build())
+}
+
+/// [`refusal`] of the whole error `e` (its hints included).
+pub(crate) fn refusal_of(method: u32, e: &NvStxError) -> Vec<u8> {
     proto::ResponseEnvelope {
         status: nv_stx_rpc::meta::meta_status_for(method, e.kind()).to_wire(),
         error: Some(e.to_status().into()),
@@ -636,6 +646,7 @@ impl Double {
             plan_metadata: None,
             plan_holderless: false,
             resolve_refusals: Vec::new(),
+            resolve_errors: Vec::new(),
             serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
@@ -648,6 +659,7 @@ impl Double {
             no_list_versions: false,
             not_after_ms: None,
             encrypted: Vec::new(),
+            compressed: Vec::new(),
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
@@ -853,7 +865,16 @@ impl Double {
                 };
                 let by_head = !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
                 let moved = by_head && asked.expected_selection.is_some_and(|e| e != selected);
+                let error = self
+                    .resolve_errors
+                    .iter()
+                    .find(|(i, _)| *i == n)
+                    .map(|(_, e)| e);
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
+                    // (S6.23 MAJOR-B) a refusal with its whole error (CP-019's held-key 503 and its Retry-After hint)
+                    _ if error.is_some() => {
+                        error.map_or_else(Vec::new, |e| refusal_of(RESOLVE_READ, e))
+                    }
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
                     // (the existence-oracle fix) no head: CP-019's concealed miss, pinned to nothing or not
@@ -1158,6 +1179,17 @@ impl Double {
                         },
                     )
                     .expect("a payload suite");
+                }
+                if let (Some(ctx), Some(name)) = (a.bucket.as_mut(), req.bucket.as_ref())
+                    && self.compressed.contains(name)
+                {
+                    ctx.compression = nv_stx_types::profile::Selection::Selected(
+                        nv_stx_types::profile::CodecSelection::new(
+                            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                            nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                        )
+                        .expect("the built-in codec is selectable"),
+                    );
                 }
             }
             None => {

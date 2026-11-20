@@ -48,6 +48,10 @@
 //!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's, and (S2.13) after
 //!   the journal's when a `mgt.journal.*` point consults it: it is always the innermost lock, never held while taking
 //!   another.
+//! - **Change notice** (S2.4, EX-D1-02): every durable transition publishes the new `(NodeMode, DevelopmentEpoch)` on
+//!   a watch ([`DevMode::subscribe`]) under the write lock, only after its batch is durable; a failed batch publishes
+//!   nothing, and the transient `EnteringDevelopment` is never published. The `nvcc/1` channel session watches it and
+//!   reconnects with a fresh HELLO, so the console fences the sessions pinned at the old epoch.
 //!
 //! **Preconditions** (SEAM-17 §3.18.2's eight names). Only `dedicated_card` has a live source in this build (the
 //! node.toml declaration read at start). Each other check rests on a stated build fact, given beside it:
@@ -401,6 +405,9 @@ pub(crate) struct DevMode {
     /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
     /// before `READY=1`; every durable transition after that rewrites the file under the write lock.
     publisher: OnceLock<Publisher>,
+    /// S2.4 (EX-D1-02): the state as the last durable transition left it (module doc, "Change notice"). A watch keeps
+    /// only the latest value, so transitions faster than a reader coalesce.
+    changed: tokio::sync::watch::Sender<ModeState>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -476,6 +483,7 @@ impl DevMode {
             storage: std::sync::OnceLock::new(),
             facts: OnceLock::new(),
             publisher: OnceLock::new(),
+            changed: tokio::sync::watch::Sender::new(ModeState { mode, epoch }),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -744,6 +752,12 @@ impl DevMode {
         *self.read()
     }
 
+    /// S2.4 (EX-D1-02): a receiver of the state each durable transition leaves (module doc, "Change notice"); its
+    /// current value counts as seen.
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<ModeState> {
+        self.changed.subscribe()
+    }
+
     /// Sets the supervision state file's writer (the first call wins) and writes the current state under the write
     /// lock, so no transition lands between the read and the write (SEAM-19 §3.22; [`crate::supervision_state`]).
     pub(crate) fn publish_supervision_state(&self, p: Publisher, when: &str) {
@@ -787,6 +801,16 @@ impl DevMode {
     /// it holding [`Self::read`]); the number dropped (always 0 without `dev-failpoints`).
     pub(crate) fn clear_session_faults(&self, dev_session: [u8; 16]) -> usize {
         self.faults.clear_session(dev_session)
+    }
+
+    /// The live failpoints the development session `dev_session` armed, at `now`, ascending by seq
+    /// (`dev.bundles.capture`, which calls it holding [`Self::read`]); always empty without `dev-failpoints`.
+    pub(crate) fn session_faults(
+        &self,
+        dev_session: [u8; 16],
+        now: tokio::time::Instant,
+    ) -> Vec<nv_stx_console_proto::envelope::DevBundleFault> {
+        self.faults.session_armed(dev_session, now)
     }
 
     /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
@@ -1151,6 +1175,14 @@ impl DevMode {
                 if let Some(p) = self.publisher.get() {
                     p.publish_logged(*cell, "transition");
                 }
+                // S2.4 (EX-D1-02): the change notice, only now that the batch is durable; an unchanged state wakes no
+                // receiver
+                let now = *cell;
+                self.changed.send_if_modified(|v| {
+                    let changed = *v != now;
+                    *v = now;
+                    changed
+                });
                 Ok(*cell)
             }
             Err(e) => {

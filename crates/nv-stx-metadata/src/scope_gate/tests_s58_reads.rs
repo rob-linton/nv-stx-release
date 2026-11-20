@@ -188,6 +188,18 @@ fn s58_only_the_ingress_scope_names_a_group() {
         others += 1;
         let s = scope(p, 2);
         let what = format!("{p:?}");
+        // (S5.8 slice 2, nv-stx5's ruling (A)) the one ruled exception, asserted rather than skipped: the write scope
+        // names the same exact key and its gate reads it (its own table is `tests_s58_writes.rs`)
+        if p == ScopePurpose::IngressGroupsWrite {
+            let own = IngressGroupKey {
+                group: IngressGroupId::from_bytes([0x1B; 16]).unwrap(),
+            }
+            .encode(&s)
+            .unwrap();
+            assert_eq!(own, k);
+            ScopeGate::new(&s).unwrap().get::<IngressGroup>(&k).unwrap();
+            continue;
+        }
         scope_violation(
             IngressGroupKey {
                 group: IngressGroupId::from_bytes([0x1B; 16]).unwrap(),

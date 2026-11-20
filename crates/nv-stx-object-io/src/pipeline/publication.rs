@@ -212,6 +212,10 @@ pub struct PublishRequest<'a> {
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
+    /// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes of 18 November 2026, item 3): the version transaction also deletes the
+    /// key's HeldKeyMarker `0x1D` row (absent: a no-op delete), so the key a returning node held stops answering 503 in
+    /// the same commit that resolves it. Set by a restart replay's publication only; `false` for every client PUT.
+    pub held_marker: bool,
 }
 
 #[cfg(test)]
@@ -255,6 +259,7 @@ impl<'a> PublishRequest<'a> {
             ec: None,
             copies: None,
             release: None,
+            held_marker: false,
         }
     }
 }
@@ -923,6 +928,17 @@ fn precheck_with<'c>(
             ..RAW
         },
     };
+    // S4.8 task 3: a compressed bucket's records are each either compressed under its selected codec, with fewer stored
+    // than logical bytes, or raw (the codec could not shrink it); never compressed in any other bucket
+    let compressed = match &bucket.compression {
+        nv_stx_types::profile::Selection::Selected(c) => {
+            Some(nv_stx_encoded_store::store::Representation {
+                compression: c.codec(),
+                ..expected
+            })
+        }
+        nv_stx_types::profile::Selection::None => None,
+    };
     for (i, r) in req.receipts.iter().enumerate() {
         // SEAM-05 INV-IO-14: every record lives in the context's own namespace
         if r.tenant != scope.tenant || r.namespace != scope.namespace {
@@ -941,8 +957,11 @@ fn precheck_with<'c>(
         }
         // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the GET serves raw, and a sealed
         // record of its bucket's suite through its opener, both with logical bytes as long as stored bytes (the tag is
-        // in AEAD_PARAMS), so anything else would publish a version no GET can serve
-        if r.representation != expected || r.stored_length != r.logical_length {
+        // in AEAD_PARAMS), and (S4.8 task 3) a compressed record of its bucket's codec through its decoder, with fewer
+        // stored than logical bytes; anything else would publish a version no GET can serve
+        let as_applied = (r.representation == expected && r.stored_length == r.logical_length)
+            || (Some(r.representation) == compressed && r.stored_length < r.logical_length);
+        if !as_applied {
             return Err(refuse(err::ERR_INTERNAL));
         }
     }
@@ -2470,6 +2489,16 @@ async fn attempt<T: GuardedTxn + Send>(
             )
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
+    }
+    // S6.23 MAJOR-B (nv-stx5's yes, item 3): a replayed publication resolves its key: the key's HeldKeyMarker goes in
+    // this same transaction, so no reader answers the published key 503 and no marker outlives its key's resolution
+    if req.held_marker {
+        txn.delete::<nv_stx_metadata::records::held_key_marker::HeldKeyMarker>(
+            &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                bucket: head_key.bucket,
+                key: head_key.key.clone(),
+            },
+        )?;
     }
     let emitted = u32::try_from(events.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut at = txn.emit_all(events).await?;

@@ -48,6 +48,8 @@ pub(crate) mod racks_stream;
 pub(crate) mod racks_ticket;
 // S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
 pub(crate) mod version_counts;
+// S2.13 PR-4: dev.bundles.capture, the card's typed repro-bundle contribution (a read)
+pub(crate) mod dev_bundles;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod dev_dumps;
 pub(crate) mod installations;

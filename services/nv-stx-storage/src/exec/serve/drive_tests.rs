@@ -59,6 +59,11 @@ pub(in crate::exec) mod ec_tests;
 #[cfg(test)]
 pub(in crate::exec) mod cp011_e2e;
 
+// S4.8 task 3: CP-010 compressed PUT and GET over a real pool (no KMS)
+#[cfg(feature = "provider-cp-010")]
+#[cfg(test)]
+pub(in crate::exec) mod cp010_e2e;
+
 /// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
 /// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
 /// `false` for every optional input. A test overrides only what it is about with `..publish_request_default(..)`.
@@ -98,6 +103,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         ec: None,
         copies: None,
         release: None,
+        held_marker: false,
     }
 }
 

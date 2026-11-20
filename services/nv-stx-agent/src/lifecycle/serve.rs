@@ -350,6 +350,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             preset_dropins,
             identity,
             platform_baseline,
+            card_facts,
+            frontend,
         },
         platform,
     ) = match preflight(&a) {
@@ -563,13 +565,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // position, and then no report is held (503)
     let report_seq = claim_host.store.journal_head().ok().flatten();
     let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
-        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
-            &i.snapshot,
-            i.memory_bytes,
-            i.nic_names,
-            seq,
-            at,
-        )),
+        (Some(i), Some(seq), Some(at)) => Some(
+            mgmt::inventory::InventoryFacts::from_startup(
+                &i.snapshot,
+                i.memory_bytes,
+                i.nic_names,
+                seq,
+                at,
+            )
+            // S2.11 task 1: the debug qualification, read once here, read-only, from /proc and /sys
+            .with_debug(mgmt::inventory::debug_qualification(std::path::Path::new(
+                "/",
+            ))),
+        ),
         _ => None,
     };
     // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
@@ -644,15 +652,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
-    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
-    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
-    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
-    #[cfg(feature = "dev-failpoints")]
-    if let Some(dm) = devmode.as_ref() {
-        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
-            runtime_dir.join("supervisor/storage/supervisor.sock"),
-        )));
-    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -772,7 +771,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(p) = &packages {
         // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
         p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
+        // S2.13 PR-4: dev.bundles.capture reports the admitted facts and their BOM
+        if let Some(c) = &card_facts {
+            p.set_card_facts(std::sync::Arc::clone(c));
+        }
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // OQ-D0-17 (B) slice 1: a third-party-runtime member roll's quorum gate reads PD's view from the CP-019 broker
+        // in storage (storage.broker.local, the search's client); the agent holds no meta-plane credential
+        p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
+            &runtime_dir,
+        )));
+        // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
+        // waits, bounded, for the broker to answer (storage may still be starting)
+        mgmt::package::service_upgrades::resume_meta_rolls(p);
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
@@ -1007,6 +1018,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket on this same
+    // handle, so the token the storage launch below holds is the one each relay checks storage's HelloAck against;
+    // with no launch held nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::console::faults::StorageFaults>);
+    }
     // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. On an lb card the lb
     // launcher below (S4.22, the lb an activated role) holds each launch's token here; until then it holds none, dials
     // nothing and the store stays empty
@@ -1299,6 +1318,43 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )
         .map(std::sync::Arc::new)
     });
+    // S5.8 slice 9 (SEAM-12 §3.10.4 Managed; OD-NET-01 interim delivery (a)): with node.toml's [frontend], the
+    // frontend-reconcile thread keeps nv-stx-frontend on the bound group's rendering, fetched through CP-023's closed
+    // internal op on the agent's own supervised session (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+    // option b)); without it nothing runs. Off the runtime, like upgrade-reconcile
+    if let Some(f) = frontend {
+        let journal = node.journal.clone();
+        let mode = devmode.clone();
+        let stamp = devmode.clone();
+        crate::frontend::production::spawn(crate::frontend::production::Wiring {
+            frontend: f,
+            cluster: crate::attest::agent_cluster(&identity, {
+                use nv_stx_identity::floors::FloorStore as _;
+                node.floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            route: std::sync::Arc::clone(&provider_set)
+                as std::sync::Arc<dyn crate::frontend::InternalRoute>,
+            storage: std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+            services_root: root
+                .parent()
+                .map_or_else(|| root.join("services"), |p| p.join("services")),
+            runtime_dir: runtime_dir.clone(),
+            node: node.node_id,
+            inputs: std::sync::Arc::new(move || {
+                mgmt::unit_requests::inputs(&*journal, mode.as_deref())
+            }),
+            journal: node.journal.clone(),
+            // SEAM-18 INV-TEL-44: the change records carry the development epoch while the node is in Development
+            development: std::sync::Arc::new(move || {
+                let s = stamp.as_deref()?.state();
+                (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+            }),
+        });
+    }
     // S1.18 wiring: agent.mgmt.cluster's product login, attached once storage confirms the product realm from its own
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
@@ -1572,8 +1628,21 @@ pub(crate) fn preflight(
     #[cfg(not(feature = "bed-probe-root"))]
     let prober = probe::PlatformProber::production();
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
-    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
-    let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts and the BOM
+    // that admitted them are dev.bundles.capture's (S2.13 PR-4)
+    let (node_facts, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    let card_facts = mgmt::dev_bundles::CardFacts::new(
+        node_facts,
+        resolved.bom.card_slug.clone(),
+        &resolved.preset.bom,
+    )
+    .map(std::sync::Arc::new);
+    if card_facts.is_none() {
+        tracing::warn!(
+            preset = %resolved.preset.id,
+            "agent: the preset's bom is not 64 lowercase hex digits; dev.bundles.capture answers unsupported"
+        );
+    }
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
@@ -1625,6 +1694,8 @@ pub(crate) fn preflight(
             preset_dropins,
             identity: loaded.config.identity,
             platform_baseline,
+            card_facts,
+            frontend: loaded.config.frontend,
         },
         platform,
     ))
@@ -1686,6 +1757,12 @@ pub(crate) struct Binds {
     /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` when the preset has no budget (the route's 503).
     pub(crate) platform_baseline:
         Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    /// S2.13 PR-4: the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s platform facts;
+    /// `None` only when the preset's `bom` is not a digest (it always is, once the preset parsed).
+    pub(crate) card_facts: Option<std::sync::Arc<crate::mgmt::dev_bundles::CardFacts>>,
+    /// S5.8 slice 9 (interim (D3)): node.toml's `[frontend]` binding, checked at load; `None` runs no frontend
+    /// reconciler.
+    pub(crate) frontend: Option<nv_stx_config::bootstrap::Frontend>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

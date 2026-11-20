@@ -120,6 +120,16 @@ impl Deps {
     fn make_root(&self) {
         *self.system_root.lock().unwrap() = Some(pid());
     }
+    /// (S4.2-D) The subject's explicit Active System `system.infrastructure-admin` binding `0x3E`: what grants the read
+    /// now that the root's implicit set is the first grant only.
+    fn make_reader(&self) {
+        self.system_bind(
+            0x3E,
+            PID,
+            ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+            RoleBindingState::Active,
+        );
+    }
 }
 
 /// One evaluate dispatch of `body` under `rid` from `origin`, with `edit` applied to the dispatch.
@@ -179,20 +189,31 @@ fn system_deps() -> Deps {
     d
 }
 
-/// ALLOW: the system-home root holds the read implicitly with no binding; the answer carries the store's snapshot TSO
-/// and the digest of what was read (no binding, the subject at revision 1). DENY on the same store: the same principal
-/// when no record names it the root (the product's answer today) is CONCEALED.
+/// (S4.2-D; nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I) DENY: the system-home root
+/// with no binding is CONCEALED for the read, named the root or not, and for the first-grant action too (the evaluate
+/// never applies the root's implicit set: only the grant's write, which reads the marker, does). ALLOW on the same
+/// store: the root's explicit `system.infrastructure-admin` binding; the answer carries the store's snapshot TSO and the
+/// digest of what was read (the binding at revision 1, the subject at revision 1).
 #[test]
-fn s58_i_allow_the_system_root_implicitly_and_deny_it_unnamed() {
+fn s42d_the_system_root_reads_only_through_an_explicit_binding() {
     let d = system_deps();
     let r = srq(fresh(), READ, GEN);
     assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
     d.make_root();
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    let grant = srq(
+        fresh(),
+        nv_stx_auth::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+        GEN,
+    );
+    assert_eq!(ask(&d, &grant), SystemAnswer::Concealed);
+    d.make_reader();
+    let id = [0x3Eu8; 16];
     assert_eq!(
         ask(&d, &r),
         SystemAnswer::Allow {
             snapshot_ts: 1,
-            facts_digest: facts_digest(&[], Some(1)),
+            facts_digest: facts_digest(&[(&id[..], 1)], Some(1)),
         }
     );
 }
@@ -289,17 +310,17 @@ fn s58_i_deny_another_action() {
 #[test]
 fn s58_i_stale_unavailable_and_another_cluster() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     assert_eq!(ask(&d, &srq(fresh(), READ, GEN - 1)), SystemAnswer::Stale);
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     d.store.unreachable.store(true, Ordering::SeqCst);
     assert_eq!(
         ask(&d, &srq(fresh(), READ, GEN)),
         SystemAnswer::Unavailable(Unavailable::Quorum)
     );
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let other = SystemEvaluateRequest {
         cluster: ClusterId::from_bytes([0x0A; 16]).unwrap(),
         ..srq(fresh(), READ, GEN)
@@ -307,7 +328,7 @@ fn s58_i_stale_unavailable_and_another_cluster() {
     assert_eq!(ask(&d, &other), SystemAnswer::Concealed);
     assert_eq!(d.counts(), (0, 0, 0));
     let mut d = system_deps();
-    d.make_root();
+    d.make_reader();
     d.cluster = None;
     assert_eq!(
         ask(&d, &srq(fresh(), READ, GEN)),
@@ -321,7 +342,7 @@ fn s58_i_stale_unavailable_and_another_cluster() {
 #[test]
 fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let rid = fresh();
     let base = || {
         AuthzEvaluateRequest::decode(encode_system_request(&srq(rid, READ, GEN)).as_slice())
@@ -370,7 +391,7 @@ fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
 #[test]
 fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let p = PathParam {
         name: "ingress_group_id".into(),
         value: "x".into(),
@@ -417,7 +438,7 @@ fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
 #[test]
 fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let r = srq(fresh(), READ, GEN);
     let l = launch();
     let mut s = opened(&l, &d);
@@ -436,3 +457,237 @@ fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
     assert_eq!(d.counts(), (0, 0, 0));
     assert!(matches!(ask(&d, &r), SystemAnswer::Allow { .. }));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 2 (nv-stx7's write-mint conditions 1 and 3, ruling (a)): the write's System decision, sealed. Storage reads
+// the subject's rows under the write's own evaluate read grant (CP-023's origin), and `decide_write` seals an ALLOW on
+// one binding as the typed allow the kernel's write mint consumes. Security-relevant: each refusal beside its allow.
+
+const WRITE: &str = "mgmt:system.ingress_groups.write";
+
+/// The write's evaluate over `d` at `now`: CP-019's read under `mint_ingress_write_authz_read_grant` (CP-023's
+/// forwarded dispatch), then [`evaluate_system::decide_write`].
+fn ask_write(
+    d: &Deps,
+    r: &SystemEvaluateRequest,
+    now: Option<&wire::ServedTime>,
+) -> Result<
+    nv_stx_types::context::SystemWriteAllow,
+    Result<SystemAnswer, evaluate_system::TimeUntrusted>,
+> {
+    let live = AdmissionLive {
+        local: d.local,
+        admission: Some(d.local.admission),
+    };
+    let g = nv_stx_kernel::authority::mint_ingress_write_authz_read_grant(
+        &live,
+        &d.local,
+        DispatchOriginRef::Provider {
+            code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023",
+        },
+        r.principal,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(5)),
+    )
+    .unwrap();
+    let scope = MetadataScope::for_role_binding_read(g);
+    let facts = d
+        .block_on(
+            nv_stx_cp_019_tikv_metadata::system_authz::read_system_authz(
+                &d.store,
+                &scope,
+                r.principal,
+            ),
+        )
+        .unwrap();
+    evaluate_system::decide_write(r, &facts, now)
+}
+
+/// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
+/// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
+/// (`CONCEALED`): no binding; the system-home root with no binding of its own (S4.2-D: its closed implicit set holds
+/// neither the read nor the write; the same root through an Active binding writes); a namespace-admin and an unknown
+/// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
+/// (S5.8 slice 3; SEAM-14 standing rule (a), super-admin ⊇ infra-admin, XO ruling 19 Nov) ALLOW: an Active System
+/// `system.super-admin` binding seals an allow naming that binding.
+#[test]
+fn s58w_an_infrastructure_or_super_admin_binding_seals_a_write_allow() {
+    use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+    let d = system_deps();
+    d.system_bind(
+        0x41,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    let r = srq(fresh(), WRITE, GEN);
+    let a = ask_write(&d, &r, None).unwrap();
+    assert_eq!(a.action().as_str(), WRITE);
+    assert_eq!(a.cluster(), ClusterId::from_bytes(CLUSTER).unwrap());
+    assert_eq!(
+        (a.principal(), a.principal_state_generation()),
+        (pid(), GEN)
+    );
+    assert_eq!(
+        (a.binding(), a.binding_revision()),
+        (RoleBindingId::from_bytes([0x41; 16]).unwrap(), 1)
+    );
+
+    let d = system_deps();
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+    d.make_root();
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the root's implicit set is the first grant only, so a
+    // root with no binding of its own reads nothing here either
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Concealed,
+        "the root's closed implicit set holds no ingress-group read"
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed),
+        "the root with no binding of its own never writes"
+    );
+    // ALLOW beside it: the same root through an Active infra-admin binding writes
+    d.system_bind(
+        0x47,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap().binding(),
+        RoleBindingId::from_bytes([0x47; 16]).unwrap()
+    );
+    let d = system_deps();
+    d.system_bind(0x42, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+    let a = ask_write(&d, &r, None).unwrap();
+    assert_eq!(a.action().as_str(), WRITE);
+    assert_eq!(
+        (a.binding(), a.binding_revision()),
+        (RoleBindingId::from_bytes([0x42; 16]).unwrap(), 1)
+    );
+    let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
+    for role in [ROLE_NAMESPACE_ADMIN, read_only] {
+        let d = system_deps();
+        d.system_bind(0x42, PID, role, RoleBindingState::Active);
+        assert_eq!(
+            ask_write(&d, &r, None).unwrap_err(),
+            Ok(SystemAnswer::Concealed),
+            "{role:02x?}"
+        );
+    }
+    let d = system_deps();
+    d.system_bind(
+        0x43,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Revoked,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+    let d = system_deps();
+    d.system_bind(
+        0x44,
+        OTHER_PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}
+
+/// DENY: a principal moved since its session (`STALE`), and a tenant-home principal holding an Active infra-admin
+/// System binding (`CONCEALED`); ALLOW beside each: the same binding for the system-home subject at its generation.
+#[test]
+fn s58w_a_stale_or_tenant_home_principal_seals_nothing() {
+    let d = system_deps();
+    d.system_bind(
+        0x45,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert!(ask_write(&d, &srq(fresh(), WRITE, GEN), None).is_ok());
+    assert_eq!(
+        ask_write(&d, &srq(fresh(), WRITE, GEN + 1), None).unwrap_err(),
+        Ok(SystemAnswer::Stale)
+    );
+    let d = Deps::new();
+    d.system_subject(Some([0x61; 16]), GEN);
+    d.system_bind(
+        0x45,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &srq(fresh(), WRITE, GEN), None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}
+
+/// A time-limited infra-admin binding: with no qualified time the write is `TimeUntrusted` (never a deny, never the
+/// local clock); with a qualified reading inside its window both ends grant and the allow names it; a reading whose
+/// upper end is past `not_after` seals nothing.
+#[test]
+fn s58w_a_time_limited_binding_seals_only_on_qualified_time_inside_its_window() {
+    let d = system_deps();
+    let not_after_ms: u64 = 1_900_000_000_000;
+    let b = RoleBinding {
+        binding_id: vec![0x46; 16],
+        subject: Some(Subject::PrincipalId(PID.to_vec())),
+        role_id: ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::System as i32,
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: vec![0x5A; 16],
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: Some(not_after_ms * 1_000_000),
+    };
+    d.put_system(
+        &RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0x46; 16]).unwrap(),
+        },
+        &b,
+    );
+    let r = srq(fresh(), WRITE, GEN);
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Err(evaluate_system::TimeUntrusted)
+    );
+    let inside = wire::ServedTime {
+        lower_ms: not_after_ms - 10_000,
+        upper_ms: not_after_ms - 5_000,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    let a = ask_write(&d, &r, Some(&inside)).unwrap();
+    assert_eq!(a.binding(), RoleBindingId::from_bytes([0x46; 16]).unwrap());
+    let straddling = wire::ServedTime {
+        lower_ms: not_after_ms - 1_000,
+        upper_ms: not_after_ms + 1_000,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    assert_eq!(
+        ask_write(&d, &r, Some(&straddling)).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}
+
+// (S3.6 slice 2) The tenant user create end to end, over this store and these System bindings
+#[path = "tenant_user_tests.rs"]
+mod tenant_user;

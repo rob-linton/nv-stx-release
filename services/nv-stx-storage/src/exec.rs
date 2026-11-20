@@ -90,7 +90,7 @@ mod bench_ack_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
-mod bench_replay_tests;
+pub(crate) mod bench_replay_tests;
 // q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
 // its publication); data-path with the rest of option (A) (P3b-2 S4)
 #[cfg(feature = "data-path")]
@@ -98,11 +98,19 @@ pub(crate) mod complete_sync;
 #[cfg(feature = "data-path")]
 #[cfg(test)]
 mod complete_sync_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
-// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
-#[cfg(feature = "bed-config-source")]
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync, over
+// CP-019's `bed_*_node_window` calls. S6.29-P4a: in a product build too: a product start whose membership-aware holder
+// count is more than one keeps its window (reads wait on the other nodes' rows); a single-holder one keeps none. q150
+// P3-2: a product node's one-sync is the ClusterMembership record's decision (`bench_ack::OneSyncFallback::of_membership`:
+// the sole ack-capable member only), so a node that keeps a window has another ack-capable member and writes two-sync
+#[cfg(feature = "data-path")]
 pub(crate) mod node_window;
+// S6.29-P4a: the product window's start, holders floor and fail-closed barrier
+#[cfg(all(test, feature = "data-path"))]
+mod node_window_product_tests;
+// S6.29-P4b: the product's cross-node fences on DeleteBucket and writer-lock changes: which start fences how
+#[cfg(all(test, feature = "data-path"))]
+mod fences_product_tests;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
@@ -112,7 +120,8 @@ mod node_window_q4_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod member_clock;
 // S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; M9-1:
-// in a product build too, run only when the ClusterMembership record names this node
+// in a product build too, run whenever product membership is on (every product node unless the record names it
+// Removed, `membership::product_membership_on_retrying`)
 #[cfg(feature = "data-path")]
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -120,8 +129,12 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
+// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
+#[cfg(feature = "data-path")]
+pub(crate) mod held_keys;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
-// build too, where a node joins only an entry the record already holds (no record created)
+// build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
+// ack-capable members decide whether it answers one-sync
 #[cfg(feature = "data-path")]
 pub(crate) mod membership;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -138,7 +151,9 @@ mod membership_sim;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
-#[cfg(feature = "dev-gate")]
+// WP-D2-05 / S3.5 part (c): the derived-output PublicationSink, in every data-path build (a product binding's pointer is
+// its field 17 `output.destination_grant`; only the bed's `[dev_gate]`/`[dev_worker] output_grant` stays bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod derived;
 // WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
 // `[dev_gate]` table configures one; a product host binds none)
@@ -202,6 +217,7 @@ pub(crate) mod spans;
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
 // SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
+pub(crate) mod hook_denied;
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
 pub(crate) mod quota_cache;

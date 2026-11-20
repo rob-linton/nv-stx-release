@@ -16,7 +16,11 @@
 //!   delivery reads for the bucket's name and the version's user metadata; get and range-read (read only)
 //!   PluginBinding `0x80`, the event's bucket's binding head and rows, which decide whether the bucket's bindings
 //!   observe the event (WP-D1-07 task 3 part 2). Any outbox write or delete (`0x70`, `0x71`), any write or delete of
-//!   `0x03`, `0x11` or `0x80`, and every other family is refused.
+//!   `0x03`, `0x11` or `0x80`, and every other family is refused, with one exception (S3.7 task 4a; SEAM-03, SEAM-14
+//!   and SEAM-18 rulings of 18 November 2026): the job step that moves a job it read as non-terminal to succeeded,
+//!   dead-letter or cancelled may insert ONE `audit.required` event of kind `ext.job.finished` (system actor
+//!   `storage`, naming that same job) into partition 0, with partition 0's head read and moved by compare-and-set.
+//!   The pairing is checked at commit ([`ScopeGate::marker`]); an event or head move without it is refused.
 //!   PublicationMarker `0x16` is write-only and only as the commit's own standalone marker, in a transaction that also
 //!   wrote an admitted row ([`ScopeGate::marker`]): no typed get, put or delete of `0x16`, no marker-only commit.
 //!
@@ -27,6 +31,13 @@
 //! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
 //! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
 //! scope's CommitId), and the unchecked operations are refused.
+//!
+//! (S4.2-D; the SEAM-03 owner's widening for the XO's and nv-stx7's rulings of 18 November 2026) The same scope with
+//! no latched tenant (the latch's own scope, which S4.2-D's system-root step T1s also runs under) reaches, under the
+//! system header `01 20 00` only: the system root's Principal `0x04` and its LocalCredential `0x25` at the system home,
+//! its PrincipalByLoginName `0x05` and the SystemRoot `0x2D` record (point get, insert-if-absent), and the ProductRealm
+//! `0x03` row (point get only, never written here). It reaches no TenantRecord `0x01`, TenantNameIndex `0x02` or
+//! tenant-header row; the tenant-rows scope (a latched tenant) never reaches `0x2D` or a system-home `0x04`/`0x25`.
 //!
 //! (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61) [`ScopePurpose::MeteringReconcile`] is restricted too. A CP-023 usage
 //! reconciliation scope may get and range-read only UsageCounterShard `0x61` and UsageReconciliation `0x63` of its
@@ -133,6 +144,12 @@
 //! or home, every write, delete, marker and unchecked operation, every other family and every namespace, staging or
 //! infrastructure key is refused. Which bindings are `Active` is the reader's question, not the gate's.
 //!
+//! (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) [`ScopePurpose::HeldKeyMarker`], a
+//! returning node's marker write before its rejoin, admits ONLY puts of its own namespace's HeldKeyMarker `0x1D` rows:
+//! every get, range read, delete, marker, other family, other domain and unchecked operation is refused. Its commit is
+//! self-marked. CP-019's writer checks each marker's node and instance and lets that write set alone through the
+//! membership fence.
+//!
 //! (S1.18 cluster session issuer; nv-stx5's SEAM-03 rulings Q2 and Q3 of 13 November 2026) Two more purposes, each
 //! exact ([`exact_account_key`]): [`ScopePurpose::ClusterAccountLookup`] admits point gets of ProductRealm `0x03` and
 //! PrincipalByLoginName `0x05` (system scope) and Principal `0x04` and LocalCredential `0x25` (any administrative
@@ -172,6 +189,17 @@
 //! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
 //! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
 //! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
+//!
+//! (S3.6 slice 2; SEAM-03 owner nv-stx's ruling Q3 of 20 November 2026) [`ScopePurpose::PrincipalAdmin`] stays
+//! unrestricted but for ONE arm: its own namespace's NamespaceFence `0x0F` row is reached only by an exact point get
+//! (the scope's namespace header and the family byte), the read the grant-built scope of `POST
+//! /v1/tenants/{tenant_id}/users` makes to refuse a namespace that is not its tenant's or not Active; every range read,
+//! write and delete of `0x0F` under the purpose is refused. The S3 CreatePrincipal context, which never touches `0x0F`,
+//! passes every other family exactly as before. (The M2 re-check, nv-stx's ruling) Two more arms under the purpose: the
+//! administrative Principal `0x04` and RoleBinding `0x06` families are reached only by an exact point get of the two
+//! keys a grant-built scope's System allow names (its actor's system-home `0x04`, the deciding System `0x06`), which
+//! CP-019 re-reads in the write's transaction; no range read, write or delete of either, and the S3 CreatePrincipal
+//! context (no allow) reaches neither.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -189,12 +217,15 @@ use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
 use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_DESTINATION_GRANT;
+use crate::authority::FAMILY_HELD_KEY_MARKER;
 use crate::authority::FAMILY_IDEMPOTENCY;
 use crate::authority::FAMILY_JOB;
 use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
 use crate::authority::FAMILY_JOB_QUEUE_INDEX;
 use crate::authority::FAMILY_LIMITS_CONFIG;
 use crate::authority::FAMILY_LOCAL_CREDENTIAL;
+use crate::authority::FAMILY_NAMESPACE_FENCE;
 use crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
 use crate::authority::FAMILY_OBJECT_VERSION;
 use crate::authority::FAMILY_OUTBOX_CONSUMER;
@@ -211,6 +242,7 @@ use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
 use crate::authority::FAMILY_SYSTEM_FIRST_GRANT;
+use crate::authority::FAMILY_SYSTEM_ROOT;
 use crate::authority::FAMILY_TENANT_INSTALLATION;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
@@ -238,13 +270,18 @@ use crate::authority::TenantRecordKey;
 use crate::authority::UsageCounterShardKey;
 use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
+use crate::outbox::EventClass;
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
+use crate::records::job::Job;
+use crate::records::job::JobState;
 use crate::records::outbox::OutboxConsumer;
+use crate::records::outbox::OutboxEvent;
+use crate::records::outbox::class_of;
 use crate::records::policy_state::{BucketNameEntry, BucketRecord, BucketState};
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
@@ -299,7 +336,9 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRead
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
+            | ScopePurpose::HeldKeyMarker
             | ScopePurpose::IngressGroups
+            | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
@@ -339,8 +378,8 @@ fn admin_mutator(purpose: ScopePurpose) -> bool {
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
 /// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
-/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, whose keys are system-scope. CP-019's
-/// `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
+/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, and (S4.2-D) SystemRoot `0x2D`, whose
+/// keys are system-scope. CP-019's `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
     purpose == ScopePurpose::ClusterBootstrap
         && matches!(
@@ -349,6 +388,7 @@ pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
                 | FAMILY_TENANT_NAME_INDEX
                 | FAMILY_PRODUCT_REALM
                 | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                | FAMILY_SYSTEM_ROOT
         )
 }
 
@@ -367,8 +407,9 @@ pub fn family_admitted(
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
         // ruling of 13 November 2026) T1's three tenant rows, (P9 9b-3b) the first ProductRealm `0x03` and (P9 root
-        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, point gets and writes only: no range
-        // read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's (`own_key`, `put`)
+        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, and (S4.2-D) the SystemRoot `0x2D`,
+        // point gets and writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are
+        // the gate's (`own_key`, `put`), as is which scope (latched tenant or none) reaches which row
         return domain == DomainClass::Administrative
             && matches!(
                 family,
@@ -379,6 +420,7 @@ pub fn family_admitted(
                     | FAMILY_PRODUCT_REALM
                     | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                     | FAMILY_LOCAL_CREDENTIAL
+                    | FAMILY_SYSTEM_ROOT
             )
             && matches!(op, Get | Put);
     }
@@ -499,6 +541,22 @@ pub fn family_admitted(
             && family == FAMILY_INGRESS_GROUP
             && op == Get;
     }
+    if purpose == ScopePurpose::IngressGroupsWrite {
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, nv-stx5's rulings (A) and the 0x04 guard, nv-stx7's binding lock) the
+        // infrastructure IngressGroup 0x0B by point get (for update) and put (narrowed to compare-and-put by
+        // `ScopeGate::put`), and point gets of the grant principal's 0x04 and the decided System 0x06 (`ScopeGate`
+        // pins each to one exact key); never the audit families 0x20-0x22 (the joined AdminAudit scope's), no range
+        // read, no delete, nothing else
+        return match domain {
+            DomainClass::Infrastructure => {
+                family == FAMILY_INGRESS_GROUP && matches!(op, Get | Put)
+            }
+            DomainClass::Administrative => {
+                matches!(family, FAMILY_PRINCIPAL | FAMILY_ROLE_BINDING) && op == Get
+            }
+            _ => false,
+        };
+    }
     if purpose == ScopePurpose::RoleBindingRead {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (b)-(d)) read only: the System
         // RoleBinding 0x06 rows by point get and the one range read, and the subject's 0x04 by point get (`ScopeGate`
@@ -583,6 +641,9 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
+        // SEAM-03 INV-MD-02: (S6.23 MAJOR-B, nv-stx5's yes of 18 November 2026, item 2) a returning node's marker
+        // write: ONLY puts of its own namespace's HeldKeyMarker 0x1D rows; no read, range read, delete or other family
+        ScopePurpose::HeldKeyMarker => family == FAMILY_HELD_KEY_MARKER && op == Put,
         ScopePurpose::FeedDelivery => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan)
@@ -595,6 +656,12 @@ pub fn family_admitted(
                 // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
+                // SEAM-03 INV-MD-02: (S3.7 task 4a; nv-stx5's SEAM-03, nv-stx7's SEAM-14 and nv-stx3's SEAM-18 rulings
+                // of 18 November 2026) the one outbox write of a job step that ends its job: an ext.job.finished
+                // event in partition 0, inserted, with the head moved by compare-and-set; `ScopeGate::put` and
+                // `ScopeGate::marker` narrow it to exactly that
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
         // SEAM-03 INV-MD-61: (S4.20 slice 1, nv-stx5's ruling Q2) the LB adapter's one write: outbox partition 0 (event
         // insert-if-absent, head get and compare-and-set), the scope's own producer's 0x0B rows (get,
@@ -674,11 +741,13 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
         // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
-        // to the scope's bucket, actor and partition 0
+        // to the scope's bucket, actor and partition 0. (S3.5 (b)) A point get of one DestinationGrant 0x44 row of the
+        // scope's own namespace, the output grant a create names; never written, never range-read
         ScopePurpose::BindingAdmin => matches!(
             (family, op),
             (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
                 | (FAMILY_BUCKET_RECORD, Get)
+                | (FAMILY_DESTINATION_GRANT, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -764,6 +833,25 @@ pub struct ScopeGate {
     /// verified scope alone, and the rows it read. Boxed: every other gate carries one pointer (clippy
     /// `large_futures` on the futures that hold several gates).
     ownership: Option<Box<OwnershipKeys>>,
+    /// `FeedDelivery` (S3.7 task 4a): what the transaction's job step read and wrote toward its one audit event,
+    /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
+    /// its old size; `None` reads as nothing read or written).
+    feed_audit: Option<Box<FeedAudit>>,
+}
+
+/// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
+#[derive(Debug, Default)]
+struct FeedAudit {
+    /// Each Job `0x82` row this transaction point-read, with its state code (`None`: absent or not decodable), the
+    /// base a terminal move is judged from.
+    jobs_read: Vec<(Vec<u8>, Option<u32>)>,
+    /// The JobId of the `0x82` row this transaction moved from a state read as non-terminal to a terminal one
+    /// (succeeded, dead-letter, cancelled), if any.
+    job_ended: Option<Vec<u8>>,
+    /// The JobId the `ext.job.finished` event this transaction inserted names, if any.
+    job_audited: Option<Vec<u8>>,
+    /// Whether this transaction moved outbox partition 0's head.
+    head_moved: bool,
 }
 
 /// The keys a `BucketOwnershipAdmin` scope may name (S4.19 T3): its bucket's `0x03`, its bucket's policy stripes (the
@@ -1066,6 +1154,34 @@ impl ScopeGate {
             };
             authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
         }
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, the 0x04 guard and nv-stx7's binding lock) exactly the grant principal's
+        // system-home 0x04 and the decided System 0x06, built from the verified scope alone; a scope with no facts (no
+        // product constructor builds one) gets neither, so it reaches no administrative row
+        if scope.purpose() == ScopePurpose::IngressGroupsWrite
+            && let Some(f) = scope.ingress_write()
+        {
+            let principal = PrincipalKey {
+                home: None,
+                principal: f.principal,
+            };
+            authz_exact.push((FAMILY_PRINCIPAL, principal.encode(scope)?));
+            let binding = crate::authority::RoleBindingKey { binding: f.binding };
+            authz_exact.push((FAMILY_ROLE_BINDING, binding.encode(scope)?));
+        }
+        // SEAM-03 INV-MD-02: (S3.6 slice 2, the M2 re-check) a grant-built tenant-user PrincipalAdmin scope: exactly its
+        // allow's actor's system-home 0x04 and the deciding System 0x06, built from the verified scope alone; the S3
+        // CreatePrincipal scope has no allow, so it gets neither and reaches no administrative row
+        if scope.purpose() == ScopePurpose::PrincipalAdmin
+            && let Some(f) = scope.tenant_user_allow()
+        {
+            let principal = PrincipalKey {
+                home: None,
+                principal: f.principal,
+            };
+            authz_exact.push((FAMILY_PRINCIPAL, principal.encode(scope)?));
+            let binding = crate::authority::RoleBindingKey { binding: f.binding };
+            authz_exact.push((FAMILY_ROLE_BINDING, binding.encode(scope)?));
+        }
         if is_system_role_binding_admin(scope) {
             // SEAM-03 INV-MD-02: (S4.2-C) the actor's and the subject's system-home 0x04 and the first-grant marker,
             // each built from the verified scope alone
@@ -1148,6 +1264,7 @@ impl ScopeGate {
             meter_rows: Vec::new(),
             meter_inserted: None,
             ownership,
+            feed_audit: None,
         })
     }
 
@@ -1257,8 +1374,8 @@ impl ScopeGate {
 
     /// Under `BindingAdmin` (S2.7 task 3, nv-stx5's conditions 1-4): `key` (of `family`, already checked to be this
     /// namespace's) is one the binding scope may name: a `0x80` row under its bucket's prefix (the head row included);
-    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it. A
-    /// scope with no bucket names no `0x80` or `0x03` row.
+    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it;
+    /// (S3.5 (b)) one `0x44` grant row of its namespace. A scope with no bucket names no `0x80` or `0x03` row.
     fn binding_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
@@ -1284,6 +1401,9 @@ impl ScopeGate {
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
             // already pinned to one of the scope tenant's installation keys by `own_key`
             FAMILY_TENANT_INSTALLATION => true,
+            // SEAM-03 INV-MD-02: (S3.5 (b)) exactly one grant key of this namespace: the family byte and one 16-byte
+            // grant_id (another namespace's grant has another header and never gets here)
+            FAMILY_DESTINATION_GRANT => tail.len() == 16,
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -1459,6 +1579,18 @@ impl ScopeGate {
             };
             return if exact { Ok(()) } else { Err(violation()) };
         }
+        // SEAM-03 INV-MD-02: (S5.8 slice 2) one group's exact 0x0B key, and the two administrative rows by their exact
+        // keys only (another principal's 0x04, another binding's or a tenant's 0x06 is refused)
+        if self.purpose == ScopePurpose::IngressGroupsWrite {
+            let exact = match family {
+                FAMILY_INGRESS_GROUP => exact_ingress_group_key(key),
+                _ => self
+                    .authz_exact
+                    .iter()
+                    .any(|(f, k)| *f == family && k.as_slice() == key),
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: (S5.8 slice 1, item 3 (b)) one group's exact infrastructure 0x0B key
         if self.purpose == ScopePurpose::IngressGroups {
             return if exact_ingress_group_key(key) {
@@ -1472,22 +1604,95 @@ impl ScopeGate {
         // (P9 9b-3, nv-stx5's ruling) the bootstrap scope: 0x2B and 0x02 under the system header, 0x01 and 0x04 under
         // the latched tenant's header only (none without a latched tenant); a forged header is refused here
         let header = match (self.purpose, family) {
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope (no latched tenant): the system root's 0x04 and
+            // 0x25 at the system home, under the system header only; never a tenant's row
+            (ScopePurpose::ClusterBootstrap, FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL)
+                if self.boot_tenant_header.is_none() =>
+            {
+                self.header.as_slice()
+            }
             // (P9 root login) 0x25 as 0x04: the root's credential lives at its home, the latched tenant
             (
                 ScopePurpose::ClusterBootstrap,
                 FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL,
             ) => self.boot_tenant_header.as_deref().unwrap_or_default(),
-            // (P9 9b-3b) 0x03 as 0x02, and (P9 root login) 0x05: the system header, under a latched-tenant grant only
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope: 0x03 (read only, `put`), 0x05 and 0x2D under the
+            // system header
             (
                 ScopePurpose::ClusterBootstrap,
-                FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-            ) if self.boot_tenant_header.is_none() => &[],
+                FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME | FAMILY_SYSTEM_ROOT,
+            ) if self.boot_tenant_header.is_none() => self.header.as_slice(),
+            // (P9 9b-3b) 0x02: the system header, under a latched-tenant grant only
+            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX)
+                if self.boot_tenant_header.is_none() =>
+            {
+                &[]
+            }
+            // SEAM-03 INV-MD-02: (S4.2-D) the tenant-rows scope never reaches the system root's record
+            (ScopePurpose::ClusterBootstrap, FAMILY_SYSTEM_ROOT) => &[],
             _ => self.header.as_slice(),
         };
         if header.is_empty() || !key.starts_with(header) || !named {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// (S3.6 slice 2; SEAM-03 owner nv-stx's ruling Q3 of 20 November 2026) The one `PrincipalAdmin` arm: under that
+    /// purpose (unrestricted otherwise, so the S3 CreatePrincipal context passes exactly as before) the NamespaceFence
+    /// `0x0F` family is reached only by a point get (`point` = `Some(key)`) of the scope's own namespace's row, its key
+    /// exactly the scope's namespace header and the family byte, nothing after it: the record that holds the
+    /// namespace's owning tenant (its owner stamp, and the key's tenant) and its lifecycle (`fence_state`), which the
+    /// grant-built `PrincipalAdmin` scope of `POST /v1/tenants/{tenant_id}/users` reads before it creates anything. A
+    /// range read, write or delete of `0x0F` (`point` = `None`) is refused. Every other purpose and family is unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's Q3) one read of the grant's own namespace's record, never another namespace's key
+    fn principal_admin_fence(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        point: Option<&[u8]>,
+    ) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::PrincipalAdmin
+            || domain != DomainClass::Namespace
+            || family != FAMILY_NAMESPACE_FENCE
+        {
+            return Ok(());
+        }
+        let exact = point.is_some_and(|k| {
+            !self.header.is_empty()
+                && k.len() == self.header.len().saturating_add(1)
+                && k.starts_with(self.header.as_slice())
+                && k.last() == Some(&FAMILY_NAMESPACE_FENCE)
+        });
+        if exact { Ok(()) } else { Err(violation()) }
+    }
+
+    /// (S3.6 slice 2, the M2 re-check; SEAM-03 owner nv-stx's ruling) The second and third `PrincipalAdmin` arms: under
+    /// that purpose the administrative Principal `0x04` and RoleBinding `0x06` families are reached only by a point get
+    /// (`point` = `Some(key)`) of the exact keys a grant-built tenant-user scope's allow names (`authz_exact`: the
+    /// actor's system-home `0x04` and the deciding System `0x06`), the two rows CP-019 re-reads in the write's
+    /// transaction. A range read, write or delete (`point` = `None`), another principal's or home's `0x04`, another
+    /// binding's `0x06`, and any of them under the S3 CreatePrincipal scope (no allow, so no exact key) are refused.
+    /// Every other purpose, domain and family is unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's ruling (2)) two exact point gets from the grant, never a scan, another row or a put
+    fn principal_admin_allow(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        point: Option<&[u8]>,
+    ) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::PrincipalAdmin
+            || domain != DomainClass::Administrative
+            || !matches!(family, FAMILY_PRINCIPAL | FAMILY_ROLE_BINDING)
+        {
+            return Ok(());
+        }
+        let exact = point.is_some_and(|key| {
+            self.authz_exact
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key)
+        });
+        if exact { Ok(()) } else { Err(violation()) }
     }
 
     /// Whether this gate restricts anything (module doc).
@@ -1518,6 +1723,8 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: a grant scope reads only the ruled families
     pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, Some(key))?;
+        self.principal_admin_allow(R::DOMAIN, R::FAMILY, Some(key))?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1527,7 +1734,87 @@ impl ScopeGate {
         {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves
+        if self.purpose == ScopePurpose::FeedDelivery
+            && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
+            && !self.partition_zero(R::FAMILY, key)
+        {
+            return Err(violation());
+        }
         Ok(())
+    }
+
+    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
+    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
+    fn partition_zero(&self, family: u8, key: &[u8]) -> bool {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        match family {
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        }
+    }
+
+    /// Under `FeedDelivery` (S3.7 task 4a): a write of `v` (`R`) at `key` that belongs to the one outbox write a job
+    /// step may make. A Job `0x82` put is recorded when it moves the job from a state this transaction read as
+    /// non-terminal to a terminal one; an outbox event is admitted only as the insert into partition 0 of one
+    /// `audit.required` event of kind `ext.job.finished` by the system actor, whose JobId is recorded; the head of
+    /// partition 0 moves only by compare-and-set. [`Self::marker`] pairs the event with the move at commit.
+    fn feed_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        match R::FAMILY {
+            FAMILY_JOB if R::DOMAIN == DomainClass::Namespace => {
+                let read = self
+                    .feed_audit
+                    .as_deref()
+                    .map(|a| a.jobs_read.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == key)
+                    .and_then(|(_, s)| *s)
+                    .and_then(JobState::from_code);
+                let new = job_of(v);
+                if let (Some(was), Some(j)) = (read, new)
+                    && !terminal(was)
+                    && JobState::from_code(j.state).is_some_and(terminal)
+                {
+                    self.feed_audit_mut().job_ended = Some(j.job_id);
+                }
+                Ok(())
+            }
+            // SEAM-03 INV-MD-31: the head moves only by compare-and-set at the revision read, never a blind put
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                if expected.is_none() || !self.partition_zero(R::FAMILY, key) {
+                    return Err(violation());
+                }
+                self.feed_audit_mut().head_moved = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                // SEAM-03 INV-MD-02: inserted, never overwritten; partition 0; one event per transaction
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || self
+                        .feed_audit
+                        .as_deref()
+                        .is_some_and(|a| a.job_audited.is_some())
+                {
+                    return Err(violation());
+                }
+                let job = outbox_of(v)
+                    .and_then(|e| job_finished_of(&e))
+                    .ok_or_else(violation)?;
+                self.feed_audit_mut().job_audited = Some(job);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
@@ -1574,6 +1861,17 @@ impl ScopeGate {
             o.rows.push((key.to_vec(), seen));
             return;
         }
+        // (S3.7 task 4a) a FeedDelivery gate remembers each Job 0x82 row it point-read: the base of a terminal move
+        if self.purpose == ScopePurpose::FeedDelivery
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_JOB
+        {
+            let seen = got.and_then(|v| job_of(&v.record)).map(|j| j.state);
+            let a = self.feed_audit_mut();
+            a.jobs_read.retain(|(k, _)| k.as_slice() != key);
+            a.jobs_read.push((key.to_vec(), seen));
+            return;
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
@@ -1608,6 +1906,8 @@ impl ScopeGate {
             return Err(violation());
         }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -1632,6 +1932,8 @@ impl ScopeGate {
     // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -1701,6 +2003,8 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1731,6 +2035,11 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-16: (S5.8 slice 2, nv-stx5's ruling (D)) a group is written only by compare-and-put: created
+        // expected absent, replaced at the revision this transaction read; never a plain put
+        if self.purpose == ScopePurpose::IngressGroupsWrite && expected.is_none() {
+            return Err(violation());
+        }
         // SEAM-03 INV-MD-16: (S4.21 cluster logout, nv-stx5's conditions 1 and 2 and nv-stx7's condition 2 of 16
         // November 2026) a session is revoked only by a compare-and-set of exactly Active -> Revoked (Logout) from the
         // row this transaction read, every other field (field 24 `commit_id`, the issue's identity, included) unchanged:
@@ -1740,7 +2049,8 @@ impl ScopeGate {
         {
             return Err(violation());
         }
-        // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites
+        // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites;
+        // (S4.2-D) nor the system root's rows and its SystemRoot 0x2D record
         if self.purpose == ScopePurpose::ClusterBootstrap
             && matches!(
                 R::FAMILY,
@@ -1750,8 +2060,17 @@ impl ScopeGate {
                     | FAMILY_PRODUCT_REALM
                     | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                     | FAMILY_LOCAL_CREDENTIAL
+                    | FAMILY_SYSTEM_ROOT
             )
             && expected != Some(None)
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.2-D) the system-root step reads the realm and never writes it: only the tenant-rows
+        // scope writes the first ProductRealm 0x03
+        if self.purpose == ScopePurpose::ClusterBootstrap
+            && self.boot_tenant_header.is_none()
+            && R::FAMILY == FAMILY_PRODUCT_REALM
         {
             return Err(violation());
         }
@@ -1857,6 +2176,10 @@ impl ScopeGate {
             if !ok {
                 return Err(violation());
             }
+        }
+        // SEAM-03 INV-MD-02: (S3.7 task 4a) a delivery's job and audit writes (`feed_write`)
+        if self.purpose == ScopePurpose::FeedDelivery {
+            self.feed_write(key, v, expected)?;
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
@@ -1987,6 +2310,8 @@ impl ScopeGate {
     /// one ([`Self::meter_prunes`]).
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
@@ -2072,14 +2397,38 @@ impl ScopeGate {
             | ScopePurpose::LbAdapter
             // (S5.8 slice 1) both read scopes write nothing
             | ScopePurpose::RoleBindingRead
-            | ScopePurpose::IngressGroups => Err(violation()),
+            | ScopePurpose::IngressGroups
+            // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
+            | ScopePurpose::IngressGroupsWrite
+            // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
+            | ScopePurpose::HeldKeyMarker => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
                 Err(violation())
             }
+            // SEAM-03 INV-MD-02: (S3.7 task 4a; SEAM-14 condition 3) checked at commit, whatever the write order: an
+            // audit event or a head move commits only with the terminal move of the very job the event names
+            ScopePurpose::FeedDelivery if !self.feed_audit_paired() => Err(violation()),
             _ => Ok(()),
         }
+    }
+
+    /// `FeedDelivery`: the transaction's outbox writes are none at all, or exactly one `ext.job.finished` event with
+    /// partition 0's head moved, naming the job this transaction moved to a terminal state.
+    fn feed_audit_paired(&self) -> bool {
+        let Some(a) = self.feed_audit.as_deref() else {
+            return true;
+        };
+        match &a.job_audited {
+            None => !a.head_moved,
+            Some(job) => a.head_moved && a.job_ended.as_ref() == Some(job),
+        }
+    }
+
+    /// `FeedDelivery`: the transaction's job-step audit state, allocated on first use.
+    fn feed_audit_mut(&mut self) -> &mut FeedAudit {
+        self.feed_audit.get_or_insert_with(Box::default)
     }
 }
 
@@ -2260,6 +2609,59 @@ fn binding_of<R: Record>(v: &R) -> Option<NamespaceRoleBinding> {
         <NamespaceRoleBinding as Record>::SCHEMA_VERSION,
     )
     .ok()
+}
+
+/// The body of a namespace Job `0x82` record, through its own codec (`None` for any other record or a body that fails
+/// it).
+fn job_of<R: Record>(v: &R) -> Option<Job> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_JOB {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <Job as Record>::decode_body(&body, <Job as Record>::SCHEMA_VERSION).ok()
+}
+
+/// The body of an OutboxEvent `0x70` record, through its own codec (`None` for any other record or a body that fails
+/// it).
+fn outbox_of<R: Record>(v: &R) -> Option<OutboxEvent> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_OUTBOX_EVENT {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <OutboxEvent as Record>::decode_body(&body, <OutboxEvent as Record>::SCHEMA_VERSION).ok()
+}
+
+/// A job state that ends the job (SEAM-16 §3.18.1): succeeded, dead-letter or cancelled.
+const fn terminal(s: JobState) -> bool {
+    matches!(
+        s,
+        JobState::Succeeded | JobState::DeadLetter | JobState::Cancelled
+    )
+}
+
+/// (S3.7 task 4a) The JobId of `e` when it is the one outbox event a `FeedDelivery` transaction may insert: partition 0,
+/// class `audit.required`, carrying a SEAM-18 event that its codec accepts, of kind `ext.job.finished`, by the system
+/// actor `storage` (SEAM-14 condition 2: never a principal under a grant). `None` for anything else.
+fn job_finished_of(e: &OutboxEvent) -> Option<Vec<u8>> {
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_details::Details};
+    if e.partition != 0 || class_of(&e.r#type) != Some(EventClass::AuditRequired) {
+        return None;
+    }
+    let d = nv_stx_telemetry::audit::decode(&e.data).ok()?;
+    let ev = d.event();
+    if ev.kind_code != nv_stx_telemetry::audit::kinds::EXT_JOB_FINISHED {
+        return None;
+    }
+    match ev.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+        Some(ActorForm::System(s)) if s.service == "storage" => {}
+        _ => return None,
+    }
+    match ev.details.as_ref().and_then(|x| x.details.as_ref()) {
+        Some(Details::ExtJobFinished(j)) => Some(j.job_id.clone()),
+        _ => None,
+    }
 }
 
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules

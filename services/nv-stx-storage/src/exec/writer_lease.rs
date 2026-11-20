@@ -44,7 +44,7 @@
 //!   second pass then publishes the held acks ([`WriterLease::acquired`] says when). A rejoin with no FINAL to write
 //!   (no PROVISIONAL of its release, or a FINAL already) writes nothing and keeps the stop for good.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -216,6 +216,9 @@ pub(crate) struct WriterLease {
     /// hold an ack, or saw one join; [`Self::one_sync_off`]; set only, SeqCst, read again by `BenchAck::admit` under its
     /// state lock, as [`Self::draining`]).
     one_sync_off: AtomicBool,
+    /// q150 P3-2: the one-sync mode a windowless process last logged (0 none, 1 two-sync, 2 one-sync;
+    /// [`Self::note_one_sync_mode`]).
+    one_sync_mode: AtomicU8,
     /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none or
     /// unread); a change drops the DELETE stamp gate's cache (`super::cleared_at_gate`).
     membership_revision: AtomicU64,
@@ -293,6 +296,7 @@ impl WriterLease {
             rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
             one_sync_off: AtomicBool::new(false),
+            one_sync_mode: AtomicU8::new(0),
             membership_revision: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
@@ -538,6 +542,18 @@ impl WriterLease {
         self.one_sync_off.load(Ordering::SeqCst)
     }
 
+    /// q150 P3-2: notes the one-sync mode this pass decided (`on`); answers whether it differs from the last one noted
+    /// (always at the first call), so the caller writes one INFO line per transition.
+    pub(crate) fn note_one_sync_mode(&self, on: bool) -> bool {
+        let v = if on { 2 } else { 1 };
+        self.one_sync_mode.swap(v, Ordering::AcqRel) != v
+    }
+
+    /// Whether the lease is lost or fenced for good (this process never acks one-sync again).
+    pub(crate) fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
     /// S6.23 M9-2b: this process's own entry was read Removed while it runs: the lease is lost for good (never acks
     /// again; the thread ends at its next pass), one WARN.
     pub(crate) fn note_removed(&self) {
@@ -568,6 +584,11 @@ impl WriterLease {
     /// The node this lease is held for.
     pub(crate) fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// S6.23 MAJOR-B: this process's instance ID (its lease row's `instance`; the HeldKeyMarker writer).
+    pub(crate) fn instance(&self) -> [u8; 16] {
+        self.instance
     }
 
     /// Whether this process may ack a one-sync write now: always when not `required`; otherwise only while its own
@@ -868,6 +889,8 @@ pub(crate) fn renew_and_join(
                         lease.note_one_sync_off("the cluster membership record is gone");
                     }
                 }
+                // q150 P3-2: one INFO line per one-sync/two-sync transition, from this same read
+                super::membership::log_one_sync_mode(lease, j, rec.as_ref().map(|(r, _)| r));
                 // S6.23 (b2): a joined process holding its renewed lease writes the S6.23 floor once every member
                 // advertises md.delete-mark (never above this binary's protocol)
                 if r == Renewal::Renewed
@@ -885,6 +908,7 @@ pub(crate) fn renew_and_join(
                 if !lease.active() {
                     lease.note_serving(super::membership::Serving::Unread);
                 }
+                super::membership::log_one_sync_mode(lease, j, None);
                 tracing::debug!(code = %e.code(), "S6.23 M3: the membership record was not read; no advertise count");
             }
         }

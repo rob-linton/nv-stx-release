@@ -851,3 +851,90 @@
 # expect: reject
 # why: counts and refused
 109e8080a00122180a1042424242424242424242424242424242100918032001
+
+# name: call-meta-health
+# op: call
+# expect: ok
+# why: meta_health with no trace: the empty operation only
+6a00
+
+# name: call-meta-health-traced
+# op: call
+# expect: ok
+# why: meta_health with a 32-byte trace
+222009090909090909090909090909090909090909090909090909090909090909096a00
+
+# name: call-meta-health-principal
+# op: call
+# expect: reject
+# why: meta_health with a principal
+0a10414141414141414141414141414141416a00
+
+# name: call-meta-health-scope
+# op: call
+# expect: reject
+# why: meta_health with a tenant and a namespace
+1210111111111111111111111111111111111a10222222222222222222222222222222226a00
+
+# name: call-meta-health-and-count
+# op: call
+# expect: reject
+# why: meta_health and count_versions both present
+62120a10424242424242424242424242424242426a00
+
+# name: answer-health
+# op: answer
+# expect: ok
+# why: 1 PD member healthy, 1 store Up, max_replicas 1, no degraded region
+2a3b0a200a0470642d31121668747470733a2f2f3132372e302e302e313a32333739180112150801120f3132372e302e
+302e313a323031363018011801
+
+# name: answer-health-three
+# op: answer
+# expect: ok
+# why: 3 members (pd-3 unhealthy), 3 stores (store 3 not Up), max_replicas 3, 2 down-peer and 1 miss-peer regions
+2abf010a1f0a0470642d31121568747470733a2f2f31302e302e302e313a3233373918010a370a0470642d3212156874
+7470733a2f2f31302e302e302e323a32333739121668747470733a2f2f70642d322e6d6574613a3233373918010a1d0a
+0470642d33121568747470733a2f2f31302e302e302e333a3233373912140801120e31302e302e302e313a3230313630
+180112140802120e31302e302e302e323a3230313630180112120803120e31302e302e302e333a323031363018032002
+2801
+
+# name: answer-health-no-member
+# op: answer
+# expect: reject
+# why: no PD member
+2a1912150801120f3132372e302e302e313a323031363018011801
+
+# name: answer-health-member-no-url
+# op: answer
+# expect: reject
+# why: a member with no client URL
+2a230a080a0470642d31180112150801120f3132372e302e302e313a323031363018011801
+
+# name: answer-health-member-twice
+# op: answer
+# expect: reject
+# why: pd-1 listed twice
+2a5d0a200a0470642d31121668747470733a2f2f3132372e302e302e313a3233373918010a200a0470642d3112166874
+7470733a2f2f3132372e302e302e313a32333739180112150801120f3132372e302e302e313a323031363018011801
+
+# name: answer-health-store-zero
+# op: answer
+# expect: reject
+# why: a store with id 0
+2a390a200a0470642d31121668747470733a2f2f3132372e302e302e313a3233373918011213120f3132372e302e302e
+313a323031363018011801
+
+# name: answer-health-max-zero
+# op: answer
+# expect: reject
+# why: max_replicas 0
+2a390a200a0470642d31121668747470733a2f2f3132372e302e302e313a32333739180112150801120f3132372e302e
+302e313a32303136301801
+
+# name: answer-health-and-refused
+# op: answer
+# expect: reject
+# why: health and refused
+109e8080a0012a3b0a200a0470642d31121668747470733a2f2f3132372e302e302e313a32333739180112150801120f
+3132372e302e302e313a323031363018011801
