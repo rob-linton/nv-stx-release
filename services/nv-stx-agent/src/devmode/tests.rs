@@ -1180,8 +1180,44 @@ impl test_clock::FrontierSource for FakeFrontiers {
     }
 }
 
-/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set and a frontier
-/// source answering that the test clock was never used (no frontier).
+/// Test clock (c): storage's test-clock script operation as the re-entry reaches it: `answers` decides whether the clear
+/// is answered (storage held no script); the clears are counted. A set or get is never sent by the re-entry.
+struct FakeScripts {
+    answers: bool,
+    clears: AtomicU32,
+}
+
+impl FakeScripts {
+    fn new(answers: bool) -> Arc<Self> {
+        Arc::new(Self {
+            answers,
+            clears: AtomicU32::new(0),
+        })
+    }
+    fn clears(&self) -> u32 {
+        self.clears.load(Ordering::SeqCst)
+    }
+}
+
+impl test_clock::ScriptSink for FakeScripts {
+    fn set(
+        &self,
+        _: std::num::NonZeroU64,
+        _: &test_clock::ScriptSpec,
+    ) -> Result<test_clock::ScriptSpec, nv_stx_errors::ErrorCode> {
+        panic!("the re-entry never sets a script")
+    }
+    fn get(&self) -> Result<Option<test_clock::ScriptSpec>, nv_stx_errors::ErrorCode> {
+        panic!("the re-entry never reads a script")
+    }
+    fn clear(&self) -> Option<bool> {
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        self.answers.then_some(false)
+    }
+}
+
+/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set, a frontier
+/// source answering that the test clock was never used (no frontier) and a script operation that answers the clear.
 fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
     let d = tmp(tag);
     let c = dev_card(&d.0, true);
@@ -1190,6 +1226,7 @@ fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
     c.dev.set_requalification_facts(Arc::new(facts));
     c.dev
         .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
+    c.dev.set_test_clock_scripts(FakeScripts::new(true));
     (d, c)
 }
 
@@ -1460,6 +1497,7 @@ fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_rea
     c.dev.set_requalification_facts(facts());
     c.dev
         .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
+    c.dev.set_test_clock_scripts(FakeScripts::new(true));
     assert_eq!(
         c.dev.requalify(ROOT, "re-entry"),
         Ok(state(NodeMode::Production, 3))
@@ -1483,10 +1521,21 @@ fn ready_card(tag: &str, frontiers: Arc<FakeFrontiers>) -> (TmpDir, DevCard) {
     ready_card_with(tag, frontiers, |_| {})
 }
 
-/// [`ready_card`], with `during` run inside the development epoch (after the enable, before the disable).
+/// [`ready_card`], with `during` run inside the development epoch (after the enable, before the disable), and a script
+/// operation that answers the clear.
 fn ready_card_with(
     tag: &str,
     frontiers: Arc<FakeFrontiers>,
+    during: impl FnOnce(&DevCard),
+) -> (TmpDir, DevCard) {
+    ready_card_scripts(tag, frontiers, FakeScripts::new(true), during)
+}
+
+/// [`ready_card_with`], with `scripts` as storage's test-clock script operation (test clock (c)).
+fn ready_card_scripts(
+    tag: &str,
+    frontiers: Arc<FakeFrontiers>,
+    scripts: Arc<FakeScripts>,
     during: impl FnOnce(&DevCard),
 ) -> (TmpDir, DevCard) {
     let d = tmp(tag);
@@ -1503,6 +1552,7 @@ fn ready_card_with(
         2
     );
     c.dev.set_test_clock_frontiers(frontiers);
+    c.dev.set_test_clock_scripts(scripts);
     (d, c)
 }
 
@@ -1623,6 +1673,61 @@ fn tclk_a_storage_down_or_no_source_is_pending_and_refused() {
         reentry(&c.dev.view().unwrap()),
         first_four_met_and("pending")
     );
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+}
+
+// ---- Test-clock slice (c): production re-entry clears storage's test-clock script (nv-stx3's ruling (ii), REQUIRED)
+
+/// ALLOW: the re-entry clears storage's script once, after the frontier discard, and completes.
+#[test]
+fn tclk_c_the_reentry_clears_the_test_clock_script_and_completes() {
+    let f = FakeFrontiers::new(FrontierInspect::Absent, true);
+    let scripts = FakeScripts::new(true);
+    let (_d, c) = ready_card_scripts("tclk-c-clear", f, Arc::clone(&scripts), |_| {});
+    assert_eq!(scripts.clears(), 0, "the view never clears");
+    assert_eq!(reentry(&c.dev.view().unwrap()), first_four_met_and("met"));
+    assert_eq!(scripts.clears(), 0, "the view never clears");
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Ok(state(NodeMode::Production, 3))
+    );
+    assert_eq!(scripts.clears(), 1);
+}
+
+/// DENY (fail closed, (a)'s rules): storage not answering the script clear, or no script operation at all, leaves the
+/// test-clock state pending: the re-entry is refused naming `test_clock_frontiers_discarded`, nothing is written and
+/// the node stays `ProductionIneligible`.
+#[test]
+fn tclk_c_no_answer_to_the_script_clear_refuses_the_reentry() {
+    let f = FakeFrontiers::new(FrontierInspect::Absent, true);
+    let scripts = FakeScripts::new(false);
+    let (_d, c) = ready_card_scripts("tclk-c-noclear", f, Arc::clone(&scripts), |_| {});
+    let modes = c.mode_frames();
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+    assert_eq!(scripts.clears(), 1);
+    assert_eq!(c.mode_frames(), modes, "no 0x8050 record written");
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    // no script operation wired at all: the same refusal
+    let d = tmp("tclk-c-nosink");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    c.dev.set_requalification_facts(Arc::new(FakeFacts {
+        packages: RESTORED,
+        decision: Some(decision(2)),
+    }));
+    assert_eq!(
+        c.dev.rotate_mk(ROOT, "dev exit").unwrap().key_epoch.get(),
+        2
+    );
+    c.dev
+        .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
     assert_eq!(
         c.dev.requalify(ROOT, "re-entry"),
         refused_with(&["test_clock_frontiers_discarded"])

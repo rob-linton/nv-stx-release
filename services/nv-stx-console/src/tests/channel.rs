@@ -3886,6 +3886,228 @@ fn dev_dumps_capture_relays_to_the_pinned_card_and_renders_its_answer() {
     });
 }
 
+/// Test-clock slice (c) of SEAM-06, `PUT` and `GET D/cards/{node_id}/test-clock` (nv-stx3's rulings (i), (iv)(b)). ALLOW:
+/// the owner's active session, for the card it pinned: a PUT sends `dev.test_clock.set` (group `dev`, key 14 at the
+/// pinned epoch, a fresh `con-dev-tclk-{ds}-…` operation key, TTL 5 s, the body's numbers from their decimal text) and
+/// renders the card's answer back in the same JSON form; a GET sends `dev.test_clock.get` with no operation key. The
+/// card's refusals pass through with their codes (its mode out of the epoch, no script). DENY, each with nothing sent to
+/// the card: a body out of its form (`MGT_FIELD_INVALID`); no session (401); another administrator's session and a
+/// card the session did not pin (the concealed 404, as every dev route answers).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_test_clock_relays_to_the_pinned_card_and_renders_its_answer() {
+    use crate::store::{DevSession, Rec};
+    use nv_stx_console_proto::envelope::{
+        DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DevTestClock, DevTestClockStep,
+    };
+    use nv_stx_types::id::{DevSessionId, PrincipalId};
+    rt().block_on(async {
+        let b = bed("chan-dev-test-clock").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x58, g);
+        let other = Card::new(&b.console, 0x59, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let call = |m: &str, d: &str, n: &str, body: &str, token: Option<&str>| {
+            let (http, addr) = (b.http.clone(), b.addr);
+            let token = token.map_or_else(|| b.token.clone(), str::to_owned);
+            let req = admin_req(
+                m,
+                &format!("/dev/v1/sessions/{d}/cards/{n}/test-clock"),
+                &token,
+                body,
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let good = serde_json::json!({
+            "offset_ms": "-9223372036854775808",
+            "uncertainty_ms": 250,
+            "steps": [
+                {"at_ms": "1000", "jump_ms": "-2000"},
+                {"at_ms": "18446744073709551615", "jump_ms": "9223372036854775807"},
+            ],
+        });
+        let wire = DevTestClock {
+            offset_ms: i64::MIN,
+            uncertainty_ms: 250,
+            steps: vec![
+                DevTestClockStep {
+                    at_ms: 1_000,
+                    jump_ms: -2_000,
+                },
+                DevTestClockStep {
+                    at_ms: u64::MAX,
+                    jump_ms: i64::MAX,
+                },
+            ],
+            critical_keys: Vec::new(),
+        };
+        let c1_before = b
+            .console
+            .store()
+            .read(crate::store::tests::c1_view)
+            .unwrap()
+            .len();
+
+        // ALLOW: the set
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let p = call("PUT", &ds, &node, &good.to_string(), None);
+            let (stream, req) = s.dev_request_of(DEV_TEST_CLOCK_SET_OP).await;
+            let d = req.dev.clone().expect("key 14");
+            assert_eq!(
+                (
+                    req.action_group,
+                    req.ttl_ms,
+                    d.node_id,
+                    d.dev_session_id.to_text(),
+                    d.development_epoch.get(),
+                    d.ttl_ms,
+                ),
+                (ActionGroup::Dev, 5_000, card.node, ds.clone(), 5, 5_000)
+            );
+            let key = req.operation_key.clone().expect("a mutation carries key 9");
+            let token = key
+                .strip_prefix(&format!("con-dev-tclk-{ds}-"))
+                .expect("the test-clock key form");
+            assert!(
+                token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{key}"
+            );
+            keys.push(key);
+            let BodyDescriptor::Inline(sent) = &req.body else {
+                panic!("inline body")
+            };
+            assert_eq!(DevTestClock::decode(sent).unwrap(), wire);
+            s.respond(stream, &inline_ok(&req, wire.encode().unwrap()));
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 200, "{body}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                good,
+                "{body}"
+            );
+        }
+        assert_ne!(keys[0], keys[1], "each set is a new operation");
+        // ALLOW: the read, a read with no operation key
+        let p = call("GET", &ds, &node, "", None);
+        let (stream, req) = s.dev_request_of(DEV_TEST_CLOCK_GET_OP).await;
+        assert_eq!(req.operation_key, None);
+        assert_eq!(req.dev.as_ref().unwrap().development_epoch.get(), 5);
+        s.respond(stream, &inline_ok(&req, wire.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, serde_json::from_str::<serde_json::Value>(&body).unwrap()),
+            (200, good.clone()),
+            "{body}"
+        );
+        // the console stores no record of a script
+        assert_eq!(
+            b.console
+                .store()
+                .read(crate::store::tests::c1_view)
+                .unwrap()
+                .len(),
+            c1_before
+        );
+
+        // the card's refusals pass through: no script held; the card out of its development epoch
+        let p = call("GET", &ds, &node, "", None);
+        let (stream, req) = s.dev_request_of(DEV_TEST_CLOCK_GET_OP).await;
+        s.refuse(stream, &req, 404, err::ERR_CONCEALED_NOT_FOUND);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 404, "{body}");
+        let p = call("PUT", &ds, &node, &good.to_string(), None);
+        let (stream, req) = s.dev_request_of(DEV_TEST_CLOCK_SET_OP).await;
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_MODE_EPOCH_STALE"),
+            "{body}"
+        );
+
+        // DENY: a body out of its form, nothing sent
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            r#"{"offset_ms": 0, "uncertainty_ms": 0, "steps": []}"#,
+            r#"{"offset_ms": "-0", "uncertainty_ms": 0, "steps": []}"#,
+            r#"{"offset_ms": "+1", "uncertainty_ms": 0, "steps": []}"#,
+            r#"{"offset_ms": "01", "uncertainty_ms": 0, "steps": []}"#,
+            r#"{"offset_ms": "9223372036854775808", "uncertainty_ms": 0, "steps": []}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": "0", "steps": []}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": -1, "steps": []}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 4294967296, "steps": []}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0, "steps": [], "x": 1}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0, "steps": [{"at_ms": "-1", "jump_ms": "1"}]}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0, "steps": [{"at_ms": "18446744073709551616", "jump_ms": "1"}]}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0, "steps": [{"at_ms": "1"}]}"#,
+            r#"{"offset_ms": "0", "uncertainty_ms": 0, "steps": [{"at_ms": 1, "jump_ms": "1"}]}"#,
+        ] {
+            let (st, body) = call("PUT", &ds, &node, bad, None).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (422, "MGT_FIELD_INVALID"),
+                "{bad}: {body}"
+            );
+        }
+        s.still_up().await;
+
+        // DENY: no session
+        for m in ["PUT", "GET"] {
+            let (st, body) = call(m, &ds, &node, &good.to_string(), Some("nvx1s_not_a_session"))
+                .await
+                .unwrap();
+            assert_eq!(st, 401, "{m}: {body}");
+        }
+        // DENY: another administrator's session over the same card, a card the session did not pin; nothing sent
+        let theirs = DevSessionId::from_bytes([0x5e; 16]).unwrap().to_text();
+        let x = b
+            .console
+            .store()
+            .read(|e| e.session(&ds).cloned())
+            .unwrap()
+            .unwrap();
+        b.console
+            .store()
+            .transact(|_| {
+                Ok::<_, ()>((
+                    vec![Rec::Session(DevSession {
+                        id: theirs.clone(),
+                        created_by: PrincipalId::from_bytes([0x5a; 16]).unwrap().to_text(),
+                        ..x
+                    })],
+                    (),
+                ))
+            })
+            .unwrap();
+        for m in ["PUT", "GET"] {
+            for (d, n) in [
+                (theirs.as_str(), node.as_str()),
+                (ds.as_str(), other.node.to_text().as_str()),
+            ] {
+                let (st, body) = call(m, d, n, &good.to_string(), None).await.unwrap();
+                assert_eq!((st, detail_code(&body)), (404, String::new()), "{m} {d} {n}");
+            }
+        }
+        s.still_up().await;
+    });
+}
+
 /// `schemas/records/mgmt/repro-bundle.v1.schema.json`, read as the independent oracle of the document's shape.
 const REPRO_BUNDLE_SCHEMA: &str =
     include_str!("../../../../schemas/records/mgmt/repro-bundle.v1.schema.json");

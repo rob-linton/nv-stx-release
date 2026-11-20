@@ -264,16 +264,6 @@ pub(crate) fn answer<D: SessionResolveDeps>(
     let Some(boot_epoch) = boot_epoch.filter(|b| *b >= 1) else {
         return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
     };
-    let Some(generation) = nv_stx_types::generation::PrincipalStateGeneration::new(
-        input.caller.principal_state_generation,
-    ) else {
-        return problem(err::ERR_MALFORMED_MESSAGE, id);
-    };
-    let Ok(action) = nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_WRITE
-        .parse::<nv_stx_types::action::ActionId>()
-    else {
-        return problem(err::ERR_INTERNAL, id);
-    };
     let deadline = match super::super::deadline_of(request.deadline_unix_ms, clock) {
         Ok(d) => d,
         Err(code) => return problem(code, id),
@@ -282,59 +272,18 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         Ok(l) => l,
         Err(code) => return problem(code, id),
     };
-    // SEAM-14 INV-AUZ-22: (nv-stx7's condition 1, approved design) storage evaluates the write itself, on the rows it
-    // reads under a grant the kernel mints for CP-023's write dispatch only
-    let read_grant = match nv_stx_kernel::authority::mint_ingress_write_authz_read_grant(
-        &live,
-        deps.local(),
-        origin_ref(origin),
-        principal,
-        deadline,
-    ) {
-        Ok(g) => g,
-        Err(nv_stx_types::DomainError::ScopeMismatch) => {
-            return problem(err::ERR_CONCEALED_NOT_FOUND, id);
-        }
-        Err(e) => {
-            tracing::warn!(refusal = ?e, "SCC ingress group write: evaluate read grant refused");
-            return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
-        }
-    };
-    let read_scope = MetadataScope::for_role_binding_read(read_grant);
-    let facts = match deps.block_on(read_system_authz(deps.authority(), &read_scope, principal)) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(code = %e.code(), "SCC ingress group write: the System bindings were not read");
-            // quorum loss keeps its own code (SEAM-14 §6); everything else is the dependency's
-            let code = if e.code() == nv_stx_errors::md::MD_QUORUM_UNAVAILABLE {
-                e.code()
-            } else {
-                nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE
-            };
-            return problem(code, id);
-        }
-    };
-    let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
-        request_id: *id,
-        principal,
-        principal_state_generation: generation,
-        action,
+    let allow = match evaluate_system_write(
+        deps,
+        origin,
+        id,
+        &input.caller,
+        nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
         cluster,
-    };
-    // SEAM-14 OD-AUZ-05: only storage's qualified trusted time decides a time-limited binding
-    let now = deps
-        .time()
-        .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
-    let allow = match crate::scc_session::evaluate_system::decide_write(&rq, &facts, now.as_ref()) {
+        deadline,
+        &live,
+    ) {
         Ok(a) => a,
-        Err(answer) => {
-            let code = super::super::limits::super_admin_answer(answer)
-                .err()
-                // decide_write never refuses with an allow
-                .unwrap_or(nv_stx_errors::auz::AUZ_DENIED);
-            tracing::info!(code = %code, "SCC ingress group write: not allowed");
-            return problem(code, id);
-        }
+        Err(r) => return r,
     };
     let grant = match nv_stx_kernel::authority::mint_ingress_groups_write_grant(
         &live,
@@ -394,6 +343,90 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         move |prior, next, created| event.draft(prior, next, created),
     ));
     written_answer(result, input.body, id, commit)
+}
+
+/// Storage's System decision of one forwarded write (module docs, "Evaluation"), shared by the ingress-group write and
+/// (SEAM-06 §3.15.5) the time policy's change: the relayed `caller` (read once) is evaluated for `action` on `cluster`
+/// at its field-14 generation, on the rows read under the kernel's evaluate read grant for CP-023's dispatch, and an
+/// ALLOW on one binding is sealed as the typed allow the write's kernel mint consumes. Nothing is written.
+///
+/// # Errors
+/// The refusal's problem answer: `ERR_MALFORMED_MESSAGE` (generation 0), `ERR_CONCEALED_NOT_FOUND` (not CP-023's
+/// dispatch), `AUZ_DENIED`, `AUZ_POLICY_CHANGED`, `AUZ_TIME_UNTRUSTED`, `MD_QUORUM_UNAVAILABLE`,
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, `ERR_DEPENDENCY_UNAVAILABLE` or `ERR_INTERNAL`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::scc_metadata) fn evaluate_system_write<D: SessionResolveDeps>(
+    deps: &D,
+    origin: &Origin,
+    id: &[u8; 16],
+    caller: &Caller,
+    action: &str,
+    cluster: nv_stx_types::id::ClusterId,
+    deadline: nv_stx_errors::Deadline,
+    live: &D::Live,
+) -> Result<nv_stx_types::context::SystemWriteAllow, DispatchResponse> {
+    // SEAM-14 INV-AUZ-22: (nv-stx7's condition 1) the relayed caller is read once; this one value is the read grant's
+    // subject and the evaluated principal (so the sealed allow's and the write's actor)
+    let principal = caller.principal;
+    let Some(generation) =
+        nv_stx_types::generation::PrincipalStateGeneration::new(caller.principal_state_generation)
+    else {
+        return Err(problem(err::ERR_MALFORMED_MESSAGE, id));
+    };
+    let Ok(action) = action.parse::<nv_stx_types::action::ActionId>() else {
+        return Err(problem(err::ERR_INTERNAL, id));
+    };
+    // SEAM-14 INV-AUZ-22: (nv-stx7's condition 1, approved design) storage evaluates the write itself, on the rows it
+    // reads under a grant the kernel mints for CP-023's write dispatch only
+    let read_grant = match nv_stx_kernel::authority::mint_ingress_write_authz_read_grant(
+        live,
+        deps.local(),
+        origin_ref(origin),
+        principal,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(nv_stx_types::DomainError::ScopeMismatch) => {
+            return Err(problem(err::ERR_CONCEALED_NOT_FOUND, id));
+        }
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC system write: evaluate read grant refused");
+            return Err(problem(err::ERR_DEPENDENCY_UNAVAILABLE, id));
+        }
+    };
+    let read_scope = MetadataScope::for_role_binding_read(read_grant);
+    let facts = match deps.block_on(read_system_authz(deps.authority(), &read_scope, principal)) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC system write: the System bindings were not read");
+            // quorum loss keeps its own code (SEAM-14 §6); everything else is the dependency's
+            let code = if e.code() == nv_stx_errors::md::MD_QUORUM_UNAVAILABLE {
+                e.code()
+            } else {
+                nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE
+            };
+            return Err(problem(code, id));
+        }
+    };
+    let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
+        request_id: *id,
+        principal,
+        principal_state_generation: generation,
+        action,
+        cluster,
+    };
+    // SEAM-14 OD-AUZ-05: only storage's qualified trusted time decides a time-limited binding
+    let now = deps
+        .time()
+        .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
+    crate::scc_session::evaluate_system::decide_write(&rq, &facts, now.as_ref()).map_err(|answer| {
+        let code = super::super::limits::super_admin_answer(answer)
+            .err()
+            // decide_write never refuses with an allow
+            .unwrap_or(nv_stx_errors::auz::AUZ_DENIED);
+        tracing::warn!(code = %code, action = %rq.action.as_str(), "SCC system write: not allowed (nothing written, no audit)");
+        problem(code, id)
+    })
 }
 
 /// The dispatch answer to CP-019's write result (module docs, "Answer").

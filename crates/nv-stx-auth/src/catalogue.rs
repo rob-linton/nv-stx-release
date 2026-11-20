@@ -52,6 +52,20 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.
 /// grant, which names no binding, never writes.
 pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups.write";
 
+/// (SEAM-06 §3.15.5 `GET S/time-policy`; nv-stx7's SEAM-14 owner ruling of 20 November 2026, item 3) The cluster's
+/// trusted-time policy read: scope System, system-only. Held as the ingress-group read is, by the built-in
+/// `system.infrastructure-admin` (and so implicitly by the system-home root), and by `system.super-admin`, who writes it
+/// and needs its ETag. The ruling's third holder, `system.read-only`, is not a built-in role yet: it joins when that role
+/// does.
+pub const ACTION_SYSTEM_TIME_POLICY_READ: &str = "mgmt:system.time_policy.read";
+
+/// (SEAM-06 §3.15.5 `PATCH S/time-policy`; nv-stx7's SEAM-14 owner ruling of 20 November 2026, items 1-2) The cluster's
+/// trusted-time policy change: scope System, system-only, held by the built-in `system.super-admin` ALONE. The time
+/// policy is trust (§3.9 row 1), not infrastructure: loosening it can shorten Object Lock retention, so
+/// `system.infrastructure-admin` never holds it, and neither does the system-home root's implicit grant (which names no
+/// binding, so it never seals a write). The holder list is this one row of [`BUILTIN_ROLES`].
+pub const ACTION_SYSTEM_TIME_POLICY_UPDATE: &str = "mgmt:system.time_policy.update";
+
 /// (S4.2-B, WP-D3-02 task 5; SEAM-21 §3.5 INV-ADM-19, SEAM-14 INV-AUZ-59: super administrators set tenant ceilings)
 /// A tenant's limits change, `PATCH /v1/tenants/{tenant_id}/limits`: `mgmt:` + SEAM-17 `tenants.limits.update`. Scope
 /// System, system-only (a tenant-home principal, its tenant's root included, never holds it, INV-AUZ-17). Held by the
@@ -183,6 +197,25 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (SEAM-06 §3.15.5) the time policy's read and change: system-only, no reason ruled, assurance 1 (the ingress rows')
+    ActionRow {
+        id: ACTION_SYSTEM_TIME_POLICY_READ,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_SYSTEM_TIME_POLICY_UPDATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-B) the request names its target tenant (ADMIN §2 L85: no reason required where none is ruled)
     ActionRow {
         id: ACTION_TENANT_LIMITS_UPDATE,
@@ -307,9 +340,11 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::System,
         system_only: true,
         // (S5.8 slice 2) plus the ingress-group write (nv-stx7's ruling (a)); super-admin holds it too (slice 3)
+        // (SEAM-06 §3.15.5) plus the time policy's read, never its change (nv-stx7's ruling: time policy is trust)
         actions: &[
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+            ACTION_SYSTEM_TIME_POLICY_READ,
         ],
         never_combined_with: &[],
     },
@@ -321,6 +356,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.super-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
+        // (SEAM-06 §3.15.5) plus the time policy's read and change, the change to this role alone (nv-stx7's ruling)
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -329,6 +365,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+            ACTION_SYSTEM_TIME_POLICY_READ,
+            ACTION_SYSTEM_TIME_POLICY_UPDATE,
         ],
         never_combined_with: &[],
     },

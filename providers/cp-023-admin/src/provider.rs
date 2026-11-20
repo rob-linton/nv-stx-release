@@ -267,6 +267,12 @@ pub fn route_bound(
             &request, forward,
         )));
     }
+    // (SEAM-06 §3.15.5) the S/time-policy read and change
+    if crate::time_policy::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(&crate::time_policy::route(
+            &request, forward,
+        )));
+    }
     // S5.8 slice 1 part F: the S/ingress-groups reads
     if crate::ingress_groups::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

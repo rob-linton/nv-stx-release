@@ -3806,6 +3806,110 @@
         "required": ["user_id", "credential_id", "access_key_id", "secret"],
         "type": "object"
       },
+      "TimePolicyPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
+        "type": "object"
+      },
+      "TimePolicyView": {
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
+        "type": "object"
+      },
       "TrustPolicyDocument": {
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
         "type": "object"
@@ -8263,6 +8367,104 @@
         "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/time-policy": {
+      "get": {
+        "operationId": "system.time_policy.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The stored policy",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The cluster's trusted-time policy (SEAM-06 §3.15.2, §3.15.5 GET S/time-policy; the TimePolicy 0x0F record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.get). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.read on the system target first (built-in system.infrastructure-admin and system.super-admin, SEAM-14; the system-home root implicitly): a tenant principal and an unbound system principal are 403. No path or query parameter (any query is 422 MGT_FIELD_INVALID). No policy stored is the concealed 404. generation is the policy's TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "patch": {
+        "operationId": "system.time_policy.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The policy as stored",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's new generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Replace the cluster's trusted-time policy (SEAM-06 §3.15.5 PATCH S/time-policy; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.update on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.super-admin only, SEAM-14: the time policy is trust, not infrastructure): an infrastructure administrator, a read-only, unbound or tenant principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" (or \"r0\") expects no policy, \"r<n>\" (the ETag GET answered) the stored generation n; any other is 412 ERR_REVISION_CONFLICT naming the current generation, with nothing written. Idempotency-Key is required (400 without it). The body is the whole policy without generation, at most 16384 bytes; an unknown, missing or ill-typed field, or a record rule broken, is 422 MGT_FIELD_INVALID; a policy that is not NTS only, from at least two independent operators (no single operator able to reach min_agreeing_sources alone), is 422 MGT_FIELD_INVALID naming the rule. The change and its T2 audit event lk.time_policy.updated (action 144) commit in one CP-019 compare-and-swap transaction (INV-MGT-12); every node then re-qualifies its time (Qualifying) at its next sample. A body equal to the stored policy is answered unchanged, with no new generation and no audit event. The answer is the policy as stored, the ETag \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
       }
     },
     "/v1/system/trust": {
