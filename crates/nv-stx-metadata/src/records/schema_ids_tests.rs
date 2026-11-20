@@ -40,6 +40,7 @@ const BODIES: &[(&str, u16)] = bodies![
     credential::S3CredentialBody,
     delete_mark::DeleteMarkFloor,
     delete_mark::UnstampedDeleteMark,
+    meta_roll_lease::MetaRollLease,
     deployment_gc::DeploymentDescriptor,
     deployment_gc::GcCoordinatorLease,
     deployment_gc::ProtectedTimestampLease,
@@ -208,4 +209,7 @@ fn every_schema_id_is_unique() {
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
     // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
     assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
+    // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
+    // MetaRollLease 0x25 body
+    assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
 }

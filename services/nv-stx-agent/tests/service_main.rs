@@ -184,6 +184,41 @@ fn a_bad_node_toml_exits_78_and_an_unknown_key_names_dep_20() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// S5.8 slice 9: a `[frontend]` binding with a bad frontend token or ingress group refuses the start with 78 (never
+/// restarted), naming the key; a missing binding key likewise.
+#[test]
+fn a_bad_frontend_binding_exits_78_naming_the_key() {
+    healthy();
+    let d = tmp("badfe");
+    let ig = nv_stx_types::id::IngressGroupId::from_bytes([7; 16])
+        .unwrap()
+        .to_text();
+    for (n, (lines, key)) in [
+        (
+            format!("ingress_group = \"{ig}\"\nfrontend = \"Bad Token\""),
+            "frontend.frontend",
+        ),
+        (
+            "ingress_group = \"ig_nope\"\nfrontend = \"fe-01\"".to_owned(),
+            "frontend.ingress_group",
+        ),
+        ("frontend = \"fe-01\"".to_owned(), "frontend.ingress_group"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cfg = put(
+            &d,
+            &format!("fe{n}.toml"),
+            format!("{NODE_TOML}\n[frontend]\n{lines}\n").as_bytes(),
+        );
+        let (code, err) = run(&["--config", cfg.to_str().unwrap()], &[]);
+        assert_eq!(code, 78, "{lines}: {err}");
+        assert!(err.contains(key), "{lines}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// No preset or BOM ships yet: a valid `node.toml` exits 78 naming the absent preset (XO, 4 November 2026: no invented
 /// default). In the default build this is the production share directory; with the feature, an empty preset directory.
 #[test]

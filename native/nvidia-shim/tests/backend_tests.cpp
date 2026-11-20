@@ -1040,9 +1040,11 @@ void test_fault_injection() {
           all[0].bytes_out == 0 && all[0].vendor_component == NVSTX_VC_DOCA);
   }
 
-  // withhold_quiesced and drop_completion: never success-with-release. The regions stay pinned (deregister BUSY),
-  // and a fence over a dropped completion synthesizes FENCE_UNPROVEN without QUIESCED (INV-FFI-08).
-  for (const char *plan : {"complete=withhold_quiesced@1", "complete=drop_completion@1"}) {
+  // withhold_quiesced, drop_completion and a vendor error completion (CT-FFI-10, no fence proof): never
+  // success-with-release. The regions stay pinned (deregister BUSY), and a fence over a dropped completion
+  // synthesizes FENCE_UNPROVEN without QUIESCED (INV-FFI-08).
+  for (const char *plan :
+       {"complete=withhold_quiesced@1", "complete=drop_completion@1", "complete=vendor_error@1"}) {
     ::setenv("NVSTX_FAULT_PLAN", plan, 1);
     Fixture f;
     ::unsetenv("NVSTX_FAULT_PLAN");
@@ -1053,6 +1055,7 @@ void test_fault_injection() {
     CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
     std::vector<nvstx_completion_t> all;
     const bool dropped = std::strstr(plan, "drop") != nullptr;
+    const bool vendor = std::strstr(plan, "vendor_error") != nullptr;
     CHECK(drain(f.eng, &all) == (dropped ? 0u : 1u));
     nvstx_fence_result_t fr{};
     fr.hdr.struct_size = sizeof fr;
@@ -1062,6 +1065,9 @@ void test_fault_injection() {
             fr.quarantined_bytes == 32);
       CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_E_FENCE_UNPROVEN &&
             (all[0].flags & NVSTX_CF_SYNTHESIZED) && !(all[0].flags & NVSTX_CF_QUIESCED));
+    } else if (vendor) {
+      CHECK(fst == NVSTX_OK && all.size() == 1 && all[0].status == NVSTX_E_DEVICE_ERROR &&
+            !(all[0].flags & NVSTX_CF_QUIESCED) && all[0].bytes_out == 0 && all[0].vendor_component == NVSTX_VC_DOCA);
     } else {
       CHECK(fst == NVSTX_OK && all.size() == 1 && all[0].status == NVSTX_OK && !(all[0].flags & NVSTX_CF_QUIESCED));
     }
