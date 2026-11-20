@@ -2232,3 +2232,37 @@ fn s3_credential_seal_active_seals_with_its_member_and_absent_refuses() {
     );
     assert_eq!(*none.open(s, cid, &sealed).unwrap(), secret);
 }
+
+/// PluginBinding field 30 (SEAM-03 owner's condition 3): a later generation (enable or disable) carries the creator
+/// byte-equal and never rewrites it; a binding with no creator gains none.
+#[test]
+fn a_later_binding_generation_keeps_its_creator() {
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, DisableMode, EffectiveState, PluginBinding,
+    };
+    let created = PluginBinding {
+        generation: 1,
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        created_by: Some(vec![0x7A; 16]),
+        ..Default::default()
+    };
+    let disabled = next_binding(&created, BindingChange::Disable(DisableMode::Drain))
+        .unwrap()
+        .unwrap();
+    assert_eq!(disabled.generation, 2);
+    assert_eq!(disabled.created_by, created.created_by);
+    let enabled = next_binding(&disabled, BindingChange::Enable)
+        .unwrap()
+        .unwrap();
+    assert_eq!(enabled.generation, 3);
+    assert_eq!(enabled.created_by, created.created_by);
+    let legacy = PluginBinding {
+        created_by: None,
+        ..created
+    };
+    let next = next_binding(&legacy, BindingChange::Disable(DisableMode::Cancel))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.created_by, None);
+}

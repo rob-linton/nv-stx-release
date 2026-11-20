@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/net-readiness.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-12",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx pool readiness body, GET /readiness/v1/pools/{pool_ref} on lb.readiness (SEAM-12 §3.11.1)",
+  "description": "The body of every lb.readiness answer (200 ready, 404 draining, 503 not_ready or maintenance), at most 512 bytes, opaque references only. member and pool are the HAProxy renderer's tokens (nv_stx_net::haproxy::Token: 1-32 bytes of [a-z0-9_-], starting with a letter). Both generations are SEAM-02 generation newtypes, non-zero u64, written as JSON decimal strings (SEAM-02 §3.8). Produced by nv_stx_net::readiness::ReadinessReport::to_json; every object is closed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "member", "pool", "state", "weight_pct", "service_generation", "config_generation", "reason", "evaluated_at_ms"],
+  "properties": {
+    "v": { "const": 1 },
+    "member": { "$ref": "#/$defs/token" },
+    "pool": { "$ref": "#/$defs/token" },
+    "state": { "enum": ["ready", "draining", "not_ready", "maintenance"] },
+    "weight_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "service_generation": { "description": "SEAM-02 InstanceGeneration (semantics SEAM-11).", "$ref": "#/$defs/generation" },
+    "config_generation": { "description": "SEAM-02 ConfigGeneration.", "$ref": "#/$defs/generation" },
+    "reason": {
+      "description": "nv_stx_net::readiness::ReasonCode, snake case; values 0-17 in this order.",
+      "enum": [
+        "ok", "draining", "starting", "not_assigned", "s3_provider_absent", "tls_config_missing", "certificate_invalid",
+        "service_generation_stale", "authority_invalid", "metadata_unreachable", "admission_expired", "clock_untrusted",
+        "transport_capacity_unavailable", "rdma_unreachable", "topology_invalid", "profile_unsupported",
+        "development_mode", "maintenance"
+      ]
+    },
+    "evaluated_at_ms": { "description": "Unix milliseconds of the evaluation the answer was cached from.", "type": "integer", "minimum": 0 }
+  },
+  "$defs": {
+    "token": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "generation": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$",
+      "x-nv-stx-exact-number": { "kind": "integer" }
+    }
+  }
+}

@@ -142,6 +142,12 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
+    // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
+    (121, "dev.dumps.capture"),
+    // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
+    // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
+    (123, "dev.profiles.start"),
     // S3.9 slice 5 (the XO's number, 18 November 2026): POST /v1/namespaces/{namespace_id}/jobs, the action of its
     // mgt.namespace.job_requested record. 116-123 are held by other lanes.
     (124, "namespaces.jobs.create"),
@@ -158,6 +164,7 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
+    (145, "dev.sessions.bundles.capture"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
