@@ -4840,7 +4840,7 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         early_windows: u32,
         io: &mut dyn StreamIo,
-        resolved: Option<super::pre_publish::PrePublishGate>,
+        resolved: super::put_admit::Gates,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
@@ -4938,8 +4938,13 @@ impl<S: ExecSource> SessionExec<S> {
             stamp: self.host.stamp,
             early_windows,
             // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's
-            pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
-            put_inspect: self.host.put_inspect.clone(),
+            pre_publish: resolved
+                .pre_publish
+                .or_else(|| self.host.pre_publish.clone()),
+            // S3.8: the put.inspect gate the bucket's binding installs on a resolving host, else the bed's
+            put_inspect: resolved
+                .put_inspect
+                .or_else(|| self.host.put_inspect.clone()),
             part_ready: self.host.part_ready.clone(),
             // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
             hook_audit: self
@@ -8375,7 +8380,7 @@ impl<S: ExecSource> SessionExec<S> {
                         |f| rt.block_on(f),
                         &ctx,
                         t,
-                        || self.put(admitted, scope, early, io, None),
+                        || self.put(admitted, scope, early, io, Default::default()),
                     ),
                     (None, Some(r)) => super::put_admit::then_put_resolved_audited(
                         audit,
@@ -8384,9 +8389,9 @@ impl<S: ExecSource> SessionExec<S> {
                         |f| rt.block_on(f),
                         &ctx,
                         t,
-                        |pre| self.put(admitted, scope, early, io, pre),
+                        |gates| self.put(admitted, scope, early, io, gates),
                     ),
-                    (None, None) => Ok(self.put(admitted, scope, early, io, None)),
+                    (None, None) => Ok(self.put(admitted, scope, early, io, Default::default())),
                 };
                 match answer {
                     Ok(answer) => answer,
@@ -8430,7 +8435,7 @@ impl<S: ExecSource> SessionExec<S> {
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
-                self.put(admitted, scope, 0, io, None)
+                self.put(admitted, scope, 0, io, Default::default())
             }
             (
                 Some(px::target_identity::Kind::Upload(t)),
