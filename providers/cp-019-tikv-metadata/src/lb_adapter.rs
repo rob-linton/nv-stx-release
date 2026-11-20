@@ -1457,18 +1457,19 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner, bucket_versioning, folders_ever) =
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning, flags) =
                 match (&req.bucket, name_key) {
                     (Some(name), Some(key)) => {
                         match read_bucket(&mut snap, &scope, name, key).await? {
                             Some((a, p, v, f)) => {
                                 (Some(a.context), Some(p), Some(a.owner), Some(v), f)
                             }
-                            None => (None, None, None, None, false),
+                            None => (None, None, None, None, BucketFlags::default()),
                         }
                     }
-                    _ => (None, None, None, None, false),
+                    _ => (None, None, None, None, BucketFlags::default()),
                 };
+            let folders_ever = flags.folders_ever;
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
@@ -1506,6 +1507,9 @@ where
             let role_bindings =
                 role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
                     .await?;
+            // SEAM-03 INV-MD-38: (q143 PR 3, answer field 17) from the record `read_bucket` read in this snapshot, only
+            // for an answered bucket; written on the wire only when true
+            let bucket_requires_whole_sha256 = bucket.is_some() && flags.require_whole_sha256;
             // SEAM-03 INV-MD-38: (S3.3 task 6, field 16) the answered bucket's binding-set head row in this snapshot,
             // keyed by the bucket the read itself resolved (never a caller-named ID); no head row is 0 (R23)
             let binding_set_generation = match &bucket {
@@ -1536,6 +1540,7 @@ where
                 caller_is_owner,
                 evaluated_selection,
                 evaluated_delete_marker,
+                bucket_requires_whole_sha256,
                 binding_set_generation,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
@@ -2126,6 +2131,14 @@ fn guard_key_unknown() -> NvStxError {
     error(md::MD_GUARD_KEY_UNKNOWN)
 }
 
+/// The two BucketRecord flags `ReadPolicyState` answers, from the one record read (no extra read): S4.7's
+/// `folders_ever` (the folder gate) and q143 PR 3's `require_whole_sha256` (answer field 17).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BucketFlags {
+    pub(crate) folders_ever: bool,
+    pub(crate) require_whole_sha256: bool,
+}
+
 /// The named bucket's context and owner (0.18) with its policy state, or the concealed `None` when the name is not a
 /// bucket of the endpoint's namespace (SEAM-03 §3.16, owner ruling C5).
 async fn read_bucket<P: PolicySnapshot>(
@@ -2133,7 +2146,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning, bool)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning, BucketFlags)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -2183,8 +2196,11 @@ async fn read_bucket<P: PolicySnapshot>(
             document,
         },
         versioning,
-        // S4.7: the folder gate, from this same record read (no extra read)
-        record.folders_ever,
+        // S4.7: the folder gate, and (q143 PR 3) the integrity flag, from this same record read (no extra read)
+        BucketFlags {
+            folders_ever: record.folders_ever,
+            require_whole_sha256: record.require_whole_sha256,
+        },
     )))
 }
 
@@ -2211,7 +2227,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
         .filter(|(b, _, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning, folders_ever)| (b, p, folders_ever)))
+        .map(|(b, p, _versioning, flags)| (b, p, flags.folders_ever)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

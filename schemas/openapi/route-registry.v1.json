@@ -2775,6 +2775,57 @@
       }
     },
     {
+      "operation": "namespaces.buckets.integrity.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.integrity.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B10",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BucketIntegrityView",
+      "openapi": {
+        "summary": "One bucket's integrity setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. require_whole_sha256 true: every PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client. The ETag is \"r<bucket_policy_generation>\"",
+        "success": { "status": 200, "description": "The bucket's integrity setting and its revision" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.integrity.update",
+      "method": "PUT",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.integrity.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B10",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 125,
+      "request_schema": "BucketIntegrityUpdate",
+      "response_schema": "BucketIntegrityView",
+      "openapi": {
+        "summary": "Set or clear one bucket's \"requires whole SHA-256\" setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.update). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. Set: every later PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; nv-stx-lb refuses a PUT it cannot give a SHA-256 permit, never falling back to CRC. A change advances the bucket's policy generation and its stripes; the change, its idempotency record and its T1 audit row (mgt.bucket.integrity_updated) commit in one transaction (INV-MGT-12); asking for the state the bucket is already in changes nothing and advances nothing. Clearing it rewrites no object: each object keeps the checksum it stored. An older release cannot read a bucket with this flag set; clear it before a rollback. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key; a body member other than require_whole_sha256 is refused",
+        "success": { "status": 200, "description": "The bucket's integrity setting as recorded, with its revision" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.observability.racks.read",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/observability/racks/snapshot",

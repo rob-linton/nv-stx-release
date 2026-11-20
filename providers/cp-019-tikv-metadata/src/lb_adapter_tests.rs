@@ -2185,6 +2185,7 @@ mod policy_state {
                 context: ctx(b, 5).to_cbe_vec(),
                 provider_attachment: Vec::new(),
                 folders_ever: false,
+                require_whole_sha256: false,
             },
         );
         for stripe in 0..16 {
@@ -4259,6 +4260,7 @@ mod policy_state {
                 context: ctx(PHOTOS, 5).to_cbe_vec(),
                 provider_attachment: Vec::new(),
                 folders_ever: false,
+                require_whole_sha256: false,
             },
         );
         assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
@@ -4869,6 +4871,7 @@ mod policy_state {
                     context: ctx(id_b, 5).to_cbe_vec(),
                     provider_attachment: Vec::new(),
                     folders_ever: false,
+                    require_whole_sha256: false,
                 },
             );
         }

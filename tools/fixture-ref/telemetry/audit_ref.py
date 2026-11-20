@@ -709,6 +709,14 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_bucket_integrity_updated":
+        # q143 PR 3: the bucket policy generation read (>= 1) and the one after (+1, or equal when nothing changed),
+        # and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t in (f, f + 1), "details.to_generation")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_devmode_test_clock_frontier_discarded":
         # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
         need(m.get("generation", 0) >= 1, "details.generation")
@@ -1260,6 +1268,9 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 125 (SEAM-17 MGT
+# audit_code)
+K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 125
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
@@ -2220,6 +2231,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # q143 PR 3: CP-019 sets a bucket's "requires whole SHA-256" setting, its policy generation 1 -> 2, its T1 record the
+    # write transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket
+    ev = base(84, K_BUCKET_INTEGRITY_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_INTEGRITY_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_integrity_updated": {
+        "common": common("namespaces.buckets.integrity.update", origin=2), "from_generation": 1,
+        "to_generation": 2, "require_whole_sha256": True, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-bucket-integrity-updated"] = ev
     # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
     # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
     # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
@@ -2821,6 +2845,17 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # q143 PR 3: a bucket-integrity record skipping a generation, reading generation 0, or carrying anything but the
+    # key's 8-byte fingerprint
+    bil = "mgt_bucket_integrity_updated"
+    mutate("refuse-bucket-integrity-skipped-generation", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][bil].update(to_generation=3))
+    mutate("refuse-bucket-integrity-generation-0", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.from_generation)",
+           lambda e: e["details"][bil].update(from_generation=0, to_generation=0))
+    mutate("refuse-bucket-integrity-key-not-fingerprint", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][bil].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S4.2-C: a System grant record naming no principal or role, or a first grant carrying an expiry
     srb = "mgt_system_role_binding_created"
     mutate("refuse-system-role-binding-no-principal", "kind-mgt-system-role-binding-created",

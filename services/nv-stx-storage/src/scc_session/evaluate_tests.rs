@@ -813,12 +813,17 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
     big.resize(MAX_BODY + 1, 0);
     let resp = send_rid(&mut s, &host(), rid, big);
     assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
-    // the body names another request than the dispatch
+    // the body names another request than the dispatch. `fresh()` is a process-wide counter whose IDs repeat one byte
+    // in 1..=250, so the body's ID uses 0xFF, which it never yields: with 0x66 the two collided whenever the shared
+    // counter reached 102 under threaded libtest, and the dispatch was answered (nv-stx5 and nv-stx8, 20 Nov 2026)
+    let other = [0xFF; 16];
+    let rid = fresh();
+    assert_ne!(rid, other);
     let resp = send_rid(
         &mut s,
         &host(),
-        fresh(),
-        encode_request(&rq([0x66; 16], TENANT, NS_A, GEN)),
+        rid,
+        encode_request(&rq(other, TENANT, NS_A, GEN)),
     );
     assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
     assert_eq!(d.counts(), (0, 0, 0));
