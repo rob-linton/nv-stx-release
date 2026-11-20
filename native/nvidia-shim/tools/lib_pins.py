@@ -9,7 +9,7 @@ The builder runs Python 3.10 (no tomllib), so the pins table is read by a minima
 file uses (`[profile.<p>.libs]` with one-line inline tables of strings); `--selftest` checks it against tomllib.
 
 Usage:
-  lib_pins.py check  --sysroot DIR --pins vendor-pins.toml --profile NAME [--require-ucx]
+  lib_pins.py check  --sysroot DIR --pins vendor-pins.toml --profile NAME [--require-ucx]   (UCX and NIXL)
   lib_pins.py emit   --sysroot DIR NAME=RELPATH [NAME=RELPATH ...]    # print measured TOML lines
   lib_pins.py selftest --pins vendor-pins.toml --profile NAME          # minimal reader == tomllib (Python >= 3.11)
 """
@@ -89,6 +89,14 @@ ENTRY = re.compile(r'^([A-Za-z0-9_.+-]+)\s*=\s*\{(.*)\}\s*(#.*)?$')
 FIELD = re.compile(r'([a-z_][a-z0-9_]*)\s*=\s*"([^"]*)"')  # field names include digits (sha256)
 
 
+# The trees make-sysroot.sh builds from pinned source tarballs (--with-ucx; --with-nixl, S0.9 task 4).
+SOURCE_BUILT = ("opt/ucx/lib/", "opt/nixl/lib/")
+
+
+def built_from_source(rel):
+    return os.path.normpath(rel).startswith(SOURCE_BUILT)
+
+
 def read_libs(pins_path, profile):
     """Minimal reader: the [profile.<profile>.libs] table, one-line inline tables of string fields."""
     header = f"[profile.{profile}.libs]"
@@ -121,8 +129,9 @@ def cmd_check(a):
             bad += 1
             print(f"MISMATCH {name}: entry lacks {', '.join(missing)}")
             continue
-        if name.startswith("libuc") and not a.require_ucx and not os.path.exists(os.path.join(a.sysroot, want["path"])):
-            print(f"SKIP {name}: no UCX build in this sysroot")
+        if (built_from_source(want["path"]) and not a.require_ucx
+                and not os.path.exists(os.path.join(a.sysroot, want["path"]))):
+            print(f"SKIP {name}: no UCX/NIXL build in this sysroot")
             continue
         checked += 1
         path = os.path.join(a.sysroot, want["path"])
@@ -135,10 +144,10 @@ def cmd_check(a):
             continue
         keys = ["soname", "file", "sha256"]
         note = ""
-        if want.get("sha256") == UNPINNED and not os.path.normpath(want["path"]).startswith("opt/ucx/lib/"):
+        if want.get("sha256") == UNPINNED and not built_from_source(want["path"]):
             # Only the libraries make-sysroot.sh builds from source may be unpinned; a vendor .deb library never is.
             bad += 1
-            print(f"MISMATCH {name} ({path}): sha256 may be unpinned only under opt/ucx/lib/")
+            print(f"MISMATCH {name} ({path}): sha256 may be unpinned only under {' or '.join(SOURCE_BUILT)}")
             continue
         if want.get("sha256") == UNPINNED:
             # A library built from a pinned source tarball in this run: its bytes embed the build paths, so only the

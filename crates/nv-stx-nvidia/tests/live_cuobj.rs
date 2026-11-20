@@ -84,6 +84,7 @@ fn live_cuobj_limits_and_one_task_per_token() {
         lib,
         ContextConfig {
             development_mode: true,
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
             ..ContextConfig::default()
         },
     )

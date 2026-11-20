@@ -30,6 +30,15 @@ pub(crate) struct ProductRings {
 pub(crate) struct CredentialSealRing {
     opener: RingSecretOpener,
     sealer: RingSecretSealer,
+    /// (S3.6 slice 2) Whether the delivery held an `Active` member, so the sealer seals at all.
+    active: bool,
+}
+
+impl CredentialSealRing {
+    /// (S3.6 slice 2) Whether new secrets can be sealed: the ring holds an `Active` member (never a `VerifyOnly` one).
+    pub(crate) fn has_active(&self) -> bool {
+        self.active
+    }
 }
 
 /// The `cp019-token-root` ring: `(key_id, state, not_after_ms, key)` per member, and the `Active` member's ID.
@@ -86,6 +95,7 @@ impl ProductRings {
                         .filter(|k| k.state != RingKeyState::Retired)
                         .map(|k| (k.key_id, k.secret));
                     seal = Some(CredentialSealRing {
+                        active: active.is_some(),
                         opener: RingSecretOpener::new(members)
                             .map_err(|_| format!("{key}: not a usable ring"))?,
                         sealer: RingSecretSealer::new(active)
@@ -164,6 +174,19 @@ impl SecretOpener for SharedRings {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
         self.0.seal.open(scope, credential_id, sealed)
+    }
+}
+
+/// (S3.6 slice 2) The same delivery's sealer, for the SCC tenant user create (`scc_metadata::tenant_user`): one `Arc`,
+/// the key bytes still held once.
+impl SecretSealer for SharedRings {
+    fn seal_active(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<SealedSecret, AuthError> {
+        self.0.seal.seal_active(scope, credential_id, secret)
     }
 }
 

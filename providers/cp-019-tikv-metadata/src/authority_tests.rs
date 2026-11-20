@@ -3656,6 +3656,75 @@ fn s623_m9_1_unfenced_commits_decode_nothing_and_the_exemption_is_strict() {
     assert!(!TikvTxn::fenced_withdrawal(&other, Ok(1)));
 }
 
+/// S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2), the narrow exemption over the decision `commit_many`
+/// takes for a `HeldKeyMarker` scope (`marker_only` then `TikvTxn::fenced_markers` on the fence's refusal). DENY: a
+/// fenced process's marker set mixed with an ObjectHead put, or a marker naming another node or instance, is never
+/// admitted (the commit aborts `MD_SCOPE_VIOLATION`, nothing written); no decision (any other scope) is never admitted;
+/// another error is never exempted. ALLOW: its own markers pass the fence.
+#[test]
+fn s623_majb_a_fenced_process_commits_only_its_own_markers() {
+    use crate::held_marker::{MarkerWrite, marker_only};
+    use fenced_set::object_head;
+    use nv_stx_metadata::authority::{HeldKeyMarkerKey, RecordKey as _};
+    use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+    use nv_stx_metadata::records::publication::encode_body;
+    let s = scope(0x31, 0x32);
+    let (node, instance) = ([0x51; 16], [0x52; 16]);
+    let row = |key: &[u8], node: [u8; 16], instance: [u8; 16]| {
+        let k = HeldKeyMarkerKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        let v = encode_body(&HeldKeyMarker {
+            bucket: vec![3; 16],
+            key: key.to_vec(),
+            node: node.to_vec(),
+            instance: instance.to_vec(),
+            generation: 1,
+            carrier: Vec::new(),
+            at_tso: 9,
+        })
+        .unwrap();
+        (k, v)
+    };
+    let decide = |set: &[(Vec<u8>, Vec<u8>)]| {
+        marker_only(
+            set.iter().map(|(k, v)| MarkerWrite {
+                key: k,
+                put: Some(v),
+            }),
+            ([0x31; 16], [0x32; 16]),
+            Some(node),
+            Some(instance),
+        )
+        .ok()
+    };
+    let fenced = NvStxError::builder(md::MD_INSTANCE_FENCED).build();
+    let own = vec![row(b"a", node, instance), row(b"b", node, instance)];
+    // ALLOW
+    assert!(
+        TikvTxn::fenced_markers(&fenced, decide(&own)),
+        "own markers refused"
+    );
+    // DENY: mixed with an ObjectHead put, another node's or instance's marker
+    let mut mixed = own.clone();
+    mixed.push(object_head(&s));
+    assert_eq!(decide(&mixed), None);
+    assert!(!TikvTxn::fenced_markers(&fenced, decide(&mixed)));
+    for bad in [row(b"c", [0x53; 16], instance), row(b"c", node, [0x54; 16])] {
+        let mut set = own.clone();
+        set.push(bad);
+        assert_eq!(decide(&set), None, "a foreign marker passed");
+        assert!(!TikvTxn::fenced_markers(&fenced, decide(&set)));
+    }
+    // DENY: no decision (another scope), another error
+    assert!(!TikvTxn::fenced_markers(&fenced, None));
+    let other = NvStxError::builder(md::MD_CONFLICT).build();
+    assert!(!TikvTxn::fenced_markers(&other, Some(2)));
+}
+
 /// S6.23 M6b-2 fixtures: the record with Y Fenced (released by X at epoch 4) or Joining, Y's fenced lease row, and the
 /// encoded `top.membership.changed` rows.
 mod rejoin_fixture {

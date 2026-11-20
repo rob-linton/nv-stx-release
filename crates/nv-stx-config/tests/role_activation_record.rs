@@ -149,11 +149,12 @@ fn every_state_and_the_largest_generation_round_trip() {
 }
 
 #[test]
-fn every_role_but_kms_storage_and_lb_is_reserved_and_refused() {
+fn every_role_but_the_five_activated_ones_is_reserved_and_refused() {
     for role in ServiceRole::ALL {
         let bytes = with(1, DValue::Uint(u64::from(role.code())));
-        // the activated roles, spelled out here: kms (code 4), storage (code 3, the XO's q134) and lb (code 2, S4.22)
-        if matches!(role.code(), 2..=4) {
+        // the activated roles, spelled out here: kms (code 4), storage (code 3, the XO's q134), lb (code 2, S4.22),
+        // metadata-tikv (code 8) and metadata-pd (code 9) (OQ-D0-17 (B) slice 2)
+        if matches!(role.code(), 2..=4 | 8 | 9) {
             let r = decode(&bytes, 1).unwrap();
             assert_eq!(r.role, role);
             assert_eq!(decode(&encode(&r).unwrap(), 1), Ok(r), "{role:?}");
@@ -162,7 +163,7 @@ fn every_role_but_kms_storage_and_lb_is_reserved_and_refused() {
         assert_eq!(
             decode(&bytes, 1),
             Err(RecordError::Rule(
-                "role is reserved: only kms, storage and lb are activated"
+                "role is reserved: only kms, storage, lb, metadata-tikv and metadata-pd are activated"
             )),
             "{role:?}"
         );
