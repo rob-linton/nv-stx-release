@@ -1059,6 +1059,9 @@ pub(crate) async fn product_prestart(
                 // engine default), through the one helper the bed start calls too; one INFO line names the effective
                 // limits
                 .with_config_limits(cfg)
+                // S6.29 P5 (q150): the writer-lock acquire switch, as on the bed (`namespace_profiles.writer_lock_acquire`,
+                // off by default); an acquire also needs the trusted time given below (`with_trusted_time`)
+                .with_writer_lock_acquire(cfg.writer_lock_acquire)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1189,6 +1192,9 @@ pub(crate) async fn product_prestart(
                 let resolver = Arc::new(resolver);
                 let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S6.29 P5 (q150): the exec host's writer-lock ops read this node's SEAM-06 trusted time, the same
+                // handle the SCC endpoints read (never the host's clock: INV-LK-31)
+                let e = e.with_trusted_time(time.clone());
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);

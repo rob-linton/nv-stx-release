@@ -833,6 +833,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// P3b-2 S2: the clock of every informational stamp this host writes (the bed's system clock in [`Self::new`]);
     /// with no stamp a request is refused retryable before any metadata write, and a background tick skips.
     stamp: crate::stamp::StampClock,
+    /// S6.29 P5 (q150): this node's SEAM-06 trusted time, the product start's sampler handle
+    /// ([`ExecHost::with_trusted_time`]); read on every writer-lock op ([`writer_lock_trusted`]), never latched. `None`
+    /// (a bed, whose clock stands in, or a host not given one): only [`Self::stamp`] decides.
+    trusted_time: Option<crate::time_sampler::TimeHandle>,
     /// D36 (c): the HELLO's `max_early_windows` each session of this host holds ([`Knobs::early_cap`]).
     early_cap: u32,
     /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
@@ -914,7 +918,9 @@ impl ExecHost<ProductSource> {
     /// P3b-2 S4 (F5): the exec server of a product start (built by `serve::product_prestart`, S5), over the product
     /// META host's one authority `meta` and `source` (the signed catalog and the delivered rings). It reads no
     /// environment variable ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused
-    /// retryable), and has no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It
+    /// retryable), and has no SEAM-06 trusted time until the start gives it its sampler
+    /// ([`Self::with_trusted_time`], S6.29 P5): without a `Qualified` reading every writer-lock op is refused
+    /// `ERR_FEATURE_UNQUALIFIED`. It
     /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5), and the
     /// coordinator is deferred (XO residual R-GC: product MVCC history grows without bound until it lands).
     #[allow(clippy::too_many_arguments, reason = "the host's inputs, one each")]
@@ -995,6 +1001,15 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.writer_lock_acquire = enabled;
+        self
+    }
+
+    /// S6.29 P5 (q150): the product start's SEAM-06 trusted time (its sampler's handle). A writer-lock op passes the
+    /// time gate only while the handle reads `Qualified` (or a development `TestClock`) at that op; until then (no time
+    /// policy, an unqualified NTS client, too few agreeing sources) every op is refused `ERR_FEATURE_UNQUALIFIED`, as
+    /// before (SEAM-06 INV-LK-31, INV-LK-32: never the host's own clock).
+    pub(crate) fn with_trusted_time(mut self, time: crate::time_sampler::TimeHandle) -> Self {
+        self.trusted_time = Some(time);
         self
     }
 
@@ -1128,6 +1143,7 @@ impl<S: ExecSource> ExecHost<S> {
             writer_lock_acquire: false,
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
+            trusted_time: None,
             early_cap: knobs.early_cap,
             member_lease: (
                 None,
@@ -4012,7 +4028,7 @@ fn warn_get_backpressure(r: &GetRefusal<'_>) {
 /// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
 /// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
 /// last run, whatever `object_meta_one_sync` says now, and a lock committed first would refuse their publication.
-fn writer_lock_switch(
+pub(crate) fn writer_lock_switch(
     op: u32,
     acquire_enabled: bool,
     replayed: bool,
@@ -4035,8 +4051,31 @@ fn writer_lock_switch(
 /// trusted time (`trusted_time`, the host's [`crate::stamp::StampClock::trusted_time`]) every writer-lock op (Acquire,
 /// Heartbeat, Release) is refused FAILED `ERR_FEATURE_UNQUALIFIED` (not retryable), ahead of [`writer_lock_switch`] and
 /// before anything is read or verified: a lease's expiry is a decision, never read from an unauthenticated clock.
-fn writer_lock_time_gate(trusted_time: bool) -> Option<proto::ResponseEnvelope> {
+pub(crate) fn writer_lock_time_gate(trusted_time: bool) -> Option<proto::ResponseEnvelope> {
     (!trusted_time).then(|| code(RpcStatus::Failed, err::ERR_FEATURE_UNQUALIFIED))
+}
+
+/// S6.29 P5 (q150, Rob 18 Nov: the bed-only writer-lock acquire moves into the shipped build): the time gate's input,
+/// read at each writer-lock op. True for the bed's clock (its stand-in, unchanged), or when this node's SEAM-06
+/// trusted time ([`ExecHost::with_trusted_time`], the product start's sampler) reads `Qualified` now; a development
+/// `TestClock` reading counts only where the evaluator admitted the test clock (a development epoch). SEAM-06
+/// INV-LK-31, INV-LK-32: never the host's own clock; an unqualified reading (no policy, one source, a blocked
+/// frontier) keeps the gate shut.
+pub(crate) fn writer_lock_trusted(
+    stamp: &crate::stamp::StampClock,
+    time: Option<&crate::time_sampler::TimeHandle>,
+) -> bool {
+    stamp.trusted_time() || time.is_some_and(|t| t.now().is_ok())
+}
+
+/// S6.29 P5: the writer-lock events' advisory time on a product (SEAM-03 §3.6.11 `time_ns`, SEAM-18 `occurred_unix_ns`
+/// ≥ 1): the lower bound of this node's trusted time now in ns, or the advisory minimum 1 if it reads unqualified
+/// (never a lock decision, SEAM-06 INV-LK-31).
+#[cfg_attr(feature = "bed-file-identity", allow(dead_code))]
+pub(crate) fn writer_lock_event_ns(time: Option<&crate::time_sampler::TimeHandle>) -> i64 {
+    time.and_then(|t| t.now().ok()).map_or(1, |(q, _)| {
+        q.lower().as_millis().saturating_mul(1_000_000).max(1)
+    })
 }
 
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
@@ -5191,7 +5230,10 @@ impl<S: ExecSource> SessionExec<S> {
         use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe};
         use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
-        if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
+        if let Some(refused) = writer_lock_time_gate(writer_lock_trusted(
+            &self.host.stamp,
+            self.host.trusted_time.as_ref(),
+        )) {
             tracing::info!(
                 op = t.op,
                 "exec: a writer-lock op refused: no SEAM-06 trusted time on this storage"
@@ -5362,10 +5404,10 @@ impl<S: ExecSource> SessionExec<S> {
             occurred_at_ns: i64::try_from(crate::acceptor::bed_system_clock().0)
                 .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
                 .max(1),
-            // no bed clock: unreachable, writer_lock_time_gate refused the op above (no trusted time outside a bed);
-            // the advisory minimum, never a lock decision
+            // S6.29 P5: a product passed writer_lock_time_gate above only on its trusted time, so the events' advisory
+            // time is that reading's lower bound (the advisory minimum 1 if it lapsed since), never a lock decision
             #[cfg(not(feature = "bed-file-identity"))]
-            occurred_at_ns: 1,
+            occurred_at_ns: writer_lock_event_ns(self.host.trusted_time.as_ref()),
             events,
             window: None,
         };
@@ -8587,6 +8629,55 @@ mod tests {
             start.matches(".with_config_limits(").count(),
             2,
             "one call per start"
+        );
+    }
+
+    /// S6.29 P5 (q150): the product start serves the writer-lock acquire switch and gives its exec host the node's
+    /// SEAM-06 trusted time. As above (a product `ExecHost` needs a live PD), the product chain is read from
+    /// `src/serve.rs`: its constructor's chain must call `.with_writer_lock_acquire(cfg.writer_lock_acquire)`, and the
+    /// host must be given the sampler's handle, `.with_trusted_time(time.clone())`, right after the sampler is spawned and
+    /// before the host is shared; the bed chain keeps its own switch call. What the two calls let through is
+    /// `time_sampler::tests::s629_p5_a_product_writer_lock_acquire_needs_qualified_time_and_the_switch`.
+    #[test]
+    fn s629_p5_the_product_start_serves_the_switch_over_its_trusted_time() {
+        let start: String = include_str!("../serve.rs")
+            .lines()
+            .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let at = start
+            .find("crate::exec::serve::ExecHost::product(")
+            .expect("the product start");
+        let chain = &start[at..at + start[at..].find(';').unwrap()];
+        assert!(
+            chain.contains(".with_writer_lock_acquire(cfg.writer_lock_acquire)"),
+            "{chain}"
+        );
+        let spawn = "lettime=crate::time_sampler::spawn_product(&authority,&service,time_status);";
+        let s = start
+            .find(spawn)
+            .expect("the product start spawns its sampler");
+        let given = start[s..]
+            .find("lete=e.with_trusted_time(time.clone());")
+            .expect("the product host is given the sampler's handle");
+        let shared = start[s..]
+            .find("host:Arc::new(e)")
+            .expect("the product host is shared");
+        assert!(
+            given < shared,
+            "the handle is given before the host is shared"
+        );
+        assert_eq!(
+            start.matches(".with_writer_lock_acquire(").count(),
+            2,
+            "one per start"
+        );
+        assert_eq!(
+            start.matches(".with_trusted_time(").count(),
+            1,
+            "the product start only"
         );
     }
 
