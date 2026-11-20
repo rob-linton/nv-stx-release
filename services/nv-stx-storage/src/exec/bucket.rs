@@ -34,8 +34,8 @@ use nv_stx_types::id::{BucketId, ScopedCapabilityId};
 use super::credits::{CreditClass, GrantFor, GrantSlot};
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
-    capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
-    revalidate_refusal, stale, structure,
+    capability_refusal, concealed, envelope_scope, holder_ctx, id16, refused, revalidate_refusal,
+    stale, structure,
 };
 
 /// A `Bucket` target that passed every row.
@@ -439,17 +439,16 @@ fn admit_admin(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s.session.and_then(|session| match credit {
-        px::credit_ref::Kind::GrantId(g) => {
-            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
-        }
-        // OD-RPC-15 (b), bit 12: reserved here, declined before any work
-        px::credit_ref::Kind::ReserveInline(_) => {
-            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
-        }
-    }) else {
-        return Err(overload(AdmitCheck::Credit));
-    };
+    // OD-RPC-15 (b), bit 12: a ReserveInline credit is reserved here, declined before any work
+    let grant = super::take_credit(
+        &s.credits,
+        s.session,
+        credit,
+        what,
+        received_at,
+        "bucket.credit",
+        None,
+    )?;
     Ok(BucketAdmitted {
         ctx,
         capability: cap,

@@ -597,6 +597,19 @@ def meter_answer(member=1, order=7):
     return b"" if member is None else key(member, 0) + varint(order)
 
 
+# --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
+
+
+def own_producer_request():
+    """OwnMeterProducerRequest: no field, so the empty message is zero bytes."""
+    return b""
+
+
+def own_producer_answer(producer=PRODUCER, index=0, gen=1):
+    """OwnMeterProducerAnswer: producer_id 1, producer_index 2, assignment_generation 3."""
+    return f_bytes(1, producer) + f_varint(2, index) + f_varint(3, gen)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
@@ -604,6 +617,7 @@ LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy
 LB, LBA = "list-buckets", "list-buckets-answer"
 LL, LA = "lookup-limits", "limits-answer"
 AM, MA = "append-meter-checkpoint", "meter-answer"
+OP, OPA = "own-meter-producer", "own-meter-producer-answer"
 
 
 def cases():
@@ -676,6 +690,10 @@ def cases():
         ("append-meter-checkpoint-lb-capture", AM, "-", "a real lb's checkpoint of one counted HeadBucket: index 7, seq 1 (S4.20 PR2)", append_meter(index=7, seq=1, parts=[LB_CAPTURE_PART])),
         ("meter-answer-committed", MA, "-", "committed at order 7 (S4.20)", meter_answer(1, 7)),
         ("meter-answer-duplicate", MA, "-", "duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)", meter_answer(2, (1 << 32) + 1)),
+        # S4.21 5b-2: OwnMeterProducer (C2 method 15)
+        ("own-meter-producer", OP, "-", "the empty request, zero bytes (S4.21 5b-2)", own_producer_request()),
+        ("own-meter-producer-answer", OPA, "-", "producer 0x4d at index 0 (omitted), generation 1 (S4.21 5b-2)", own_producer_answer()),
+        ("own-meter-producer-answer-wide", OPA, "-", "index 7, generation 2^32 + 1, so a 32-bit narrowing reads 1 (S4.21 5b-2)", own_producer_answer(index=7, gen=(1 << 32) + 1)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -930,6 +948,14 @@ def cases():
         ("ma-no-member", MA, "-", "no member (zero bytes) (S4.20)", meter_answer(None)),
         ("ma-committed-0", MA, "-", "committed at order 0 (S4.20)", meter_answer(1, 0)),
         ("ma-duplicate-0", MA, "-", "duplicate at order 0 (S4.20)", meter_answer(2, 0)),
+        # S4.21 5b-2: OwnMeterProducer
+        ("op-not-protobuf", OP, "-", "a truncated length-delimited field (S4.21 5b-2)", b"\x0a\x10\x22"),
+        ("opa-not-protobuf", OPA, "-", "a truncated length-delimited field (S4.21 5b-2)", b"\x0a\x10\x4d"),
+        ("opa-producer-absent", OPA, "-", "no producer_id (S4.21 5b-2)", own_producer_answer(producer=b"")),
+        ("opa-producer-zero", OPA, "-", "a producer_id all zero (S4.21 5b-2)", own_producer_answer(producer=bytes(16))),
+        ("opa-producer-15", OPA, "-", "a producer_id of 15 bytes (S4.21 5b-2)", own_producer_answer(producer=PRODUCER[:15])),
+        ("opa-index-65536", OPA, "-", "producer_index 65536 (S4.21 5b-2)", own_producer_answer(index=65536)),
+        ("opa-generation-0", OPA, "-", "assignment_generation 0 (omitted) (S4.21 5b-2)", own_producer_answer(gen=0)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

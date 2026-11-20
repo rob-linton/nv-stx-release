@@ -43,6 +43,35 @@
 //! A LIMITED bucket counts exactly as before (R1-R7, shard 0 only); shards 1..7 never hold usage while it is limited,
 //! because the transaction that makes it limited folds them into shard 0 and seals them (CP-019 `bucket_limits`), and a
 //! metered write that meets a sealed shard (or a limited bucket) counts on shard 0 instead.
+//!
+//! S4.19 metering-on follow-up (XO GO, SEAM-21 owner nv-stx8's conditions C1-C5 of 19 November 2026). Measured on the
+//! abs419 bed: a metered unlimited bucket's growth read-modify-wrote one of its 8 shard keys inside the publication's
+//! two-phase commit, so one bucket's metered PUT rate was capped near 8 / T_txn (MD_CONFLICT on family `0x61`). Now:
+//! - **Growth** (a positive net change of an unlimited bucket with metering on: a PUT publication, a multipart
+//!   Complete) writes ONE insert-if-absent UsageDelta `0x64` row keyed by its own `CommitId` ([`count_unlimited`]) and
+//!   reads or writes no `0x61` row; the publication locks no shard ahead. Two commits never write one key.
+//! - **Decrements** stay on the 8 shards ([`decrement_unlimited`]), but the clamp's sum is the shards plus the bucket's
+//!   deltas, read after the shards, LOCKED by key, page by page and no more pages than the decrement needs (none when
+//!   the shards alone cover it; `usage_deltas::locked_sum`):
+//!   a fold that landed meanwhile has deleted the rows it moved into shard 0 (they read absent), so nothing is counted
+//!   twice. A concurrent PUT's delta the clamp does not see makes it under-free: that stays within the coverage-drop
+//!   rule (the bucket reads uncounted, never silently exact). A negative net change never writes a delta.
+//! - **The limited path** (R1-R7) counts shard 0 plus the bucket's unfolded deltas, read the same way ([`ShardZero`]):
+//!   its ceiling check sees them, and shard 0 is written as the new total less those deltas, which stay where they are.
+//! - **The fold** ([`fold_deltas`], storage's reclaimer pass): per bucket, ONE transaction moves its deltas into shard 0
+//!   (`committed += Σ`, every folded row deleted), so a reader sees either the rows or the folded shard, never both,
+//!   and a fold that fails before its commit changes nothing. A conflict waits for the next pass, off the PUT path. Any
+//!   node folds any bucket; a limited bucket's late deltas fold into shard 0 too.
+//! - **C2 bound.** A PUT that passed W1 while its bucket was unlimited and was still in flight when the bucket's limit
+//!   committed lands its delta after the transaction that made the bucket limited (and folded its deltas). Readers
+//!   count it, so nothing is lost, but the limited bucket can exceed its new ceiling by at most the sum of those
+//!   in-flight PUTs' sizes: per bucket at most the in-flight publication count times the largest object. This is the
+//!   window the sealed-shard path already had ([`count_on_shard_zero`], no ceiling check).
+//! - **C4 backlog bound.** One fold pass drains at most [`FOLD_PAGES_PER_PASS`] × `FOLD_PAGE` (1,024 × 128 = 131,072)
+//!   rows per namespace, within its maintenance scope's deadline; at the reclaimer's 60 s tick that is at most about
+//!   2,180 rows/s. A reader reads at most `usage_deltas::DELTA_READ_PAGES` × `DELTA_PAGE` (4,096) unfolded rows of one
+//!   bucket: `/usage` reports a bucket with more as uncounted, and a sum-dependent writer takes the rows it read (a
+//!   decrement then under-frees, an over-count, never under).
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_admission::{DimensionCode, LimitValue};
@@ -51,7 +80,8 @@ use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
 use nv_stx_metadata::authority::{
     BucketLimitsKey, BucketRecordKey, Guard, GuardedTxn, MAX_SCAN_READ, MarkerPut,
     MetadataAuthority, MetadataScope, ObjectHeadKey, PublicationMarkerKey, QuotaReservationKey,
-    ScopePurpose, ScopedRange, TxnOptions, UsageCounterShardKey, Versioned, commit_placed,
+    ScopePurpose, ScopedRange, TxnOptions, UsageCounterShardKey, UsageDeltaKey, Versioned,
+    commit_placed,
 };
 use nv_stx_metadata::records::bucket_limits::BucketLimitsDocument;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
@@ -63,6 +93,8 @@ use nv_stx_metadata::records::quota::{
     RESERVATION_KIND_PUT_OBJECT, RESERVATION_STATE_RESERVED, ReservationEntry, SCOPE_KIND_BUCKET,
     UsageCounterShard,
 };
+use nv_stx_metadata::records::usage_delta::UsageDelta;
+use nv_stx_metadata::usage_deltas::{self, FOLD_PAGE};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, ReservationId};
 
@@ -141,52 +173,137 @@ pub fn ahead_keys(
     (shard_key(bucket), r)
 }
 
-fn counts(v: Option<&Versioned<UsageCounterShard>>) -> ShardCounts {
-    v.map_or_else(ShardCounts::default, |s| ShardCounts {
-        // (S4.19 PR-A) a v2 shard 0 may hold a negative value (a metered decrement of an unlimited bucket landed on
-        // it; only the sum over its shards is never negative): read here as 0. The fold that makes a bucket limited
-        // writes shard 0 = Σ >= 0, so a limited bucket's shard 0 is exact; a metering-off free on an unlimited
-        // bucket that still has metered shards may clamp here (MED-2, open)
-        committed: u64::try_from(s.record.committed).unwrap_or(0),
-        reserved: s.record.reserved,
-    })
-}
-
-fn shard_body(
-    bucket: BucketId,
-    c: ShardCounts,
-    coverage: u32,
-) -> Result<UsageCounterShard, NvStxError> {
-    Ok(UsageCounterShard {
+fn shard_body(bucket: BucketId, committed: i64, reserved: u64, coverage: u32) -> UsageCounterShard {
+    UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket.as_bytes().to_vec(),
         dimension: u32::from(DIMENSION),
         shard: u32::from(SHARD),
         allowance: 0,
-        committed: i64::try_from(c.committed).map_err(|_| refuse(err::ERR_INTERNAL))?,
-        reserved: c.reserved,
+        committed,
+        reserved,
         fence: 0,
         constraint_generation: 0,
         updated_tso_ms: 0,
         coverage,
         sealed: false,
-    })
+    }
 }
 
-/// Writes `c` over the shard read as `read` (its revision, or expected absent), so a concurrent change conflicts.
-/// (S4.19 PR-A) Shard 0's `coverage` is kept as read (0 for a bucket created while metering was off).
+/// Writes shard 0 as `committed` and `reserved` over the shard read as `read` (its revision, or expected absent), so a
+/// concurrent change conflicts. (S4.19 PR-A) Shard 0's `coverage` is kept as read (0 for a bucket created while
+/// metering was off).
 fn write_shard<T: GuardedTxn>(
     txn: &mut T,
     bucket: BucketId,
     read: Option<&Versioned<UsageCounterShard>>,
-    c: ShardCounts,
+    committed: i64,
+    reserved: u64,
 ) -> Result<(), NvStxError> {
     let coverage = read.map_or(COVERAGE_UNKNOWN, |s| s.record.coverage);
     txn.put_if_revision(
         &shard_key(bucket),
-        &shard_body(bucket, c, coverage)?,
+        &shard_body(bucket, committed, reserved, coverage),
         read.map(|s| s.revision),
     )
+}
+
+/// Releases `amount` reserved bytes on shard 0 as read (`committed` is kept exactly as stored, a negative value too:
+/// a release never moves committed usage).
+fn write_released<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    read: Option<&Versioned<UsageCounterShard>>,
+    amount: u64,
+) -> Result<(), NvStxError> {
+    let held = ShardCounts {
+        committed: 0,
+        reserved: read.map_or(0, |s| s.record.reserved),
+    };
+    let next = escrow::release(held, amount);
+    write_shard(
+        txn,
+        bucket,
+        read,
+        read.map_or(0, |s| s.record.committed),
+        next.reserved,
+    )
+}
+
+/// A limited bucket's shard 0 read for update, with the bucket's unfolded UsageDelta `0x64` rows read locked after it
+/// (C1): the limited path's counters. The deltas are late growth (a PUT whose W1 saw the bucket unlimited, C2) not yet
+/// folded; they are counted with shard 0 and never written into it here (the fold moves them).
+struct ShardZero {
+    read: Option<Versioned<UsageCounterShard>>,
+    /// Σ of the bucket's unfolded deltas read.
+    deltas: u64,
+}
+
+impl ShardZero {
+    /// Shard 0 of `bucket` read for update, then its deltas.
+    async fn read_in<T: GuardedTxn + Send>(
+        txn: &mut T,
+        bucket: BucketId,
+    ) -> Result<Self, NvStxError> {
+        // SEAM-21 INV-ADM-03: the shard this decision depends on is read for update and written below
+        let read = txn
+            .get_for_update::<UsageCounterShard>(&shard_key(bucket))
+            .await?;
+        Self::with_deltas(txn, bucket, read).await
+    }
+
+    /// `read` (shard 0, already read for update) with `bucket`'s deltas, read locked after it.
+    async fn with_deltas<T: GuardedTxn + Send>(
+        txn: &mut T,
+        bucket: BucketId,
+        read: Option<Versioned<UsageCounterShard>>,
+    ) -> Result<Self, NvStxError> {
+        // SEAM-21 INV-ADM-03: (C1) the deltas this decision depends on are read locked after shard 0, so a fold that
+        // moved them into shard 0 meanwhile is counted once
+        let d = usage_deltas::locked_sum(txn, &bucket, DIMENSION, None).await?;
+        // SEAM-21 INV-ADM-03: (pilot review HIGH) a backlog longer than one locked read is a partial sum: the ceiling
+        // is never checked on it (it would admit past the cap by the unread rows). The limited path refuses, retryable
+        // (`503 SlowDown`), until the background fold has drained the bucket's deltas into shard 0
+        if !d.complete {
+            tracing::warn!(
+                bucket = ?bucket,
+                deltas_read = d.sum,
+                "quota: a limited bucket's unfolded usage deltas exceed one read; refused until the fold drains them"
+            );
+            return Err(refuse(adm::ADM_RATE_LIMITED));
+        }
+        Ok(Self {
+            read,
+            deltas: d.sum,
+        })
+    }
+
+    /// The limited path's counters: shard 0 plus the deltas (the sum never read below 0; (S4.19 PR-A) shard 0 alone
+    /// may be negative once a decrement landed on it) and shard 0's reservations.
+    fn counts(&self) -> ShardCounts {
+        let held = self
+            .read
+            .as_ref()
+            .map_or(0, |s| i128::from(s.record.committed));
+        let committed = held.saturating_add(i128::from(self.deltas)).max(0);
+        ShardCounts {
+            committed: u64::try_from(committed).unwrap_or(u64::MAX),
+            reserved: self.read.as_ref().map_or(0, |s| s.record.reserved),
+        }
+    }
+
+    /// Writes `next` (counters as [`Self::counts`] gives them) back: the deltas stay where they are, so shard 0 takes
+    /// `next.committed` less them.
+    fn write<T: GuardedTxn>(
+        &self,
+        txn: &mut T,
+        bucket: BucketId,
+        next: ShardCounts,
+    ) -> Result<(), NvStxError> {
+        let committed = i128::from(next.committed).saturating_sub(i128::from(self.deltas));
+        let committed = i64::try_from(committed).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        write_shard(txn, bucket, self.read.as_ref(), committed, next.reserved)
+    }
 }
 
 /// (S4.19 PR-A) A bucket's `logical_total_bytes` term as its limits document holds it.
@@ -233,8 +350,8 @@ pub fn metered_shard(commit: CommitId) -> u16 {
     u16::from_be_bytes([b[0], b[1]]) % METERED_SHARDS
 }
 
-/// (S4.19 PR-A) The shard key a metered write of `commit` in `bucket` counts on ([`metered_shard`]): a publication
-/// with metering on and no W1 decision locks it ahead, just before its outbox head.
+/// (S4.19 PR-A) The shard key a metered decrement of `commit` in `bucket` lands on ([`metered_shard`]); growth writes
+/// a UsageDelta row instead ([`delta_key`]), so no publication locks a shard ahead for it.
 #[must_use]
 pub fn metered_key(bucket: BucketId, commit: CommitId) -> UsageCounterShardKey {
     UsageCounterShardKey {
@@ -271,11 +388,9 @@ async fn count_on_shard_zero<T: GuardedTxn + Send>(
     bucket: BucketId,
     d: i128,
 ) -> Result<(), NvStxError> {
-    let shard = txn
-        .get_for_update::<UsageCounterShard>(&shard_key(bucket))
-        .await?;
-    let next = escrow::commit_local(counts(shard.as_ref()), d);
-    write_shard(txn, bucket, shard.as_ref(), next)
+    let zero = ShardZero::read_in(txn, bucket).await?;
+    let next = escrow::commit_local(zero.counts(), d);
+    zero.write(txn, bucket, next)
 }
 
 /// What [`decrement_unlimited`] found.
@@ -291,8 +406,9 @@ enum Decrement {
 /// (S4.19 PR-A, H1) A metered DECREMENT of `amount` bytes on an unlimited bucket: a DELETE's free, or an unversioned
 /// overwrite by a smaller object. Every shard `0..`[`METERED_SHARDS`] (the fixed set) is read for update BY KEY,
 /// absent ones included, so two decrements on two shards (present or not) serialize on the locks instead of both
-/// passing the sum check on one snapshot. The commit's shard gives up `min(amount, Σ)`, so Σ committed never goes below
-/// zero. When less than `amount` is freed (bytes that were never counted: a bucket created while metering was off, or
+/// passing the sum check on one snapshot. Σ is the shards plus the bucket's unfolded UsageDelta `0x64` rows (read
+/// locked after the shards, no more pages than needed: C1). The commit's shard gives up `min(amount, Σ)`, so Σ committed
+/// never goes below zero; the deltas are never written here (the fold moves them). When less than `amount` is freed (bytes that were never counted: a bucket created while metering was off, or
 /// a metering-off interval), or Σ read below zero (a legacy or corrupt counter, treated as 0 and brought back to 0),
 /// shard 0's coverage is dropped (the bucket reads uncounted, never silently exact) and one event names the bucket, the
 /// sum read, the decrement and the shard: a warning when the bucket was counted (coverage SINCE_CREATE), a debug line
@@ -317,12 +433,19 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
         return Ok(Decrement::Sealed);
     }
     // at most METERED_SHARDS i64 values: the i128 sum cannot overflow
-    let sum: i128 = read
+    let shards: i128 = read
         .iter()
         .flatten()
         .map(|s| i128::from(s.record.committed))
         .sum();
     let wanted = i128::from(amount);
+    // SEAM-21 INV-ADM-03: (C1) the clamp's sum is the shards plus the bucket's unfolded deltas, read after the shards'
+    // locks and locked by key (a fold that landed meanwhile moved them into shard 0: counted once), page by page and no
+    // more pages than this decrement needs to prove it frees bytes that were counted. A delta committed after this transaction's
+    // snapshot is not seen: the decrement then under-frees, within the coverage-drop rule below, never over
+    let need = u64::try_from(wanted.saturating_sub(shards).max(0)).unwrap_or(u64::MAX);
+    let deltas = usage_deltas::locked_sum(txn, &bucket, DIMENSION, Some(need)).await?;
+    let sum = shards.saturating_add(i128::from(deltas.sum));
     let floor = sum.max(0);
     let freed = floor.min(wanted);
     let clamped = sum < 0 || freed < wanted;
@@ -383,9 +506,22 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
     Ok(Decrement::Applied)
 }
 
-/// (S4.19 PR-A) Counts the net change `d` of a metered write on an unlimited bucket. Growth counts on its commit's
-/// shard alone; a decrease (an unversioned overwrite by a smaller object) is [`decrement_unlimited`]'s, so the sum never
-/// goes below zero. A sealed shard (the bucket became limited after this transaction's snapshot) sends it to shard 0.
+/// The UsageDelta `0x64` key a metered growth of `commit` in `bucket` writes (one row per commit).
+#[must_use]
+pub fn delta_key(bucket: BucketId, commit: CommitId) -> UsageDeltaKey {
+    UsageDeltaKey {
+        bucket,
+        dimension: DIMENSION,
+        commit,
+    }
+}
+
+/// (S4.19 PR-A; metering-on follow-up) Counts the net change `d` of a metered write on an unlimited bucket. Growth is
+/// ONE UsageDelta `0x64` row keyed by the commit's own `CommitId`, written insert-if-absent: no shard is read or
+/// written, so no two commits meet on a key (a commit that lands after the transaction that made the bucket limited
+/// is the C2 window: counted by every reader, folded into shard 0 later). A decrease (an unversioned overwrite by a
+/// smaller object) is [`decrement_unlimited`]'s, so the sum never goes below zero; it never writes a delta. A sealed
+/// shard met by a decrease (the bucket became limited after this transaction's snapshot) sends it to shard 0.
 async fn count_unlimited<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
@@ -402,25 +538,23 @@ async fn count_unlimited<T: GuardedTxn + Send>(
             Decrement::Sealed => count_on_shard_zero(txn, bucket, d).await,
         };
     }
-    let key = metered_key(bucket, commit);
-    // SEAM-21 INV-ADM-03: the shard this count depends on is read locked and written at that revision
-    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
-    if shard.as_ref().is_some_and(|s| s.record.sealed) {
-        // SEAM-21 INV-ADM-03: a sealed shard holds nothing while the bucket is limited: shard 0 counts it
-        return count_on_shard_zero(txn, bucket, d).await;
-    }
-    let held = shard.as_ref().map_or(0, |s| i128::from(s.record.committed));
-    let next = i64::try_from(held.saturating_add(d)).map_err(|_| refuse(err::ERR_INTERNAL))?;
-    txn.put_if_revision(
-        &key,
-        &metered_body(bucket, key.shard, next, shard.as_ref()),
-        shard.as_ref().map(|s| s.revision),
-    )
+    let key = delta_key(bucket, commit);
+    let delta = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        commit_id: commit.as_bytes().to_vec(),
+        delta: i64::try_from(d).map_err(|_| refuse(err::ERR_INTERNAL))?,
+    };
+    // SEAM-21 INV-ADM-03: (C1) growth is its own row, insert-if-absent: it depends on no counter, so it reads and locks
+    // none, and every reader sums it with the shards in one transaction
+    txn.put_if_revision(&key, &delta, None)
 }
 
 /// (S4.19 PR-A) E8 of a publication with metering on and no W1 decision (an unlimited bucket at W1): the net change
-/// `d` counted on `bucket`'s metered shard of `commit`, inside the publication transaction. A limit set since W1 counts
-/// on shard 0 (R2's PUT is not lost); an explicitly `Disabled` bucket writes nothing. Called only with metering on.
+/// `d` counted for `bucket` inside the publication transaction ([`count_unlimited`]: growth as the commit's own
+/// UsageDelta row). A limit seen set since W1 counts on shard 0 (R2's PUT is not lost); an explicitly `Disabled` bucket
+/// writes nothing. Called only with metering on.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a stored ceiling that does not decode; `ERR_INTERNAL` for a shard that would overflow;
@@ -473,6 +607,19 @@ pub async fn ceiling_in<T: GuardedTxn>(
     txn: &mut T,
     bucket: BucketId,
 ) -> Result<Option<u64>, NvStxError> {
+    dimension_ceiling_in(txn, bucket, DimensionCode(DIMENSION)).await
+}
+
+/// The finite ceiling of `dimension` in `bucket`'s limits document, read in `txn`, as [`ceiling_in`] reads
+/// `logical_total_bytes`'s: `None` for no document, no entry, or a ceiling that is not a `Max`.
+///
+/// # Errors
+/// The read's; `MD_VALUE_MALFORMED` for a stored ceiling that does not decode (SEAM-21 INV-ADM-16: never a default).
+pub async fn dimension_ceiling_in<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    dimension: DimensionCode,
+) -> Result<Option<u64>, NvStxError> {
     let Some(doc) = txn
         .get::<BucketLimitsDocument>(&BucketLimitsKey { bucket })
         .await?
@@ -483,7 +630,7 @@ pub async fn ceiling_in<T: GuardedTxn>(
         .record
         .entries
         .iter()
-        .find(|e| e.dimension == u32::from(DIMENSION))
+        .find(|e| e.dimension == u32::from(dimension.0))
     else {
         return Ok(None);
     };
@@ -539,10 +686,9 @@ async fn reserve_stage<T: GuardedTxn>(
         // R1: an unlimited bucket reserves nothing
         return Ok((None, false));
     };
-    // SEAM-21 INV-ADM-03: the shard this reservation depends on is read for update and written below
-    let shard = txn
-        .get_for_update::<UsageCounterShard>(&shard_key(bucket))
-        .await?;
+    // SEAM-21 INV-ADM-03: the shard this reservation depends on is read for update and written below, with the bucket's
+    // unfolded deltas (C1: a limited bucket's late growth counts against its ceiling)
+    let zero = ShardZero::read_in(txn, bucket).await?;
     let unversioned = txn
         .get::<BucketRecord>(&BucketRecordKey { bucket })
         .await?
@@ -557,7 +703,7 @@ async fn reserve_stage<T: GuardedTxn>(
         None
     };
     let delta = net_delta(req.put.len, unversioned, head.as_ref());
-    let c = counts(shard.as_ref());
+    let c = zero.counts();
     if req.local && escrow::fits(c, req.pending, delta, ceiling) {
         return Ok((
             Some(QuotaCommit {
@@ -582,7 +728,7 @@ async fn reserve_stage<T: GuardedTxn>(
             false,
         ));
     }
-    write_shard(txn, bucket, shard.as_ref(), next)?;
+    zero.write(txn, bucket, next)?;
     // F7: the reservation outlives the PUT's deadline by the grace, never less (a missing deadline counts as none left)
     let created = tso_ms(txn.start_ts());
     let left = req
@@ -773,8 +919,7 @@ async fn release_stage<Md: MetadataAuthority>(
         let shard = txn
             .get_for_update::<UsageCounterShard>(&shard_key(bucket))
             .await?;
-        let next = escrow::release(counts(shard.as_ref()), amount);
-        write_shard(&mut txn, bucket, shard.as_ref(), next)?;
+        write_released(&mut txn, bucket, shard.as_ref(), amount)?;
         txn.delete::<QuotaReservation>(&key)?;
         Ok(Some((marker.is_some(), Some(amount))))
     }
@@ -881,8 +1026,7 @@ async fn release_expired<Md: MetadataAuthority>(
         let shard = txn
             .get_for_update::<UsageCounterShard>(&shard_key(key.bucket))
             .await?;
-        let next = escrow::release(counts(shard.as_ref()), amount);
-        write_shard(&mut txn, key.bucket, shard.as_ref(), next)?;
+        write_released(&mut txn, key.bucket, shard.as_ref(), amount)?;
         txn.delete::<QuotaReservation>(&key)?;
         Ok(Some(amount))
     }
@@ -988,6 +1132,25 @@ pub async fn admitted_local<Md: MetadataAuthority>(
     }))
 }
 
+/// S3.4 T5 (SEAM-21 INV-ADM-48): `bucket`'s finite `plugin_jobs` ceiling, read now; `None` for an unlimited bucket.
+/// Read-only; the transaction is rolled back. The caller fails closed on an error (never reads it as unlimited).
+///
+/// # Errors
+/// As [`admitted_local`]'s.
+pub async fn plugin_jobs_ceiling<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> Result<Option<u64>, NvStxError> {
+    let scope = scope_of(ctx, bucket)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let ceiling = dimension_ceiling_in(&mut txn, bucket, DimensionCode::PLUGIN_JOBS).await;
+    let _ = txn.rollback().await;
+    ceiling
+}
+
 /// SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026: a derived output escaping a limited bucket's limits is a quota
 /// bypass): a derived output's bucket-limits decision (SEAM-16 `PublishDerivedOutput`), a PUT's W1 without a durable
 /// reservation. `None` for an unlimited bucket. On a limited one, the ceiling read now, carried as a reservation of
@@ -1024,20 +1187,21 @@ pub async fn convert_in<T: GuardedTxn + Send>(
     q: &QuotaCommit,
     d: i128,
 ) -> Result<(), NvStxError> {
-    let (key, reservation) = ahead_keys(bucket, q);
+    let (_, reservation) = ahead_keys(bucket, q);
     if let Some(r) = reservation {
         // SEAM-21 INV-ADM-06: (SEAM-05 G10) the reservation this PUT made is still held
         txn.guard(Guard::QuotaReservation { key: r }).await?;
     }
-    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
-    let c = counts(shard.as_ref());
+    // the shard locked ahead (ahead_keys), with the bucket's unfolded deltas (C1)
+    let zero = ShardZero::read_in(txn, bucket).await?;
+    let c = zero.counts();
     let next = match q.mode {
         QuotaMode::Reserved { amount, .. } => {
             escrow::commit_reserved(c, d, amount, q.ceiling).map_err(escrow_error)?
         }
         QuotaMode::AdmittedLocal => escrow::commit_local(c, d),
     };
-    write_shard(txn, bucket, shard.as_ref(), next)?;
+    zero.write(txn, bucket, next)?;
     if let Some(r) = reservation {
         txn.delete::<QuotaReservation>(&r)?;
     }
@@ -1058,8 +1222,10 @@ pub async fn free_in<T: GuardedTxn + Send>(
     let Some(shard) = txn.get_for_update::<UsageCounterShard>(&key).await? else {
         return Ok(());
     };
-    let next = escrow::free(counts(Some(&shard)), len);
-    write_shard(txn, bucket, Some(&shard), next)
+    // the bucket's unfolded deltas are read only once it has a shard: a bucket never counted reads nothing more (C1)
+    let zero = ShardZero::with_deltas(txn, bucket, Some(shard)).await?;
+    let next = escrow::free(zero.counts(), len);
+    zero.write(txn, bucket, next)
 }
 
 /// R7 multipart Complete: W1 and E8 in the Complete's one transaction (no UploadPart reservation, F8). On a limited
@@ -1086,17 +1252,16 @@ async fn charge_limited<T: GuardedTxn + Send>(
     delta: i128,
     ceiling: u64,
 ) -> Result<(), NvStxError> {
-    let key = shard_key(bucket);
-    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
-    let c = counts(shard.as_ref());
-    let (reserved, amount) = escrow::reserve(c, 0, delta, ceiling).map_err(escrow_error)?;
+    let zero = ShardZero::read_in(txn, bucket).await?;
+    let (reserved, amount) =
+        escrow::reserve(zero.counts(), 0, delta, ceiling).map_err(escrow_error)?;
     let next = escrow::commit_reserved(reserved, delta, amount, ceiling).map_err(escrow_error)?;
-    write_shard(txn, bucket, shard.as_ref(), next)
+    zero.write(txn, bucket, next)
 }
 
 /// (S4.19 PR-A) [`charge_in`] with metering on: a limited bucket is charged exactly as [`charge_in`] charges it (the
-/// same one read of its limits document); an unlimited one counts `delta` on the Complete's metered shard of `commit`;
-/// an explicitly `Disabled` one writes nothing. Called only with metering on.
+/// same one read of its limits document); an unlimited one counts `delta` as [`count_unlimited`] does (growth: the
+/// Complete's own UsageDelta row of `commit`); an explicitly `Disabled` one writes nothing. Called only with metering on.
 ///
 /// # Errors
 /// As [`charge_in`]'s and [`count_in`]'s.
@@ -1111,6 +1276,124 @@ pub async fn charge_metered_in<T: GuardedTxn + Send>(
         Limit::Disabled => Ok(()),
         Limit::Unlimited => count_unlimited(txn, bucket, commit, delta).await,
     }
+}
+
+/// C4: delta pages (each at most `FOLD_PAGE` rows, every bucket's group its own transaction) one [`fold_deltas`] pass
+/// folds, within its scope's deadline: at most 1,024 × 128 = 131,072 rows per namespace per pass.
+pub const FOLD_PAGES_PER_PASS: usize = 1_024;
+/// A fold pass stops once less than this is left of its scope's deadline (the rest wait for the next pass).
+const FOLD_DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What one [`fold_deltas`] pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoldPass {
+    /// Delta rows read.
+    pub scanned: usize,
+    /// Rows folded into their bucket's shard 0 (deleted).
+    pub folded: usize,
+    /// Bytes those rows held.
+    pub bytes: u64,
+    /// Fold transactions that failed (a conflict with a writer, a store error): their rows wait for the next pass.
+    pub failed: usize,
+}
+
+/// One bucket's group of one page, folded in its own transaction committed with a standalone marker of `commit_id`;
+/// nothing is committed when no row was still present.
+async fn fold_group<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    dimension: u16,
+    keys: &[UsageDeltaKey],
+    commit_id: CommitId,
+) -> Result<usage_deltas::Folded, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match usage_deltas::fold_in(&mut txn, bucket, dimension, keys).await {
+        Ok(f) if f.rows > 0 => {
+            // SEAM-21 INV-ADM-03: (C3) shard 0 += Σ and every folded row deleted commit together or not at all, so a
+            // reader sees the rows or the folded shard, never both, and a fold that dies before here changes nothing
+            commit_placed(txn, MarkerPut::standalone, standalone(bucket, commit_id)).await?;
+            Ok(f)
+        }
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
+/// C3 (storage's reclaimer pass, beside [`sweep_expired`]): folds `scope`'s namespace's UsageDelta `0x64` rows into
+/// their buckets' shard 0, at most [`FOLD_PAGES_PER_PASS`] pages of `FOLD_PAGE` rows and within `scope`'s deadline.
+/// Each page is read in its own read-only transaction; each bucket's (and dimension's) rows in it are folded in ONE
+/// transaction of their own (`usage_deltas::fold_in`). Any node folds any bucket, a limited bucket's late deltas too
+/// (C2). A group that conflicts or fails is left for the next pass (logged, counted); `mint` names each fold's
+/// standalone marker (object-io mints nothing, SEAM-02 INV-DM-32). Never on a PUT's path.
+///
+/// # Errors
+/// The page read's failure (the store's class, `ERR_FEATURE_DISABLED` for a store with no range read); `mint`'s.
+pub async fn fold_deltas<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<FoldPass, NvStxError> {
+    let mut out = FoldPass::default();
+    let mut after: Option<UsageDeltaKey> = None;
+    for _ in 0..FOLD_PAGES_PER_PASS {
+        if scope
+            .deadline()
+            .remaining(std::time::Instant::now())
+            .is_none_or(|left| left < FOLD_DEADLINE_MARGIN)
+        {
+            break;
+        }
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let range = ScopedRange::<UsageDelta>::family();
+        let range = match after {
+            Some(k) => range.after(k),
+            None => range,
+        };
+        let page = txn.scan(&range, FOLD_PAGE).await;
+        let _ = txn.rollback().await;
+        let page = page?;
+        out.scanned += page.len();
+        after = page.last().map(|(k, _)| *k);
+        // the rows come in key order, so one bucket's (and dimension's) rows are contiguous
+        let mut groups: Vec<(BucketId, u16, Vec<UsageDeltaKey>)> = Vec::new();
+        for (k, _) in &page {
+            match groups.last_mut() {
+                Some((b, d, keys)) if *b == k.bucket && *d == k.dimension => keys.push(*k),
+                _ => groups.push((k.bucket, k.dimension, vec![*k])),
+            }
+        }
+        for (bucket, dimension, keys) in &groups {
+            match fold_group(md, scope, *bucket, *dimension, keys, mint()?).await {
+                Ok(f) => {
+                    out.folded += f.rows;
+                    out.bytes = out.bytes.saturating_add(f.bytes);
+                }
+                Err(e) => {
+                    out.failed += 1;
+                    tracing::warn!(code = %e.code(), bucket = ?bucket, "quota: a bucket's usage deltas were not folded; the next pass retries");
+                }
+            }
+        }
+        if u32::try_from(page.len()).is_ok_and(|n| n < FOLD_PAGE) {
+            break;
+        }
+    }
+    if out.folded > 0 {
+        tracing::info!(
+            folded = out.folded,
+            bytes = out.bytes,
+            failed = out.failed,
+            "quota: usage deltas folded into shard 0"
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

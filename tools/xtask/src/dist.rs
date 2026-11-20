@@ -83,6 +83,9 @@ pub fn shipped_graph_findings(package: &str, example: bool, nodes: &[Node]) -> V
         .collect()
 }
 
+/// The one artifact whose graph may resolve `nv-stx-extension/local-launch` (SEAM-16 §3.21).
+const LOCAL_LAUNCH_ARTIFACT: &str = "nv-stx-plugin";
+
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
     // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
@@ -103,6 +106,19 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
                 ));
             }
         }
+    }
+    // S4.23 task 5 L4 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 5): cargo's own resolved graph, an oracle
+    // independent of check-layers' manifest closure, never holds the unsandboxed local-development launch in an
+    // artifact; nv-stx-plugin (`dev --invoke`, its own [artifacts] row) is exempt by package name
+    if pkg != LOCAL_LAUNCH_ARTIFACT
+        && nodes
+            .iter()
+            .any(|n| n.name == "nv-stx-extension" && n.features.iter().any(|x| x == "local-launch"))
+    {
+        f.err(format!(
+            "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of {pkg}; only \
+             {LOCAL_LAUNCH_ARTIFACT} may ship the local-development launch"
+        ));
     }
     if pkg == "nv-stxctl"
         && class == "card"
@@ -2299,6 +2315,55 @@ mod tests {
         assert!(f.has(&format!("{STORAGE}/{BENCH}")), "{f:?}");
         assert!(forbidden_feature(BENCH));
         let f = audit(&["generic", "bed-config-source", "bed-file-identity"]);
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// S4.23 task 5 L4 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 5): a cargo-resolved
+    /// `nv-stx-extension/local-launch` is refused in every artifact graph but nv-stx-plugin's, whatever check-layers'
+    /// manifest closure said.
+    #[test]
+    fn s423_l4_dist_refuses_a_resolved_local_launch_outside_the_plugin_tool() {
+        let audit = |pkg: &str, ext: &[&str]| {
+            let mut f = Findings::default();
+            let nodes = [n(pkg, &["default"]), n("nv-stx-extension", ext)];
+            audit_graph(pkg, "card", &nodes, &layers(), &mut f);
+            f
+        };
+        // DENY: storage and the lb resolving it, beside the unit launcher or not
+        for (pkg, ext) in [
+            (
+                "nv-stx-storage",
+                &[
+                    "full",
+                    "gate",
+                    "systemd-units",
+                    "webhook-egress",
+                    "local-launch",
+                ][..],
+            ),
+            ("nv-stx-lb", &["gate", "local-launch"][..]),
+        ] {
+            let f = audit(pkg, ext);
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of {pkg}"
+                )),
+                "{pkg}: {f:?}"
+            );
+        }
+        // PRESERVE: storage's shipped set (units and egress, no local launch), and nv-stx-plugin's own graph
+        let f = audit(
+            "nv-stx-storage",
+            &[
+                "full",
+                "gate",
+                "systemd-units",
+                "webhook-egress",
+                "cabi-prototype",
+            ],
+        );
+        assert!(f.ok(), "{f:?}");
+        let f = audit("nv-stx-plugin", &["local-launch", "webhook-egress"]);
         assert!(f.ok(), "{f:?}");
     }
 
