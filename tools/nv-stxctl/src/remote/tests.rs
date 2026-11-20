@@ -426,10 +426,10 @@ fn slice9(client: &UploadClient<'_>, key: &str, words: &str) -> String {
     let c = parse_argv(&[&g[..], &w[..]].concat()).unwrap().command;
     let (method, path, if_match, body, _) = installation_request(&c).unwrap();
     client
-        .route_head(
+        .route_head_tagged(
             method,
             &path,
-            if_match,
+            if_match.as_deref(),
             Some(key),
             body.as_ref().map(Vec::len),
         )
@@ -529,7 +529,10 @@ fn s219_slice9_the_installation_verbs_parse_and_build_their_requests() {
     );
     assert_eq!(r, format!("plugins staged delete {digest}"));
     let (m, p, im, b, _) = installation_request(&set).unwrap();
-    assert_eq!((m, p.as_str(), im), (Method::Patch, base, Some(2)));
+    assert_eq!(
+        (m, p.as_str(), im.as_deref()),
+        (Method::Patch, base, Some("\"r2\""))
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
         serde_json::json!({"desired_state": "disabled"})
@@ -562,7 +565,7 @@ fn s219_slice9_the_installation_verbs_parse_and_build_their_requests() {
         head.starts_with(&format!("PATCH {base} HTTP/1.1\r\n")),
         "{head}"
     );
-    assert!(head.contains("If-Match: \"2\"\r\n"), "{head}");
+    assert!(head.contains("If-Match: \"r2\"\r\n"), "{head}");
     assert!(
         head.contains(&format!("Idempotency-Key: {key}\r\n")),
         "{head}"
@@ -613,6 +616,26 @@ fn s219_slice9_the_installation_verbs_parse_and_build_their_requests() {
             "enabled",
             "--if-match",
             "r2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "0",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "02",
         ],
         &[
             "plugins",

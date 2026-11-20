@@ -2542,12 +2542,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
-             those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
+            "--if-match belongs to `trust update`, `system observability apply`, `config apply` and `plugins \
+             installations set-state` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
-             `plugins staged delete` and `plugins installations set-state|remove|revoke` (which also takes \
-             --if-match)"
+             `plugins staged delete` and `plugins installations set-state|remove|revoke`"
                 .to_owned(),
         );
     }
@@ -2939,8 +2938,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             let if_match = g
                 .parse::<u64>()
                 .ok()
-                .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or_else(|| format!("--if-match {g} is not a decimal revision"))?;
+                // a revision is at least 1, in SEAM-02's text form (no leading zero); sent as its ETag `"r<n>"`
+                .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
+                .ok_or_else(|| {
+                    format!("--if-match {g} is not a revision (a decimal, at least 1)")
+                })?;
             Command::InstallationSetState {
                 installation: installation_id(id)?,
                 desired,
@@ -4569,7 +4571,7 @@ pub(crate) fn run_paced(
             let len = body.as_ref().map(Vec::len);
             payload = body.unwrap_or_default();
             (
-                client.route_head(method, &path, if_match, Some(&key), len),
+                client.route_head_tagged(method, &path, if_match.as_deref(), Some(&key), len),
                 true,
             )
         }
@@ -4910,12 +4912,13 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// One S2.19 slice 9 verb's request (the key aside): its method, path, If-Match revision, body and the replay command
+/// One S2.19 slice 9 verb's request (the key aside): its method, path, If-Match value (the revision's ETag `"r<n>"`,
+/// quotes included), body and the replay command
 /// (the verb as typed, less the key). `None` for every other command, or when the body does not encode.
 pub(crate) type InstallationRequest = (
     nv_stx_mgmt_api::route::Method,
     String,
-    Option<u64>,
+    Option<String>,
     Option<Vec<u8>>,
     String,
 );
@@ -4941,7 +4944,10 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
         } => (
             Method::Patch,
             format!("{INSTALLATIONS_PATH}/{installation}"),
-            Some(*if_match),
+            // SEAM-17 §3.3: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
             Some(
                 serde_json::to_vec(&InstallationPatch {
                     desired_state: Some((*desired).to_owned()),
@@ -4983,7 +4989,7 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             ),
             // the reason is operator text: the replay line names its flag, never repeats it
             format!(
-                "plugins installations revoke {installation} --reason <same text> --mode {mode}"
+                "plugins installations revoke {installation} --reason <retype the same reason> --mode {mode}"
             ),
         ),
         _ => return None,
