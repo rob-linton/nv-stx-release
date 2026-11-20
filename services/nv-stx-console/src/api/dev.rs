@@ -3522,6 +3522,16 @@ fn secret_in_document(v: &serde_json::Value, member: Option<&str>) -> bool {
     }
 }
 
+/// The canary scan's refusal, at the settle and at the export alike: 422 `MGT_FIELD_INVALID` on `/document`, never
+/// echoing the value.
+fn secret_refusal() -> Answer {
+    super::field_invalid(
+        "document",
+        "/document".to_owned(),
+        "no string shaped like a secret (an nvx1 token, PEM armour, or 43 or more bytes of base64 alphabet only)",
+    )
+}
+
 /// Every JSON number in `v` as its decimal string (the document's u64 rule: a JCS number is a double and would round
 /// a u64 above 2^53).
 fn decimal_strings(v: serde_json::Value) -> serde_json::Value {
@@ -3743,6 +3753,19 @@ fn settle_bundle(
         tracing::warn!(f.dev_session_id = %rec.session, f.seq = rec.seq, "console: the bundle document has no JCS form");
         return failed(rec, all, err::ERR_INTERNAL);
     };
+    // the CT-TEL-04 canary scan over the exact bytes that would be stored (the export's gate, run at the settle too):
+    // a secret-shaped string settles the bundle `failed` with no document, so no stored document is ever unscanned
+    if serde_json::from_str::<serde_json::Value>(&jcs)
+        .map_or(true, |v| secret_in_document(&v, None))
+    {
+        // the value is never logged or answered: only that the gate refused
+        tracing::warn!(
+            f.dev_session_id = %rec.session,
+            f.seq = rec.seq,
+            "console: the bundle capture's canary scan found a secret-shaped string; no document stored"
+        );
+        return failed(rec, all, mgt::MGT_FIELD_INVALID);
+    }
     if jcs.len() > MAX_BUNDLE_DOCUMENT {
         tracing::warn!(
             f.dev_session_id = %rec.session,
@@ -3787,7 +3810,9 @@ fn settle_bundle(
 ///    document). Otherwise it settles `failed` with the first failing card's code, which is answered unchanged: the
 ///    card's refusal, no live channel `CON_CHANNEL_DISCONNECTED`, a lost answer `CON_REQUEST_EXPIRED` (safe: the card
 ///    op is a read, so no `unknown` state exists and a retry is a new bundle), an answer that does not decode or is
-///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`.
+///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`, a document the
+///    CT-TEL-04 canary scan refuses ([`secret_in_document`], the export's gate) the export's 422 `MGT_FIELD_INVALID`
+///    on `/document`, with no document stored.
 /// 5. The settle is a second transaction, written only while the record is still `requested`.
 ///
 /// The settle's audit kind (`tel.capture.created`, 0x000C0004) is not on main yet: until it is, the settle writes a
@@ -4027,6 +4052,10 @@ pub(crate) async fn create_bundle(
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development bundle failed, the code relayed"
             );
+            // the settle's canary refusal is answered exactly as the export's (one gate, one 422)
+            if code == mgt::MGT_FIELD_INVALID {
+                return secret_refusal();
+            }
             Answer::Problem(code, None)
         }
         (Ok(Err(e)), _) => store_answer(e, |code| Answer::Problem(code, None)),
@@ -4140,11 +4169,7 @@ pub(crate) fn export_bundle(ds: &str, n: u32, body: &[u8], console: &Console) ->
             f.bundle_digest = want,
             "console: the bundle export's canary scan found a secret-shaped string; nothing exported"
         );
-        return super::field_invalid(
-            "document",
-            "/document".to_owned(),
-            "no string shaped like a secret (an nvx1 token, PEM armour, or 43 or more bytes of base64 alphabet only)",
-        );
+        return secret_refusal();
     }
     tracing::info!(
         f.dev_session_id = %ds,
