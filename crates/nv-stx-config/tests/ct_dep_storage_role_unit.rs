@@ -120,9 +120,11 @@ fn fragment_rows(text: &str) -> Vec<Vec<String>> {
 /// Every assignment of the §3.5 sketch is in the shipped unit with the same value. The unit adds only the release's own
 /// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service), `UMask=0077` (the lb
 /// unit's line), `MemorySwapMax=0` (S4.12b C3, SEAM-15 OD-KEY-23 (a), XO ruling of 15 November 2026: the key-holding
-/// process never swaps, as the workers' R-14 line) and the root start step that sets the supervisor directory's setgid
-/// mode (pinned exactly by the q121 test below); the docs PR brings both into the §3.5 sketch (contracts following
-/// code); anything else would be a drift from the seam document.
+/// process never swaps, as the workers' R-14 line), the root start step that sets the supervisor directory's setgid
+/// mode (pinned exactly by the q121 test below) and the restart-storm cap `StartLimitIntervalSec=300`/
+/// `StartLimitBurst=10` (S0.9 task 5, XO GO of 20 November 2026: a native fail-stop exits for a supervised restart, and a
+/// storm of them leaves the unit failed; the agent, kms and verifier units' values); the docs PR brings them into the
+/// §3.5 sketch (contracts following code); anything else would be a drift from the seam document.
 #[test]
 fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     let unit = unit_lines(&read(UNIT), false);
@@ -154,6 +156,8 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         .cloned()
         .chain([
             ("Unit".to_owned(), "Requires".to_owned()),
+            ("Unit".to_owned(), "StartLimitIntervalSec".to_owned()),
+            ("Unit".to_owned(), "StartLimitBurst".to_owned()),
             ("Service".to_owned(), "UMask".to_owned()),
             ("Service".to_owned(), "MemorySwapMax".to_owned()),
         ])
@@ -170,6 +174,8 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     );
     assert_eq!(service_value(&unit, "UMask"), "0077");
     assert_eq!(service_value(&unit, "MemorySwapMax"), "0");
+    assert_eq!(tokens(&unit, "Unit", "StartLimitIntervalSec"), ["300"]);
+    assert_eq!(tokens(&unit, "Unit", "StartLimitBurst"), ["10"]);
 }
 
 /// The storage unit has exactly two root steps, in this order:
