@@ -1442,7 +1442,8 @@ fn s219_slice11_the_namespace_writes_are_served_only_at_cluster_authority() {
         assert!(e.contains("is a cluster-authority route"), "{w:?}: {e}");
     }
     let mut v = node_argv(&["--authority", "cluster"]);
-    v.extend_from_slice(&["namespace", "show", "--namespace", NS]);
+    // (`namespace show` is a cluster verb since S4.19; `health show` stays node-only)
+    v.extend_from_slice(&["health", "show"]);
     assert!(profile::parse(&v, &no_env).is_err());
 }
 
@@ -1571,4 +1572,66 @@ fn s219_slice11_the_profile_bound_is_the_rows() {
             max_bytes: u32::try_from(crate::remote::NS_PROFILE_MAX_BYTES).unwrap()
         }
     );
+}
+
+/// The agent's own reading of a cluster row's `If-Match` (`services/nv-stx-agent/src/mgmt/cluster_dispatch.rs`
+/// `revision_of`, SEAM-17 §3.3): the entity tag `"r<revision>"` through SEAM-02's `Revision::parse`, and nothing else
+/// (any other value is 412 before anything is dispatched).
+fn agent_revision_of(tag: &str) -> Option<u64> {
+    let inner = tag.strip_prefix("\"r")?.strip_suffix('"')?;
+    nv_stx_mgmt_api::meta::Revision::parse(inner)
+        .ok()
+        .map(nv_stx_mgmt_api::meta::Revision::get)
+}
+
+/// `api call` of a revision-guarded cluster row (`namespaces.security_profile.update`, `IfMatchRequired`) over the
+/// pinned TLS fixture at cluster authority. ALLOW: `--if-match 3` is sent as the agent's entity tag, so the agent's own
+/// rule reads revision 3 (a bare `"3"` reads as none: the agent answers 412 to every such call). DENY, paired: the
+/// same row at node authority is refused before any connection. PRESERVE: a node row keeps its bare `"<n>"`.
+#[test]
+fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
+    let d = tmp("api-ifm");
+    let f = d.join("p.json");
+    std::fs::write(&f, br#"{"encryption_default":{"kind":"none"}}"#).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let words = [
+        "api",
+        "call",
+        "namespaces.security_profile.update",
+        NS,
+        "--file",
+        f.to_str().unwrap(),
+        "--if-match",
+        "3",
+    ];
+    let (code, _, err, head) = run_racks(&words, "json", json_response(200, "{}"));
+    assert_eq!(code, 0, "{err}");
+    let tag = head
+        .lines()
+        .find_map(|l| l.strip_prefix("If-Match: "))
+        .unwrap_or_else(|| panic!("no If-Match sent: {head}"));
+    assert_eq!(
+        agent_revision_of(tag),
+        Some(3),
+        "the agent cannot read If-Match {tag} (it answers 412)"
+    );
+    let e = profile::parse(&node_argv(&words), &no_env).err().unwrap();
+    assert!(e.contains("is a cluster-authority route"), "{e}");
+    // PRESERVE: a node row's If-Match stays the bare generation its handler compares (`system.trust.update`)
+    let Command::Call(c) = parse_argv(&node_argv(&[
+        "api",
+        "call",
+        "system.trust.update",
+        "--file",
+        "/t.json",
+        "--if-match",
+        "7",
+    ]))
+    .unwrap()
+    .command
+    else {
+        panic!("not an api call")
+    };
+    assert_eq!(c.if_match_tag().as_deref(), Some("\"7\""));
+    let _ = std::fs::remove_dir_all(d);
 }

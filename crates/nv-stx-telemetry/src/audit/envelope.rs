@@ -306,6 +306,8 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_SYSTEM_READ_ALLOWED, &MGT_MEMBER),
+        (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
@@ -350,6 +352,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
@@ -480,7 +483,10 @@ fn member_number(d: &Details) -> u32 {
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
+        Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
@@ -1356,6 +1362,53 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.claim_id), "details.claim_id")?;
             ensure(m.secret_generation >= 1, "details.secret_generation")
         }
+        Details::AuzSystemReadAllowed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.19 T1 slice 5) the granting binding by its 16-byte ID, never a name
+            ensure(id16(&m.binding_id), "details.binding_id")?;
+            // a get names its tenant and no count; a list names no tenant and its count (0-256); (S4.19 T1 slice 6) the
+            // namespace list names its tenant and its count, the namespace get its tenant and its namespace: each route's
+            // shape, by the operation the record names (any other operation is refused)
+            let shape = match m.common.as_ref().map(|c| c.operation_name.as_str()) {
+                Some("tenants.get") => Some((true, false, false)),
+                Some("tenants.list") => Some((false, true, false)),
+                Some("tenants.namespaces.list") => Some((true, true, false)),
+                Some("namespaces.get") => Some((true, false, true)),
+                _ => None,
+            };
+            let Some((tenant, counted, namespace)) = shape else {
+                return ensure(false, "details.common.operation_name");
+            };
+            ensure(
+                (if tenant {
+                    id16(&m.tenant_id)
+                } else {
+                    m.tenant_id.is_empty()
+                }) && match m.returned {
+                    Some(n) => counted && n <= 256,
+                    None => !counted,
+                },
+                "details.tenant_id",
+            )?;
+            ensure(
+                if namespace {
+                    id16(&m.namespace_id)
+                } else {
+                    m.namespace_id.is_empty()
+                },
+                "details.namespace_id",
+            )
+        }
+        Details::AuzSystemReadDenied(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                !matches!(
+                    proto::AuzSystemReadDenial::try_from(m.reason),
+                    Err(_) | Ok(proto::AuzSystemReadDenial::Unspecified)
+                ),
+                "details.reason",
+            )
+        }
         Details::MgtLocalOnlyRefused(m) => {
             common_ok(m.common.as_ref())?;
             ensure(!m.route.is_empty() && m.route.len() <= 128, "details.route")?;
@@ -1491,6 +1544,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtBucketIntegrityUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new generations; a bucket policy generation starts at 1, and a write
+            // either advances it by one or (already in the asked state) leaves it
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(
+                m.to_generation == m.from_generation
+                    || m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtDevmodeTestClockFrontierDiscarded(m) => {
             // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only

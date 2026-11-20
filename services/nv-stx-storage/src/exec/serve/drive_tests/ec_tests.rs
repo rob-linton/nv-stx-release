@@ -1487,6 +1487,7 @@ fn seed_bucket(md: &Mem, versioning: nv_stx_metadata::records::policy_state::Ver
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();

@@ -377,15 +377,12 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
+        // (merge of S4.19 T1 with S4.2-B) TikvTxn's `scan` asks only `scan_range` (which carries `scan_of`'s 0x06 rule),
+        // so the double does the same
         let b = r.bounds(&self.scope)?;
+        // (S4.19 task 1 slice 2) TikvTxn's order: the purpose's gate sees the bounds before the store is asked
         if let Some(g) = &self.gate {
-            // (S2.7 binding read) a BindingAdmin scan asks the gate with its bounds, as `TikvTxn::scan` does
-            // (`scan_range`; the bound-less `scan_of` refuses every BindingAdmin scan); every other purpose as before
-            if self.scope.purpose() == ScopePurpose::BindingAdmin {
-                g.scan_range::<R>(&b)?;
-            } else {
-                g.scan_of::<R>()?;
-            }
+            g.scan_range::<R>(&b)?;
         }
         let rows = self.mem.visible();
         rows.range(b.start..b.end)

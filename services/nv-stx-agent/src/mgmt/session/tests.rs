@@ -1132,7 +1132,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
+        // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}/buckets",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
@@ -1147,8 +1153,19 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
         "GET /v1/system/time-policy",
+        // S4.19 task 1: the tenant list and get (ProductAdmin)
+        "GET /v1/tenants",
+        "GET /v1/tenants/{tenant_id}",
         "GET /v1/tenants/{tenant_id}/limits",
+        // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/namespaces",
+        // S3.6 task 1: the tenant installation list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/plugin-installations",
+        "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id}",
         "GET /v1/tenants/{tenant_id}/usage",
+        // S4.19 task 1 slice 3: the tenant user list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/users",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}",
         "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
@@ -1168,6 +1185,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
+        "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",

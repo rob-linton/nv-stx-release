@@ -565,6 +565,25 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("secret_generation", 0) >= 1, "details.secret_generation")
+    elif name == "auz_system_read_allowed":
+        # S4.19 T1 slice 5: the granting binding by its 16-byte ID; a get names its tenant and no count, a list no
+        # tenant and its count (0-256)
+        # S4.19 T1 slice 6: each route's shape by the operation the record names: the namespace list names its tenant
+        # and its count, the namespace get its tenant and its namespace; any other operation is refused
+        common_ok(m.get("common"))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        shape = {"tenants.get": (True, False, False), "tenants.list": (False, True, False),
+                 "tenants.namespaces.list": (True, True, False), "namespaces.get": (True, False, True)}
+        op = m["common"].get("operation_name", "")
+        need(op in shape, "details.common.operation_name")
+        tenant, counted, namespace = shape[op]
+        t, n, ns = m.get("tenant_id", b""), m.get("returned"), m.get("namespace_id", b"")
+        need((id16(t) if tenant else t == b"") and ((n is not None and n <= 256) if counted else n is None),
+             "details.tenant_id")
+        need(id16(ns) if namespace else ns == b"", "details.namespace_id")
+    elif name == "auz_system_read_denied":
+        common_ok(m.get("common"))
+        need(m.get("reason", 0) in (1, 2, 3, 4), "details.reason")
     elif name == "mgt_local_only_refused":
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
@@ -708,6 +727,14 @@ def validate_member(name, m):
         # fingerprint, never the key; no limit values
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_bucket_integrity_updated":
+        # q143 PR 3: the bucket policy generation read (>= 1) and the one after (+1, or equal when nothing changed),
+        # and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t in (f, f + 1), "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_devmode_test_clock_frontier_discarded":
         # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
@@ -1250,12 +1277,20 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 125 (SEAM-17 MGT
+# audit_code)
+K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 125
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
+K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
+TENANTS_GET, TENANTS_LIST = 127, 128
+# S4.19 T1 slice 6: the namespace reads, actions 129 tenants.namespaces.list and 130 namespaces.get
+TENANTS_NAMESPACES_LIST, NAMESPACES_GET = 129, 130
 # test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
 # discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
 K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
@@ -2205,6 +2240,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # q143 PR 3: CP-019 sets a bucket's "requires whole SHA-256" setting, its policy generation 1 -> 2, its T1 record the
+    # write transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket
+    ev = base(84, K_BUCKET_INTEGRITY_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_INTEGRITY_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_integrity_updated": {
+        "common": common("namespaces.buckets.integrity.update", origin=2), "from_generation": 1,
+        "to_generation": 2, "require_whole_sha256": True, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-bucket-integrity-updated"] = ev
     # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
     # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
     # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
@@ -2235,6 +2283,39 @@ def goldens():
         ev["details"] = {"mgt_system_role_binding_created": {
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
+        g[name] = ev
+    # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
+    # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
+    # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
+    # denied with the client's code and the real reason (internal only)
+    for n, name, action, target, details in (
+            (89, "kind-auz-system-read-allowed-get", TENANTS_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.get", origin=2), "binding_id": eid(189),
+                                          "tenant_id": REQ2}}),
+            (90, "kind-auz-system-read-allowed-list", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_allowed": {"common": common("tenants.list", origin=2), "binding_id": eid(190),
+                                          "returned": 0}}),
+            (91, "kind-auz-system-read-denied", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_denied": {"common": common("tenants.list", origin=2), "reason": 1}}),
+            # S4.19 T1 slice 6: the namespace list of one tenant (its tenant and its count) and the namespace get (the
+            # namespace's owner tenant and the namespace, in the one optional field 5 the tenant reads never carry)
+            (92, "kind-auz-system-read-allowed-namespaces-list", TENANTS_NAMESPACES_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.namespaces.list", origin=2),
+                                          "binding_id": eid(192), "tenant_id": REQ2, "returned": 1}}),
+            (93, "kind-auz-system-read-allowed-namespace-get", NAMESPACES_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "namespace", "resource_id": NAMESPACE},
+             {"auz_system_read_allowed": {"common": common("namespaces.get", origin=2), "binding_id": eid(193),
+                                          "tenant_id": REQ2, "namespace_id": NAMESPACE}})):
+        kind = K_AUZ_SYSTEM_READ_DENIED if "denied" in name else K_AUZ_SYSTEM_READ_ALLOWED
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=REQ, claim_class=3, target=target, details=details,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}})
+        if kind == K_AUZ_SYSTEM_READ_DENIED:
+            ev["outcome"] = {"denied": {"reason": "AUZ_DENIED"}}
         g[name] = ev
     # test-clock slice (a): CP-019 discards the test-clock TimeFrontier at generation 7 for a production re-entry, its
     # T2 record appended in the discard's transaction (the infrastructure stream, partition 0); actor the system
@@ -2779,6 +2860,17 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # q143 PR 3: a bucket-integrity record skipping a generation, reading generation 0, or carrying anything but the
+    # key's 8-byte fingerprint
+    bil = "mgt_bucket_integrity_updated"
+    mutate("refuse-bucket-integrity-skipped-generation", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][bil].update(to_generation=3))
+    mutate("refuse-bucket-integrity-generation-0", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.from_generation)",
+           lambda e: e["details"][bil].update(from_generation=0, to_generation=0))
+    mutate("refuse-bucket-integrity-key-not-fingerprint", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][bil].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S4.2-C: a System grant record naming no principal or role, or a first grant carrying an expiry
     srb = "mgt_system_role_binding_created"
     mutate("refuse-system-role-binding-no-principal", "kind-mgt-system-role-binding-created",
@@ -2787,6 +2879,46 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
+    # no count or a count past the cap, a denial with no reason or an unknown one
+    sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
+    mutate("refuse-system-read-no-binding", "kind-auz-system-read-allowed-get",
+           "Invalid(details.binding_id)", lambda e: e["details"][sra].update(binding_id=bytes(16)))
+    mutate("refuse-system-read-get-with-count", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-get-no-tenant", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=b""))
+    mutate("refuse-system-read-list-with-tenant", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=REQ2))
+    mutate("refuse-system-read-list-no-count", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-list-past-cap", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=257))
+    mutate("refuse-system-read-denied-no-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=0))
+    mutate("refuse-system-read-denied-unknown-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=5))
+    # S4.19 T1 slice 6: a namespace get without its namespace, its tenant or with a count; a namespace list without its
+    # tenant, without its count or naming a namespace; a tenant get naming a namespace; an operation of no system read
+    nsl, nsg = "kind-auz-system-read-allowed-namespaces-list", "kind-auz-system-read-allowed-namespace-get"
+    mutate("refuse-system-read-namespace-get-no-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].pop("namespace_id"))
+    mutate("refuse-system-read-namespace-get-zero-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=bytes(16)))
+    mutate("refuse-system-read-namespace-get-no-tenant", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespace-get-with-count", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-namespaces-list-no-tenant", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespaces-list-no-count", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-namespaces-list-with-namespace", nsl,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-tenant-get-with-namespace", "kind-auz-system-read-allowed-get",
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-unknown-operation", nsg, "Invalid(details.common.operation_name)",
+           lambda e: e["details"][sra]["common"].update(operation_name="namespaces.list"))
     # test-clock slice (a): a discard record naming generation 0 or no node
     tcf = "mgt_devmode_test_clock_frontier_discarded"
     mutate("refuse-test-clock-frontier-discarded-generation-zero", "kind-mgt-devmode-test-clock-frontier-discarded",

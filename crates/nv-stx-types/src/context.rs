@@ -1590,6 +1590,9 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
+    /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
+    BucketIntegrity,
 }
 
 impl NamespaceProfileGrant {
@@ -1995,6 +1998,138 @@ impl core::fmt::Debug for LimitsAdminGrant {
         f.debug_struct("LimitsAdminGrant")
             .field("tenant", &self.tenant)
             .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19 T1 slice 3; SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5) A storage instance's authority
+/// to READ one tenant's inventory rows for a `metadata.tenant_users.get` / `.list` dispatch that CP-023 forwarded over
+/// the supervisor channel: the tenant's TenantRecord `0x01` and its tenant-homed Principal `0x04` rows, nothing else and
+/// no write (`MetadataScope::for_tenant_inventory_read`, purpose `TenantInventoryRead`). Like [`LimitsAdminGrant`] it is
+/// NOT a [`RequestContext`] and names no principal: who may read is CP-019's owner check, in the read's own transaction
+/// (SEAM-14 INV-AUZ-62). The fields are private and the one constructor takes the kernel's [`crate::MintToken`] behind
+/// `mint-context` (`nv_stx_kernel::authority::mint_tenant_inventory_read_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantInventoryReadGrant;
+/// let _ = TenantInventoryReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantInventoryReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantInventoryReadGrant>();
+/// fn t(g: &nv_stx_types::context::TenantInventoryReadGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct TenantInventoryReadGrant {
+    tenant: crate::id::TenantId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TenantInventoryReadGrant {
+    /// The kernel's constructor; its caller checked this storage instance's admission against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant whose administrative rows the read reaches.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The storage instance that minted it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantInventoryReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantInventoryReadGrant")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44) A storage instance's authority to READ the cluster's tenant
+/// inventory for one `metadata.system_tenants.get` / `.list` dispatch that CP-023 forwarded over the supervisor channel
+/// for a system caller the agent already authorized (storage's System evaluate, SEAM-14 §3.22): the SYSTEM header's
+/// TenantNameIndex `0x02` rows by one bounded range read and TenantRecord `0x01` rows by point get, nothing else and no
+/// write (`MetadataScope::for_system_inventory_read`, purpose `SystemInventoryRead`). It names no tenant and no
+/// principal and is NOT a [`RequestContext`]. The fields are private and the one constructor takes the kernel's
+/// [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_system_inventory_read_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::SystemInventoryReadGrant;
+/// let _ = SystemInventoryReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::SystemInventoryReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::SystemInventoryReadGrant>();
+/// fn d(g: &nv_stx_types::context::SystemInventoryReadGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct SystemInventoryReadGrant {
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl SystemInventoryReadGrant {
+    /// The kernel's constructor; its caller checked this storage instance's admission against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The storage instance that minted it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for SystemInventoryReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SystemInventoryReadGrant")
             .finish_non_exhaustive()
     }
 }

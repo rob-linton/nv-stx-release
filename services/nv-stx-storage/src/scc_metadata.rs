@@ -124,6 +124,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_LIST,
+        ),
         // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -197,12 +208,97 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S4.19 task 1: the tenant root's own tenant, get and list (read-only, owner-checked by CP-019 under the tenant
+        // limits read's scope; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_LIST,
+        ),
+        // S4.19 task 1 slice 5: a system caller's tenant get and list (read-only, under the SystemInventoryRead scope,
+        // purpose 44; the system-role decision is the agent's evaluate before it dispatches)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_tenants::OP_SYSTEM_TENANTS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_tenants::OP_SYSTEM_TENANTS_LIST,
+        ),
+        // S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get (read-only, under the
+        // SystemInventoryRead scope, purpose 44 reused; the system-role decision is the agent's evaluate before it
+        // dispatches)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_NAMESPACES_GET,
+        ),
+        // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list (read-only, owner-checked by CP-019
+        // under the read-only TenantInventoryRead scope, purpose 42; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_users::OP_TENANT_USERS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_users::OP_TENANT_USERS_LIST,
+        ),
+        // S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get (read-only: CP-019's owner check
+        // under the limits reads' LimitsAdmin scope, then the verified catalog; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_namespaces::OP_NAMESPACES_GET,
+        ),
+        // S4.19 task 1 slice 2: a namespace's buckets, get and list (read-only, owner-checked by CP-019 under the
+        // namespace usage read's scope; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_buckets::OP_NAMESPACE_BUCKETS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_buckets::OP_NAMESPACE_BUCKETS_LIST,
+        ),
         // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
         // kernel mints its grant for CP-023 only)
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             ingress_groups::OP_INGRESS_GROUP_GET,
+        ),
+        // q143 PR 3: one bucket's "requires whole SHA-256" read and change (the SEAM-03 owners' conditions, purpose 36;
+        // owner-only, decided by CP-019's owner check)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE,
         ),
         // S5.8 slice 2 part E: one ingress group's write (nv-stx5's SEAM-03 rulings (A)-(D); the kernel mints its
         // evaluate read grant and its write grant for CP-023 only)
@@ -1829,6 +1925,8 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_GET
+            | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
@@ -1847,6 +1945,35 @@ impl MetadataHandler for ProductHandler {
             }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
+            // S4.19 task 1 slice 5: admitted for CP-023 only (`allowed`); the system-role decision is the agent's
+            system_tenants::OP_SYSTEM_TENANTS_GET | system_tenants::OP_SYSTEM_TENANTS_LIST => {
+                system_tenants::answer(self, &id, request, nv_stx_kernel_clock::read())
+            }
+            // S4.19 task 1 slice 6: admitted for CP-023 only (`allowed`); the system-role decision is the agent's
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST
+            | system_namespaces::OP_SYSTEM_NAMESPACES_GET => system_namespaces::answer(
+                self,
+                &self.stand_ins,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
+            tenant_users::OP_TENANT_USERS_GET | tenant_users::OP_TENANT_USERS_LIST => {
+                self.tenant_user_read(&id, request)
+            }
+            tenant_namespaces::OP_TENANT_NAMESPACES_LIST | tenant_namespaces::OP_NAMESPACES_GET => {
+                self.namespace_read(&id, request)
+            }
+            namespace_buckets::OP_NAMESPACE_BUCKETS_GET
+            | namespace_buckets::OP_NAMESPACE_BUCKETS_LIST => {
+                self.namespace_bucket_read(&id, request)
+            }
+            // q143 PR 3: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET => self.bucket_integrity_get(&id, request),
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE => {
+                self.bucket_integrity_update(&id, request)
+            }
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
@@ -2080,10 +2207,24 @@ mod tenant_installation;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.19 task 1: the tenant root's own tenant, get and list
+mod tenants;
+// S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list
+mod tenant_users;
+// S4.19 task 1 slice 5: a system caller's tenant get and list
+mod system_tenants;
+// S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get
+mod system_namespaces;
+// S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get
+mod tenant_namespaces;
+// S4.19 task 1 slice 2: a namespace's buckets, get and list
+mod namespace_buckets;
 // S4.2-C: the System super-admin grant
 pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
+// q143 PR 3: one bucket's integrity setting, read and changed
+mod bucket_integrity;
 // S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
 // `scc_session::evaluate_system_tests::tenant_user`)
 pub(crate) mod tenant_user;

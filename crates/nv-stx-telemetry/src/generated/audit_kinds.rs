@@ -16,6 +16,12 @@ pub const AUZ_CREDENTIAL_SEAL_INTEGRITY_FAILED: u32 = 0x0001_0003;
 /// `auz.peer.namespace_mismatch` (owner SEAM-14).
 pub const AUZ_PEER_NAMESPACE_MISMATCH: u32 = 0x0001_0004;
 
+/// `auz.system_read.allowed` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_ALLOWED: u32 = 0x0001_0005;
+
+/// `auz.system_read.denied` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
+
 /// `auz.principal.created` (owner SEAM-14).
 pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
 
@@ -129,6 +135,9 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
+
+/// `mgt.bucket.integrity_updated` (owner SEAM-17).
+pub const MGT_BUCKET_INTEGRITY_UPDATED: u32 = 0x0007_0017;
 
 /// `mgt.tenant.limits_updated` (owner SEAM-17).
 pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
@@ -400,6 +409,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_SYSTEM_READ_ALLOWED,
+        name: "auz.system_read.allowed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadAllowed",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_SYSTEM_READ_DENIED,
+        name: "auz.system_read.denied",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadDenied",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
@@ -742,6 +769,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtDevFault",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_BUCKET_INTEGRITY_UPDATED,
+        name: "mgt.bucket.integrity_updated",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtBucketIntegrityUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

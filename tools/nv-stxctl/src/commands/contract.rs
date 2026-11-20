@@ -145,34 +145,13 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 28
+    // the route registry: 34
     allow(
         Registry,
         "system.plugin_installations.list",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "system.upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage M1): the node answers 501; `api call` reaches it; `upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.cancel",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades cancel` comes with slice 10",
     ),
     allow(
         Registry,
@@ -380,6 +359,21 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.integrity.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
+         An older release cannot read a bucket with this flag set; clear it before a rollback",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -433,6 +427,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
     ),
     // /dev/v1: 13
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice

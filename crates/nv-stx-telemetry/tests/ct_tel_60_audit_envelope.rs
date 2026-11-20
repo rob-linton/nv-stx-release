@@ -393,6 +393,27 @@ impl Flat {
                     f.e(&format!("{p}transport"), x.transport);
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
                 }
+                Some(Details::AuzSystemReadAllowed(x)) => {
+                    let p = f.m("details.auz_system_read_allowed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(n) = x.returned {
+                        f.0.push(format!("{p}returned={n}"));
+                    }
+                    // (S4.19 T1 slice 6) the namespace get's namespace; empty bytes are not written
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
+                Some(Details::AuzSystemReadDenied(x)) => {
+                    let p = f.m("details.auz_system_read_denied");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.e(&format!("{p}reason"), x.reason);
+                }
                 Some(Details::MgtSessionLoginFailed(x) | Details::MgtSessionLoginThrottled(x)) => {
                     let member = if matches!(d.details, Some(Details::MgtSessionLoginFailed(_))) {
                         "details.mgt_session_login_failed"
@@ -844,6 +865,16 @@ impl Flat {
                     f.u(&format!("{p}max_hits"), x.max_hits);
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
+                }
+                Some(Details::MgtBucketIntegrityUpdated(x)) => {
+                    let p = f.m("details.mgt_bucket_integrity_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.t(&format!("{p}require_whole_sha256"), x.require_whole_sha256);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::MgtSystemIngressGroupUpdated(x)) => {
                     let p = f.m("details.mgt_system_ingress_group_updated");

@@ -297,6 +297,38 @@ details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
 
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) A system-role caller's tenant read
+# on agent.mgmt.cluster (SEAM-14 §3.22: `tenants.get` / `tenants.list` through an Active System-scope
+# `system.super-admin` or `system.read-only` binding), recorded by the serving agent on its J1 node stream through its
+# audit-only journal door, never from the metadata read path. `action` = the route's MGT audit_code (127 `tenants.get`,
+# 128 `tenants.list`); actor the caller's principal with its session; outcome succeeded. The allowed record is durable
+# before the 200, or the read is refused (fail closed). Details: the granting binding, the get's target tenant, the
+# list's count returned. Tenant-scope callers are not recorded here. (S4.19 T1 slice 6) Also the namespace reads
+# `tenants.namespaces.list` (129: the tenant and the count) and `namespaces.get` (130: the owner tenant and the
+# namespace, in the optional details field 5); same kind codes.
+[[kind]]
+code           = 0x00010005
+name           = "auz.system_read.allowed"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadAllowed"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); ADMIN §2 L80-L83 (the super administrator and the system read-only role); SEAM-14 §3.22 (the super administrator's tenant answer); SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) The same routes refused to a system
+# caller with the system deny (403 AUZ_DENIED): no granting binding (none, revoked, expired, not yet active, another
+# system role), a second stale answer, a restricted session, or a session of another audience. Outcome denied with the
+# code the client got; the details carry the real reason, which the client never sees (internal only). Written before
+# the answer; a failed write is logged and the deny is still answered.
+[[kind]]
+code           = 0x00010006
+name           = "auz.system_read.denied"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadDenied"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); SEAM-14 §3.22; SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
 # S3.6 slice 2 (EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026, nv-stx3's SEAM-18 allocation of the same
 # day): `POST /v1/tenants/{tenant_id}/users` (cluster authority, MGT audit_code 146) created a tenant user and its first
 # S3 credential. Written by CP-019 as the `audit.required` outbox event of the create's own transaction (T1, outbox
@@ -952,6 +984,22 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtDevFault"
 owner_seam     = "SEAM-17"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
+
+# q143 PR 3 (the SEAM-03 and SEAM-17 owners' conditions, 17 November 2026): a bucket's "requires whole SHA-256"
+# setting (BucketRecord field 12) was set or cleared through PUT .../buckets/{bucket_id}/integrity (MGT audit_code 125).
+# Written by CP-019 as the `audit.required` outbox event of the write's own transaction (T1, outbox partition 0), as
+# the limits kind above. Never sampled. Actor the dispatch's principal, target the bucket. Details: the bucket policy
+# generation before and after (equal when the bucket was already in the asked state, else + 1; INV-TEL-43), the asked
+# setting and the request key's 8-byte fingerprint, never the Idempotency-Key. Code 0x00070017, the code the XO
+# ledger reserved for #2821 after 0x00070016.
+[[kind]]
+code           = 0x00070017
+name           = "mgt.bucket.integrity_updated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtBucketIntegrityUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # S4.2-B (WP-D3-02 task 5; WP-D3-19): a super administrator moved a tenant's configured limits to their next generation
 # (`PATCH /v1/tenants/{tenant_id}/limits`, MGT audit_code 100). Written by CP-019 into the tenant's T2 administrative
