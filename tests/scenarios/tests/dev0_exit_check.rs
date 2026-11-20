@@ -376,6 +376,28 @@ fn the_committed_ex_d0_10_generic_half_counts_the_three_s1_19_kills_and_stays_pa
 }
 
 #[test]
+fn the_committed_ex_d0_03_card_half_counts_the_claim_and_login_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-03")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted: Vec<&str> = h["counted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            "evidence/runs/ex07-20261107-02-claim/run-record.json",
+            "evidence/runs/ex07r2-20261107-02-login/run-record.json"
+        ]
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
 fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
