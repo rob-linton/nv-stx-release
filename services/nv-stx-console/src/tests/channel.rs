@@ -3559,7 +3559,7 @@ fn inline_ok(req: &ChannelRequest, body: Vec<u8>) -> ChannelResponse {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
-    use nv_stx_console_proto::envelope::{DEV_DUMPS_LIST_OP, DevDump, DevDumps};
+    use nv_stx_console_proto::envelope::{CaptureKind, DEV_DUMPS_LIST_OP, DevDump, DevDumps};
     use nv_stx_dcbor::DValue;
     use nv_stx_types::id::{CaptureId, InstallationId};
     rt().block_on(async {
@@ -3609,6 +3609,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                     truncated_bytes: 0,
                     unreadable_segments: 2,
                     development_epoch: NonZeroU64::new(5).unwrap(),
+                    kind: CaptureKind::Core,
                 },
                 DevDump {
                     capture_id: cp2,
@@ -3618,6 +3619,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                     truncated_bytes: u64::MAX,
                     unreadable_segments: u64::MAX,
                     development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    kind: CaptureKind::Profile,
                 },
             ],
             omitted: 7,
@@ -3652,6 +3654,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                         "truncated_bytes": "0",
                         "unreadable_segments": "2",
                         "development_epoch": "5",
+                        "kind": "core",
                     },
                     {
                         "capture_id": cp2.to_text(),
@@ -3661,6 +3664,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                         "truncated_bytes": max,
                         "unreadable_segments": max,
                         "development_epoch": max,
+                        "kind": "profile",
                     },
                 ],
                 "omitted": "7",
@@ -4436,6 +4440,177 @@ fn dev_bundles_create_settles_failed_on_a_card_refusal_and_a_created_session_ask
         s.still_up().await;
         let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{created}/bundles/1")).await;
         assert_eq!((st, one), (200, v));
+    });
+}
+
+/// S2.11 slice 3, `POST D/cards/{node_id}/profiles`. ALLOW: the owner's active session, for the card it pinned: the
+/// console sends `dev.profiles.start` (group `dev`, key 14 at the pinned epoch, a fresh `con-dev-profile-{ds}-…` key,
+/// TTL 8.5 s, the body `{1: installation_id, 2: seconds, 3: hz}`, hz 99 when absent) and renders the card's answer as
+/// `{capture_id, size, sha256, seconds, hz}`; no C1 record. The card's refusal passes through. DENY, nothing sent: a
+/// malformed body (seconds 0 or 6, hz 0 or 1000, no seconds, an unknown member); a card the session did not pin (the
+/// concealed 404).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_profiles_start_relays_to_the_pinned_card_and_renders_its_answer() {
+    use nv_stx_console_proto::envelope::{
+        DEV_PROFILES_START_OP, DevProfileStart, DevProfileStarted,
+    };
+    use nv_stx_types::id::{CaptureId, InstallationId};
+    rt().block_on(async {
+        let b = bed("chan-dev-profile-start").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x58, g);
+        let other = Card::new(&b.console, 0x59, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let inst = InstallationId::from_bytes([0x1a; 16]).unwrap();
+        let start = |d: &str, n: &str, body: &str| {
+            let (http, addr, token) = (b.http.clone(), b.addr, b.token.clone());
+            let req = admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{d}/cards/{n}/profiles"),
+                &token,
+                body,
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let c1_before = b
+            .console
+            .store()
+            .read(crate::store::tests::c1_view)
+            .unwrap()
+            .len();
+
+        // ALLOW: hz given, and hz absent (99)
+        let cp = CaptureId::from_bytes([0x0c; 16]).unwrap();
+        let mut keys = Vec::new();
+        for (body, seconds, hz) in [
+            (
+                serde_json::json!({"installation_id": inst.to_text(), "seconds": 5, "hz": 999}),
+                5_u64,
+                999_u64,
+            ),
+            (
+                serde_json::json!({"installation_id": inst.to_text(), "seconds": 1}),
+                1,
+                99,
+            ),
+        ] {
+            let p = start(&ds, &node, &body.to_string());
+            let (stream, req) = s.dev_request_of(DEV_PROFILES_START_OP).await;
+            let d = req.dev.clone().expect("key 14");
+            assert_eq!(
+                (
+                    req.action_group,
+                    req.ttl_ms,
+                    d.node_id,
+                    d.development_epoch.get(),
+                    d.ttl_ms
+                ),
+                (ActionGroup::Dev, 8_500, card.node, 5, 8_500)
+            );
+            let key = req.operation_key.clone().expect("a mutation carries key 9");
+            let token = key
+                .strip_prefix(&format!("con-dev-profile-{ds}-"))
+                .expect("the profile key form");
+            assert!(
+                token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{key}"
+            );
+            keys.push(key);
+            let BodyDescriptor::Inline(sent) = &req.body else {
+                panic!("inline body")
+            };
+            assert_eq!(
+                DevProfileStart::decode(sent).unwrap(),
+                DevProfileStart {
+                    installation_id: inst,
+                    seconds,
+                    hz,
+                    critical_keys: Vec::new(),
+                }
+            );
+            let answer = DevProfileStarted {
+                capture_id: cp,
+                size: 65_536,
+                sha256: [0xab; 32],
+                seconds,
+                hz,
+                critical_keys: Vec::new(),
+            };
+            s.respond(stream, &inline_ok(&req, answer.encode().unwrap()));
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 200, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "capture_id": cp.to_text(),
+                    "size": "65536",
+                    "sha256": "ab".repeat(32),
+                    "seconds": seconds.to_string(),
+                    "hz": hz.to_string(),
+                }),
+                "{body}"
+            );
+        }
+        assert_ne!(keys[0], keys[1], "each profile is a new operation");
+        assert_eq!(
+            b.console
+                .store()
+                .read(crate::store::tests::c1_view)
+                .unwrap()
+                .len(),
+            c1_before
+        );
+
+        // the card's refusal passes through with its code
+        let good = serde_json::json!({"installation_id": inst.to_text(), "seconds": 2}).to_string();
+        let p = start(&ds, &node, &good);
+        let (stream, req) = s.dev_request_of(DEV_PROFILES_START_OP).await;
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_MODE_EPOCH_STALE"),
+            "{body}"
+        );
+
+        // DENY: a malformed body, nothing sent
+        let i = inst.to_text();
+        for bad in [
+            serde_json::json!({"installation_id": i, "seconds": 0}),
+            serde_json::json!({"installation_id": i, "seconds": 6}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "hz": 0}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "hz": 1000}),
+            serde_json::json!({"installation_id": i}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "pid": 1}),
+            serde_json::json!({"installation_id": cp.to_text(), "seconds": 2}),
+        ] {
+            let (st, body) = start(&ds, &node, &bad.to_string()).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{bad}: {body}"
+            );
+        }
+        s.still_up().await;
+
+        // DENY: a card the session did not pin; nothing sent
+        let (st, body) = start(&ds, &other.node.to_text(), &good).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
     });
 }
 

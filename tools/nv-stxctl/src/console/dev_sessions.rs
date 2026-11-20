@@ -35,6 +35,11 @@
 //!   `POST /dev/v1/sessions/{ds}/cards/{nd}/dumps` `{installation_id}`. The console relays `dev.dumps.capture` and the card writes a core dump of that installation's
 //!   provider process while it keeps running; the capture's ID, size, SHA-256 and truncated bytes are printed. Each
 //!   call is a new capture; a lost answer is `outcome_unknown` (12): the card may have written the dump.
+//! - `console dev sessions profiles start <ds> <nd> --installation <in_…> --seconds <1..=5> [--hz <1..=999>]`:
+//!   `POST /dev/v1/sessions/{ds}/cards/{nd}/profiles` `{installation_id, seconds, hz}` (S2.11 slice 3). The card
+//!   samples that installation's provider process (`perf record`, 99 Hz when `--hz` is absent) and answers when done;
+//!   the profile's ID, size, SHA-256, seconds and frequency are printed. It is listed by `dumps list` (kind `profile`)
+//!   and fetched by `dumps fetch`. A lost answer is `outcome_unknown` (12).
 //! - `console dev sessions dumps fetch <ds> <nd> <cp_…> --out <file>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/dumps/
 //!   {cp}/core?offset=&length=61440`, repeated until the card's whole core file is read (S2.11 slice 2b). The file is
 //!   created new, mode 0600 (an existing path is refused before any connection); the first chunk names the core's size
@@ -50,7 +55,8 @@
 //! `ds_…` ID and a card that is an `nd_…` ID, so no ID can reshape the path; an SSH host key fingerprint in OpenSSH's SHA-256 form (`SHA256:` and
 //! 43 base64), a login account (`[a-z_][a-z0-9_-]{0,31}`), 1-2 distinct actions of `inspect` and `restart`, and a
 //! recovery card that is one of the session's cards (named when the session has several). The nine create options
-//! belong to `create` only; `--installation`, exactly once and an `in_…` ID, belongs to `dumps capture` only.
+//! belong to `create` only; `--installation`, exactly once and an `in_…` ID, belongs to `dumps capture` and `profiles
+//! start` only, and `--seconds` (1-5) and `--hz` (1-999), each at most once, to `profiles start` only.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
@@ -91,6 +97,10 @@ const PROCESSES_SUFFIX: &str = "/processes";
 const DUMPS_SUFFIX: &str = "/dumps";
 /// The option of `dumps capture`.
 const INSTALLATION_FLAG: &str = "--installation";
+/// The options of `profiles start` besides `--installation` (each takes a value).
+pub(crate) const PROFILE_FLAGS: [&str; 2] = ["--seconds", "--hz"];
+/// `D/cards/{node_id}/profiles`: `POST` takes one profile.
+const PROFILES_SUFFIX: &str = "/profiles";
 /// The option of `dumps fetch`.
 const OUT_FLAG: &str = "--out";
 /// The bytes `dumps fetch` asks for per request (`nv_stx_console_proto::envelope::MAX_DEV_DUMP_CHUNK`).
@@ -125,7 +135,8 @@ pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_�
                      [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
                      `capabilities <ds> <nd>`, `state <ds> <nd>`, `dumps list <ds> <nd>`, `dumps capture <ds> <nd> \
                      --installation <in_…>`, `dumps fetch <ds> <nd> <cp_…> --out <file>`, `processes <ds> <nd>` \
-                     (providers only in this build), `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
+                     (providers only in this build), `profiles start <ds> <nd> --installation <in_…> --seconds <1..=5> \
+                     [--hz <1..=999>]`, `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +169,9 @@ pub(crate) enum DevSessionsCommand {
     DumpsCapture(String, String, String),
     /// `dumps fetch <ds> <nd> <cp_…> --out <file>`: the session, the card, the capture, then the new file.
     DumpsFetch(String, String, String, std::path::PathBuf),
+    /// `profiles start <ds> <nd> --installation <in_…> --seconds <s> [--hz <hz>]`: the session, the card, the
+    /// installation, the seconds and the frequency.
+    ProfilesStart(String, String, String, u64, u64),
 }
 
 /// A checked `create` request.
@@ -386,9 +400,14 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
     if let ["dumps", "fetch", ds, nd, cp] = words {
         return dumps_fetch(ds, nd, cp, flags);
     }
+    if let ["profiles", "start", ds, nd] = words {
+        return profiles_start(ds, nd, flags);
+    }
     if let (Some((f, _)), false) = (flags.first(), words == ["create"]) {
         return Err(if *f == INSTALLATION_FLAG {
-            format!("{f} belongs to `console dev sessions dumps capture` only")
+            format!("{f} belongs to `console dev sessions dumps capture` and `profiles start` only")
+        } else if PROFILE_FLAGS.contains(f) {
+            format!("{f} belongs to `console dev sessions profiles start` only")
         } else if *f == OUT_FLAG {
             format!("{f} belongs to `console dev sessions dumps fetch` only")
         } else {
@@ -430,6 +449,56 @@ fn dumps_capture(ds: &str, nd: &str, flags: &[(&str, &str)]) -> Result<DevSessio
     let id = InstallationId::parse_text(v)
         .map_err(|_| format!("--installation {v} is not an installation ID (in_…)"))?;
     Ok(DevSessionsCommand::DumpsCapture(ds, nd, id.to_text()))
+}
+
+/// `profiles start <ds> <nd>` with `--installation <in_…>` and `--seconds <1..=5>`, each exactly once, and
+/// `--hz <1..=999>` at most once (99 when absent).
+fn profiles_start(
+    ds: &str,
+    nd: &str,
+    flags: &[(&str, &str)],
+) -> Result<DevSessionsCommand, String> {
+    let (ds, nd) = (session_id(ds)?, card_id(nd)?);
+    let (mut installation, mut seconds, mut hz) = (None, None, None);
+    for &(f, v) in flags {
+        let slot = match f {
+            INSTALLATION_FLAG => &mut installation,
+            "--seconds" => &mut seconds,
+            "--hz" => &mut hz,
+            _ => {
+                return Err(format!(
+                    "{f} does not apply to `console dev sessions profiles start`"
+                ));
+            }
+        };
+        if slot.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
+        }
+    }
+    let v = installation.ok_or("profiles start needs --installation <in_…>")?;
+    let id = InstallationId::parse_text(v)
+        .map_err(|_| format!("--installation {v} is not an installation ID (in_…)"))?;
+    let bounded = |f: &str, v: &str, max: u64| {
+        v.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| v.parse::<u64>().ok())
+            .flatten()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| format!("{f} is 1-{max}"))
+    };
+    let seconds = bounded(
+        "--seconds",
+        seconds.ok_or("profiles start needs --seconds <1..=5>")?,
+        5,
+    )?;
+    let hz = hz.map_or(Ok(99), |v| bounded("--hz", v, 999))?;
+    Ok(DevSessionsCommand::ProfilesStart(
+        ds,
+        nd,
+        id.to_text(),
+        seconds,
+        hz,
+    ))
 }
 
 /// `dumps fetch <ds> <nd> <cp_…>` with its one option, `--out <file>`, given exactly once, naming no existing path.
@@ -677,6 +746,17 @@ pub(crate) fn run(
             Some(serde_json::json!({ "installation_id": installation }).to_string()),
             Some(
                 "the card may have written the dump: run `console dev sessions dumps list` before capturing \
+                 another",
+            ),
+        ),
+        DevSessionsCommand::ProfilesStart(ds, nd, installation, seconds, hz) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{PROFILES_SUFFIX}"),
+            Some(
+                serde_json::json!({ "installation_id": installation, "seconds": seconds, "hz": hz })
+                    .to_string(),
+            ),
+            Some(
+                "the card may have written the profile: run `console dev sessions dumps list` before taking \
                  another",
             ),
         ),

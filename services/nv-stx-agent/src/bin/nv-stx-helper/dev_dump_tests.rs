@@ -219,6 +219,7 @@ fn target(unit: &str) -> Target {
         installation_id: installation(),
         capture_id: capture(),
         session: DevSessionId::from_bytes([0x42; 16]).unwrap(),
+        profile: None,
     }
 }
 
@@ -962,4 +963,228 @@ fn the_writer_refuses_an_effective_root_uid_and_fails_closed() {
     if own != Some(0) {
         assert!(!root(own), "this test's own effective uid reads as root");
     }
+}
+
+// ------------------------------------------------------------------------------------------------- S2.11 slice 3
+
+fn profile_request(instance: &str, seconds: u64, hz: u64) -> HelperRequest {
+    HelperRequest {
+        action: HelperAction::DevProfile {
+            installation_id: installation(),
+            instance: instance.parse().unwrap(),
+            capture_id: capture(),
+            session: DevSessionId::from_bytes([0x42; 16]).unwrap(),
+            spec: dd::ProfileSpec::new(seconds, hz).unwrap(),
+        },
+        ..request(instance)
+    }
+}
+
+/// The profile writer over a fake `/proc` with a fake perf that writes `bytes` to its `-o` file; the argv perf got is
+/// kept in `seen`.
+fn fake_profiler<'a>(
+    paths: &'a WriterPaths,
+    procfs: &'a ProcRoot,
+    bytes: &'a [u8],
+    seen: &'a std::cell::RefCell<Vec<String>>,
+) -> Box<dyn FnMut() -> Result<(), Refusal> + 'a> {
+    use std::os::unix::process::ExitStatusExt;
+    Box::new(move || {
+        run_profile(capture(), paths, procfs, &mut |args| {
+            let a: Vec<String> = args
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            let out = a
+                .iter()
+                .position(|x| x == "-o")
+                .map(|i| a[i + 1].clone())
+                .unwrap();
+            std::fs::write(&out, bytes).unwrap();
+            *seen.borrow_mut() = a;
+            Ok(std::process::ExitStatus::from_raw(0))
+        })?;
+        let (au, ag) = account_ids();
+        std::os::unix::fs::chown(
+            paths.dumps.join(dd::profile_name(capture())),
+            Some(au),
+            Some(ag),
+        )
+        .unwrap();
+        Ok(())
+    })
+}
+
+/// S2.11 slice 3, ALLOW: cp-023 in development mode, end to end. The helper starts the profile writer unit (not the
+/// dump writer), which runs perf at the requested spec against the unit's MainPID with frame-pointer call chains and the
+/// size cap; the helper seals the profile (root:agent 0440), writes its label itself (root:agent 0440, class
+/// dev-profile) and reports the file's size and SHA-256 with the spec.
+#[test]
+fn s211_cp023_profile_in_development_end_to_end() {
+    let b = bed();
+    let unit = "nv-stx-provider@cp-023.service";
+    let proc_dir = b.dir.join("proc");
+    fake_proc(&proc_dir, PID, unit, MAPS, &mem());
+    let procfs = ProcRoot::new(&proc_dir);
+    let paths = writer_paths(&b);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let data = b"PERFILE2-fake-profile".to_vec();
+    let mut p = Ports {
+        writer: Some(fake_profiler(&paths, &procfs, &data, &seen)),
+        ..ports()
+    };
+    let detail = serve(
+        &b.host,
+        b.host.root_gid,
+        &profile_request("cp-023", 5, 99),
+        &mut dev_journal("cp-023"),
+        &mut p,
+    )
+    .unwrap();
+    assert_eq!(
+        p.calls,
+        [
+            format!("main_pid {unit}"),
+            format!("user {unit}"),
+            "daemon-reload".to_owned(),
+            format!("start {}", dd::profile_unit(capture())),
+            "daemon-reload".to_owned(),
+        ]
+    );
+    let a = seen.borrow().join(" ");
+    for want in [
+        format!("record -p {PID} -F 99 -g --call-graph fp -m 16 -N -B --max-size=64M -o "),
+        "-- /usr/bin/sleep 5".to_owned(),
+    ] {
+        assert!(a.contains(&want), "{a}");
+    }
+    let r = dd::ProfileReport::from_detail(&detail).unwrap();
+    assert_eq!(
+        (r.size, r.sha256),
+        (
+            u64::try_from(data.len()).unwrap(),
+            nv_stx_package::sha256(&data)
+        )
+    );
+    assert_eq!((r.spec.seconds(), r.spec.hz()), (5, 99));
+    let meta = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.uid(), m.mode() & 0o7777)
+    };
+    let root = b.host.root_uid;
+    assert_eq!(
+        meta(&paths.dumps.join(dd::profile_name(capture()))),
+        (root, 0o440)
+    );
+    let lp = paths.dumps.join(dd::label_name(capture()));
+    assert_eq!(meta(&lp), (root, 0o440));
+    assert_eq!(meta(&paths.dumps), (root, 0o750));
+    let label = dd::ProfileLabel::parse(&std::fs::read(&lp).unwrap()).unwrap();
+    assert_eq!(
+        (
+            label.instance.as_str(),
+            label.installation_id,
+            label.pid,
+            label.spec
+        ),
+        (
+            "cp-023",
+            installation(),
+            PID,
+            dd::ProfileSpec::new(5, 99).unwrap()
+        )
+    );
+    assert!(!dropin_path_of(&b, &dd::profile_unit(capture())).exists());
+}
+
+fn dropin_path_of(b: &Bed, unit: &str) -> PathBuf {
+    b.dir
+        .join(format!("run/systemd/system/{unit}.d/{USER_DROPIN}"))
+}
+
+/// S2.11 slice 3, DENY (CT-DEP-45, XO Q3): a key-holding target is refused on its unit name before any systemctl call,
+/// request file or directory, so perf never runs; cp-005's own profile request is refused the same way.
+#[test]
+fn s211_a_key_holding_target_is_refused_before_any_profile() {
+    let b = bed();
+    let ran = std::cell::Cell::new(false);
+    for unit in ["nv-stx-kms.service", "nv-stx-provider@cp-005.service"] {
+        let mut p = Ports {
+            writer: Some(Box::new(|| {
+                ran.set(true);
+                Ok(())
+            })),
+            ..ports()
+        };
+        let t = Target {
+            profile: dd::ProfileSpec::new(1, 99),
+            ..target(unit)
+        };
+        let r = serve_target(
+            &b.host,
+            b.host.root_gid,
+            &profile_request("cp-005", 1, 99),
+            &t,
+            &mut dev_journal("cp-005"),
+            &mut p,
+        )
+        .unwrap_err();
+        assert!(
+            r.detail.contains(dd::KEY_HOLDING_REFUSAL),
+            "{unit}: {}",
+            r.detail
+        );
+        assert!(p.calls.is_empty(), "{unit}: {:?}", p.calls);
+    }
+    let mut p = ports();
+    let r = serve(
+        &b.host,
+        b.host.root_gid,
+        &profile_request("cp-005", 1, 99),
+        &mut dev_journal("cp-005"),
+        &mut p,
+    )
+    .unwrap_err();
+    assert!(r.detail.contains(dd::KEY_HOLDING_REFUSAL), "{}", r.detail);
+    assert!(p.calls.is_empty());
+    assert!(!ran.get());
+    assert!(!b.dir.join("var/lib/nv-stx/dev").exists());
+}
+
+/// S2.11 slice 3, DENY: the profile writer refuses a dump request before perf runs or any file is written.
+#[test]
+fn s211_the_profile_writer_refuses_a_dump_request() {
+    use std::os::unix::process::ExitStatusExt;
+    let b = bed();
+    let unit = "nv-stx-provider@cp-023.service";
+    let proc_dir = b.dir.join("proc");
+    fake_proc(&proc_dir, PID, unit, MAPS, &mem());
+    let procfs = ProcRoot::new(&proc_dir);
+    let paths = writer_paths(&b);
+    let ran = std::cell::Cell::new(false);
+    // a dump request at the profile writer
+    let mut p = Ports {
+        writer: Some(Box::new(|| {
+            let r = run_profile(capture(), &paths, &procfs, &mut |_| {
+                ran.set(true);
+                Ok(std::process::ExitStatus::from_raw(0))
+            });
+            assert!(
+                r.unwrap_err()
+                    .detail
+                    .contains("a dump request reached the profile writer")
+            );
+            Err(Refusal::refused("stop"))
+        })),
+        ..ports()
+    };
+    let _ = serve(
+        &b.host,
+        b.host.root_gid,
+        &request("cp-023"),
+        &mut dev_journal("cp-023"),
+        &mut p,
+    );
+    assert!(!ran.get());
+    assert!(!paths.dumps.join(dd::profile_name(capture())).exists());
 }
