@@ -6957,6 +6957,75 @@ fn the_holders_put_carries_its_token_and_the_io_fingerprint() {
     assert_eq!(a[2].code, nv_stx_errors::lk::LK_TOKEN_INVALID);
 }
 
+/// S5.12 step 2b through the pipeline and a scripted storage (which answers every multipart `Dispatch` with
+/// `ERR_UNSUPPORTED`, so that code means "dispatched"). CP-021 admits the holder's signed `x-nv-stx-lock-token` on
+/// CreateMultipartUpload, UploadPart and CompleteMultipartUpload, but SEAM-08's `UploadTarget`, `PartTarget` and
+/// `CompleteTarget` carry no lock token, so the lb cannot forward it. DENY: each step presenting one is `501
+/// NotImplemented` (`S3_HEADER_UNSUPPORTED`, SEAM-07 INV-S3-22), never relayed as token-less. PRESERVE: Create and
+/// UploadPart without one are dispatched; Complete without one is never refused for a token.
+#[test]
+fn a_multipart_steps_lock_token_is_refused_until_seam08_carries_it() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let token = sealed_lock_token(A).to_text();
+    let part = format!("partNumber=1&{UP}");
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let steps: [(S3OperationId, &str, &str, Headers<'_>); 3] = [
+        (S3OperationId::CreateMultipartUpload, "POST", "uploads", &[]),
+        (
+            S3OperationId::UploadPart,
+            "PUT",
+            part.as_str(),
+            &[("content-length", "5"), ("expect", "100-continue")],
+        ),
+        (
+            S3OperationId::CompleteMultipartUpload,
+            "POST",
+            UP,
+            &[("content-length", "100")],
+        ),
+    ];
+    for (op, method, query, extra) in steps {
+        let mut with = extra.to_vec();
+        with.push(("x-nv-stx-lock-token", token.as_str()));
+        let (a, _, _, _) = put_through_storage(
+            "p-mpu-lock",
+            world(),
+            Vec::new(),
+            1,
+            vec![
+                (
+                    0,
+                    signed_query_at(method, NAME, "/own/k", query, &with, OWNER_KEY, SECRET, 0),
+                ),
+                (
+                    0,
+                    signed_query_at(method, NAME, "/own/k", query, extra, OWNER_KEY, SECRET, 0),
+                ),
+            ],
+        );
+        assert_eq!(a[0].op, Some(op));
+        assert_refused(
+            &a[0],
+            501,
+            "NotImplemented",
+            &format!("{op:?} with a token"),
+        );
+        assert_eq!(a[0].code, s3_codes::S3_HEADER_UNSUPPORTED, "{op:?}");
+        assert_eq!(a[1].op, Some(op));
+        assert!(
+            a[1].code != s3_codes::S3_HEADER_UNSUPPORTED,
+            "PRESERVE: {op:?} without a token"
+        );
+        if op != S3OperationId::CompleteMultipartUpload {
+            assert_eq!(
+                a[1].code,
+                err::ERR_UNSUPPORTED,
+                "PRESERVE: {op:?} dispatched"
+            );
+        }
+    }
+}
+
 /// S2.7: a `put.admit` gate answering from a script, one answer per call, recording what it was shown.
 type GateSeen = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
 

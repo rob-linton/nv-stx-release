@@ -103,6 +103,24 @@ impl<C: MonotonicClock> Pipeline<C> {
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
         let r = m.r;
+        // SEAM-07 INV-S3-22: S5.12 step 2b, CP-021 admits the lock holder's signed x-nv-stx-lock-token on Create,
+        // UploadPart and Complete, but SEAM-08's UploadTarget, PartTarget and CompleteTarget carry no lock token yet (only
+        // PutTarget field 8 does), so the lb cannot forward it to storage. Refused before anything is sent, never
+        // dropped: a step relayed without it would run as token-less, which on a released lock publishes as if the
+        // holder's token never fenced it (SEAM-06 §3.9 row 4)
+        if matches!(
+            m.normalized.op,
+            S3OperationId::CreateMultipartUpload
+                | S3OperationId::UploadPart
+                | S3OperationId::CompleteMultipartUpload
+        ) && nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?.is_some()
+        {
+            tracing::debug!(
+                op = ?m.normalized.op,
+                "multipart: a lock token on a step SEAM-08 cannot carry it yet; refused S3_HEADER_UNSUPPORTED"
+            );
+            return Err(code(s3_codes::S3_HEADER_UNSUPPORTED));
+        }
         let request_id = &r.header.request_id;
         // SEAM-14 INV-AUZ-64: a fresh generation for every step, never the client's
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(entropy)

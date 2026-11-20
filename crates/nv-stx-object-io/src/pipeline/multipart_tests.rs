@@ -119,6 +119,21 @@ pub(crate) fn create(md: &Mem, ctx: &RequestContext, k: &[u8]) -> Result<(), NvS
     block_on(create_upload(md, &upload_req(ctx, &k, 0xC1)))
 }
 
+/// S5.12 step 2b: [`create`] by the lock holder `writer` (its opened token's holding).
+pub(crate) fn create_held(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    writer: &crate::pipeline::publication::HeldWriter,
+) -> Result<(), NvStxError> {
+    let k = key(k);
+    block_on(create_upload_held(
+        md,
+        &upload_req(ctx, &k, 0xC1),
+        Some(writer),
+    ))
+}
+
 /// [`create`] requesting checksum algorithm `alg` (SEAM-08 code).
 fn create_alg(md: &Mem, ctx: &RequestContext, alg: u32) -> Result<(), NvStxError> {
     let k = key(KEY);
@@ -594,9 +609,38 @@ fn part_with_sum(
     etag: &[u8],
     (alg, value): (u32, Option<&[u8]>),
 ) -> Result<PartOutcome, NvStxError> {
+    part_as(md, ctx, n, (g, c), len, etag, (alg, value), None)
+}
+
+/// S5.12 step 2b: [`part_with`] by the lock holder `writer` (`staged.writer`, its opened token's holding).
+pub(crate) fn part_held(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    len: u64,
+    etag: &[u8],
+    writer: &crate::pipeline::publication::HeldWriter,
+) -> Result<PartOutcome, NvStxError> {
+    part_as(md, ctx, n, (g, c), len, etag, (0, None), Some(*writer))
+}
+
+/// [`part_with_sum`] with the part's `staged.writer` as given.
+#[allow(clippy::too_many_arguments)]
+fn part_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    len: u64,
+    etag: &[u8],
+    (alg, value): (u32, Option<&[u8]>),
+    writer: Option<crate::pipeline::publication::HeldWriter>,
+) -> Result<PartOutcome, NvStxError> {
     let case = Case::new(g, c, &[len]);
     let mut staged = case.req(ctx);
     staged.etag = etag.to_vec();
+    staged.writer = writer;
     block_on(commit_part(
         md,
         &PartCommitRequest {
@@ -686,8 +730,48 @@ fn complete_full(
     committed_event_id: Option<nv_stx_types::id::OutboxEventId>,
     metered: bool,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_full_as(
+        md,
+        ctx,
+        k,
+        listed,
+        (commit, committed_event_id, metered),
+        None,
+    )
+}
+
+/// S5.12 step 2b: [`complete`] by the lock holder `writer` (its opened token's holding).
+pub(crate) fn complete_held(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    parts: &[(u32, &[u8])],
+    commit: u8,
+    writer: &crate::pipeline::publication::HeldWriter,
+) -> Result<CompleteOutcome, NvStxError> {
+    let listed: Vec<ListedPart<'_>> = parts
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect();
+    complete_full_as(md, ctx, k, &listed, (commit, None, false), Some(writer))
+}
+
+/// [`complete_full`] by `writer` (`None`: token-less).
+fn complete_full_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    listed: &[ListedPart<'_>],
+    (commit, committed_event_id, metered): (u8, Option<nv_stx_types::id::OutboxEventId>, bool),
+    writer: Option<&crate::pipeline::publication::HeldWriter>,
+) -> Result<CompleteOutcome, NvStxError> {
     let k = key(k);
-    block_on(complete_upload(
+    block_on(complete_upload_held(
         md,
         &CompleteRequest {
             expected_head: None,
@@ -713,6 +797,7 @@ fn complete_full(
             retention_time: None,
             metered,
         },
+        writer,
     ))
 }
 
@@ -2931,9 +3016,22 @@ pub(crate) fn part_at(
     c: u8,
     t: i64,
 ) -> (PartOutcome, PartFate) {
+    part_at_as(md, ctx, n, (g, c), t, None)
+}
+
+/// [`part_at`] with the part's `staged.writer` as given (S5.12 step 2b: the lock holder's answered part).
+pub(crate) fn part_at_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    t: i64,
+    writer: Option<crate::pipeline::publication::HeldWriter>,
+) -> (PartOutcome, PartFate) {
     let case = Case::new(g, c, &[5]);
     let mut staged = case.req(ctx);
     staged.committed_at_ns = t;
+    staged.writer = writer;
     block_on(commit_part_ordered(
         md,
         &PartCommitRequest {
