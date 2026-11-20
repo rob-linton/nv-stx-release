@@ -127,6 +127,9 @@ PENDING_BODIES = {
     ("administrative", 0x15): [(0x1902, 1, "UsageBatch", "schemas/records/bil/usage-batch.v1.proto")],
     ("administrative", 0x16): [(0x1903, 1, "IntervalUsage", "schemas/records/bil/interval-usage.v1.proto")],
     ("administrative", 0x1A): [(0x1904, 1, "GapRecord", "schemas/records/bil/gap-record.v1.proto")],
+    # S85 (the SEAM-03 owner nv-stx5's ruling of 19 November 2026): one plugin binding's private state key, SEAM-16
+    # §3.12.4; 0x034A is HeldKeyMarker's, the next free is 0x034C
+    ("namespace", 0x85): [(0x034B, 1, "BindingStateValue", "binding-state.v1.proto")],
 }
 # The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1), and nothing else may.
 BILLING_BODIES = (0x14, 0x15, 0x16, 0x1A)

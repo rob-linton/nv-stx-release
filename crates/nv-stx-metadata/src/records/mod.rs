@@ -45,6 +45,9 @@ pub mod platform;
 pub mod index;
 // The SEAM-16 §3.18 job substrate: Job 0x82 and its JobQueueIndex 0x83 entry (WP-D2-04 task 2).
 pub mod job;
+// S85: one plugin binding's private state key, BindingState 0x85 (SEAM-16 §3.12.4; pilot schema 0x034B, the SEAM-03
+// owner nv-stx5's ruling of 19 November 2026).
+pub mod binding_state;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
 // An outbound connector destination, Destination 0x0E (SEAM-16 §3.8, §3.24; S4.18 B3a; pilot schema 0x033E).

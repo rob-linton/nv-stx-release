@@ -29,6 +29,7 @@ const BODIES: &[(&str, u16)] = bodies![
     backup::BackupCoverage,
     backup::BackupKeyDependency,
     backup_policy::BackupPolicy,
+    binding_state::BindingStateValue,
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
     system_first_grant::SystemFirstGrant,
@@ -208,4 +209,7 @@ fn every_schema_id_is_unique() {
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
     // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
     assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
+    // S85 (nv-stx5's SEAM-03 ruling of 19 November 2026; 0x034A is HeldKeyMarker's): 0x034B is the namespace
+    // BindingState 0x85 value body
+    assert_eq!(by_id.get(&0x034B), Some(&vec!["BindingStateValue"]));
 }
