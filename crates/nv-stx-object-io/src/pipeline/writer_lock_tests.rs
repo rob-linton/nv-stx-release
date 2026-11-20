@@ -1383,3 +1383,52 @@ fn an_acquire_denial_writes_one_denied_record_only() {
         other => panic!("actor {other:?}"),
     }
 }
+
+/// SEAM-06 INV-LK-05, §3.9 "Multipart on a held object": the stale-writer publish of 20 November (an upload created and
+/// filled with no token while another session held the key's lock completed once that lock was broken). No multipart
+/// step carries a token yet, so while principal 8 holds the lock:
+/// - DENY: a Create is `LK_LOCK_HELD` with nothing written; a part (plain path) is `LK_LOCK_HELD` with nothing written;
+///   an order-ruled part, answered before its publication, is `Orphaned`, never stored; Complete stays `LK_LOCK_HELD`.
+/// - ALLOW: Create with no lock; once principal 9's break releases the lock, Create, the parts and Complete go through.
+#[test]
+fn a_held_lock_refuses_tokenless_multipart_create_and_parts_and_a_released_one_admits_them() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, part_at, part_with};
+    fn written(md: &Mem) -> (usize, usize) {
+        let s = md.0.lock().unwrap();
+        (s.rows.len(), s.commits)
+    }
+    let code = |r: Result<(), NvStxError>| r.unwrap_err().code();
+
+    // Create under a held lock
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(code(create(&md, &ctx, KEY)), lk::LK_LOCK_HELD);
+    assert_eq!(written(&md), before, "a refused Create writes nothing");
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    create(&md, &ctx, KEY).expect("a released lock admits Create");
+
+    // parts and Complete of an upload created with no lock, under a lock acquired after it
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md), before, "a refused part writes nothing");
+    assert_eq!(part_at(&md, &ctx, 3, 0x23, 0x33, 7).1, PartFate::Orphaned);
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1 after the release");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2 after the release");
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).expect("Complete after the release");
+}
