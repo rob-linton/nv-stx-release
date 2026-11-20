@@ -813,6 +813,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its part commit (never a PUT's).
     #[cfg(feature = "data-path")]
     part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
+    #[cfg(feature = "data-path")]
+    hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -849,7 +852,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
     ) -> Result<Self, PutRefused> {
         Self::accept_with(
-            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None,
+            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None, None,
         )
     }
 
@@ -857,8 +860,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// encrypted bucket of a `provider-cp-011` build, whose session then seals every record
     /// (`PutSession::begin_sealed`, never inline); `None` is [`Self::accept`].
     ///
+    /// S4.8 task 3: `codec` is `Some` exactly for a whole PUT into a compressed bucket of a `provider-cp-010` build,
+    /// whose session then compresses every record (`PutSession::begin_compressed`, never inline).
+    ///
     /// # Errors
-    /// As [`Self::accept`]; a sealer for an UploadPart is refused (`ERR_UNSUPPORTED`) before anything is written.
+    /// As [`Self::accept`]; a sealer or a codec for an UploadPart, or both together, is refused (`ERR_UNSUPPORTED`)
+    /// before anything is written.
     #[allow(clippy::too_many_arguments, reason = "the stream's inputs, one each")]
     pub(crate) fn accept_with(
         session: &ExecSession,
@@ -871,6 +878,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         mut entropy: E,
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
+        codec: Option<std::sync::Arc<dyn nv_stx_object_io::pipeline::codec::RecordCodec>>,
     ) -> Result<Self, PutRefused> {
         let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
             match &admitted.target {
@@ -976,15 +984,26 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
-        let mut ingest = match sealer {
-            // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
-            Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
-            // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
-            Some(sealer) => {
-                PutSession::begin_sealed(&ctx, store, scope, &req, limits, lease, sealer)
+        let mut ingest = match (sealer, codec) {
+            // S4.8 task 3: compression with encryption, and a compressed part, are not served
+            (Some(_), Some(_)) => Err(code(err::ERR_UNSUPPORTED)),
+            (None, Some(_)) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+            // SEAM-05 INV-IO-09: a compressed bucket's body is compressed record by record, never inline
+            (None, Some(codec)) => {
+                PutSession::begin_compressed(&ctx, store, scope, &req, limits, lease, codec)
             }
-            None if part.is_some() => PutSession::begin(&ctx, store, scope, &req, limits, lease),
-            None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
+            (sealer, None) => match sealer {
+                // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
+                Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+                // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
+                Some(sealer) => {
+                    PutSession::begin_sealed(&ctx, store, scope, &req, limits, lease, sealer)
+                }
+                None if part.is_some() => {
+                    PutSession::begin(&ctx, store, scope, &req, limits, lease)
+                }
+                None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
+            },
         }
         .map_err(engine)?;
         // q143 = B (16 November 2026): the whole-body SHA-256 is opt-in, and the permit form is the signal. A SHA-256
@@ -1072,6 +1091,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             put_inspect: None,
             #[cfg(feature = "data-path")]
             part_ready: None,
+            #[cfg(feature = "data-path")]
+            hook_audit: None,
         })
     }
 
@@ -1100,6 +1121,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "data-path")]
     pub(crate) fn set_part_ready(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
         self.part_ready = gate;
+    }
+
+    /// S3.7 task 4b: hands this PUT's W5 `object.pre-publish` refusal to `sink` as `ext.hook.denied`.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_hook_audit(&mut self, sink: Option<Arc<dyn super::hook_denied::DenialSink>>) {
+        self.hook_audit = sink;
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -2130,6 +2157,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     release = decided;
                 }
                 Err((status, c)) => {
+                    // S3.7 task 4b: the gate's refusal (never the missing-digest one above) also goes to S1
+                    super::hook_denied::record(
+                        self.hook_audit.as_deref(),
+                        &self.ctx,
+                        super::hook_denied::PRE_PUBLISH,
+                        c,
+                    );
                     let r = refusal(PutCheck::PrePublish, status, code(c), false);
                     return PutAnswer::Refused(self.abandon(r));
                 }
@@ -2265,7 +2299,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                // S4.12 B1, S4.12b B2: a coded part commits every stripe's descriptor and parity rows with its part row,
+                // or (over one page) with the leaf page of the stripe's last data record
                 ec: ready.ec(),
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),

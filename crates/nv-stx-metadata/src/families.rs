@@ -75,7 +75,7 @@ pub enum Shape {
     PolicyStripe,
     /// `0x07`: subject row (`0x01` Principal / `0x02` Group, ID) or SID lookup row (`0xFF`, `sid:esc` ≤ 68 bytes).
     IdentityMapping,
-    /// `0x60`, `0x61`, `0x63`: `scope_id` zero exactly for `scope_kind` `0x01` System.
+    /// `0x60`, `0x61`, `0x63`, `0x64`: `scope_id` zero exactly for `scope_kind` `0x01` System.
     QuotaScope,
     /// `0x80`: `scope_id` zero means a namespace-level binding; `binding_id` zero, exactly with generation 0, is the
     /// scope's binding-set head row (§3.6.11 R23).
@@ -136,7 +136,8 @@ mod table;
 /// NodeWindow `0x1B`; 139 with P9's administrative ClusterBootstrap `0x2B`; 140 with S6.23 C1's infrastructure
 /// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`; 142 with S6.23's infrastructure
 /// NodeMdCapabilities `0x23`; 144 with S6.23 (b2)'s namespace UnstampedDeleteMark `0x1C` and infrastructure
-/// DeleteMarkFloor `0x24`).
+/// DeleteMarkFloor `0x24`; 145 with S4.2-C's administrative SystemFirstGrant `0x2C`; 146 with S4.19's UsageDelta
+/// `0x64`; 147 with S4.2-D's administrative SystemRoot `0x2D`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -384,7 +385,8 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 144);
+        assert_eq!(all().len(), 147);
+        assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
             "UnstampedDeleteMark"
@@ -400,6 +402,14 @@ mod tests {
         assert_eq!(
             lookup(Domain::Infrastructure, 0x21).unwrap().name,
             "MemberLease"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2C).unwrap().name,
+            "SystemFirstGrant"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2D).unwrap().name,
+            "SystemRoot"
         );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x22).unwrap().name,

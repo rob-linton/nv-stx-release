@@ -2410,28 +2410,45 @@ struct Handshake {
 /// no entry the revocation feed applied revokes storage's decision verified at HELLO_ACK (its node at its key epoch,
 /// its device lineage, its admission or service generation, its certificate serial). One atomic load while the applied
 /// set has not grown; one pass over it when it grew (SEAM-13 INV-ID-31: no signature check per request). A revoked
-/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more.
+/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more. (CT-ID-12)
+/// The lb's own decision this session's HELLO presented is held to the same feed (`own`): a revoked lb fences itself
+/// (SEAM-13 INV-ID-11), whatever storage's feed has applied.
 pub(crate) struct PeerGate {
     feed: Arc<LbFeed>,
     check: nv_stx_identity::revocation::watch::RevocationCheck,
+    /// The lb's own decision of this session (`None` only in unit tests that build a gate by hand).
+    own: Option<nv_stx_identity::revocation::watch::RevocationCheck>,
     /// The refusal is logged once per session, never per request.
     logged: AtomicBool,
 }
 
 impl PeerGate {
-    /// `Err` with the rule when storage's decision is revoked.
+    /// `Err` with the rule when storage's decision, or the lb's own, is revoked.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         // SEAM-13 INV-ID-11: a revoked storage is cut off on its established session
-        if self.check.revoked(&self.feed.client) {
-            if !self.logged.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    code = id_codes::ID_ADMISSION_REVOKED.get(),
-                    "storage's admission decision of this session is revoked by the feed: its requests are refused"
-                );
-            }
-            return Err("storage's admission decision is revoked");
+        let rule = if self.check.revoked(&self.feed.client) {
+            "storage's admission decision is revoked"
+        } else if self.own_revoked() {
+            // SEAM-13 INV-ID-11: and a revoked lb fences itself
+            "the lb's own admission decision is revoked"
+        } else {
+            return Ok(());
+        };
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                code = id_codes::ID_ADMISSION_REVOKED.get(),
+                rule,
+                "an admission decision of this session is revoked by the feed: its requests are refused"
+            );
         }
-        Ok(())
+        Err(rule)
+    }
+
+    /// Whether the feed revoked the lb's own decision of this session.
+    pub(crate) fn own_revoked(&self) -> bool {
+        self.own
+            .as_ref()
+            .is_some_and(|c| c.revoked(&self.feed.client))
     }
 }
 
@@ -3240,6 +3257,10 @@ async fn handshake(
             Arc::new(PeerGate {
                 feed: Arc::clone(f),
                 check: nv_stx_identity::revocation::watch::RevocationCheck::new(storage.decision),
+                // CT-ID-12: the decision this session's HELLO presented (a refreshed identity re-forms its sessions)
+                own: Some(nv_stx_identity::revocation::watch::RevocationCheck::new(
+                    (*me.decision).clone(),
+                )),
                 logged: AtomicBool::new(false),
             })
         }),

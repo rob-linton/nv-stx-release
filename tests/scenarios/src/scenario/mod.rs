@@ -76,6 +76,21 @@
 //! `json` (JSON Pointer -> the expected value, a string compared with a string there, or with the JSON text of a number
 //! or boolean). A negative `mgmt` step's `guard` is the problem's `code`, and it names no `expect.code` and no `save`.
 //!
+//! A `mgmt` step's `precondition`, optional and additive (S3.3): what the bed must show before the scenario can say
+//! anything about the product, judged only once the step's `expect` held:
+//!
+//! ```toml
+//! precondition = { json   = { "/effective_state" = "active" },        # 1 or more, the `expect.json` rules
+//!                  reason = "binding not active",                     # why a mismatch is a setup problem
+//!                  absent = "effective_state absent: an older server" }   # optional; default `reason`
+//! ```
+//!
+//! `precondition` is for positive `mgmt` steps only (refused on every other op and on a negative step). `json` names
+//! at least one JSON Pointer -> the required value (placeholders allowed), matched as `expect.json` is. `reason` and
+//! `absent` are 1-[`MAX_REASON_BYTES`] printable ASCII bytes, taken as written (no placeholders). A value that is not
+//! the required one ends the run as `HarnessFailure` with `reason`; a pointer that is absent (or not a string, number or
+//! boolean) ends it with `absent`, else `reason`. An absent pointer never counts as the required value. See [`run`].
+//!
 //! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
 //!
 //! ```toml
@@ -105,6 +120,24 @@
 //! request, and needs no `actor` when `[[actor]]` is declared. A negative `put` wrote nothing, so `same-as-put` never
 //! names one.
 //!
+//! User metadata on a `put`, optional and additive (S3.3; a file without it parses and runs as before):
+//!
+//! ```toml
+//! [[step]]
+//! op   = "put"
+//! key  = "k"
+//! size = 1024
+//! meta = { dataset-id = "ds-7", classification = "internal", record-count = "42" }
+//! ```
+//!
+//! `meta` is for `put` steps only (a negative `put` included) and is refused on every other op. A key is 1-64 of
+//! `[a-z0-9-]` ([`valid_meta_key`]; lower case, as S3 stores user-metadata names); a value is a TOML string of 1 to
+//! [`MAX_META_VALUE_BYTES`] printable ASCII bytes, with placeholders (the `mgmt` rules); the keys and values together
+//! are at most [`MAX_META_TOTAL_BYTES`] bytes (S3's 2 KiB user-metadata limit). The limits are checked as written and
+//! again once the placeholders are filled. Each entry is sent as the header `x-amz-meta-<key>` ([`meta_header`]), in
+//! SigV4's `SignedHeaders`; the PUT's bytes are unchanged (still a function of seed, actor and key). `steps.json.raw`
+//! records the key names only (its `meta`), never a value: another scenario's values may be sensitive.
+//!
 //! `expect.retry_after = true | false`, optional on every S3 step (`lock` and `put` included) and refused on `mgmt`:
 //! the answer must carry a `Retry-After` header (`true`) or none (`false`). It tells two refusals with the same status
 //! and `<Code>` apart where the renderer sends `Retry-After` for one kind only.
@@ -132,9 +165,25 @@
 //! extension operations), the management API's `/v1` (`mgmt`) or a pause (`wait`); an unknown op or field is refused
 //! by every class. A `fault` step outside `class = "tier-b"` is refused: its contract (an external lab controller,
 //! never the product) is the tier-B class's, and a development scenario arms faults through `/dev/v1` instead.
-//! There is no `nv-stxctl` step yet: its verbs include `development` and `local` (the root-only admin socket), so a
-//! tier-B `ctl` step needs a verb allow-list reviewed against SEAM-17 first; until then the class reaches the
-//! management API through `mgmt` steps only.
+//!
+//! A tier-B scenario may also run `nv-stxctl` (MASTER_PLAN §9.8.10 WP-D4-02 task 3; XO ruling, 17 November 2026):
+//!
+//! ```toml
+//! [[step]]
+//! id     = "readiness-after"               # optional
+//! op     = "ctl"                           # tier-b only
+//! ctl    = ["node", "show", "{node}"]      # an allowlisted command's words, then its arguments
+//! expect = { exit = 0 }                    # optional; default 0 (SEAM-20 §3.26 exit codes, never 2)
+//! ```
+//!
+//! A `ctl` step's leading words must be exactly one command of the reviewed allowlist [`ctl::ALLOWED`] (node,
+//! cluster and S3 commands only; never a console, local-socket, offline, development or local-admin command, nor
+//! `api call`/`api get`, which take an arbitrary route). Its arguments may hold placeholders and are refused when they
+//! select nv-stxctl's target, transport, session or output (`--profile`, `--endpoint`, `--ca-file`, `--socket`, …:
+//! those are bound at run time only), carry or prompt for a secret, or name a development or local-admin family, a
+//! `/dev/` or `/local/` route, fault arming or a failpoint ([`ctl::arg_refusal`]). A `ctl` step names `ctl` and may
+//! name `id` and `expect.exit`, nothing else (no `actor`: it runs under the run's nv-stxctl binding, and no
+//! `negative`). It is a positive assertion. Its run rules are [`ctl`]'s module docs.
 //!
 //! A `fault` step names `controller`, `target`, `action` and `positive_precheck`, and may name its `id`; nothing else
 //! (no `actor`: a fault acts on the lab, not as a party). `target` is 1-128 of `[A-Za-z0-9._@/+-]`, an alphanumeric
@@ -146,8 +195,21 @@
 //! ([`transition`]): on before off, off before on, up before down, down before up, running before stop, stopped before
 //! start. The driver runs the controller as described in [`run`]'s module docs.
 //!
+//! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete` or `lock`: [`Scenario::has_s3_step`]) may
+//! run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3); it then
+//! probes its management endpoints instead:
+//!
+//! ```toml
+//! [health]
+//! probes = ["mgmt-endpoint-reachable"]   # a TCP connect and a verified TLS handshake with each bound mgmt endpoint
+//! ```
+//!
+//! `mgmt-endpoint-reachable` needs a bound management endpoint and `s3-endpoint-reachable` an S3 one; a run that lists
+//! a probe whose endpoint is not bound is refused before anything is sent ([`run::check_probes`]).
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
+pub mod ctl;
 pub mod fault;
 pub mod run;
 
@@ -211,19 +273,24 @@ pub struct Health {
 pub enum Probe {
     /// A TCP connect and a verified TLS handshake with the endpoint ([`run::S3EndpointReachable`]).
     S3EndpointReachable,
+    /// A TCP connect and a verified TLS handshake with each bound management endpoint
+    /// ([`run::MgmtEndpointReachable`]).
+    MgmtEndpointReachable,
 }
 
 /// A scenario's driver class (`class`; WP-D4-02 task 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Class {
-    /// Tier B (DEV-4 §1.2): public S3, the `/v1` management API and the external lab fault controller only; no
-    /// `/dev/v1`, no failpoints ([`Scenario::tier_b_errors`]).
+    /// Tier B (DEV-4 §1.2): public S3, the `/v1` management API, the allowlisted `nv-stxctl` commands
+    /// ([`ctl::ALLOWED`]) and the external lab fault controller only; no `/dev/v1`, no failpoints
+    /// ([`Scenario::tier_b_errors`]).
     TierB,
 }
 
 /// A step's operation: an S3 operation, `lock` (an S3 writer-lock extension operation), `mgmt` (one management-API
-/// request), `wait` (a pause) or `fault` (one action of the external lab fault controller, tier-b only).
+/// request), `wait` (a pause), `fault` (one action of the external lab fault controller, tier-b only) or `ctl` (one
+/// allowlisted `nv-stxctl` command, tier-b only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -236,16 +303,27 @@ pub enum Op {
     Lock,
     Wait,
     Fault,
+    Ctl,
 }
 
 impl Op {
     /// The status a step expects when its `expect` names none: the operation's S3 success status. `mgmt` has none
-    /// (0): a `mgmt` step must name its `expect.status`; `wait` and `fault` send nothing to the product (0).
+    /// (0): a `mgmt` step must name its `expect.status`; `wait` and `fault` send nothing to the product (0), and a
+    /// `ctl` step is judged on its exit code ([`ctl::expected_exit`]), not a status (0).
     pub fn default_status(self) -> u16 {
         match self {
             Op::Delete => 204,
             Op::Put | Op::Get | Op::Head | Op::List | Op::Lock => 200,
-            Op::Mgmt | Op::Wait | Op::Fault => 0,
+            Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => 0,
+        }
+    }
+
+    /// Whether the step is an S3 request (`put`, `get`, `head`, `list`, `delete` or `lock`) and so needs the S3
+    /// binding; `mgmt`, `ctl`, `fault` and `wait` do not.
+    pub fn is_s3(self) -> bool {
+        match self {
+            Op::Put | Op::Get | Op::Head | Op::List | Op::Delete | Op::Lock => true,
+            Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => false,
         }
     }
 
@@ -261,6 +339,7 @@ impl Op {
             Op::Lock => "lock",
             Op::Wait => "wait",
             Op::Fault => "fault",
+            Op::Ctl => "ctl",
         }
     }
 }
@@ -439,6 +518,50 @@ pub const LOCK_HEADERS: [(&str, &str); 3] = [
     ("reason", "x-nv-stx-lock-reason"),
 ];
 
+/// The longest `meta` key (the part after `x-amz-meta-`).
+pub const MAX_META_KEY_BYTES: usize = 64;
+/// The longest `meta` value, as written and once filled.
+pub const MAX_META_VALUE_BYTES: usize = 256;
+/// The most bytes a put's `meta` keys and values may hold together (S3's 2 KiB user-metadata limit).
+pub const MAX_META_TOTAL_BYTES: usize = 2048;
+/// The longest `precondition.reason` or `precondition.absent`.
+pub const MAX_REASON_BYTES: usize = 256;
+
+/// A `meta` key: 1-[`MAX_META_KEY_BYTES`] of `[a-z0-9-]`.
+pub fn valid_meta_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= MAX_META_KEY_BYTES
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The header a `meta` key is sent as: `x-amz-meta-<key>`.
+pub fn meta_header(key: &str) -> String {
+    format!("x-amz-meta-{key}")
+}
+
+/// Why a put's `meta` (written, or filled at run time) breaks the value or total limits, or `None`. The message names
+/// the key, never a value.
+pub fn meta_limit_refusal<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let mut total = 0usize;
+    for (k, v) in entries {
+        if !valid_header_text(v) {
+            return Some(format!("meta.{k} is not 1 or more printable ASCII"));
+        }
+        if v.len() > MAX_META_VALUE_BYTES {
+            return Some(format!(
+                "meta.{k} is longer than {MAX_META_VALUE_BYTES} bytes"
+            ));
+        }
+        total += k.len() + v.len();
+    }
+    (total > MAX_META_TOTAL_BYTES).then(|| {
+        format!("meta's keys and values hold {total} bytes, more than {MAX_META_TOTAL_BYTES}")
+    })
+}
+
 /// A `mgmt` step's HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -532,6 +655,31 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
+    /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
+    /// ([`ctl::errors`]).
+    #[serde(default)]
+    pub ctl: Option<Vec<String>>,
+    /// `put` only: user metadata, key -> value (with placeholders), each sent as the signed `x-amz-meta-<key>`.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+    /// Positive `mgmt` only: what the answer must hold, once `expect` held, for the run to go on; else it ends as
+    /// `HarnessFailure` (a setup problem, never a product verdict).
+    #[serde(default)]
+    pub precondition: Option<Precondition>,
+}
+
+/// A `mgmt` step's `precondition` (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Precondition {
+    /// JSON Pointer -> the required value (with placeholders), matched as `expect.json`; at least one.
+    #[serde(default)]
+    pub json: BTreeMap<String, String>,
+    /// Why a value that is not the required one is a setup problem; the run's `harness_failure` names it.
+    pub reason: String,
+    /// The `harness_failure` when a pointer is absent; `None` uses `reason`.
+    #[serde(default)]
+    pub absent: Option<String>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -582,6 +730,9 @@ pub struct Expect {
     /// S3 steps only: the answer carries a `Retry-After` header (`true`) or none (`false`); absent, not checked.
     #[serde(default)]
     pub retry_after: Option<bool>,
+    /// `ctl` only: nv-stxctl's exit code (a SEAM-20 §3.26 code, never 2); absent means 0.
+    #[serde(default)]
+    pub exit: Option<i32>,
 }
 
 /// What a GET's body must be.
@@ -761,6 +912,11 @@ pub fn fill_json(
 }
 
 impl Scenario {
+    /// Whether any step is an S3 request ([`Op::is_s3`]): only then does a run need the S3 binding.
+    pub fn has_s3_step(&self) -> bool {
+        self.steps.iter().any(|s| s.op.is_s3())
+    }
+
     /// Parses and checks a `scenario.toml`. The `schema` is checked first: a missing or other one is refused before
     /// any other field is read.
     pub fn parse(text: &str) -> Result<Scenario, String> {
@@ -896,6 +1052,38 @@ impl Scenario {
                 if !ids.insert(id.as_str()) {
                     e.push(format!("step {n}: id `{id}` is used twice"));
                 }
+            }
+            if s.op == Op::Put {
+                meta_errors(n, s, &mut e);
+            } else if !s.meta.is_empty() {
+                e.push(format!(
+                    "step {n}: `meta` is for put steps only, not {}",
+                    s.op.as_str()
+                ));
+            }
+            match &s.precondition {
+                Some(_) if s.op != Op::Mgmt => e.push(format!(
+                    "step {n}: `precondition` is for mgmt steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(p) => precondition_errors(n, s, p, &mut e),
+                None => {}
+            }
+            if s.op == Op::Ctl {
+                ctl_errors(n, s, self.class, &mut e);
+                continue;
+            }
+            if s.ctl.is_some() {
+                e.push(format!(
+                    "step {n}: `ctl` is for ctl steps only, not {}",
+                    s.op.as_str()
+                ));
+            }
+            if s.expect.as_ref().is_some_and(|x| x.exit.is_some()) {
+                e.push(format!(
+                    "step {n}: `expect.exit` is for ctl steps only, not {}",
+                    s.op.as_str()
+                ));
             }
             if s.op == Op::Fault {
                 fault_errors(n, s, &self.steps[..i], self.class, &mut e);
@@ -1106,6 +1294,59 @@ fn header_template(n: usize, field: &str, t: &str, e: &mut Vec<String>) {
     }
 }
 
+/// The rules of a mgmt step's `precondition` (step `n`, 1-based): a positive step, 1 or more `json` entries (valid
+/// pointers, placeholder syntax), and `reason` and `absent` 1-[`MAX_REASON_BYTES`] printable ASCII.
+fn precondition_errors(n: usize, s: &Step, p: &Precondition, e: &mut Vec<String>) {
+    if s.negative.is_some() {
+        e.push(format!(
+            "step {n}: a negative step has no precondition (its answer is a refusal)"
+        ));
+    }
+    if p.json.is_empty() {
+        e.push(format!(
+            "step {n}: precondition.json is empty: name at least one pointer and its required value"
+        ));
+    }
+    for (ptr, v) in &p.json {
+        if !valid_pointer(ptr) {
+            e.push(format!(
+                "step {n}: precondition.json `{ptr}` is not a JSON Pointer with a leading `/`"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: precondition.json: {why}"));
+        }
+    }
+    for (field, v) in [("reason", Some(&p.reason)), ("absent", p.absent.as_ref())] {
+        if let Some(v) = v
+            && (!valid_header_text(v) || v.len() > MAX_REASON_BYTES)
+        {
+            e.push(format!(
+                "step {n}: precondition.{field} is not 1-{MAX_REASON_BYTES} printable ASCII bytes"
+            ));
+        }
+    }
+}
+
+/// The rules of a put's `meta` (step `n`, 1-based) as written: each key ([`valid_meta_key`]), each value's placeholder
+/// syntax, and the limits ([`meta_limit_refusal`]); the filled values are checked again at run time. No message holds a
+/// value.
+fn meta_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    for (k, v) in &s.meta {
+        if !valid_meta_key(k) {
+            e.push(format!(
+                "step {n}: meta key `{k}` is not 1-{MAX_META_KEY_BYTES} of [a-z0-9-]"
+            ));
+        }
+        if let Err(why) = fill(v, |_| Some(String::new())) {
+            e.push(format!("step {n}: meta.{k}: {why}"));
+        }
+    }
+    if let Some(why) = meta_limit_refusal(s.meta.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+        e.push(format!("step {n}: {why}"));
+    }
+}
+
 /// The rules of a `lock` step (step `n`, 1-based) serde cannot express; its key and the mgmt-only fields are checked
 /// with the S3 steps'.
 fn lock_errors(n: usize, s: &Step, e: &mut Vec<String>) {
@@ -1303,6 +1544,75 @@ fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &
             ))
         }
         Some(_) => {}
+    }
+}
+
+/// The rules of a `ctl` step (step `n`, 1-based): tier-b only, `ctl` ([`ctl::errors`]), an `id` and `expect.exit` at
+/// most.
+fn ctl_errors(n: usize, s: &Step, class: Option<Class>, e: &mut Vec<String>) {
+    if class != Some(Class::TierB) {
+        e.push(format!(
+            "step {n}: a ctl step needs class = \"tier-b\" (its allowlist is the tier-B class's)"
+        ));
+    }
+    let expect = s.expect.as_ref();
+    for (field, set) in [
+        ("actor", s.actor.is_some()),
+        ("key", s.key.is_some()),
+        ("size", s.size.is_some()),
+        ("via", s.via.is_some()),
+        ("negative", s.negative.is_some()),
+        ("method", s.method.is_some()),
+        ("path", s.path.is_some()),
+        ("body", s.body.is_some()),
+        ("idempotency_key", s.idempotency_key.is_some()),
+        ("if_match", s.if_match.is_some()),
+        ("save", !s.save.is_empty()),
+        ("lock", s.lock.is_some()),
+        ("lock_token", s.lock_token.is_some()),
+        ("expected_counter", s.expected_counter.is_some()),
+        ("reason", s.reason.is_some()),
+        ("ms", s.ms.is_some()),
+        ("controller", s.controller.is_some()),
+        ("target", s.target.is_some()),
+        ("action", s.action.is_some()),
+        ("positive_precheck", s.positive_precheck.is_some()),
+        ("expect.status", expect.is_some_and(|x| x.status.is_some())),
+        ("expect.body", expect.is_some_and(|x| x.body.is_some())),
+        ("expect.code", expect.is_some_and(|x| x.code.is_some())),
+        (
+            "expect.pointer",
+            expect.is_some_and(|x| x.pointer.is_some()),
+        ),
+        ("expect.json", expect.is_some_and(|x| !x.json.is_empty())),
+        (
+            "expect.retry_after",
+            expect.is_some_and(|x| x.retry_after.is_some()),
+        ),
+    ] {
+        if set {
+            e.push(format!(
+                "step {n}: `{field}` is not for a ctl step (a ctl step names ctl, and may name its id and \
+                 expect.exit)"
+            ));
+        }
+    }
+    if let Some(x) = expect.and_then(|x| x.exit)
+        && (x == ctl::EXIT_USAGE || !ctl::EXIT_CODES.contains(&x))
+    {
+        e.push(format!(
+            "step {n}: expect.exit {x} is not a SEAM-20 §3.26 exit code other than {} (a usage error is never a \
+             verdict)",
+            ctl::EXIT_USAGE
+        ));
+    }
+    match &s.ctl {
+        None => e.push(format!("step {n}: a ctl step needs `ctl`")),
+        Some(argv) => e.extend(
+            ctl::errors(argv)
+                .into_iter()
+                .map(|why| format!("step {n}: {why}")),
+        ),
     }
 }
 
@@ -1673,6 +1983,256 @@ expect = { status = 200, body = "same-as-put" }
         assert!(valid_header_text("a b ~") && !valid_header_text("") && !valid_header_text("a\nb"));
     }
 
+    /// ALLOW: `meta` parses on a put and a negative put, with placeholders, and at its limits exactly; absent, it is
+    /// empty. Each key's header is `x-amz-meta-<key>`.
+    #[test]
+    fn put_meta_parses_up_to_its_limits() {
+        let sc = parse(
+            r#"
+[[step]]
+id   = "p"
+op   = "put"
+key  = "k"
+size = 1
+meta = { dataset-id = "ds-7", classification = "internal", record-count = "{count}" }
+
+[[step]]
+op       = "put"
+key      = "k2"
+size     = 1
+meta     = { classification = "public" }
+expect   = { status = 403 }
+negative = { paired_positive = "p", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied", falsified_by = "deliberate-omission" }
+
+[[step]]
+op   = "put"
+key  = "k3"
+size = 1
+"#,
+        )
+        .unwrap();
+        let keys: Vec<&str> = sc.steps[0].meta.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["classification", "dataset-id", "record-count"]);
+        assert_eq!(
+            sc.steps[0].meta.get("record-count").map(String::as_str),
+            Some("{count}")
+        );
+        assert_eq!(sc.steps[1].meta.len(), 1);
+        assert!(sc.steps[2].meta.is_empty());
+        assert_eq!(meta_header("dataset-id"), "x-amz-meta-dataset-id");
+        // at the limits: a 64-byte key, a 256-byte value, and 2048 bytes in total (40-byte keys: 6 x (40 + 256) +
+        // (40 + 232) = 2048; `meta_limits_are_enforced` refuses 7 x (40 + 256) = 2072)
+        let k64 = "a".repeat(MAX_META_KEY_BYTES);
+        parse(&format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {k64} = \"{}\" }}\n",
+            "v".repeat(MAX_META_VALUE_BYTES)
+        ))
+        .unwrap();
+        let mut entries: Vec<String> = (0..6)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        entries.push(format!("k{:039} = \"{}\"", 6, "v".repeat(232)));
+        let at = format!(
+            "[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {{ {} }}\n",
+            entries.join(", ")
+        );
+        assert_eq!(
+            parse(&at).unwrap().steps[0]
+                .meta
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>(),
+            MAX_META_TOTAL_BYTES
+        );
+    }
+
+    /// DENY: `meta` on every op but put (S3, lock, mgmt and wait; fault and ctl in tier-b); PRESERVE: the same table
+    /// on a put parses (`put_meta_parses_up_to_its_limits`).
+    #[test]
+    fn meta_is_refused_off_put_steps() {
+        let meta = "meta = { dataset-id = \"ds-7\" }\n";
+        for op in ["get", "head", "list", "delete"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{meta}"),
+                &format!("step 1: `meta` is for put steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"lock\"\nlock = \"acquire\"\nkey = \"k\"\n{meta}"),
+            "step 1: `meta` is for put steps only, not lock",
+        );
+        refused(
+            &format!(
+                "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 200 }}\n{meta}"
+            ),
+            "step 1: `meta` is for put steps only, not mgmt",
+        );
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{meta}"),
+            "step 1: `meta` is for put steps only, not wait",
+        );
+        tier_b_refused(
+            &format!("{PRE}{STOP}{meta}"),
+            "step 3: `meta` is for put steps only, not fault",
+        );
+        tier_b_refused(
+            &format!("{}{meta}", ctl_step("[\"health\", \"show\"]", "")),
+            "step 1: `meta` is for put steps only, not ctl",
+        );
+    }
+
+    /// DENY: a key outside `[a-z0-9-]` or 1-64, a value that is empty, not printable ASCII, over 256 bytes or with a
+    /// broken placeholder, a total over 2 KiB, and a non-string value; no message holds the value.
+    #[test]
+    fn meta_limits_are_enforced() {
+        let put =
+            |meta: &str| format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\nmeta = {meta}\n");
+        for key in ["Dataset-Id", "data_set", "\"a b\"", "\"\"", &"a".repeat(65)] {
+            refused(
+                &put(&format!("{{ {key} = \"v\" }}")),
+                "is not 1-64 of [a-z0-9-]",
+            );
+        }
+        let secret = "hunter2";
+        for (value, why) in [
+            (String::new(), "meta.d is not 1 or more printable ASCII"),
+            (
+                format!("{secret}\\t"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}é"),
+                "meta.d is not 1 or more printable ASCII",
+            ),
+            (
+                format!("{secret}{}", "v".repeat(250)),
+                "meta.d is longer than 256 bytes",
+            ),
+            (
+                format!("{secret}{{Count}}"),
+                "meta.d: placeholder `{Count}` is not 1-64 of [a-z0-9_]",
+            ),
+            (
+                format!("{secret}{{count"),
+                "meta.d: a `{` opens no closed placeholder",
+            ),
+        ] {
+            let e = parse(&put(&format!("{{ d = \"{value}\" }}"))).unwrap_err();
+            assert!(e.contains(&format!("step 1: {why}")), "`{why}` not in: {e}");
+            assert!(!e.contains(secret), "a value reached the message: {e}");
+        }
+        let over: Vec<String> = (0..7)
+            .map(|i| format!("k{i:039} = \"{}\"", "v".repeat(256)))
+            .collect();
+        refused(
+            &put(&format!("{{ {} }}", over.join(", "))),
+            "step 1: meta's keys and values hold 2072 bytes, more than 2048",
+        );
+        refused(&put("{ record-count = 42 }"), "not a valid");
+        refused(&put("\"dataset-id\""), "not a valid");
+    }
+
+    const BIND: &str = "[[step]]\nid = \"bind\"\nop = \"mgmt\"\nmethod = \"POST\"\npath = \"/v1/x\"\n\
+                        expect = { status = 201 }\n";
+
+    /// ALLOW: a `precondition` on a positive mgmt step parses, with a placeholder value and with or without `absent`.
+    #[test]
+    fn a_mgmt_precondition_parses() {
+        let sc = parse(&format!(
+            "{BIND}precondition = {{ json = {{ \"/effective_state\" = \"active\", \"/x\" = \"{{want}}\" }}, \
+             reason = \"binding not active (pending: staged release != CP-007 digest)\", absent = \"no state\" }}\n\
+             [[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/y\"\nexpect = {{ status = 200 }}\n\
+             precondition = {{ json = {{ \"/a\" = \"b\" }}, reason = \"r\" }}\n"
+        ))
+        .unwrap();
+        let p = sc.steps[0].precondition.as_ref().unwrap();
+        assert_eq!(
+            p.json.get("/effective_state").map(String::as_str),
+            Some("active")
+        );
+        assert_eq!(p.absent.as_deref(), Some("no state"));
+        assert_eq!(sc.steps[1].precondition.as_ref().unwrap().absent, None);
+    }
+
+    /// DENY: a `precondition` on a put (and every other non-mgmt op) or on a negative mgmt step, an empty or missing
+    /// `json`, a bad pointer or placeholder, a missing, empty, non-printable or over-long `reason` or `absent`, and an
+    /// unknown field; PRESERVE: `a_mgmt_precondition_parses`.
+    #[test]
+    fn precondition_rules() {
+        let pre = "precondition = { json = { \"/s\" = \"active\" }, reason = \"r\" }\n";
+        refused(
+            &format!("[[step]]\nop = \"put\"\nkey = \"k\"\nsize = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not put",
+        );
+        for op in ["get", "head", "delete", "list"] {
+            refused(
+                &format!("[[step]]\nop = \"{op}\"\nkey = \"k\"\n{pre}"),
+                &format!("step 1: `precondition` is for mgmt steps only, not {op}"),
+            );
+        }
+        refused(
+            &format!("[[step]]\nop = \"wait\"\nms = 1\n{pre}"),
+            "step 1: `precondition` is for mgmt steps only, not wait",
+        );
+        refused(
+            &format!(
+                "{BIND}[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = {{ status = 403 }}\n\
+                 negative = {{ paired_positive = \"bind\", pairing = \"denied-vs-permitted-same-fixture\", guard = \
+                 \"permission_denied\", falsified_by = \"known-invalid\" }}\n{pre}"
+            ),
+            "step 2: a negative step has no precondition",
+        );
+        for (p, why) in [
+            (
+                "{ json = {}, reason = \"r\" }",
+                "precondition.json is empty",
+            ),
+            ("{ reason = \"r\" }", "precondition.json is empty"),
+            (
+                "{ json = { \"s\" = \"a\" }, reason = \"r\" }",
+                "precondition.json `s` is not a JSON Pointer",
+            ),
+            (
+                "{ json = { \"/s\" = \"{Bad}\" }, reason = \"r\" }",
+                "precondition.json: placeholder `{Bad}`",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"a\\tb\" }",
+                "precondition.reason is not 1-256 printable ASCII bytes",
+            ),
+            (
+                "{ json = { \"/s\" = \"a\" }, reason = \"r\", absent = \"\" }",
+                "precondition.absent is not 1-256 printable ASCII bytes",
+            ),
+        ] {
+            refused(
+                &format!("{BIND}precondition = {p}\n"),
+                &format!("step 1: {why}"),
+            );
+        }
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"{}\" }}\n",
+                "r".repeat(MAX_REASON_BYTES + 1)
+            ),
+            "step 1: precondition.reason is not 1-256 printable ASCII bytes",
+        );
+        refused(
+            &format!("{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }} }}\n"),
+            "missing field `reason`",
+        );
+        refused(
+            &format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"a\" }}, reason = \"r\", default = \"active\" }}\n"
+            ),
+            "unknown field `default`",
+        );
+    }
+
     /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.
     #[test]
     fn retry_after_parses_on_s3_steps_and_is_refused_on_mgmt() {
@@ -1995,6 +2555,215 @@ positive_precheck = { step = "get", state = "running" }
         ] {
             assert!(valid_target(target), "{target}");
         }
+    }
+
+    fn ctl_step(argv: &str, more: &str) -> String {
+        format!("[[step]]\nop = \"ctl\"\nctl = {argv}\n{more}")
+    }
+
+    /// ALLOW: allowlisted node, cluster and S3 commands parse in tier-b, with arguments, placeholders, an `id` and an
+    /// `expect.exit`; the exit defaults to 0 and a ctl step is a positive assertion a fault may name as its precheck.
+    #[test]
+    fn a_tier_b_ctl_step_parses() {
+        let sc = tier_b(&format!(
+            "{}{}{}{}",
+            ctl_step("[\"readiness\", \"show\"]", "id = \"ready\"\n"),
+            ctl_step(
+                "[\"node\", \"show\", \"{node}\", \"--wait-timeout-s\", \"5\"]",
+                ""
+            ),
+            ctl_step("[\"backup\", \"status\"]", "expect = { exit = 9 }\n"),
+            ctl_step(
+                "[\"accounts\", \"create\", \"--login\", \"op\", \"--password-file\", \"{pw_file}\"]",
+                ""
+            ),
+        ))
+        .unwrap();
+        let s = &sc.steps;
+        assert_eq!(s[0].op, Op::Ctl);
+        assert_eq!(
+            (ctl::expected_exit(&s[0]), s[0].assertion_id(1)),
+            (0, "ready".to_owned())
+        );
+        assert_eq!(ctl::expected_exit(&s[2]), 9);
+        assert_eq!(s[1].assertion_id(2), "step-2-ctl");
+        for argv in [
+            "[\"search\", \"--tenant\", \"t\"]",
+            "[\"racks\", \"snapshot\"]",
+            "[\"grant\", \"create\", \"--bucket\", \"b\", \"--release\", \"r\"]",
+            "[\"s3\", \"folder-security\", \"get\", \"--bucket\", \"b\"]",
+            "[\"console\", \"bindings\", \"show\"]",
+            "[\"racks\", \"watch\"]",
+        ] {
+            tier_b(&ctl_step(argv, "")).unwrap();
+        }
+        tier_b(&format!(
+            "{}{}",
+            ctl_step("[\"health\", \"show\"]", "id = \"get\"\n"),
+            STOP
+        ))
+        .unwrap();
+    }
+
+    /// DENY: development, local-socket, console, offline and route-taking commands, and unknown ones, are refused at
+    /// load whatever their arguments; PRESERVE: `a_tier_b_ctl_step_parses`.
+    #[test]
+    fn tier_b_refuses_a_ctl_command_off_the_allowlist() {
+        for argv in [
+            "[\"development\", \"enable\"]",
+            "[\"development\", \"status\"]",
+            "[\"local\", \"x\"]",
+            "[\"node\", \"claim\", \"--admin\", \"a\"]",
+            "[\"console\", \"unregister\"]",
+            "[\"console\", \"dev\", \"faults\", \"create\"]",
+            "[\"console\", \"devices\", \"list\"]",
+            "[\"api\", \"call\", \"system.upgrades.list\"]",
+            "[\"api\", \"get\", \"/v1/health\"]",
+            "[\"core\", \"enable\"]",
+            "[\"core\", \"update\"]",
+            "[\"trust\", \"reprovision\"]",
+            "[\"recovery\", \"status\"]",
+            "[\"schema\"]",
+            "[\"profile\", \"list\"]",
+            // console rows too: the bound profile, not the words, picks the authority
+            "[\"login\", \"--username\", \"u\", \"--password-file\", \"/f\"]",
+            "[\"logout\"]",
+            "[\"frobnicate\"]",
+            "[\"health\"]",
+            "[]",
+            "[\"--profile\", \"x\", \"health\", \"show\"]",
+        ] {
+            tier_b_refused(
+                &ctl_step(argv, ""),
+                "is not an allowlisted nv-stxctl command",
+            );
+        }
+        tier_b_refused(
+            &ctl_step("[\"development\", \"enable\"]", ""),
+            "ctl `development enable` is not an allowlisted nv-stxctl command (a development or local-admin family)",
+        );
+    }
+
+    /// DENY: a target or transport flag, an inline or interactive secret, a `/dev/v1` or `/local/` route, fault
+    /// arming, a failpoint, a denied family word or a broken placeholder in a ctl argument; the message never holds
+    /// the argument's value.
+    #[test]
+    fn tier_b_refuses_ctl_arguments() {
+        for flag in ctl::TARGET_FLAGS {
+            for argv in [
+                format!("[\"health\", \"show\", \"{flag}\", \"lab-target-x\"]"),
+                format!("[\"health\", \"show\", \"{flag}=lab-target-x\"]"),
+            ] {
+                let e = tier_b(&ctl_step(&argv, "")).unwrap_err();
+                assert!(
+                    e.contains("step 1: ctl argument 1 is refused: it selects nv-stxctl's target"),
+                    "{flag}: {e}"
+                );
+                assert!(!e.contains("lab-target-x"), "{e}");
+            }
+        }
+        for flag in [
+            "--password",
+            "--token",
+            "--secret",
+            "--password-prompt",
+            "--key",
+        ] {
+            let e = tier_b(&ctl_step(
+                &format!(
+                    "[\"accounts\", \"create\", \"--login\", \"op\", \"{flag}\", \"hunter2-value\"]"
+                ),
+                "",
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains("ctl argument 3 is refused: an inline or interactive secret"),
+                "{e}"
+            );
+            assert!(!e.contains("hunter2-value"), "{e}");
+        }
+        for (arg, why) in [
+            ("/dev/v1/sessions/ds1/faults", "`/dev/` or `/local/` route"),
+            ("https://card/dev/v1/sessions", "`/dev/` or `/local/` route"),
+            ("/local/v1/development/enable", "`/dev/` or `/local/` route"),
+            ("faults", "`/dev/` or `/local/` route or fault arming"),
+            ("io.w6.before_commit", "names a failpoint"),
+            ("--failpoint", "names a failpoint"),
+            ("development", "development or local-admin command family"),
+            ("-v", "a short option"),
+            ("--", "a bare `--`"),
+        ] {
+            let e = tier_b(&ctl_step(&format!("[\"node\", \"show\", \"{arg}\"]"), "")).unwrap_err();
+            assert!(
+                e.contains("step 1: ctl argument 1 is refused: ") && e.contains(why),
+                "{arg}: {e}"
+            );
+        }
+        tier_b_refused(
+            &ctl_step("[\"node\", \"show\", \"{node\"]", ""),
+            "step 1: ctl argument 1: a `{` opens no closed placeholder",
+        );
+    }
+
+    /// DENY: a ctl step outside tier-b, without `ctl`, with another step kind's field, a status or a non-table exit
+    /// (2 included), or `negative`; `ctl` and `expect.exit` on another op.
+    #[test]
+    fn ctl_step_rules() {
+        let e = parse(&ctl_step("[\"health\", \"show\"]", "")).unwrap_err();
+        assert!(
+            e.contains("step 1: a ctl step needs class = \"tier-b\""),
+            "{e}"
+        );
+        tier_b_refused("[[step]]\nop = \"ctl\"\n", "step 1: a ctl step needs `ctl`");
+        for (field, value) in [
+            ("key", "\"k\""),
+            ("path", "\"/v1/x\""),
+            ("ms", "1"),
+            ("target", "\"t\""),
+            ("expect", "{ status = 200 }"),
+            ("expect", "{ exit = 0, json = { \"/a\" = \"b\" } }"),
+        ] {
+            tier_b_refused(
+                &ctl_step("[\"health\", \"show\"]", &format!("{field} = {value}\n")),
+                "is not for a ctl step",
+            );
+        }
+        tier_b_refused(
+            &format!(
+                "[[actor]]\nname = \"a\"\n{}",
+                ctl_step("[\"health\", \"show\"]", "actor = \"a\"\n")
+            ),
+            "step 1: `actor` is not for a ctl step",
+        );
+        tier_b_refused(
+            &format!(
+                "{PRE}{}",
+                ctl_step(
+                    "[\"health\", \"show\"]",
+                    "expect = { exit = 4 }\nnegative = { paired_positive = \"get\", pairing = \
+                     \"denied-vs-permitted-same-fixture\", guard = \"permission_denied\", falsified_by = \
+                     \"known-invalid\" }\n"
+                )
+            ),
+            "step 3: `negative` is not for a ctl step",
+        );
+        for x in [2, 16, 99, -1] {
+            tier_b_refused(
+                &ctl_step(
+                    "[\"health\", \"show\"]",
+                    &format!("expect = {{ exit = {x} }}\n"),
+                ),
+                &format!("step 1: expect.exit {x} is not a SEAM-20 §3.26 exit code"),
+            );
+        }
+        tier_b_refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nctl = [\"health\", \"show\"]\n",
+            "step 1: `ctl` is for ctl steps only, not get",
+        );
+        tier_b_refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { exit = 0 }\n",
+            "step 1: `expect.exit` is for ctl steps only, not get",
+        );
     }
 
     /// Every failpoint the registry names (`schemas/records/mgmt/failpoints.v1.json`, an oracle independent of

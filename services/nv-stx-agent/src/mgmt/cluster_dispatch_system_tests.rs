@@ -211,6 +211,7 @@ fn allow() -> SystemAnswer {
     SystemAnswer::Allow {
         snapshot_ts: 7,
         facts_digest: [0xFD; 32],
+        binding: Some([0xB1; 16]),
     }
 }
 
@@ -537,8 +538,9 @@ fn s58_h_deny_an_invalid_frontend_query_is_field_invalid_with_nothing_sent() {
     assert_eq!(r.unwrap_err(), Refused::Field("query"));
 }
 
-/// STALE: one re-resolve and one more ask; the ALLOW's field 14 is the re-resolved generation. A second STALE is 401
-/// `AUZ_TOKEN_INVALID` after exactly two asks; a re-resolve that refuses is the 401 of its code; a re-resolved session
+/// STALE: one re-resolve and one more ask; the ALLOW's field 14 is the re-resolved generation. A second STALE is 409
+/// `AUZ_POLICY_CHANGED` after exactly two asks (nv-stx7's owner ruling of 18 November 2026; it was the 401
+/// `AUZ_TOKEN_INVALID` before); a re-resolve that refuses is the 401 of its code; a re-resolved session
 /// of another caller is `AUZ_DENIED`. Nothing reaches CP-023 unless allowed.
 #[test]
 fn s58_h_stale_re_resolves_once_and_asks_once_more() {
@@ -575,10 +577,7 @@ fn s58_h_stale_re_resolves_once_and_asks_once_more() {
         vec![SystemAnswer::Stale, SystemAnswer::Stale],
         moved,
     );
-    assert_eq!(
-        r.unwrap_err(),
-        Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID)
-    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_POLICY_CHANGED));
     assert_eq!(s.asks(), 2);
     assert!(h.seen.lock().unwrap().is_empty());
     let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Stale], || {
@@ -1014,4 +1013,947 @@ fn s42b_deny_a_system_principal_on_every_other_tenant_or_namespace_row() {
         assert_eq!(s.asks(), 0);
         assert!(h.seen.lock().unwrap().is_empty());
     }
+}
+
+/// S4.19 task 1: the tenant get's path for `tenant` and the list's (`None`).
+fn tenants_path(tenant: Option<&str>) -> String {
+    tenant.map_or_else(|| "/v1/tenants".to_owned(), |t| format!("/v1/tenants/{t}"))
+}
+
+// (S4.19 T1 slice 5) An authorized system principal's tenant get and list are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_tenants_tests` proves them through the real CP-023 route.
+
+/// S4.19 task 1, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers `CONCEALED`: no
+/// Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 5) gets the system deny, the `AUZ_DENIED`
+/// 403 problem byte for byte, on both routes; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1_an_unauthorized_system_principal_gets_the_system_deny() {
+    let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    for tenant in [Some(real.as_str()), None] {
+        let path = tenants_path(tenant);
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1, ALLOW (tenancy): a tenant caller's list asks storage no System evaluate and dispatches to CP-023 the
+/// list of exactly `[its own home tenant]`, the one tenant it is admitted to, with no path parameter, no key and no
+/// If-Match; CP-023's answer comes back.
+#[test]
+fn s419_t1_a_tenant_callers_list_is_its_own_home_tenant_only() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let path = tenants_path(None);
+    let i = input(&path, &[], None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "tenants.list");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    assert!(seen[0].if_match.is_none());
+}
+
+/// S4.19 task 1 slice 2: the bucket get's path for `ns` and `bucket`, and the list's (`None`).
+fn buckets_path(ns: &str, bucket: Option<&str>) -> String {
+    bucket.map_or_else(
+        || format!("/v1/namespaces/{ns}/buckets"),
+        |b| format!("/v1/namespaces/{ns}/buckets/{b}"),
+    )
+}
+
+/// S4.19 task 1 slice 2, DENY (SEAM-14 owner nv-stx7's condition 5 one level down): a system principal that HOLDS the
+/// action (storage's System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets
+/// `ERR_FEATURE_PLANNED` (501) on the bucket get and list, after exactly one evaluate for the row's own action, and
+/// never the concealed not-found: for a namespace that names none and for malformed namespace and bucket IDs alike, the
+/// path's IDs are never read. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_authorized_system_principal_gets_planned_never_a_404_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let unknown = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for (path, action) in [
+        (buckets_path(&ns, Some(&bk)), "mgmt:namespaces.buckets.get"),
+        (
+            buckets_path(&unknown, Some(&bk)),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (
+            buckets_path(&ns, Some("bk_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (buckets_path(&ns, None), "mgmt:namespaces.buckets.list"),
+        (buckets_path(&unknown, None), "mgmt:namespaces.buckets.list"),
+        (
+            buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+            "mgmt:namespaces.buckets.list",
+        ),
+    ] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem byte for
+/// byte, on the bucket get and list; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_unauthorized_system_principal_gets_the_system_deny_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for path in [buckets_path(&ns, Some(&bk)), buckets_path(&ns, None)] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, ALLOW (tenancy): a tenant caller's bucket list asks storage no System evaluate and dispatches
+/// to CP-023 the list of `[its own home tenant, the path's namespace]`; CP-023's answer comes back.
+#[test]
+fn s419_t1b_a_tenant_callers_bucket_list_is_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let path = buckets_path(&ns, None);
+    let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let i = input(&path, &params, None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "namespaces.buckets.list");
+    assert_eq!(seen[0].target_chain.len(), 2);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert_eq!(seen[0].target_chain[1].kind, ScopeKind::Namespace as i32);
+    assert_eq!(seen[0].target_chain[1].id, [0x81; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+}
+
+/// S4.19 task 1 slice 3: the user get's path for `tenant` and `user`, and the list's (`None`).
+fn users_path(tenant: &str, user: Option<&str>) -> String {
+    user.map_or_else(
+        || format!("/v1/tenants/{tenant}/users"),
+        |u| format!("/v1/tenants/{tenant}/users/{u}"),
+    )
+}
+
+/// S4.19 task 1 slice 3, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
+/// System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets `ERR_FEATURE_PLANNED` (501) on the
+/// user get and list, after exactly one evaluate for the row's own action, and never the concealed not-found: for a
+/// tenant that names none and for malformed tenant and principal IDs alike, the path's IDs are never read. Nothing is
+/// sent to CP-023.
+#[test]
+fn s419_t1c_an_authorized_system_principal_gets_planned_never_a_404_on_user_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let unknown = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let u = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    for (path, action) in [
+        (users_path(&t, Some(&u)), "mgmt:tenants.users.get"),
+        (users_path(&unknown, Some(&u)), "mgmt:tenants.users.get"),
+        (
+            users_path(&t, Some("pr_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            "mgmt:tenants.users.get",
+        ),
+        (users_path(&t, None), "mgmt:tenants.users.list"),
+        (users_path(&unknown, None), "mgmt:tenants.users.list"),
+        (
+            users_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+            "mgmt:tenants.users.list",
+        ),
+    ] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 3, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem, on the
+/// user get and list; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1c_an_unauthorized_system_principal_gets_the_system_deny_on_user_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let u = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    for path in [users_path(&t, Some(&u)), users_path(&t, None)] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 3, ALLOW (tenancy): a tenant caller's user list asks storage no System evaluate and dispatches
+/// to CP-023 the list of `[its own home tenant]`; CP-023's answer comes back.
+#[test]
+fn s419_t1c_a_tenant_callers_user_list_is_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let path = users_path(&t, None);
+    let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let i = input(&path, &params, None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "tenants.users.list");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+}
+
+/// S4.19 task 1 slice 4: the namespace list's path for `tenant` and the get's for `namespace`.
+fn namespace_paths(tenant: &str, namespace: &str) -> [(String, &'static str); 2] {
+    [
+        (
+            format!("/v1/tenants/{tenant}/namespaces"),
+            "mgmt:tenants.namespaces.list",
+        ),
+        (format!("/v1/namespaces/{namespace}"), "mgmt:namespaces.get"),
+    ]
+}
+
+// (S4.19 T1 slice 6) An authorized system principal's namespace list and get are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_namespaces_tests` proves them through the real CP-023 route.
+
+/// S4.19 task 1 slice 4, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`: no Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 6) gets the system deny, the
+/// `AUZ_DENIED` 403 problem, on the namespace list and get; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1d_an_unauthorized_system_principal_gets_the_system_deny_on_namespace_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for (path, _) in namespace_paths(&t, &n) {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 4, ALLOW (tenancy): a tenant caller's namespace list and get ask storage no System evaluate and
+/// dispatch to CP-023 the list of `[its own home tenant]` and the get of `[its own home tenant, the path's namespace]`;
+/// CP-023's answer comes back.
+#[test]
+fn s419_t1d_a_tenant_callers_namespace_reads_are_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for ((path, _), (op, len)) in namespace_paths(&t, &n)
+        .into_iter()
+        .zip([("tenants.namespaces.list", 1), ("namespaces.get", 2)])
+    {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&tenant, &i, vec![], never);
+        assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)), "{path}");
+        assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].operation, op);
+        assert_eq!(seen[0].target_chain.len(), len);
+        assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+        assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    }
+}
+
+/// nv-stx7's SEAM-14 owner ruling of 18 November 2026: a double generation bump on an ingress-group GET (STALE, the
+/// re-resolve validates the token again, STALE again) is 409 `AUZ_POLICY_CHANGED`, a generation race, never the
+/// token's 401: the rendered problem is 409 and the refusal is not the session layer's `Unauthenticated` (no
+/// `WWW-Authenticate`). The token stays usable: the next request with the same session is served.
+#[test]
+fn s42c_a_double_generation_bump_on_an_ingress_group_get_is_409_and_the_token_stays_usable() {
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, None);
+    let bumped = || {
+        let mut s = system_session();
+        s.principal_state_generation = PrincipalStateGeneration::new(PSG + 1).unwrap();
+        Ok(s)
+    };
+    let (r, h, s) = run(
+        &system_session(),
+        &i,
+        vec![SystemAnswer::Stale, SystemAnswer::Stale],
+        bumped,
+    );
+    let refused = r.unwrap_err();
+    assert_eq!(refused, Refused::Code(auz::AUZ_POLICY_CHANGED));
+    assert!(!matches!(refused, Refused::Unauthenticated(_)));
+    assert_eq!(rendered(auz::AUZ_POLICY_CHANGED).0, 409);
+    assert_eq!(s.asks(), 2);
+    assert!(h.seen.lock().unwrap().is_empty(), "nothing dispatched");
+    // the same token (the same verified session), the next request: served
+    let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    assert_eq!(s.asks(), 1);
+    assert_eq!(h.seen.lock().unwrap().len(), 1);
+}
+
+// ---- S4.2-C: the System super-admin grant, a system principal's System row decided by CP-019 ----
+
+const GRANT_BODY: &[u8] =
+    br#"{"principal_id":"pr_01h00000000000000000000035","role":"system.super-admin"}"#;
+
+/// CP-023's stand-in for the grant: records each dispatch, relays one nested `metadata.system_role_binding.create`
+/// carrying the open dispatch's fields 4, 9 and 14 and its request ID, then answers CP-019's 201 with a T2 reference.
+#[derive(Default)]
+struct GrantCp023 {
+    seen: Mutex<Vec<DispatchRequest>>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+}
+
+impl RouteHandler for GrantCp023 {
+    fn dispatch(
+        &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        self.seen.lock().unwrap().push(request.clone());
+        let inner = DispatchRequest {
+            request_id: request.request_id.clone(),
+            operation: "metadata.system_role_binding.create".into(),
+            target_chain: request.target_chain.clone(),
+            principal: request.principal.clone(),
+            idempotency: request.idempotency.clone(),
+            body: vec![0x12, 0x00],
+            deadline_unix_ms: request.deadline_unix_ms,
+            principal_state_generation: request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+        .encode_to_vec();
+        let ids = DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+            [0; 32],
+        )
+        .unwrap();
+        let a = relay(
+            &DIGEST,
+            NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body: &inner,
+                deadline: Duration::from_secs(5),
+                ids,
+            },
+        );
+        self.relayed.lock().unwrap().push(a);
+        Ok(DispatchResponse {
+            status: 201,
+            body: br#"{"state":"active"}"#.to_vec(),
+            etag_revision: Some(1),
+            audit_ref: T2_REF.to_vec(),
+        })
+    }
+}
+
+/// One `POST /v1/system/role-bindings` with `key` for `session`; storage answers `script` if it is ever asked.
+fn grant_run(
+    session: &VerifiedClusterSession,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<GrantCp023>, Arc<Storage>) {
+    let path = "/v1/system/role-bindings";
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: GRANT_BODY,
+        query: None,
+    };
+    let h = Arc::new(GrantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's: `POST /v1/system/role-bindings`, cluster authority, CP-023's row,
+/// key required; it is neither the ingress-group rows nor the tenant limits row.
+#[test]
+fn s42c_the_system_grant_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_SYSTEM_ROLE_BINDINGS_CREATE,
+        nv_stx_cp_023_admin::system_role_bindings::OPERATION
+    );
+    let (row, params) =
+        nv_stx_mgmt_api::route::resolve("POST", "/v1/system/role-bindings").unwrap();
+    assert!(params.is_empty());
+    assert!(super::is_system_grant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_tenant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// ALLOW: a system principal's grant is dispatched to CP-023 with the chain `[System(the session's cluster)]`, field 4
+/// the system-home principal, field 9 bound to the SYSTEM actor scope, field 14 the session's generation, no If-Match,
+/// the body as sent; storage is asked no evaluate (CP-019 decides in its own transaction); the nested create is relayed
+/// and the 201 with its audit reference passes.
+#[test]
+fn s42c_allow_a_system_principals_grant_is_dispatched_on_the_system_chain() {
+    let (r, h, s) = grant_run(&system_session(), Some(KEY), vec![]);
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(201, br#"{"state":"active"}"#.to_vec(), Some(1))
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_SYSTEM_ROLE_BINDINGS_CREATE);
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::System as i32, CLUSTER.as_slice())
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, GRANT_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    let b = o.idempotency.as_ref().unwrap();
+    let digest = |scope| {
+        let input = nv_stx_errors::idempotency::BindingTuple {
+            authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+            authority_id: CLUSTER,
+            actor_scope: scope,
+            actor: PRINCIPAL,
+            operation_id: super::OP_SYSTEM_ROLE_BINDINGS_CREATE,
+            target: "/v1/system/role-bindings",
+            if_match: None,
+            schema_digest: None,
+            body_digest: crate::mgmt::idempotency::body_digest(GRANT_BODY),
+        }
+        .digest_input()
+        .unwrap();
+        nv_stx_package::sha256(&input).to_vec()
+    };
+    assert_eq!(
+        b.binding_digest,
+        digest(nv_stx_errors::idempotency::ActorScope::System)
+    );
+    assert!(dispatch::check_request(o).is_ok());
+    assert_eq!(s.asks(), 0, "no evaluate: CP-019 decides");
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+    assert!(matches!(
+        h.relayed.lock().unwrap()[0],
+        NestedAnswer::Respond(Ok(_))
+    ));
+}
+
+/// SEAM-14 INV-AUZ-17 DENY, nothing dispatched and storage asked nothing: a tenant-home principal (the tenant's root
+/// included), `AUZ_DENIED`; no key, `ERR_IDEMPOTENCY_KEY_REQUIRED`; a node session, `AUZ_DENIED`. PRESERVE: the system
+/// principal's grant on the same fixture is dispatched (above).
+#[test]
+fn s42c_deny_a_tenant_principal_or_a_keyless_grant_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0e; 16]).unwrap());
+    for (session, key, want) in [
+        (&tenant, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+        (
+            &system_session(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (&node, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+    ] {
+        let (r, h, s) = grant_run(session, key, vec![]);
+        assert_eq!(r.unwrap_err(), want);
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 2 part H: the ingress-group write (nv-stx3's SEAM-17 ruling, nv-stx7's SEAM-14 ruling (a)). Each DENY sends
+// nothing to CP-023; those refused before authorization ask storage nothing either.
+
+const GROUP_BODY: &[u8] = br#"{"schema_version":1,"endpoints":[],"members":[],"frontends":[]}"#;
+
+/// CP-023's stand-in for the write: records each dispatch, relays one nested `metadata.ingress_group.put` carrying the
+/// open dispatch's fields 4, 9 and 14, its chain, parameter and If-Match (as CP-023 builds it), then answers CP-019's
+/// 200 at record revision 2 with a T2 reference.
+#[derive(Default)]
+struct WriteCp023 {
+    seen: Mutex<Vec<DispatchRequest>>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+}
+
+impl RouteHandler for WriteCp023 {
+    fn dispatch(
+        &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        self.seen.lock().unwrap().push(request.clone());
+        let inner = DispatchRequest {
+            request_id: request.request_id.clone(),
+            operation: "metadata.ingress_group.put".into(),
+            target_chain: request.target_chain.clone(),
+            path_params: request.path_params.clone(),
+            principal: request.principal.clone(),
+            idempotency: request.idempotency.clone(),
+            if_match: request.if_match,
+            body: vec![0x08, 0x01],
+            deadline_unix_ms: request.deadline_unix_ms,
+            principal_state_generation: request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+        .encode_to_vec();
+        let ids = DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+            [0; 32],
+        )
+        .unwrap();
+        let a = relay(
+            &DIGEST,
+            NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body: &inner,
+                deadline: Duration::from_secs(5),
+                ids,
+            },
+        );
+        self.relayed.lock().unwrap().push(a);
+        Ok(DispatchResponse {
+            status: 200,
+            body: br#"{"revision":"2"}"#.to_vec(),
+            etag_revision: Some(2),
+            audit_ref: T2_REF.to_vec(),
+        })
+    }
+}
+
+/// One PUT of `body` on the group's path with `if_match`, `key` and `query` for `session` against storage answering
+/// `script`.
+#[allow(clippy::too_many_arguments)]
+fn put_run(
+    session: &VerifiedClusterSession,
+    if_match: Option<&str>,
+    key: Option<&str>,
+    body: &[u8],
+    query: Option<&str>,
+    script: Vec<SystemAnswer>,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+) -> (Result<Routed, Refused>, Arc<WriteCp023>, Arc<Storage>) {
+    let path = get_path();
+    let (row, params) = nv_stx_mgmt_api::route::resolve("PUT", &path).unwrap();
+    let i = RouteInput {
+        row,
+        path: &path,
+        params: &params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(key),
+        body,
+        query,
+    };
+    let h = Arc::new(WriteCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, reresolve, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's: the PUT row is a System write row (PUT on the group's path),
+/// If-Match and Idempotency-Key required, a JSON body of at most 16384 bytes, audit code 136, never channel-delegable;
+/// the GET on the same path is not a write row.
+#[test]
+fn s58w_h_the_write_row_is_cp023s_and_the_registrys() {
+    use nv_stx_mgmt_api::route::{BodyKind, IdempotencyRule, RevisionRule};
+    assert_eq!(
+        super::OP_UPDATE,
+        nv_stx_cp_023_admin::ingress_groups::OP_UPDATE
+    );
+    let path = get_path();
+    let (row, params) = nv_stx_mgmt_api::route::resolve("PUT", &path).unwrap();
+    assert_eq!(row.operation.0, super::OP_UPDATE);
+    assert_eq!(params, vec![(PARAM_INGRESS_GROUP_ID, IG)]);
+    assert!(super::is_system_row(row) && super::is_system_write_row(row));
+    assert_eq!(row.revision, RevisionRule::IfMatchRequired);
+    assert_eq!(row.idempotency, IdempotencyRule::Required);
+    assert_eq!(row.body, BodyKind::Json { max_bytes: 16384 });
+    assert_eq!(row.audit_code, Some(136));
+    assert!(!row.channel_delegable);
+    let (get, _) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    assert!(super::is_system_row(get) && !super::is_system_write_row(get));
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: an infrastructure administrator (storage's System ALLOW for
+/// `mgmt:system.ingress_groups.write`) writes the group: the chain `[System(cluster)]`, field 6 the group, If-Match
+/// "r1" as 1 (and "0" or "r0" as 0, create-only), the body as sent, field 9 bound to the SYSTEM actor over the exact
+/// If-Match and body, field 14 the session's generation; the nested write is relayed and CP-019's 200 passes with its
+/// revision. The evaluate asked exactly the write action over `[System(cluster)]`, with no field 6 or 7.
+#[test]
+fn s58w_h_allow_an_infrastructure_administrator_writes_the_group() {
+    for (tag, want) in [("\"r1\"", 1), ("\"0\"", 0), ("\"r0\"", 0)] {
+        let (r, h, s) = put_run(
+            &system_session(),
+            Some(tag),
+            Some(KEY),
+            GROUP_BODY,
+            None,
+            vec![allow()],
+            never,
+        );
+        assert_eq!(
+            r.unwrap(),
+            Routed::Ok(200, br#"{"revision":"2"}"#.to_vec(), Some(2)),
+            "{tag}"
+        );
+        let seen = h.seen.lock().unwrap();
+        let [o] = seen.as_slice() else {
+            panic!("{}", seen.len())
+        };
+        assert_eq!(o.operation, super::OP_UPDATE);
+        assert_eq!(
+            (
+                o.target_chain.len(),
+                o.target_chain[0].kind,
+                o.target_chain[0].id.as_slice()
+            ),
+            (1, ScopeKind::System as i32, CLUSTER.as_slice())
+        );
+        assert_eq!(
+            o.path_params,
+            vec![PathParam {
+                name: "ingress_group_id".into(),
+                value: IG.into()
+            }]
+        );
+        assert!(o.query.is_empty());
+        assert_eq!(o.if_match, Some(want), "{tag}");
+        assert_eq!(o.body, GROUP_BODY);
+        assert_eq!(o.principal_state_generation, PSG);
+        let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+        assert_eq!(
+            (p.principal, p.home),
+            (
+                PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+                PrincipalHome::System
+            )
+        );
+        let binding = nv_stx_errors::idempotency::BindingTuple {
+            authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+            authority_id: CLUSTER,
+            actor_scope: nv_stx_errors::idempotency::ActorScope::System,
+            actor: PRINCIPAL,
+            operation_id: super::OP_UPDATE,
+            target: &get_path(),
+            if_match: Some(tag.as_bytes()),
+            schema_digest: None,
+            body_digest: crate::mgmt::idempotency::body_digest(GROUP_BODY),
+        }
+        .digest_input()
+        .unwrap();
+        assert_eq!(
+            o.idempotency.as_ref().unwrap().binding_digest,
+            nv_stx_package::sha256(&binding).to_vec()
+        );
+        assert!(dispatch::check_request(o).is_ok());
+        assert_eq!(
+            s.forwards.lock().unwrap().len(),
+            1,
+            "the nested write is relayed"
+        );
+        assert!(matches!(
+            h.relayed.lock().unwrap()[0],
+            NestedAnswer::Respond(Ok(_))
+        ));
+        let asked = s.asked.lock().unwrap();
+        let [(ed, rq)] = asked.as_slice() else {
+            panic!("{}", asked.len())
+        };
+        assert!(ed.path_params.is_empty() && ed.query.is_empty());
+        assert_eq!(rq.action.as_str(), "mgmt:system.ingress_groups.write");
+        assert_eq!(
+            rq.action.as_str(),
+            nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_WRITE
+        );
+        assert_eq!(rq.cluster, ClusterId::from_bytes(CLUSTER).unwrap());
+        assert_eq!(rq.principal_state_generation.get(), PSG);
+    }
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (403) and a node session
+/// (421) before storage is asked; an unbound system principal (storage's CONCEALED) is the same 403; twice STALE is 409
+/// `AUZ_POLICY_CHANGED`. Before storage is asked: no If-Match is 428, a tag that is not "0", "r0" or "r<n>" is 412, no
+/// key is 400, a body over 16384 bytes is 413 and any query is `MGT_FIELD_INVALID`.
+#[test]
+fn s58w_h_deny_who_and_the_rows_own_refusals_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0D; 16]).unwrap());
+    for (who, want) in [
+        (&tenant, Refused::Code(auz::AUZ_DENIED)),
+        (&node, Refused::Code(mgt::MGT_AUTHORITY_MISMATCH)),
+    ] {
+        let (r, h, s) = put_run(
+            who,
+            Some("\"r1\""),
+            Some(KEY),
+            GROUP_BODY,
+            None,
+            vec![allow()],
+            never,
+        );
+        assert_eq!(r.unwrap_err(), want);
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, s) = put_run(
+        &system_session(),
+        Some("\"r1\""),
+        Some(KEY),
+        GROUP_BODY,
+        None,
+        vec![SystemAnswer::Concealed],
+        never,
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty(), "nothing dispatched");
+    let (r, h, _) = put_run(
+        &system_session(),
+        Some("\"r1\""),
+        Some(KEY),
+        GROUP_BODY,
+        None,
+        vec![SystemAnswer::Stale, SystemAnswer::Stale],
+        || Ok(system_session()),
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_POLICY_CHANGED));
+    assert!(h.seen.lock().unwrap().is_empty());
+    let big = vec![b' '; 16385];
+    type Case<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a [u8],
+        Option<&'a str>,
+        Refused,
+    );
+    let cases: [Case<'_>; 6] = [
+        (
+            None,
+            Some(KEY),
+            GROUP_BODY,
+            None,
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+        ),
+        (
+            Some("\"1\""),
+            Some(KEY),
+            GROUP_BODY,
+            None,
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+        (
+            Some("\"rx\""),
+            Some(KEY),
+            GROUP_BODY,
+            None,
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+        (
+            Some("\"r1\""),
+            None,
+            GROUP_BODY,
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            Some("\"r1\""),
+            Some(KEY),
+            &big,
+            None,
+            Refused::Status(err::ERR_LIMIT_EXCEEDED, 413),
+        ),
+        (
+            Some("\"r1\""),
+            Some(KEY),
+            GROUP_BODY,
+            Some("frontend=fe-public"),
+            Refused::Field(dispatch::ParamsField::Query.path()),
+        ),
+    ];
+    for (if_match, key, body, query, want) in cases {
+        let (r, h, s) = put_run(
+            &system_session(),
+            if_match,
+            key,
+            body,
+            query,
+            vec![allow()],
+            never,
+        );
+        assert_eq!(r.unwrap_err(), want, "{if_match:?} {key:?} {query:?}");
+        assert_eq!(s.asks(), 0, "{if_match:?}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    // PRESERVE: the same request with every field in place is dispatched
+    let (r, _, _) = put_run(
+        &system_session(),
+        Some("\"r1\""),
+        Some(KEY),
+        GROUP_BODY,
+        None,
+        vec![allow()],
+        never,
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, Some(2)))));
+}
+
+/// SEAM-14 INV-AUZ-22 DENY (nv-stx7's condition 3): the caller is the authenticated session's, never the body's. A PUT
+/// body naming another principal (as `principal`, `principal_id` and `actor`) changes nothing: CP-023's field 4, the
+/// principal storage's evaluate is asked for, field 9's actor and the relayed nested write's field 4 are all the
+/// session's; the body travels as sent, never read for identity. PRESERVE: the write is dispatched (200).
+#[test]
+fn s58w_h_deny_a_body_naming_another_principal_never_moves_the_caller() {
+    let ours = PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    let other = PrincipalId::from_bytes([0x6B; 16]).unwrap();
+    let body = format!(
+        r#"{{"schema_version":1,"principal":"{o}","principal_id":"{o}","actor":"{o}","endpoints":[],"members":[],"frontends":[]}}"#,
+        o = other.to_text()
+    );
+    let (r, h, s) = put_run(
+        &system_session(),
+        Some("\"r1\""),
+        Some(KEY),
+        body.as_bytes(),
+        None,
+        vec![allow()],
+        never,
+    );
+    assert!(
+        matches!(r, Ok(Routed::Ok(200, _, Some(2)))),
+        "PRESERVE: dispatched"
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.body, body.as_bytes(), "the body travels as sent");
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!((p.principal, p.home), (ours, PrincipalHome::System));
+    let binding = nv_stx_errors::idempotency::BindingTuple {
+        authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+        authority_id: CLUSTER,
+        actor_scope: nv_stx_errors::idempotency::ActorScope::System,
+        actor: PRINCIPAL,
+        operation_id: super::OP_UPDATE,
+        target: &get_path(),
+        if_match: Some(b"\"r1\"".as_slice()),
+        schema_digest: None,
+        body_digest: crate::mgmt::idempotency::body_digest(body.as_bytes()),
+    }
+    .digest_input()
+    .unwrap();
+    assert_eq!(
+        o.idempotency.as_ref().unwrap().binding_digest,
+        nv_stx_package::sha256(&binding).to_vec(),
+        "field 9 binds the session's actor"
+    );
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(
+        rq.principal, ours,
+        "storage evaluates the session's principal"
+    );
+    let f = s.forwards.lock().unwrap();
+    let [(_, nested, _)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    let inner = decode_request(nested).unwrap();
+    let q = inner.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(q.principal, ours, "the relayed write carries the session's");
+    assert_ne!(q.principal, other);
 }

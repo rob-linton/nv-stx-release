@@ -455,3 +455,33 @@ fn s421_deny_a_family_past_the_bound_and_a_stale_delete() {
     let e = block(delete_telemetry_assignment(&m, &id, 1)).unwrap_err();
     assert_eq!(e.code(), md::MD_CONFLICT);
 }
+
+/// S3.4 (SEAM-25 owner ruling B2 as amended, conditions (1) and (6), 19 November 2026): a storage node's plugin-work
+/// producer, `(node, ExtensionHost, 0)`, through the same record half. ALLOW: the first ask mints and records kind 6,
+/// index 0; asking again (a restart) answers the same id and mints nothing. DENY: another node's ExtensionHost producer
+/// and this node's own LbRelay producer are never answered for it: each slot keeps its own id.
+#[test]
+fn s34_extension_host_producer_is_its_nodes_own_slot_and_survives_a_restart() {
+    let m = MemAssignments::default();
+    let issuer = Issuer::new(0xE0);
+    let other = block(own_extension_host_producer(&m, &issuer, &node(0x51))).unwrap();
+    let lb_same_node = ask(&m, &issuer, 0x53);
+    let mine = block(own_extension_host_producer(&m, &issuer, &node(0x53))).unwrap();
+    assert_eq!(mine.producer_index, EXTENSION_HOST_PRODUCER_INDEX);
+    assert_ne!(mine.producer_id, other.producer_id, "never another node's");
+    assert_ne!(mine.producer_id, lb_same_node.producer_id, "never its lb's");
+    // the oracle: the stored record holds each slot once with its own id
+    let f = mem_family(&m);
+    assert_eq!(f.len(), 1);
+    let (_, ps) = f.values().next().unwrap();
+    assert!(ps.contains(&(0x51, 6, 0, *other.producer_id.as_bytes())));
+    assert!(ps.contains(&(0x53, 1, 0, *lb_same_node.producer_id.as_bytes())));
+    assert!(ps.contains(&(0x53, 6, 0, *mine.producer_id.as_bytes())));
+    // a restart asks again: the same id, nothing minted or written
+    let draws = issuer.producers.load(Ordering::SeqCst);
+    let before = m.rows.lock().unwrap().clone();
+    let again = block(own_extension_host_producer(&m, &issuer, &node(0x53))).unwrap();
+    assert_eq!(again.producer_id, mine.producer_id);
+    assert_eq!(issuer.producers.load(Ordering::SeqCst), draws);
+    assert_eq!(*m.rows.lock().unwrap(), before);
+}

@@ -923,6 +923,17 @@ fn precheck_with<'c>(
             ..RAW
         },
     };
+    // S4.8 task 3: a compressed bucket's records are each either compressed under its selected codec, with fewer stored
+    // than logical bytes, or raw (the codec could not shrink it); never compressed in any other bucket
+    let compressed = match &bucket.compression {
+        nv_stx_types::profile::Selection::Selected(c) => {
+            Some(nv_stx_encoded_store::store::Representation {
+                compression: c.codec(),
+                ..expected
+            })
+        }
+        nv_stx_types::profile::Selection::None => None,
+    };
     for (i, r) in req.receipts.iter().enumerate() {
         // SEAM-05 INV-IO-14: every record lives in the context's own namespace
         if r.tenant != scope.tenant || r.namespace != scope.namespace {
@@ -941,8 +952,11 @@ fn precheck_with<'c>(
         }
         // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the GET serves raw, and a sealed
         // record of its bucket's suite through its opener, both with logical bytes as long as stored bytes (the tag is
-        // in AEAD_PARAMS), so anything else would publish a version no GET can serve
-        if r.representation != expected || r.stored_length != r.logical_length {
+        // in AEAD_PARAMS), and (S4.8 task 3) a compressed record of its bucket's codec through its decoder, with fewer
+        // stored than logical bytes; anything else would publish a version no GET can serve
+        let as_applied = (r.representation == expected && r.stored_length == r.logical_length)
+            || (Some(r.representation) == compressed && r.stored_length < r.logical_length);
+        if !as_applied {
             return Err(refuse(err::ERR_INTERNAL));
         }
     }
@@ -2179,13 +2193,11 @@ async fn attempt<T: GuardedTxn + Send>(
             ahead.push(r);
         }
     }
-    // SEAM-21 INV-ADM-03: (S4.19 PR-A) with metering on and no W1 decision, the commit's metered shard locks here too,
-    // in the same place; with metering off nothing is added (the D36 default path reads and writes no usage)
-    let metered_key = (metering == Metering::Enabled && req.quota.is_none())
-        .then(|| super::quota::metered_key(req.put.bucket, req.commit_id));
-    if let Some(k) = &metered_key {
-        ahead.push(k);
-    }
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up) with metering on and no W1 decision, an unlimited bucket's growth
+    // is the commit's own insert-if-absent UsageDelta row, so no usage key is locked ahead (two publications of one
+    // bucket never meet on a counter); with metering off nothing is counted (the D36 default path reads and writes no
+    // usage)
+    let metered_count = metering == Metering::Enabled && req.quota.is_none();
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -2336,7 +2348,7 @@ async fn attempt<T: GuardedTxn + Send>(
             .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
         let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
         super::quota::convert_in(txn, req.put.bucket, q, d).await?;
-    } else if metered_key.is_some() && metered.is_some() {
+    } else if metered_count && metered.is_some() {
         // SEAM-21 INV-ADM-02: (S4.19 PR-A, XO ruling Q1) metering on, no W1 decision: an unlimited bucket's net change
         // is counted at W6 on the head read above, in this transaction; never reached with metering off
         let unversioned = bucket

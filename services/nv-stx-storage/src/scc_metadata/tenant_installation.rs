@@ -6,7 +6,9 @@
 //!    otherwise); an `If-Match` is `ERR_REVISION_CONFLICT`; the body is the route's JSON (`TenantInstallationCreate`,
 //!    unknown members refused): a `sha256:` release digest, 1-26 distinct subscribable hook names, and
 //!    `automatic_bucket_activation` absent or false (`MGT_FIELD_INVALID`, 422; nv-stx3's (f));
-//! 2. the release staged on this node (`[dev_gate] release_digest`): none, or another, is `EXT_PROVIDER_MISSING` (503);
+//! 2. the release staged on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree
+//!    `releases/<hex>/` of [`crate::releases`]): none, or another, is `EXT_PROVIDER_MISSING` (503), a tree refused
+//!    `EXT_PROVIDER_UNAVAILABLE`;
 //! 3. this process's audit boot epoch, then the dispatch's deadline on the kernel clock and this instance's admission
 //!    for the kernel's `TenantInstallationGrant`;
 //! 4. `nv_stx_cp_019_tikv_metadata::tenant_installation::create_tenant_installation` under
@@ -296,9 +298,15 @@ impl super::ProductHandler {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
-        // SEAM-16 INV-EXT-18: only the release this node has staged (nv-stx3's (e): by digest only)
-        let Some(staged) = self.staged_release.filter(|r| *r == input.release_digest) else {
-            return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
+        // SEAM-16 INV-EXT-18: only a release this node has staged (nv-stx3's (e): by digest only): the bed's
+        // `[dev_gate]` release, else (S2.7 3e) an installed release tree, whose descriptor gives the schema digest
+        let (staged, schema_digest) = match self.staged_release {
+            Some(r) if r == input.release_digest => (r, self.staged_schema_digest()),
+            Some(_) => return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id),
+            None => match self.installed(&input.release_digest) {
+                Ok(d) => (input.release_digest, d.schema_digest()),
+                Err(code) => return refuse(code, id),
+            },
         };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
@@ -362,7 +370,7 @@ impl super::ProductHandler {
             install,
             release_digest: input.release_digest,
             allowed_hooks: input.allowed_hooks,
-            schema_digest: self.staged_schema_digest(),
+            schema_digest,
         };
         let idem = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationIdempotency {
             actor: input.caller.principal,
@@ -384,6 +392,247 @@ impl super::ProductHandler {
             ),
         );
         answer(result, input.tenant, id, commit)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S3.6 task 1 (WP-D2-06): the tenant root's installation reads, `GET /v1/tenants/{tenant_id}/plugin-installations` and
+// `.../{installation_id}`, forwarded by CP-023
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The operation CP-023 names through `metadata.dispatch` for the get route.
+pub(crate) const OP_INSTALLATION_GET: &str = "metadata.tenant_plugin_installations.get";
+/// The operation CP-023 names through `metadata.dispatch` for the list route.
+pub(crate) const OP_INSTALLATION_LIST: &str = "metadata.tenant_plugin_installations.list";
+
+/// The get route's one path parameter.
+pub(super) const PARAM_INSTALLATION_ID: &str = "installation_id";
+
+/// A checked read request: nothing granted or read yet.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReadInput {
+    pub(super) tenant: TenantId,
+    pub(super) actor: nv_stx_types::id::PrincipalId,
+    pub(super) principal_state_generation: u64,
+    /// `Some` for the get, `None` for the list.
+    pub(super) install: Option<InstallationId>,
+}
+
+/// `request`'s [`ReadInput`]; `get` says which route it is.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (chain, field 4, field 14 of 0, an `If-Match`, a body, a query, or path parameters other
+/// than the route's); `ERR_CONCEALED_NOT_FOUND` for an installation ID that does not parse or is not in its canonical
+/// text: the same answer an unknown or another tenant's installation gets (nv-stx6's tenancy condition).
+pub(super) fn read_input(request: &DispatchRequest, get: bool) -> Result<ReadInput, ErrorCode> {
+    let [t] = request.target_chain.as_slice() else {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    };
+    let tenant = (t.kind == ScopeKind::Tenant as i32)
+        .then(|| <[u8; 16]>::try_from(t.id.as_slice()).ok())
+        .flatten()
+        .and_then(|b| TenantId::from_bytes(b).ok())
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let actor = request
+        .principal
+        .as_ref()
+        .and_then(|p| p.to_domain())
+        .map(|p| p.principal)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-14 INV-AUZ-62: the owner check needs the generation the session was verified at; 0 names none
+    if request.principal_state_generation == 0
+        || request.if_match.is_some()
+        || !request.body.is_empty()
+        || !request.query.is_empty()
+    {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    let install = match (get, request.path_params.as_slice()) {
+        (false, []) => None,
+        (true, [p]) if p.name == PARAM_INSTALLATION_ID => Some(
+            // an unparseable or non-canonical ID answers exactly as an unknown installation does
+            InstallationId::parse_text(&p.value)
+                .ok()
+                .filter(|i| i.to_text() == p.value)
+                .ok_or(err::ERR_CONCEALED_NOT_FOUND)?,
+        ),
+        _ => return Err(err::ERR_MALFORMED_MESSAGE),
+    };
+    Ok(ReadInput {
+        tenant,
+        actor,
+        principal_state_generation: request.principal_state_generation,
+        install,
+    })
+}
+
+fn hex(b: &[u8]) -> String {
+    use core::fmt::Write as _;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+}
+
+/// One installation's `TenantInstallationView` (`components.v1.json`; nv-stx6's SEAM-16 conditions (a)-(e)): the
+/// create's `installation_id` and `generation`, then the stored fields: the digests in the create body's
+/// `sha256:<hex>` form (`schema_digest` absent for a configless release, which stores all-zero: the create's view has
+/// none, and 64 zeros are never rendered), the allowed hooks as catalogue names in stored (code) order, the desired
+/// state and the CLUSTER effective summary as names, `revocation_floor` as a decimal string, and
+/// `automatic_bucket_activation` the constant `false` (nothing stores or changes it). `None` (an `ERR_INTERNAL`) for
+/// a hook code the catalogue does not name or a state code outside the record's sets, never a skipped or mapped value.
+pub(super) fn view_of(i: &TenantInstallation) -> Option<serde_json::Value> {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, EffectiveState};
+    let install =
+        InstallationId::from_bytes(<[u8; 16]>::try_from(i.install_id.as_slice()).ok()?).ok()?;
+    let release = i.release()?;
+    let schema = i.schema()?;
+    let hooks = i
+        .allowed_hooks
+        .iter()
+        .map(|c| {
+            let h = nv_stx_extension_api::hooks::HookId::from_code(u16::try_from(*c).ok()?)?;
+            Some(serde_json::Value::String(h.name().to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let desired = match DesiredState::try_from(i32::try_from(i.desired_state).ok()?).ok()? {
+        DesiredState::Enabled => "enabled",
+        DesiredState::Disabled => "disabled",
+        _ => return None,
+    };
+    // (SEAM-16 §3.8) the cluster summary's three v1 states only (nv-stx6's condition (c)); never a per-node state
+    let effective = match EffectiveState::try_from(i32::try_from(i.effective_state).ok()?).ok()? {
+        EffectiveState::Pending => "pending",
+        EffectiveState::Active => "active",
+        EffectiveState::Disabled => "disabled",
+        _ => return None,
+    };
+    if i.generation == 0 {
+        return None;
+    }
+    let mut v = serde_json::json!({
+        "installation_id": install.to_text(),
+        // generations in JSON are decimal strings (SEAM-02)
+        "generation": i.generation.to_string(),
+        "release_digest": format!("sha256:{}", hex(&release)),
+        "allowed_hooks": hooks,
+        "desired_state": desired,
+        "effective_state": effective,
+        "revocation_floor": i.revocation_floor.to_string(),
+        // SEAM-17 INV-MGT-49: nothing activates a bucket
+        "automatic_bucket_activation": false,
+    });
+    if schema != [0; 32] {
+        v.as_object_mut()?.insert(
+            "schema_digest".to_owned(),
+            serde_json::Value::String(format!("sha256:{}", hex(&schema))),
+        );
+    }
+    Some(v)
+}
+
+impl super::ProductHandler {
+    /// `metadata.tenant_plugin_installations.get` / `.list` (S3.6 task 1): the checks, the kernel grant, then CP-019's
+    /// read under `MetadataScope::for_installation_admin`; 200 with the view (the get's ETag is the generation) or
+    /// with `{"installations": [...]}`.
+    pub(super) fn read_installations(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        let get = request.operation == OP_INSTALLATION_GET;
+        let input = match read_input(request, get) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let deadline =
+            match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+                Ok(d) => d,
+                Err(code) => return refuse(code, id),
+            };
+        // SEAM-13 INV-ID-09: this dispatch's own admission probe; expired, revoked or invalid: no grant
+        let live = crate::scc_session::AdmissionLive {
+            local: self.local,
+            admission: self.own.admitted_now().ok(),
+        };
+        let grant = match nv_stx_kernel::authority::mint_tenant_installation_grant(
+            &live,
+            &self.local,
+            input.tenant,
+            deadline,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(refusal = ?e, "SCC installation read: grant refused");
+                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+            }
+        };
+        // the scope's own reconcile identity; a read commits nothing under it
+        use nv_stx_kernel::ids::Storage;
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let Ok(commit) =
+            nv_stx_kernel::ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut entropy)
+        else {
+            tracing::error!("SCC installation read: no CommitId drawn");
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_installation_admin(
+            grant,
+            input.actor,
+            commit,
+            deadline,
+        );
+        let action = if get {
+            nv_stx_auth::catalogue::ACTION_TENANT_PLUGIN_INSTALLATIONS_GET
+        } else {
+            nv_stx_auth::catalogue::ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST
+        };
+        let reader = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationReader {
+            actor: input.actor,
+            principal_state_generation: input.principal_state_generation,
+            action,
+        };
+        use nv_stx_cp_019_tikv_metadata::tenant_installation as ti;
+        let authority = self.authority.authority();
+        let read = match input.install {
+            Some(install) => self
+                .rt
+                .block_on(ti::read_tenant_installation(
+                    authority, &md_scope, &reader, install,
+                ))
+                .map(|i| vec![i]),
+            None => self
+                .rt
+                .block_on(ti::list_tenant_installations(authority, &md_scope, &reader)),
+        };
+        let rows = match read {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::info!(code = %e.code(), "SCC installation read refused by CP-019");
+                return refuse(e.code(), id);
+            }
+        };
+        let Some(views) = rows.iter().map(view_of).collect::<Option<Vec<_>>>() else {
+            tracing::error!(
+                "SCC installation read: a stored installation has no view; nothing served"
+            );
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let (body, etag_revision) = match (get, rows.first(), views.as_slice()) {
+            (true, Some(i), [v]) => (v.to_string(), Some(i.generation)),
+            (false, _, _) => (
+                serde_json::json!({ "installations": views }).to_string(),
+                None,
+            ),
+            _ => return refuse(err::ERR_INTERNAL, id),
+        };
+        DispatchResponse {
+            status: 200,
+            body: body.into_bytes(),
+            etag_revision,
+            audit_ref: Vec::new(),
+        }
     }
 }
 

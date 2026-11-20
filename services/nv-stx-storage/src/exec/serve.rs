@@ -373,6 +373,35 @@ struct PoolData {
     placement: Option<placement::PoolPlacement>,
 }
 
+/// S4.4 task 5b: the reclaimer's view of the data path's pools for a rebalance, from the capacity thread's readings.
+struct PoolsRebalance(std::sync::Weak<OnceLock<DataPath>>);
+
+impl super::reclaim::Rebalance for PoolsRebalance {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        let data = self.0.upgrade()?;
+        placement::pool_of(&data.get()?.pools, allocation)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], shed: u64) -> bool {
+        let Some(data) = self.0.upgrade() else {
+            return false;
+        };
+        data.get().is_some_and(|d| {
+            placement::rebalance_source(&d.pools, allocation, shed, Instant::now())
+        })
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        ns: ([u8; 16], [u8; 16]),
+        need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let data = self.0.upgrade()?;
+        placement::rebalance_destination(&data.get()?.pools, allocation, ns, need, Instant::now())
+    }
+}
+
 /// The data path once the pools are open.
 pub(crate) struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
@@ -696,6 +725,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     idle: Option<Arc<super::idle_trim::Activity>>,
     /// S4.4 slice 2 (`[scrub] bytes_per_s`): the scrub's byte rate; 0 (the default) starts no scrub thread.
     scrub_bytes_per_s: u64,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water; 0
+    /// is no rebalance.
+    rebalance_bytes_per_pass: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -730,9 +762,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
-    /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
-    /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
-    gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 slice 2: the `put.admit` gate a `dev-gate` bed configured ([`ExecHost::with_gate`]); `None` in every
+    /// other start, where the binding resolver decides (S2.7 3e: no build that can create a binding runs the
+    /// zero-plugin host, SEAM-16 INV-EXT-79).
+    gate: Option<Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    /// (S2.7 3e) The binding resolver ([`ExecHost::with_resolver`]): set by a product start, where a bucket's
+    /// PutObject, CompleteMultipartUpload and GET run the gates its Active bindings name on their own workers. `None`
+    /// on a bed (its bindings are created and enforced only through a development gate).
+    resolver: Option<Arc<super::resolver::Resolver>>,
     /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
     /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
     gate_package: Option<[u8; 32]>,
@@ -808,6 +845,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
+    /// SKEW-STALE-READ: the signed catalog's `holders[]` a product start seeds the ClusterMembership record from
+    /// ([`ExecHost::with_product_holders`]); empty on a bed.
+    product_holders: Vec<nv_stx_types::id::NodeId>,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1052,6 +1092,7 @@ impl<S: ExecSource> ExecHost<S> {
             put_zero_copy: false,
             idle: None,
             scrub_bytes_per_s: 0,
+            rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1065,7 +1106,8 @@ impl<S: ExecSource> ExecHost<S> {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm: knobs.warm,
-            gate: super::put_admit::zero_plugin_gate(),
+            gate: None,
+            resolver: None,
             gate_package: None,
             gate_optional: false,
             binding_generation: 1,
@@ -1094,6 +1136,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
+            product_holders: Vec::new(),
             #[cfg(test)]
             test_now: None,
         }
@@ -1220,7 +1263,6 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
@@ -1252,18 +1294,38 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
     /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
     /// after [`Self::with_config_limits`].
-    #[cfg(feature = "dev-worker")]
+    #[cfg_attr(
+        not(feature = "dev-worker"),
+        allow(
+            dead_code,
+            reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+        )
+    )]
     pub(crate) fn inline_max(&self) -> u64 {
         self.limits.inline_max
     }
 
-    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
-    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
-    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
-    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
-    /// [`Self::with_content_type_index`].
-    #[cfg(feature = "dev-gate")]
+    /// (S4.23 t5 slice 2) The grant check's clock of this host: its stamp clock's ([`super::derived::grant_clock`]),
+    /// the one its derived sink reads, so a job's output port and the sink check a grant on the same clock.
+    pub(crate) fn grant_clock(&self) -> fn() -> u64 {
+        super::derived::grant_clock(self.stamp)
+    }
+
+    /// (WP-D2-05 slice 1; S3.5 part (c): every `data-path` build) The derived-output sink over this host's metadata,
+    /// pool, keys, limits, audit sealer, index feed and reclaimer, for the extension `ext`. A job under a PluginBinding
+    /// publishes under that binding's `output.destination_grant`; `grant` is the host's own pointer for a job under no
+    /// binding record (the bed's `[dev_gate]`/`[dev_worker] output_grant`; `None`, a product host's: such an output is
+    /// refused; WP-D2-05 slice D). (S4.7) `time` is the qualified time a folder bucket's decision reads; (SEAM-14
+    /// §3.16) `authz` the authorization providers the invoking principal's product decision may resolve (`None`: none
+    /// admitted). The grant check reads the host's stamp clock (`derived::grant_clock`). Build it after
+    /// [`Self::with_config_limits`] and [`Self::with_content_type_index`].
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(
+            dead_code,
+            reason = "S3.5 part (c): a product start builds no sink until a product worker port delivers jobs (S4.23 task 5)"
+        )
+    )]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
@@ -1271,13 +1333,10 @@ impl<S: ExecSource> ExecHost<S> {
         lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
-    ) -> Arc<super::derived::DerivedSink>
-    where
-        S: ExecSource<StandIns = SharedBedSource>,
-    {
+    ) -> Arc<super::derived::DerivedSink<S::StandIns>> {
         if grant.is_none() {
             tracing::warn!(
-                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+                "exec: no host destination grant is named ([dev_gate] output_grant): a derived output of a job under no binding record is refused; a bound job's grant is its binding's output.destination_grant"
             );
         }
         if lineage.is_some() {
@@ -1296,7 +1355,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: self.index.clone(),
             reclaim: self.reclaim.clone(),
             grant,
-            now_ms: super::derived::bed_now_ms,
+            now_ms: super::derived::grant_clock(self.stamp),
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
@@ -1323,9 +1382,20 @@ impl<S: ExecSource> ExecHost<S> {
             "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
              supervised local worker; local development, never isolation evidence)"
         );
-        self.gate = gate;
+        self.gate = Some(gate);
         self.gate_package = Some(package);
         self.gate_buckets = buckets;
+        self
+    }
+
+    /// (S2.7 3e) The binding resolver every PutObject, CompleteMultipartUpload and GET of this host consults
+    /// ([`super::resolver`]); a `dev-gate` bed's own gates, when set, take precedence on the PUT.
+    pub(crate) fn with_resolver(mut self, resolver: Arc<super::resolver::Resolver>) -> Self {
+        tracing::info!(
+            max_workers = super::resolver::MAX_WORKERS,
+            "exec: bucket bindings resolve to supervised workers (nvstx-worker@<slot>)"
+        );
+        self.resolver = Some(resolver);
         self
     }
 
@@ -1376,6 +1446,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// on (a `bench`); `false` changes nothing.
     pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
         self.product_membership = declared;
+        self
+    }
+
+    /// SKEW-STALE-READ: the signed catalog's `holders[]`, the product seed's members.
+    pub(crate) fn with_product_holders(mut self, holders: Vec<nv_stx_types::id::NodeId>) -> Self {
+        self.product_holders = holders;
         self
     }
 
@@ -1597,10 +1673,15 @@ impl<S: ExecSource> ExecHost<S> {
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        // SKEW-STALE-READ: a product start seeds from its signed catalog's holders[] (P3 slice 1)
         #[cfg(feature = "bed-config-source")]
-        let holders = self.source.holder_nodes();
+        let holders = if self.product_membership {
+            self.product_holders.clone()
+        } else {
+            self.source.holder_nodes()
+        };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders = Vec::new();
+        let holders = self.product_holders.clone();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1640,17 +1721,21 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                product: self.product_membership,
                 floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
-            create: !self.product_membership,
+            // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
+            create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
                 Arc::new(move || ack.pending_all())
             }),
+            // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
+            windowless: bench.windowless(),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
@@ -2260,6 +2345,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water to
+    /// pools below it (default [`super::reclaim::REBALANCE_BYTES_PER_PASS`]); 0 is no rebalance.
+    pub(crate) fn with_rebalance(mut self, bytes_per_pass: u64) -> Self {
+        self.rebalance_bytes_per_pass = bytes_per_pass;
+        self
+    }
+
     /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
     /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
     pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
@@ -2449,7 +2541,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 self.start_window(b, namespaces);
             }
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
@@ -2585,6 +2677,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
             self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
+        // S4.8 task 3: with CP-010 linked, the GET engine decodes a compressed record; without it the engine holds no
+        // codec and refuses its representation (never read as raw)
+        #[cfg(feature = "provider-cp-010")]
+        engine.set_record_codec(crate::cp010::decoder());
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]
@@ -2612,6 +2708,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
         {
             placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
+            // S4.4 task 5b: the reclaimer rebalances from the same readings, `[rebalance] bytes_per_pass` per pass
+            let _ = self.reclaim.set_rebalance(
+                Arc::new(PoolsRebalance(Arc::downgrade(&self.data))),
+                self.rebalance_bytes_per_pass,
+            );
         }
     }
 
@@ -3763,6 +3864,162 @@ fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
     }
 }
 
+/// The GET arm's holder sites on its read stream (`GetSession::mark_holder`, diagnostics only: the engine's stream
+/// holders in the `serve.get_backpressure` WARN). The acquire site is the engine's `get.open_session`.
+const HOLDER_ACCEPTED: &str = "serve.get_accepted";
+const HOLDER_AWAIT_GRANT: &str = "serve.get_await_grant";
+const HOLDER_STREAM_END: &str = "serve.get_stream_end";
+
+/// Where a GET stood when it failed, for its diagnostic line.
+#[derive(Clone, Copy)]
+struct GetSpot {
+    /// `open` (planning and opening the stream, before `Accepted`), `slot` (R-E read-into-slot windows), `window`
+    /// (inline or copied-into-slot windows) or `end` (the `StreamEnd` send).
+    phase: &'static str,
+    relay: bool,
+    slot_mode: bool,
+    /// The next window's sequence number and the bytes sent before it.
+    seq: u32,
+    sent: u64,
+    /// Windows this GET had in flight in the read path: the refused request's own, so always 0 at `open`, never the
+    /// engine's (the `serve.get_backpressure` WARN's `streams_*` fields are engine-wide).
+    in_flight: usize,
+}
+
+/// [`send_lost`], with one WARN (rate-limited) first when the answer is the overload: the send was refused for want of
+/// memory after its bounded retries (the acceptor's "a frame send failed" line has the errno and the wait).
+fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::ResponseEnvelope {
+    if io.send_failed_short() {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            tracing::warn!(
+                site = "serve.send_short",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::DeclinedOverload.name(),
+                op = "GET",
+                req = %super::req_text(req),
+                phase = spot.phase,
+                relay = spot.relay,
+                slot_mode = spot.slot_mode,
+                window_seq = spot.seq,
+                sent_bytes = spot.sent,
+                window_cap = io.max_window(),
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+                refused_total = total,
+                suppressed,
+                "exec: GET refused, a window send stayed short of memory after its retries (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED)"
+            );
+        }
+    }
+    send_lost(io)
+}
+
+/// A GET failure's answer, `Failed` with its registered code (unchanged). A `GetError::Backpressure` (the GET lease
+/// pool or the read path's stream slots had no room: `ERR_RESERVE_EXHAUSTED`, the lb's 503) is logged first,
+/// rate-limited, with the engine's occupancy now.
+fn get_failed(
+    engine: &GetEngine<SharedAuthority>,
+    io: &dyn StreamIo,
+    e: nv_stx_object_io::pipeline::get::GetError,
+    req: [u8; 16],
+    spot: GetSpot,
+) -> proto::ResponseEnvelope {
+    if matches!(e, nv_stx_object_io::pipeline::get::GetError::Backpressure) {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let (pool, free_streams) = engine.backpressure_view();
+            // s629p: what holds the GET streams, one pass over the read path's slots, only on a logged refusal
+            let holders = engine.stream_holders();
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            warn_get_backpressure(&GetRefusal {
+                req,
+                spot,
+                relay_occ,
+                pool,
+                free_streams,
+                holders: &holders,
+                total,
+                suppressed,
+            });
+        }
+    }
+    failure(RpcStatus::Failed, &e.into_error())
+}
+
+/// What one logged GET `Backpressure` refusal saw ([`warn_get_backpressure`]).
+struct GetRefusal<'a> {
+    req: [u8; 16],
+    spot: GetSpot,
+    relay_occ: Option<nv_stx_kernel::resources::buffers::PoolStats>,
+    pool: nv_stx_kernel::resources::buffers::PoolStats,
+    free_streams: usize,
+    holders: &'a nv_stx_object_io::pipeline::read::StreamHolders,
+    total: u64,
+    suppressed: u64,
+}
+
+/// The `serve.get_backpressure` WARN. `in_flight` is the refused request's own windows (always 0 at `open`); the
+/// `streams_*` fields are engine-wide: the read path's stream slots per state (`serving` = `open_idle` + `reading`),
+/// the windows in flight over all of them, the last acquire and release sites with their ages, the oldest held slot
+/// and the held slots per `state@site`. Static site names and counts only: no key, credential or object name.
+///
+/// SEAM-18 §3.4's log encoder keeps at most 32 fields of a record (`nv_stx_telemetry::log::MAX_FIELDS`, `target`
+/// included) and marks the rest `trunc`: this line has exactly 32, so the site-and-age values are packed as text
+/// (`site@<n>ms`; the oldest as `state@site held_ms=<n> site_age_ms=<n>`) and the slot count is the startup INFO's
+/// `get_streams`. A field is added here only in exchange for one taken out.
+fn warn_get_backpressure(r: &GetRefusal<'_>) {
+    let (h, spot) = (r.holders, r.spot);
+    let site_age =
+        |s: nv_stx_object_io::pipeline::read::SiteAge| format!("{}@{}ms", s.site, s.age_ms);
+    let last_acquire = h.last_acquire.map(site_age);
+    let last_release = h.last_release.map(site_age);
+    let oldest = h.oldest.map(|o| {
+        format!(
+            "{}@{} held_ms={} site_age_ms={}",
+            o.state.name(),
+            o.site,
+            o.held_ms,
+            o.site_age_ms
+        )
+    });
+    tracing::warn!(
+        site = "serve.get_backpressure",
+        err.code = "ERR_RESERVE_EXHAUSTED",
+        status = RpcStatus::Failed.name(),
+        op = "GET",
+        req = %super::req_text(r.req),
+        phase = spot.phase,
+        relay = spot.relay,
+        slot_mode = spot.slot_mode,
+        window_seq = spot.seq,
+        sent_bytes = spot.sent,
+        in_flight = spot.in_flight,
+        relay_slots_in_use = ?r.relay_occ.map(|s| s.in_use),
+        relay_slots_limit = ?r.relay_occ.map(|s| s.slots),
+        free_streams = r.free_streams,
+        lease_slots = r.pool.slots,
+        lease_in_use = r.pool.in_use,
+        lease_refusals = r.pool.refusals,
+        lease_quarantined = r.pool.quarantined,
+        streams_serving = h.serving(),
+        streams_open_idle = h.open_idle,
+        streams_reading = h.reading,
+        streams_ended_held = h.ended_held,
+        streams_draining = h.draining,
+        streams_inflight_windows = h.inflight_windows,
+        streams_acquired_total = h.acquired_total,
+        last_acquire = last_acquire.as_deref(),
+        last_release = last_release.as_deref(),
+        oldest_held = oldest.as_deref(),
+        held_by_site = %h.by_site_text(),
+        refused_total = r.total,
+        suppressed = r.suppressed,
+        "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
+    );
+}
+
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
 /// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
@@ -4079,7 +4336,17 @@ impl<S: ExecSource> SessionExec<S> {
                 tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
                 return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
             }
-            Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
+            Err(e) => {
+                let spot = GetSpot {
+                    phase: "open",
+                    relay,
+                    slot_mode: false,
+                    seq: 0,
+                    sent: 0,
+                    in_flight: 0,
+                };
+                return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+            }
         };
         let meta = *get.meta();
         let head = get.head();
@@ -4091,11 +4358,33 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
         // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
         // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
-        if let Some(g) = self.host.get_admit.as_ref()
-            && let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head)
-        {
-            tracing::info!(code = %c, "exec: GET refused by get.admit");
-            return code(status, c);
+        if let Some(g) = self.host.get_admit.as_ref() {
+            if let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
+        } else if let Some(r) = self.host.resolver.as_ref() {
+            // S2.7 3e: on a product start the bucket's records decide, and a bound binding's own worker answers
+            let md: Vec<(&[u8], &[u8])> = head
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let view = nv_stx_extension_api::dispatch::MetadataView {
+                content_type: &head.content_type,
+                user_metadata: &md,
+            };
+            let rt = &self.host.rt;
+            if let Err((status, c)) = super::put_admit::get_admit_resolved(
+                r,
+                self.host.meta.authority(),
+                |f| rt.block_on(f),
+                &a.ctx,
+                view,
+            ) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
@@ -4177,6 +4466,8 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
+        // s629p (diagnostics only): the stream's holder is past Accepted, streaming
+        get.mark_holder(HOLDER_ACCEPTED);
         let mut seq: u32 = 0;
         let mut offset = meta.range.start();
         let mut sent: u64 = 0;
@@ -4225,6 +4516,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // nothing can be read until the lb grants another slot: wait for its grant
                 if get.starved() {
+                    // s629p (diagnostics only): the stream's holder waits for the lb's next slot grant
+                    get.mark_holder(HOLDER_AWAIT_GRANT);
                     let waited = std::time::Instant::now();
                     let ev = match io.recv_event() {
                         Ok(ev) => ev,
@@ -4250,7 +4543,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "slot",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
                 let view_len = lease.view().len();
@@ -4316,7 +4619,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 for (i, chunk) in lease.view().chunks(window).enumerate() {
                     let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
@@ -4333,7 +4646,15 @@ impl<S: ExecSource> SessionExec<S> {
                         }
                     } else if !io.send_window(seq, offset, chunk, crc32c) {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                        return send_lost(io);
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return send_lost_at(io, a.dedupe.request_id, spot);
                     }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
@@ -4342,10 +4663,20 @@ impl<S: ExecSource> SessionExec<S> {
                 lease.release();
             }
         }
+        // s629p (diagnostics only): the stream's holder sends StreamEnd
+        get.mark_holder(HOLDER_STREAM_END);
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
-            return send_lost(io);
+            let spot = GetSpot {
+                phase: "end",
+                relay,
+                slot_mode,
+                seq,
+                sent,
+                in_flight: get.in_flight(),
+            };
+            return send_lost_at(io, a.dedupe.request_id, spot);
         }
         // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {
@@ -4365,6 +4696,7 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         early_windows: u32,
         io: &mut dyn StreamIo,
+        resolved: Option<super::pre_publish::PrePublishGate>,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
@@ -4461,9 +4793,16 @@ impl<S: ExecSource> SessionExec<S> {
                 }),
             stamp: self.host.stamp,
             early_windows,
-            pre_publish: self.host.pre_publish.clone(),
+            // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's
+            pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
+            // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
+            hook_audit: self
+                .host
+                .s1
+                .clone()
+                .map(|s| s as Arc<dyn super::hook_denied::DenialSink>),
             put_zero_copy: self.host.put_zero_copy,
         };
         match route_put(args, io) {
@@ -4551,6 +4890,7 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
                         .put_bucket_versioning(
                             &md_scope,
+                            &scope,
                             *bucket,
                             &t.document,
                             super::versioning::installed(),
@@ -5692,6 +6032,7 @@ impl<S: ExecSource> SessionExec<S> {
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
+        scope: &NamespaceScope,
         bucket: BucketId,
         document: &[u8],
         provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
@@ -5707,16 +6048,19 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
-        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+        // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
+        // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
+        // later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = super::bench_ack::versioning_gates(
+            &self.host.rt,
             self.host.bench.as_deref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
+            scope,
             bucket,
             md_scope.deadline(),
-        )) {
+        ) {
             let status = engine_status(&e);
             tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
             return failure(status, &e);
@@ -6536,6 +6880,38 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
+        // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
+        // binding's own worker); a refusal answers before anything is assembled or published
+        // SEAM-21 INV-ADM-48: a bound Complete holds its plugin_jobs slot (`_job_slot`) until this function returns,
+        // its publication included, as a PUT does
+        let (resolved, _job_slot) = match (
+            self.host.pre_publish.is_none(),
+            self.host.resolver.as_ref(),
+        ) {
+            (true, Some(r)) => {
+                let rt = &self.host.rt;
+                // S3.7: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let audit = self
+                    .host
+                    .s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
+                match super::put_admit::complete_pre_publish_resolved_audited(
+                    audit,
+                    r,
+                    self.host.meta.authority(),
+                    |f| rt.block_on(f),
+                    &a.ctx,
+                ) {
+                    Ok(g) => g,
+                    Err((status, c)) => {
+                        tracing::info!(code = %c, "exec: Complete refused by its bucket's bindings");
+                        return code(status, c);
+                    }
+                }
+            }
+            _ => (None, None),
+        };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
         // is data-path because main's product crash replay reads carriers on every build)
@@ -6549,7 +6925,8 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
             expected_head.is_some() || t.if_none_match_any,
-        ) {
+        ) && resolved.is_none()
+        {
             let tmpl = CompleteRequest {
                 expected_head: None,
                 if_none_match_any: false,
@@ -6648,7 +7025,7 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
-            super::spans::collect(|| match host.pre_publish.as_ref() {
+            super::spans::collect(|| match resolved.as_ref().or(host.pre_publish.as_ref()) {
                 None => host
                     .rt
                     .block_on(complete_upload(host.meta.authority(), &req)),
@@ -7223,8 +7600,9 @@ pub(crate) fn fenced_lock_txn<T>(
     deadline: nv_stx_errors::Deadline,
     txn: impl FnOnce() -> Result<T, NvStxError>,
 ) -> Result<Result<T, NvStxError>, NvStxError> {
-    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
-    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished, except one a
+    // writer lock refused and S6.24 slice 3 retries (its lock's heartbeat and release never wait on that retry)
+    let fence = super::bench_ack::fence_lock_op(bench, bucket, key.as_bytes(), deadline)?;
     let done = txn();
     drop(fence);
     Ok(done)
@@ -7273,7 +7651,12 @@ fn gated_complete<S: ExecSource>(
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
 ) -> Result<CompleteOutcome, NvStxError> {
-    complete_gated_with(g, req, |req, gate| {
+    // S3.7 task 4b: the gate's refusal also goes to the S1 writer as ext.hook.denied, never changing it
+    let audit = host
+        .s1
+        .as_deref()
+        .map(|s| s as &dyn super::hook_denied::DenialSink);
+    complete_gated_audited(audit, g, req, |req, gate| {
         host.rt
             .block_on(complete_upload_gated(host.meta.authority(), req, gate))
     })
@@ -7296,6 +7679,17 @@ type CompleteGate<'g> = dyn Fn(
 /// version transaction on that transaction's own reads of the BucketRecord and policy stripe 0 (WP-D2-03 task 4, Q3
 /// (c); SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): an answer whose pipeline or policy generation moved publishes nothing.
 pub(super) fn complete_gated_with<R>(
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+    complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
+) -> Result<R, NvStxError> {
+    complete_gated_audited(None, g, req, complete)
+}
+
+/// [`complete_gated_with`], whose answer gate also hands its refusal to `audit` as `ext.hook.denied` (S3.7 task 4b;
+/// [`super::hook_denied`]); the refusal the gate returns is unchanged.
+pub(super) fn complete_gated_audited<R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
@@ -7325,7 +7719,10 @@ pub(super) fn complete_gated_with<R>(
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
         )
-        .map_err(|(_, code)| NvStxError::builder(code).build())
+        .map_err(|(_, code)| {
+            super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
+            NvStxError::builder(code).build()
+        })
     };
     complete(req, &gate)
 }
@@ -7773,10 +8170,12 @@ impl<S: ExecSource> SessionExec<S> {
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
                 // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
-                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
-                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
-                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
-                let gate = Arc::clone(&self.host.gate);
+                // call, no span (INV-EXT-38; task 3 (2b)). S2.7 3e: a product start's resolver reads the records and
+                // runs a bound binding's own worker (put.admit here, object.pre-publish at W5). A bed with no gate
+                // provider (no `[dev_gate]`) runs no gate and reads no record, so a benchmark bed's PUT path is
+                // unchanged; bindings are seeded only on a dev-gate bed (INV-EXT-79's limit on the bed, named in
+                // binding_gate)
+                let gate = self.host.gate.clone();
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -7784,16 +8183,35 @@ impl<S: ExecSource> SessionExec<S> {
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
                 let rt = self.host.rt.clone();
-                match super::put_admit::then_put(
-                    &*gate,
-                    package,
-                    optional,
-                    package.map(|_| (list.as_deref(), meta.authority())),
-                    |f| rt.block_on(f),
-                    &ctx,
-                    t,
-                    || self.put(admitted, scope, early, io),
-                ) {
+                // S3.7 task 4b: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let s1 = self.host.s1.clone();
+                let audit = s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
+                let answer = match (gate, self.host.resolver.clone()) {
+                    (Some(gate), _) => super::put_admit::then_put_audited(
+                        audit,
+                        &*gate,
+                        package,
+                        optional,
+                        package.map(|_| (list.as_deref(), meta.authority())),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        || self.put(admitted, scope, early, io, None),
+                    ),
+                    (None, Some(r)) => super::put_admit::then_put_resolved_audited(
+                        audit,
+                        &r,
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        |pre| self.put(admitted, scope, early, io, pre),
+                    ),
+                    (None, None) => Ok(self.put(admitted, scope, early, io, None)),
+                };
+                match answer {
                     Ok(answer) => answer,
                     Err((status, c)) => {
                         tracing::info!(code = %c, "exec: PUT refused by put.admit");
@@ -7835,7 +8253,7 @@ impl<S: ExecSource> SessionExec<S> {
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
-                self.put(admitted, scope, 0, io)
+                self.put(admitted, scope, 0, io, None)
             }
             (
                 Some(px::target_identity::Kind::Upload(t)),
@@ -7844,7 +8262,33 @@ impl<S: ExecSource> SessionExec<S> {
                     upload_id,
                     op,
                 },
-            ) => self.upload(&admitted, t, generation, upload_id, op),
+            ) => {
+                // S2.7 3e (review M1, the XO's fail-closed ruling): on a resolving host, a CreateMultipartUpload on a
+                // bucket whose put.admit binding runs is refused before the upload is stored (nothing minted here,
+                // nothing written), as is one whose plan refuses or whose records cannot be read: no hook covers the
+                // parts yet, so the upload would carry bytes past put.admit. An Abort, a bed's dev gate and a bed with
+                // no gate are unchanged
+                if let (UploadOp::Create, None, Some(_)) =
+                    (op, self.host.gate.as_ref(), self.host.resolver.as_ref())
+                {
+                    let meta = self.host.meta.clone();
+                    let rt = self.host.rt.clone();
+                    let ctx = Arc::clone(&admitted.ctx);
+                    return match super::put_admit::create_upload_resolved(
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        || self.upload(&admitted, t, generation, upload_id, op),
+                    ) {
+                        Ok(answer) => answer,
+                        Err((status, c)) => {
+                            tracing::info!(code = %c, "exec: CreateMultipartUpload refused by its bucket's bindings");
+                            code(status, c)
+                        }
+                    };
+                }
+                self.upload(&admitted, t, generation, upload_id, op)
+            }
             (
                 Some(px::target_identity::Kind::Complete(t)),
                 AdmittedTarget::Complete {
@@ -8562,6 +9006,138 @@ mod tests {
             send_lost(&lost),
             code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
         );
+    }
+
+    /// s629p-lb-reserve-exhausted-503: the `serve.get_backpressure` WARN is one whole `nvstx.log.v1` line that names
+    /// what holds the GET streams (engine-wide per-state counts, the GETs serving, the windows in flight, the last
+    /// acquire and release sites with their ages, the oldest holder, the held slots per `state@site`), beside the
+    /// refused request's own `in_flight` (0 at `open`). No field is written `[redacted]`. The snapshot is the one
+    /// nv-stx-object-io's `s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end` takes at its refusal.
+    #[test]
+    fn the_get_backpressure_warn_names_the_stream_holders() {
+        use nv_stx_kernel::resources::buffers::PoolStats;
+        use nv_stx_object_io::pipeline::get::GET_OPEN_SITE;
+        use nv_stx_object_io::pipeline::read::{
+            HeldStream, SiteAge, StreamHolders, StreamState, sites,
+        };
+        use std::sync::Mutex;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl crate::log::LineSink for Buf {
+            fn write_line(&self, line: &[u8]) {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(line);
+                }
+            }
+        }
+        // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
+        let holders = StreamHolders {
+            streams: 2,
+            draining: 2,
+            inflight_windows: 4,
+            acquired_total: 2,
+            last_acquire: Some(SiteAge {
+                site: GET_OPEN_SITE,
+                age_ms: 61,
+            }),
+            oldest: Some(HeldStream {
+                state: StreamState::Draining,
+                site: sites::STREAM_DROP,
+                held_ms: 112,
+                site_age_ms: 3,
+            }),
+            by_site: vec![(StreamState::Draining, sites::STREAM_DROP, 2)],
+            ..StreamHolders::default()
+        };
+        let stats = |slots, in_use| PoolStats {
+            slots,
+            in_use,
+            grants: 0,
+            refusals: 0,
+            stale_refused: 0,
+            quarantined: 0,
+        };
+        let refusal = GetRefusal {
+            req: [0x44; 16],
+            spot: GetSpot {
+                phase: "open",
+                relay: true,
+                slot_mode: false,
+                seq: 0,
+                sent: 0,
+                in_flight: 0,
+            },
+            relay_occ: Some(stats(4, 0)),
+            pool: stats(288, 0),
+            free_streams: 0,
+            holders: &holders,
+            total: 1,
+            suppressed: 0,
+        };
+        // a later refusal, after a slot was freed: every field present
+        let released = StreamHolders {
+            released_total: 1,
+            last_release: Some(SiteAge {
+                site: sites::DRAIN_EMIT,
+                age_ms: 5,
+            }),
+            ..holders.clone()
+        };
+        let later = GetRefusal {
+            holders: &released,
+            total: 2,
+            ..refusal
+        };
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            warn_get_backpressure(&refusal);
+            warn_get_backpressure(&later);
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let r: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r["sev"], "WARN", "{text}");
+        let f = &r["f"];
+        assert_eq!(f["site"], "serve.get_backpressure", "{text}");
+        assert_eq!(f["in_flight"], 0, "{text}");
+        assert_eq!(f["free_streams"], 0, "{text}");
+        for (name, want) in [
+            ("streams_serving", 0),
+            ("streams_open_idle", 0),
+            ("streams_reading", 0),
+            ("streams_ended_held", 0),
+            ("streams_draining", 2),
+            ("streams_inflight_windows", 4),
+            ("streams_acquired_total", 2),
+            ("refused_total", 1),
+            ("suppressed", 0),
+        ] {
+            assert_eq!(f[name], want, "{name}: {text}");
+        }
+        assert_eq!(f["last_acquire"], "get.open_session@61ms", "{text}");
+        assert_eq!(
+            f["oldest_held"], "draining@read.stream_drop held_ms=112 site_age_ms=3",
+            "{text}"
+        );
+        assert_eq!(f["held_by_site"], "draining@read.stream_drop=2", "{text}");
+        // nothing released yet: the release field is absent, never a made-up value
+        assert!(f.get("last_release").is_none(), "{text}");
+        // the second line carries every field (32, the encoder's most): none dropped, nothing truncated
+        let r: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let f = r["f"].as_object().unwrap();
+        assert_eq!(f.len(), nv_stx_telemetry::log::MAX_FIELDS, "{text}");
+        assert_eq!(f["last_release"], "read.drain_emit@5ms", "{text}");
+        assert_eq!(f["refused_total"], 2, "{text}");
+        assert_eq!(f["suppressed"], 0, "{text}");
+        assert!(!text.contains("\"trunc\""), "{text}");
+        assert!(!text.contains("[redacted]"), "{text}");
     }
 
     /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.

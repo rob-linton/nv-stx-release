@@ -293,6 +293,14 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     tenant show --tenant <tenant_id>   (--authority cluster)\n          \
+     tenant list   (--authority cluster)\n          \
+     namespace show --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     namespace list --tenant <tenant_id>   (--authority cluster)\n          \
+     bucket show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     bucket list --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     user show --tenant <tenant_id> --user <principal_id>   (--authority cluster)\n          \
+     user list --tenant <tenant_id>   (--authority cluster)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
@@ -442,6 +450,14 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("tenant show", "tenants.get"),
+    ("tenant list", "tenants.list"),
+    ("namespace show", "namespaces.get"),
+    ("namespace list", "tenants.namespaces.list"),
+    ("bucket show", "namespaces.buckets.get"),
+    ("bucket list", "namespaces.buckets.list"),
+    ("user show", "tenants.users.get"),
+    ("user list", "tenants.users.list"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     ("metrics", "namespaces.observability.metrics.get"),
@@ -793,6 +809,9 @@ pub(crate) enum Command {
         namespace: String,
         bucket_id: String,
     },
+    /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list`, cluster authority
+    /// only, as `bucket versions`. One `GET` of the registry row's path; the JSON body is printed.
+    Inventory(Inventory),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
@@ -1687,6 +1706,121 @@ fn with_query(path: &str, words: &[(&str, Option<&str>)]) -> String {
     }
 }
 
+/// One read-only inventory verb (S4.19 task 1, WP-D3-19), each ID a checked SEAM-02 text so no value can reshape the
+/// target. The namespace and bucket rows take no tenant: the agent fills the caller's home tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Inventory {
+    /// `tenant show --tenant <id>`: `GET /v1/tenants/{tenant_id}` (`tenants.get`).
+    TenantShow { tenant: String },
+    /// `tenant list`: `GET /v1/tenants` (`tenants.list`).
+    TenantList,
+    /// `namespace show --namespace <id>`: `GET /v1/namespaces/{namespace_id}` (`namespaces.get`).
+    NamespaceShow { namespace: String },
+    /// `namespace list --tenant <id>`: `GET /v1/tenants/{tenant_id}/namespaces` (`tenants.namespaces.list`).
+    NamespaceList { tenant: String },
+    /// `bucket show --namespace <id> --bucket-id <id>`: `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}`
+    /// (`namespaces.buckets.get`).
+    BucketShow {
+        namespace: String,
+        bucket_id: String,
+    },
+    /// `bucket list --namespace <id>`: `GET /v1/namespaces/{namespace_id}/buckets` (`namespaces.buckets.list`).
+    BucketList { namespace: String },
+    /// `user show --tenant <id> --user <id>`: `GET /v1/tenants/{tenant_id}/users/{user_id}` (`tenants.users.get`).
+    UserShow { tenant: String, user: String },
+    /// `user list --tenant <id>`: `GET /v1/tenants/{tenant_id}/users` (`tenants.users.list`).
+    UserList { tenant: String },
+}
+
+impl Inventory {
+    /// `<noun> <verb>` with the ID options given: an option the verb does not take, a missing one or an ID of the
+    /// wrong kind is a usage error.
+    fn parse(
+        noun: &str,
+        verb: &str,
+        tenant: Option<&str>,
+        namespace: Option<&str>,
+        bucket_id: Option<&str>,
+        user: Option<&str>,
+    ) -> Result<Self, String> {
+        let takes: &[&str] = match (noun, verb) {
+            ("tenant", "show") | ("namespace", "list") | ("user", "list") => &["--tenant"],
+            ("tenant", "list") => &[],
+            ("namespace", "show") | ("bucket", "list") => &["--namespace"],
+            ("bucket", "show") => &["--namespace", "--bucket-id"],
+            ("user", "show") => &["--tenant", "--user"],
+            _ => return Err(format!("`{noun} {verb}` is not an inventory verb")),
+        };
+        let given = [
+            ("--tenant", tenant),
+            ("--namespace", namespace),
+            ("--bucket-id", bucket_id),
+            ("--user", user),
+        ];
+        if let Some((flag, _)) = given
+            .iter()
+            .find(|(f, v)| v.is_some() && !takes.contains(f))
+        {
+            return Err(format!("{flag} does not belong to `{noun} {verb}`"));
+        }
+        // each value goes into the request target: only checked text, never percent-encoded
+        let id = |flag: &str, v: Option<&str>| -> Result<String, String> {
+            let v = v.ok_or_else(|| format!("`{noun} {verb}` needs {}", takes.join(" and ")))?;
+            let (ok, kind) = match flag {
+                "--tenant" => (TenantId::parse_text(v).is_ok(), "a tenant ID (tn_…)"),
+                "--namespace" => (NamespaceId::parse_text(v).is_ok(), "a namespace ID (ns_…)"),
+                "--bucket-id" => (BucketId::parse_text(v).is_ok(), "a bucket ID (bk_…)"),
+                _ => (PrincipalId::parse_text(v).is_ok(), "a principal ID (pr_…)"),
+            };
+            ok.then(|| v.to_owned())
+                .ok_or_else(|| format!("{flag} {v} is not {kind}"))
+        };
+        Ok(match (noun, verb) {
+            ("tenant", "show") => Self::TenantShow {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("tenant", _) => Self::TenantList,
+            ("namespace", "show") => Self::NamespaceShow {
+                namespace: id("--namespace", namespace)?,
+            },
+            ("namespace", _) => Self::NamespaceList {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("bucket", "show") => Self::BucketShow {
+                namespace: id("--namespace", namespace)?,
+                bucket_id: id("--bucket-id", bucket_id)?,
+            },
+            ("bucket", _) => Self::BucketList {
+                namespace: id("--namespace", namespace)?,
+            },
+            ("user", "show") => Self::UserShow {
+                tenant: id("--tenant", tenant)?,
+                user: id("--user", user)?,
+            },
+            _ => Self::UserList {
+                tenant: id("--tenant", tenant)?,
+            },
+        })
+    }
+
+    /// The `GET` target: the registry row's path template with the checked IDs.
+    fn target(&self) -> String {
+        match self {
+            Self::TenantShow { tenant } => format!("/v1/tenants/{tenant}"),
+            Self::TenantList => "/v1/tenants".to_owned(),
+            Self::NamespaceShow { namespace } => format!("/v1/namespaces/{namespace}"),
+            Self::NamespaceList { tenant } => format!("/v1/tenants/{tenant}/namespaces"),
+            Self::BucketShow {
+                namespace,
+                bucket_id,
+            } => format!("/v1/namespaces/{namespace}/buckets/{bucket_id}"),
+            Self::BucketList { namespace } => format!("/v1/namespaces/{namespace}/buckets"),
+            Self::UserShow { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}"),
+            Self::UserList { tenant } => format!("/v1/tenants/{tenant}/users"),
+        }
+    }
+}
+
 /// The target of a single-`GET` command; `None` for the commands that build their own requests.
 pub(crate) fn get_target(c: &Command) -> Option<String> {
     match c {
@@ -1775,6 +1909,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         } => Some(nv_stx_mgmt_api::version_counts::version_counts_target(
             namespace, bucket_id, tenant,
         )),
+        Command::Inventory(i) => Some(i.target()),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -2189,6 +2324,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut content_type = None;
     // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
     let mut bucket_id = None;
+    // S4.19 task 1: `user show`'s user, by principal ID
+    let mut user = None;
     // S4.2 h: `search`'s size range
     let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
@@ -2300,6 +2437,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--bucket-id" => &mut bucket_id,
+            "--user" => &mut user,
             "--prefix" => &mut prefix,
             "--login" => &mut login,
             "--roles" => &mut roles,
@@ -2698,6 +2836,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 bucket_id: b.to_owned(),
             }
         }
+        (
+            [
+                noun @ ("tenant" | "namespace" | "bucket" | "user"),
+                verb @ ("show" | "list"),
+            ],
+            None,
+        ) => Command::Inventory(Inventory::parse(
+            noun, verb, tenant, namespace, bucket_id, user,
+        )?),
         (["system", "metrics"], None) => Command::SystemMetrics,
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
@@ -2978,7 +3125,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
-                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `tenant show --tenant <id>`, `tenant list`, `namespace show --namespace <id>`, \
+                 `namespace list --tenant <id>`, `bucket show --namespace <id> --bucket-id <id>`, \
+                 `bucket list --namespace <id>`, `user show --tenant <id> --user <id>`, `user list --tenant <id>`, \
+                 `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -3015,14 +3166,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
             command,
-            Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::Search(_)
+                | Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::Inventory(_)
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and the `tenant`, \
+             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch` and \
+             `metrics`, whose tenant is the caller's own)"
                 .to_owned(),
         );
+    }
+    if user.is_some() && !matches!(command, Command::Inventory(Inventory::UserShow { .. })) {
+        return Err("--user belongs to `user show` only".to_owned());
     }
     if (count_value.is_some() || duration.is_some())
         && !matches!(command, Command::RacksWatch { .. })
@@ -3046,10 +3204,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if bucket_id.is_some()
         && !matches!(
             command,
-            Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::Inventory(Inventory::BucketShow { .. })
         )
     {
-        return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
+        return Err(
+            "--bucket-id belongs to `index list`, `bucket versions` and `bucket show` only"
+                .to_owned(),
+        );
     }
     // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
     if password_ssm.is_some() {

@@ -1747,6 +1747,7 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
             instance_generation: 3,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         }],
     };
     let gate = capability_gate_of(
@@ -1842,6 +1843,7 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -1907,6 +1909,86 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
     );
 }
 
+/// SKEW-STALE-READ (nv-stx5's Q2 (a), the SEAM-03 co-owners' conditions 1 and 2) through CP-019's put: ALLOW, X's
+/// windowless flag, set by its creating join at floor 2, survives an UNRELATED member's CAS (Y joins over the record it
+/// decoded) and X then clears it itself. DENY: a write by Y that drops X's flag (what a re-encode by a binary without
+/// tag 6 would do) is `MD_SCOPE_VIOLATION`, nothing written; a flag-carrying record at floor 1 is never stored; X setting
+/// its flag again outside a join is `MD_SCOPE_VIOLATION`.
+#[test]
+fn skew_the_windowless_flag_survives_an_unrelated_cas_and_only_its_member_clears_it() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, decode_cluster_membership,
+    };
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    let joining = |n: [u8; 16], g: u64, windowless_acks: bool| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 2,
+        fenced_at_generation: 0,
+        windowless_acks,
+    };
+    let key = cluster_membership_key().unwrap();
+    let mut store: Option<Vec<u8>> = None;
+    let run = |store: &mut Option<Vec<u8>>,
+               writer: [u8; 16],
+               expected: Option<u64>,
+               new: &ClusterMembership| {
+        let r = cluster_membership_apply(&key, store.as_deref(), &writer, expected, new);
+        if let Ok((_, v)) = &r {
+            *store = Some(v.clone());
+        }
+        r.map(|(rev, _)| rev).map_err(|e| e.code())
+    };
+    // DENY: the flag under floor 1 is never stored
+    let low = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(X, 1, true)],
+    };
+    assert!(run(&mut store, X, None, &low).is_err());
+    assert_eq!(store, None);
+    // ALLOW: X creates the record alone, windowless, at floor 2
+    let created = ClusterMembership {
+        protocol_floor: 2,
+        ..low
+    };
+    assert_eq!(run(&mut store, X, None, &created), Ok(1));
+    // ALLOW: Y joins over the record it decoded: X's flag survives
+    let (read, rev) = decode_cluster_membership(&key, store.as_deref().unwrap()).unwrap();
+    let mut y_joined = read.clone();
+    y_joined.members.push(joining(Y, 1, false));
+    assert_eq!(run(&mut store, Y, Some(rev), &y_joined), Ok(2));
+    let (read, rev) = decode_cluster_membership(&key, store.as_deref().unwrap()).unwrap();
+    assert!(
+        read.member(&X).unwrap().windowless_acks,
+        "X's flag lost to Y's CAS"
+    );
+    // DENY: Y writing X's entry without the flag (a tag-6-blind re-encode)
+    let snapshot = store.clone();
+    let mut dropped = read.clone();
+    dropped.members[0].windowless_acks = false;
+    dropped.members[1].state = MemberState::Active as i32;
+    assert_eq!(
+        run(&mut store, Y, Some(rev), &dropped),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    assert_eq!(store, snapshot, "a refused write wrote");
+    // ALLOW: X clears its own flag
+    let mut cleared = read.clone();
+    cleared.members[0].windowless_acks = false;
+    assert_eq!(run(&mut store, X, Some(rev), &cleared), Ok(3));
+    // DENY: X sets it again outside a join (same generation, Joining)
+    let snapshot = store.clone();
+    assert_eq!(
+        run(&mut store, X, Some(3), &read),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    assert_eq!(store, snapshot);
+}
+
 /// S6.23 M6a: `release_apply`, the pure half of `release_member` (the pessimistic transaction around it reads the
 /// keys locked, puts the bytes and commits). ALLOW: X releases Y, unchanged since the observation: the record at the next
 /// revision with Y Fenced at its lease generation and the epoch + 1, Y's lease row fenced, its window row settled and
@@ -1928,6 +2010,7 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rec = ClusterMembership {
         cluster_epoch: 3,
@@ -2061,17 +2144,19 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::node_window::NodeWindow;
     const X: [u8; 16] = [0x58; 16];
     const Y: [u8; 16] = [0x59; 16];
+    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
-        protocol_floor: 1,
+        protocol_floor: if y.windowless_acks { 2 } else { 1 },
         created_on_empty: empty,
         members: vec![
             Member {
                 node: X.to_vec(),
                 state: MemberState::Active as i32,
                 instance_generation: 1,
-                protocol: 1,
+                protocol: if y.windowless_acks { 2 } else { 1 },
                 fenced_at_generation: 0,
+                windowless_acks: false,
             },
             y,
         ],
@@ -2082,6 +2167,7 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         instance_generation: 5,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rkey = cluster_membership_key().unwrap();
     let lkey = member_lease_key(&Y).unwrap();
@@ -2185,10 +2271,41 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         ReleaseOutcome::Released { .. }
     ));
     // the rule itself
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true));
-    assert!(release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(release_allowed(false, true, true, false));
+    assert!(release_allowed(false, false, false, false));
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a victim declaring windowless acks is never released, whatever else holds
+    for (empty, lease, window) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        assert!(!release_allowed(empty, lease, window, true));
+    }
+    // q162 option A, DENY inside the transaction: an M-aware victim (lease row, no window row) whose entry declares
+    // windowless acks is NotAllowed, nothing written; ALLOW: the same victim with the flag cleared is released
+    let flagged_y = Member {
+        state: MemberState::Active as i32,
+        protocol: 2,
+        windowless_acks: true,
+        ..joining_y.clone()
+    };
+    for empty in [false, true] {
+        assert_eq!(
+            apply(empty, flagged_y.clone(), true, false),
+            (ReleaseOutcome::NotAllowed, Vec::new()),
+            "a flagged member was released (created_on_empty {empty})"
+        );
+    }
+    let cleared_y = Member {
+        windowless_acks: false,
+        ..flagged_y
+    };
+    assert!(matches!(
+        apply(false, cleared_y, true, false).0,
+        ReleaseOutcome::Released { .. }
+    ));
 }
 
 /// S6.23 M6b-1 (the XO's ruling q135; nv-stx3's SEAM-18 rulings of 16 November 2026): a release and its PROVISIONAL
@@ -2218,6 +2335,7 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rec = |empty: bool| ClusterMembership {
         cluster_epoch: 3,
@@ -2751,6 +2869,237 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     }
     // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
+}
+
+/// S3.5 (b) (SEAM-03 INV-MD-39; the SEAM-03 co-owner's ruling of 18 November 2026, the md.binding-settings pattern): on
+/// the store path a PluginBinding's header requires `md.binding-output` (SEAM-02 §3.12 0x0008) exactly when its body
+/// carries field 17 `output`. `check_caps_rule` runs on every write (the commit) and every read (`decode_record`).
+/// PRESERVE: a binding without output and no capability, one with output and the capability, and one with settings and
+/// output and both capabilities, are written and read back. DENY: the capability without field 17, and field 17
+/// without the capability (or under the settings capability only), are refused on write and on read. An older reader
+/// (this broker's known set without 0x0008) answers `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`.
+#[test]
+fn s35b_binding_output_capability_exactly_when_field_17_on_write_and_read() {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::binding_settings::BINDING_OUTPUT_CAP;
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingOutput, DesiredState, EffectiveState, HookMode, Subscription,
+    };
+    let a = scope(1, 2);
+    let key = PluginBindingKey::binding(
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        nv_stx_types::id::BindingId::from_bytes([0x44; 16]).unwrap(),
+        1,
+    )
+    .unwrap()
+    .encode(&a)
+    .unwrap();
+    let plain = PluginBinding {
+        binding_id: vec![0x44; 16],
+        generation: 1,
+        bucket_id: vec![0x42; 16],
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0xAB; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        ..Default::default()
+    };
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0x6D; 16]).unwrap();
+    let with = PluginBinding {
+        output: Some(BindingOutput::of(grant)),
+        ..plain.clone()
+    };
+    let both = PluginBinding {
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        ..with.clone()
+    };
+    let stored = |v: &PluginBinding, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<PluginBinding>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // PRESERVE: what the writer sets passes both paths
+    assert!(Record::required_caps(&plain).is_empty());
+    assert_eq!(Record::required_caps(&with), vec![BINDING_OUTPUT_CAP]);
+    assert_eq!(
+        Record::required_caps(&both),
+        vec![BINDING_SETTINGS_CAP, BINDING_OUTPUT_CAP]
+    );
+    for v in [&plain, &with, &both] {
+        let (write, bytes) = stored(v, Record::required_caps(v));
+        write.unwrap();
+        let back = decode_record::<PluginBinding>(&key, &bytes).unwrap().record;
+        assert_eq!(back, *v);
+    }
+    assert_eq!(
+        decode_record::<PluginBinding>(&key, &stored(&with, vec![BINDING_OUTPUT_CAP]).1)
+            .unwrap()
+            .record
+            .output
+            .unwrap()
+            .grant()
+            .unwrap(),
+        grant
+    );
+    // DENY: md.binding-output without field 17, and field 17 without it (or under md.binding-settings only)
+    for (v, caps) in [
+        (&plain, vec![BINDING_OUTPUT_CAP]),
+        (&with, vec![]),
+        (&both, vec![BINDING_SETTINGS_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<PluginBinding>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader (the known set before 0x0008) refuses a binding with output naming the capability it lacks
+    let (kh, _) = validate_key(&key).unwrap();
+    let older: Vec<u16> = KNOWN_CAPS
+        .iter()
+        .copied()
+        .filter(|c| *c != BINDING_OUTPUT_CAP)
+        .collect();
+    let bytes = stored(&with, vec![BINDING_OUTPUT_CAP]).1;
+    let refused = nv_stx_metadata::value::decode_value(&kh, &bytes, &older).unwrap_err();
+    assert_eq!(
+        code(&MdError::from(refused)),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    // a binding without output stays readable by that older reader
+    assert!(nv_stx_metadata::value::decode_value(&kh, &stored(&plain, vec![]).1, &older).is_ok());
+    assert!(KNOWN_CAPS.contains(&BINDING_OUTPUT_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
+}
+
+/// PluginBinding field 30 `created_by` (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.binding-output pattern):
+/// on the store path the header requires `md.binding-created-by` (SEAM-02 §3.12 0x0009) exactly when the body carries
+/// field 30. ALLOW: a binding without a creator and no capability, and one with a creator and the capability, are
+/// written and read back. DENY: the capability without field 30, and field 30 without it (or under md.binding-output
+/// only), are refused on write and on read. An older reader (this broker's known set without 0x0009) answers
+/// `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`, and still reads a binding without a creator.
+#[test]
+fn binding_created_by_capability_exactly_when_field_30_on_write_and_read() {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::binding_settings::{BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, Subscription,
+    };
+    let a = scope(1, 2);
+    let key = PluginBindingKey::binding(
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        nv_stx_types::id::BindingId::from_bytes([0x44; 16]).unwrap(),
+        1,
+    )
+    .unwrap()
+    .encode(&a)
+    .unwrap();
+    let plain = PluginBinding {
+        binding_id: vec![0x44; 16],
+        generation: 1,
+        bucket_id: vec![0x42; 16],
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0xAB; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        ..Default::default()
+    };
+    let with = PluginBinding {
+        created_by: Some(vec![0x7A; 16]),
+        ..plain.clone()
+    };
+    let stored = |v: &PluginBinding, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<PluginBinding>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // ALLOW: what the writer sets passes both paths
+    assert!(Record::required_caps(&plain).is_empty());
+    assert_eq!(Record::required_caps(&with), vec![BINDING_CREATED_BY_CAP]);
+    for v in [&plain, &with] {
+        let (write, bytes) = stored(v, Record::required_caps(v));
+        write.unwrap();
+        assert_eq!(
+            decode_record::<PluginBinding>(&key, &bytes).unwrap().record,
+            *v
+        );
+    }
+    // DENY: the capability without field 30, and field 30 without it (or under md.binding-output only)
+    for (v, caps) in [
+        (&plain, vec![BINDING_CREATED_BY_CAP]),
+        (&with, vec![]),
+        (&with, vec![BINDING_OUTPUT_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<PluginBinding>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader (the known set before 0x0009) refuses a binding with a creator, naming the capability it lacks
+    let (kh, _) = validate_key(&key).unwrap();
+    let older: Vec<u16> = KNOWN_CAPS
+        .iter()
+        .copied()
+        .filter(|c| *c != BINDING_CREATED_BY_CAP)
+        .collect();
+    let bytes = stored(&with, vec![BINDING_CREATED_BY_CAP]).1;
+    let refused = nv_stx_metadata::value::decode_value(&kh, &bytes, &older).unwrap_err();
+    assert_eq!(
+        code(&MdError::from(refused)),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    assert!(nv_stx_metadata::value::decode_value(&kh, &stored(&plain, vec![]).1, &older).is_ok());
+    assert!(KNOWN_CAPS.contains(&BINDING_CREATED_BY_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
 }
 
 /// S6.23 (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.lineage pattern): on the store path an ObjectHead's
@@ -3331,6 +3680,7 @@ mod rejoin_fixture {
             instance_generation: g,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 3,

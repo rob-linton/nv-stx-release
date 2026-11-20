@@ -862,6 +862,10 @@ impl MembershipPort for Port {
                     old.created_on_empty,
                     now.lease.is_some(),
                     now.windows.iter().any(Option::is_some),
+                    nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                        &old,
+                        victim.as_bytes(),
+                    ),
                 ) {
                     return Ok(ReleaseOutcome::NotAllowed);
                 }
@@ -1328,6 +1332,7 @@ impl World {
             release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),
             // the sim drains nobody
             pending: None,
+            windowless: None,
         };
         // S6.23 M4: the window's barrier waits on the membership while this process is Joining
         if self.cfg.m4_gate {

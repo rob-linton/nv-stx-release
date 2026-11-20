@@ -64,6 +64,12 @@ pub const ACTION_MEMBERSHIP_DRAIN: u32 = 114;
 /// S6.23 M9-2b: SEAM-17 MGT action code 115 `membership.remove` (granted by the XO, 16 November 2026): the action of a
 /// remove's REMOVED `top.membership.changed` record.
 pub const ACTION_MEMBERSHIP_REMOVE: u32 = 115;
+/// SKEW-STALE-READ (nv-stx3's R38, 18 November 2026): SEAM-17 MGT action code 133 `membership.seed`: a product storage
+/// node that found no ClusterMembership record created it from its signed catalog's `holders[]` (SEEDED record).
+pub const ACTION_MEMBERSHIP_SEED: u32 = 133;
+/// SKEW-STALE-READ (R38): SEAM-17 MGT action code 134 `membership.self_add`: a product storage node added its own entry
+/// to a record that did not name it (SELF_ADDED record).
+pub const ACTION_MEMBERSHIP_SELF_ADD: u32 = 134;
 /// S6.23 M6b-2: the system actor of the reconcile's records (the node's own system principal).
 pub const RECONCILE_ACTOR: &str = ACTOR_SERVICE;
 /// The infrastructure head's reserve budget: the T2 head's (SEAM-18 §3.9 fixes the tiers, a stream only its budget).
@@ -181,6 +187,66 @@ pub fn release_event(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> Result<Vec<
         tracing::error!(
             err.reason = e.reason(),
             "S6.23 M6b: the top.membership.changed record was refused by its codec; nothing is released"
+        );
+        NvStxError::builder(err::ERR_INTERNAL).build()
+    })
+}
+
+/// SKEW-STALE-READ (nv-stx3's R38): a product storage node's own write of the record that the record names
+/// [`SelfChange`]: SEEDED (it created the record) or SELF_ADDED (it added its own entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfChange {
+    /// The record was absent; the node created it (action 133, status SEEDED).
+    Seeded,
+    /// The record did not name the node; the node added its own entry (action 134, status SELF_ADDED).
+    SelfAdded,
+}
+
+/// SKEW-STALE-READ (R38): the encoded `top.membership.changed` record of a product node's own seed or self-add:
+/// infrastructure T2 at system scope, partition 0; source live `storage` on `node`; actor the system `nv-stx-storage`;
+/// target and member `node` itself; action 133 or 134; details the member and the record's cluster epoch as written,
+/// status SEEDED or SELF_ADDED, no release field and no count (DECLARED's field rules).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): nothing is written without its record.
+pub fn self_event(
+    change: SelfChange,
+    node: &[u8; 16],
+    cluster_epoch: u64,
+    ids: &ReleaseAuditIds,
+) -> Result<Vec<u8>, MdError> {
+    let (status, action) = match change {
+        SelfChange::Seeded => (proto::TopMembershipStatus::Seeded, ACTION_MEMBERSHIP_SEED),
+        SelfChange::SelfAdded => (
+            proto::TopMembershipStatus::SelfAdded,
+            ACTION_MEMBERSHIP_SELF_ADD,
+        ),
+    };
+    let mut ev = release_event_unencoded(
+        &ReleaseFacts {
+            writer: node,
+            victim: node,
+            cluster_epoch,
+            pending_buckets: 0,
+            release_tso: 0,
+        },
+        ids,
+    );
+    ev.action = action;
+    ev.details = Some(AuditDetails {
+        details: Some(Details::TopMembershipChanged(proto::TopMembershipChanged {
+            member: node.to_vec(),
+            cluster_epoch,
+            status: status as i32,
+            ..Default::default()
+        })),
+    });
+    encode(&ev).map_err(|e| {
+        tracing::error!(
+            err.reason = e.reason(),
+            action,
+            "SKEW-STALE-READ: the seed or self-add top.membership.changed record was refused by its codec; nothing is \
+             written"
         );
         NvStxError::builder(err::ERR_INTERNAL).build()
     })

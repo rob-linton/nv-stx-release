@@ -60,7 +60,9 @@ nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--fiel
 [--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
 nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--webhook-destinations <file.toml>]\n       \
-nv-stx-plugin dev --session <ds_…> --target <nd_…> --deploy <package.nvx> [--instance <name>, a provider only] \
+nv-stx-plugin dev --session <ds_…> --target <nd_…> --deploy <package.nvx> \
+(--bucket <ns_…>/<bk_…> [--deadline-ms <1-30000>] (--cluster-profile <p> | --cluster-endpoint <url> \
+--cluster-ca-file <f> --cluster-token-file <f>), a plugin | --instance <name>, a provider) \
 [--wait <s>] [--idempotency-key <key>] [--profile <p> | --endpoint <url> --pin <sha256:…> --token-file <f>] \
 [--nv-stxctl <exe>]\n       \
 nv-stx-plugin core bootstrap --package <core.nvx> [--deb <file>] --trust-policy <file.json> --host <h> \

@@ -219,11 +219,44 @@ pub fn route(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
+        crate::system_role_bindings::OPERATION => {
+            crate::system_role_bindings::create(&request, forward)
+        }
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
+        // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)
+        crate::plugin_binding::ENABLE_OPERATION => {
+            crate::plugin_binding::change(&request, forward, crate::plugin_binding::Verb::Enable)
+        }
+        crate::plugin_binding::DISABLE_OPERATION => {
+            crate::plugin_binding::change(&request, forward, crate::plugin_binding::Verb::Disable)
+        }
+        // the bucket owner's read of one binding (decided by CP-019, the same docs)
+        crate::plugin_binding::GET_OPERATION => crate::plugin_binding::get(&request, forward),
         // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
+        }
+        // S3.6 task 1: the tenant root's installation get and list (decided by CP-019, tenant_installation docs)
+        crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
+            crate::tenant_installation::read(&request, forward)
+        }
+        // S4.19 task 1: the tenant root's own tenant, get and list (decided by CP-019, tenants module docs)
+        crate::tenants::GET_OPERATION | crate::tenants::LIST_OPERATION => {
+            crate::tenants::read(&request, forward)
+        }
+        // S4.19 task 1 slice 2: a namespace's buckets, get and list (decided by CP-019, namespace_buckets module docs)
+        crate::namespace_buckets::GET_OPERATION | crate::namespace_buckets::LIST_OPERATION => {
+            crate::namespace_buckets::read(&request, forward)
+        }
+        // S4.19 task 1 slice 3: a tenant's users, get and list (decided by CP-019, tenant_users module docs)
+        crate::tenant_users::GET_OPERATION | crate::tenant_users::LIST_OPERATION => {
+            crate::tenant_users::read(&request, forward)
+        }
+        // S4.19 task 1 slice 4: a tenant's namespaces, list and get (decided by CP-019, tenant_namespaces module docs)
+        crate::tenant_namespaces::LIST_OPERATION | crate::tenant_namespaces::GET_OPERATION => {
+            crate::tenant_namespaces::read(&request, forward)
         }
         _ => return handle(family, method, body),
     };
