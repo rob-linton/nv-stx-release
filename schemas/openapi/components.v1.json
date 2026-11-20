@@ -2597,6 +2597,40 @@
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "PluginBindingConfigPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["schema_digest", "changes"],
+        "properties": {
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "changes": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op", "path"],
+              "properties": {
+                "op": { "type": "string", "enum": ["set", "unset"] },
+                "path": { "type": "string", "pattern": "^(/[a-z][a-z0-9_]{0,63})+$" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              }
+            }
+          }
+        }
+      },
+      "PluginBindingConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "required": ["revision", "schema_digest"],
+        "properties": {
+          "values": { "type": "object" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
       "PluginBindingView": {
         "type": "object",
         "additionalProperties": false,

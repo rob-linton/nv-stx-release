@@ -508,9 +508,10 @@ impl GuardedTxn for MemTxn<'_> {
         let mut staged = rows.clone();
         for w in self.writes {
             let (kh, _) = validate_key(&w.key)?;
+            // as CP-019's revision_of: the stored row read with the capabilities the broker knows (a binding with
+            // settings names md.binding-settings, which slice 4's config change deletes and supersedes)
             let current = staged
                 .get(&w.key)
-                // the broker's own revision read (`authority::revision_of`): every capability this binary knows
                 .map(|b| {
                     decode_value(&kh, b, crate::authority::KNOWN_CAPS)
                         .map(|v| v.header.record_revision)
