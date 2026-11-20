@@ -2614,6 +2614,9 @@ pub struct TikvAuthority {
 #[derive(Debug)]
 pub(crate) struct MemberFence {
     node: [u8; 16],
+    /// S6.23 MAJOR-B: this process's instance ID (`TikvAuthority::bind_member_instance`), the only instance a
+    /// HeldKeyMarker `0x1D` it writes may name; unset: every marker write refused.
+    instance: OnceLock<[u8; 16]>,
     fresh_ms: u64,
     renewed_ts: AtomicU64,
     logged: std::sync::atomic::AtomicBool,
@@ -3860,10 +3863,22 @@ impl TikvAuthority {
     pub fn install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
         let _ = self.member_fence.set(MemberFence {
             node: *node.as_bytes(),
+            instance: OnceLock::new(),
             fresh_ms,
             renewed_ts: AtomicU64::new(0),
             logged: std::sync::atomic::AtomicBool::new(false),
         });
+    }
+
+    /// (S6.23 MAJOR-B, H2 ruled (A)): binds this process's instance ID (its MemberLease `instance`) to the installed
+    /// membership fence, once: a HeldKeyMarker `0x1D` this authority commits must name exactly the fence's node and this
+    /// instance ([`crate::held_marker::marker_only`]). Answers whether `instance` is the bound one: `false` with no fence
+    /// installed, or when another instance was bound first (nothing changes).
+    pub fn bind_member_instance(&self, instance: [u8; 16]) -> bool {
+        let Some(f) = self.member_fence.get() else {
+            return false;
+        };
+        *f.instance.get_or_init(|| instance) == instance
     }
 
     /// (S6.23, XO design B): whether [`Self::install_member_fence`] ran (this process is a member's, so its start replay
@@ -4468,7 +4483,24 @@ impl TikvAuthority {
     /// authority not built by [`TikvAuthority::connect`].
     #[must_use]
     pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
-        self.meta_health.clone()
+        let reader = self.meta_health.clone()?;
+        // OQ-D0-17 (B) slice 3, pilot HIGH-2: the roll call's cluster roll lease goes through this authority's own TiKV
+        // client, its transactions in this broker's active set; outside a runtime there is none, and a hold then
+        // fails closed
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => Some(
+                reader.with_lease(std::sync::Arc::new(
+                    crate::meta_roll_lease::TikvRollLease::new(self.client.clone(), rt)
+                        .with_gc(self.gc.clone()),
+                )),
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    "cp019: no runtime to drive the cluster roll lease; every roll hold is refused"
+                );
+                Some(reader)
+            }
+        }
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
@@ -4963,6 +4995,50 @@ impl TikvTxn<'_> {
                 false
             }
         }
+    }
+
+    /// (S6.23 MAJOR-B): whether this `HeldKeyMarker` transaction's write set is markers of this process only
+    /// ([`crate::held_marker::marker_only`]), decided from the buffered writes before `apply` takes them.
+    fn held_marker_set(&self) -> Result<usize, &'static str> {
+        use crate::held_marker::{MarkerWrite, marker_only};
+        if !self.absent.is_empty() || !self.lease_rows.is_empty() {
+            return Err("guard keys or lease rows in the transaction");
+        }
+        let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
+            return Err("no namespace scope");
+        };
+        let fence = self.owner.member_fence.get();
+        let writes = self.buf.muts.iter().map(|m| MarkerWrite {
+            key: &m.key,
+            put: match &m.op {
+                Op::Put { body, .. } => Some(body.as_slice()),
+                Op::Delete => None,
+            },
+        });
+        marker_only(
+            writes,
+            (*t.as_bytes(), *n.as_bytes()),
+            fence.map(|f| f.node),
+            fence.and_then(|f| f.instance.get().copied()),
+        )
+    }
+
+    /// (S6.23 MAJOR-B; nv-stx5's yes, item 2): whether a commit the membership fence refused (`e`) is a HeldKeyMarker
+    /// write of this process's own markers (`decided`, [`Self::held_marker_set`]): the narrow exemption, so a released
+    /// process writes its markers BEFORE its rejoin. Logged at INFO when admitted.
+    fn fenced_markers(e: &MdError, decided: Option<usize>) -> bool {
+        if e.code() != md::MD_INSTANCE_FENCED {
+            return false;
+        }
+        let Some(markers) = decided else {
+            return false;
+        };
+        tracing::info!(
+            markers,
+            "S6.23 MAJOR-B: this released node's commit is its own HeldKeyMarker rows; admitted through its \
+             membership fence"
+        );
+        true
     }
 
     /// (S5.8 slice 2) Whether `R` is built, gated and decoded under the joined audit scope: a T2 audit family, once a
@@ -6277,6 +6353,24 @@ impl GuardedTxn for TikvTxn<'_> {
         let withdraw_only = fence_write_set(self.owner.member_fence.get().is_some(), || {
             self.withdraw_only_set()
         });
+        // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2): a HeldKeyMarker scope commits only markers naming
+        // this process's node and instance, fenced or not; that set alone passes the fence (below)
+        let held_markers =
+            if self.scope.purpose() == nv_stx_metadata::authority::ScopePurpose::HeldKeyMarker {
+                match self.held_marker_set() {
+                    Ok(n) => Some(n),
+                    Err(why) => {
+                        tracing::warn!(
+                            why,
+                            "S6.23 MAJOR-B: a HeldKeyMarker write set is refused; nothing written"
+                        );
+                        let e = NvStxError::builder(md::MD_SCOPE_VIOLATION).build();
+                        return Err(self.abort(e).await);
+                    }
+                }
+            } else {
+                None
+            };
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -6294,6 +6388,7 @@ impl GuardedTxn for TikvTxn<'_> {
                 )
                 .await
             && !Self::fenced_withdrawal(&e, withdraw_only)
+            && !Self::fenced_markers(&e, held_markers)
         {
             return Err(self.abort(e).await);
         }

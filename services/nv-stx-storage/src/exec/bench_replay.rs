@@ -187,6 +187,20 @@ pub(crate) trait ReplayPort {
     /// and nothing else of the namespace is (per-record, never the whole namespace's floor). A port without it keeps
     /// nothing.
     fn held(&self, _m: &ObjectMetaV1, _receipt: &DurabilityReceipt) {}
+    /// S6.23 MAJOR-B: `m` (carried by `receipt`) is a HELD answered PUT whose key a read must not call absent and no
+    /// local write may race (the membership fence refused it: `held`; or it could not be ordered: `held_unresolved`),
+    /// never a superseded withdrawal ([`super::held_keys::HeldKeys`]). A port without it keeps nothing.
+    /// `ctx` is the carrier's kernel-minted context (its namespace scopes the key's HeldKeyMarker write).
+    fn held_key(
+        &self,
+        _ctx: &std::sync::Arc<RequestContext>,
+        _m: &ObjectMetaV1,
+        _receipt: &DurabilityReceipt,
+    ) {
+    }
+    /// S6.23 MAJOR-B: the carrier of `commit` is resolved by this pass (published, withdrawn, found current, settled or
+    /// superseded): its key's held gate opens once no other held carrier names it. A port without it does nothing.
+    fn resolved(&self, _commit: &[u8; 16]) {}
     /// `job`'s marker, read only (an absent marker is never withdrawn).
     ///
     /// # Errors
@@ -641,6 +655,10 @@ pub(crate) struct Reconcile {
     /// absent head is held, counted `held_unresolved`). S6.23 (b2): over the members that always count (the (a)
     /// bound); the members added under the S6.23 floor are in `late`.
     pub(crate) absent_after_ns: i64,
+    /// S6.23 MAJOR-B: the second pass runs in the background, after the rejoin wait's cap (the write gate open): it
+    /// replays only the held carriers in memory (`super::held_keys::HeldKeys::metas_of`), reads no segment and settles
+    /// no floor.
+    pub(crate) background: bool,
     /// S6.23 (b2), the SEAM-03 owner's X bound: the members added under the S6.23 floor, each left out of the bound for
     /// an answer older than its add ([`Self::absent_after_at`]).
     pub(crate) late: std::sync::Arc<[LateBound]>,
@@ -666,6 +684,7 @@ impl Default for Reconcile {
             withdraw: false,
             pending_final: false,
             absent_after_ns: i64::MAX,
+            background: false,
             late: std::sync::Arc::from(Vec::new()),
             // fail safe: every mark holds
             mark_window_ns: i64::MAX,
@@ -1434,6 +1453,7 @@ pub(crate) fn replay_namespace_quarantining(
         if current {
             out.current = out.current.saturating_add(1);
             out.fast = out.fast.saturating_add(1);
+            port.resolved(&m.commit_id);
             if !fed && let Ok(n) = named(&m) {
                 match carrier_context(live, &m, &n, deadline) {
                     Ok(ctx) => {
@@ -1743,8 +1763,14 @@ fn replay_one(
         decision
     };
     match decision {
-        Decision::Current => out.current = out.current.saturating_add(1),
-        Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
+        Decision::Current => {
+            out.current = out.current.saturating_add(1);
+            port.resolved(&m.commit_id);
+        }
+        Decision::Superseded => {
+            out.superseded = out.superseded.saturating_add(1);
+            port.resolved(&m.commit_id);
+        }
         Decision::Publish => {
             // S6.23 (XO design B): what a held record keeps (its own segments, its record ID for the WARN)
             let kept = (m.clone(), receipt.clone());
@@ -1879,7 +1905,10 @@ fn replay_one(
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
                 // published, then removed since (a DELETE waited for it): settled, never published twice
-                MarkerState::Committed => out.settled = out.settled.saturating_add(1),
+                MarkerState::Committed => {
+                    out.settled = out.settled.saturating_add(1);
+                    port.resolved(&m.commit_id);
+                }
                 // S6.23 (XO design B): a release-era carrier a newer version supersedes, withdrawn by an earlier pass
                 // of this reconcile (a crash before its FINAL): counted superseded again, never dropped, and kept off
                 // the floor until the FINAL is written. (XO ruling on Q4) Likewise one a later DELETE's order stamp
@@ -1888,6 +1917,7 @@ fn replay_one(
                     if (superseded_by_head || no_current) && reconcile.withdraw && release_era =>
                 {
                     out.reconciled_superseded = out.reconciled_superseded.saturating_add(1);
+                    port.resolved(&m.commit_id);
                     if reconcile.pending_final {
                         port.held(&kept.0, &kept.1);
                     }
@@ -2024,6 +2054,7 @@ fn replay_one(
                             );
                             out.held_unresolved = out.held_unresolved.saturating_add(1);
                             port.held(&kept.0, &kept.1);
+                            port.held_key(&job.ctx, &kept.0, &kept.1);
                             return Ok(());
                         }
                         // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
@@ -2043,6 +2074,7 @@ fn replay_one(
                             );
                             out.held = out.held.saturating_add(1);
                             port.held(&kept.0, &kept.1);
+                            port.held_key(&job.ctx, &kept.0, &kept.1);
                             return Ok(());
                         }
                         Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
@@ -2076,6 +2108,7 @@ fn replay_one(
                         }
                     }
                     out.published = out.published.saturating_add(1);
+                    port.resolved(&m.commit_id);
                     if v1 {
                         tracing::warn!(
                             namespace = %live.scope.namespace,
@@ -2109,6 +2142,7 @@ fn withdraw_superseded(
     match port.withdraw_superseded(job) {
         Ok(()) => {
             out.reconciled_superseded = out.reconciled_superseded.saturating_add(1);
+            port.resolved(&kept.0.commit_id);
             if reconcile.pending_final {
                 tracing::info!(
                     namespace = %live.scope.namespace,
@@ -2193,6 +2227,7 @@ pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAutho
     rt: &tokio::runtime::Handle,
     sealer: &super::audit_sealer::AuditSealer,
     job: &Job,
+    resolving: bool,
 ) -> Result<(), NvStxError> {
     use nv_stx_cp_019_tikv_metadata::membership_audit::{
         ACTION_MEMBERSHIP_RECONCILE, RECONCILE_ACTOR,
@@ -2242,7 +2277,7 @@ pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAutho
         service: RECONCILE_ACTOR,
         action: ACTION_MEMBERSHIP_RECONCILE,
     };
-    super::serve::withdraw_commit_as(meta, rt, sealer, &req, actor).map(|_| ())
+    super::serve::withdraw_commit_resolving(meta, rt, sealer, &req, actor, resolving).map(|_| ())
 }
 
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
@@ -2270,6 +2305,9 @@ pub(crate) struct MdReplay<'a> {
     pub(crate) reconcile: Reconcile,
     /// S6.23 (XO design B): the records this namespace's replay held ([`ReplayPort::held`]).
     pub(crate) held: HeldRecords,
+    /// S6.23 MAJOR-B: the process's held carriers ([`ReplayPort::held_key`], [`ReplayPort::resolved`]) and the
+    /// allocation this replay reads (`None`: nothing noted).
+    pub(crate) keys: Option<(std::sync::Arc<super::held_keys::HeldKeys>, [u8; 16])>,
 }
 
 /// S6.23 (XO design B, per-record holds): the records one namespace's replay held ([`ReplayPort::held`]): their
@@ -2349,13 +2387,41 @@ impl ReplayPort for MdReplay<'_> {
         self.left.note_fenced();
     }
     fn withdraw_superseded(&self, job: &Job) -> Result<(), NvStxError> {
-        withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
+        // S6.23 MAJOR-B: once the FINAL is written (the rejoin committed, so no fence refuses a delete), the
+        // withdrawal resolves the key and deletes its HeldKeyMarker; under the fence it stays withdraw-only
+        withdraw_reconciling(
+            self.meta.authority(),
+            &self.rt,
+            &self.publisher.sealer,
+            job,
+            !self.reconcile.pending_final,
+        )
     }
     fn reconcile(&self) -> Reconcile {
         self.reconcile.clone()
     }
     fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
         self.held.note(m, receipt);
+    }
+    fn held_key(
+        &self,
+        ctx: &std::sync::Arc<RequestContext>,
+        m: &ObjectMetaV1,
+        receipt: &DurabilityReceipt,
+    ) {
+        if let Some((keys, allocation)) = &self.keys {
+            keys.note(ctx, *allocation, m, receipt);
+        }
+    }
+    fn resolved(&self, commit: &[u8; 16]) {
+        if let Some((keys, _)) = &self.keys
+            && keys.resolved(commit)
+        {
+            tracing::info!(
+                held = keys.count(),
+                "S6.23: a held answered PUT is resolved; its key's write gate opens"
+            );
+        }
     }
     fn kept(&self, job: &Job) {
         self.given_up.note_kept(job);
@@ -2518,6 +2584,10 @@ impl ReplayPort for MdReplay<'_> {
         // SEAM-18 INV-TEL-03: B5-18, the T1 sealer learns the namespace from the same kernel-minted context, so the
         // events the crash left unsealed are sealed on its next tick, not at the namespace's next PUT
         self.publisher.sealer.resume(ctx, bucket);
+        // S6.23 MAJOR-B (the sweep): the namespace's HeldKeyMarker rows of this node are swept after the rejoin
+        if let Some((keys, _)) = &self.keys {
+            keys.note_namespace(ctx);
+        }
     }
 
     fn current_generations(

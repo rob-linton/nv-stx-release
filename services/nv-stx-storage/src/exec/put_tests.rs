@@ -2624,6 +2624,7 @@ mod bed_rerun {
                     pre_publish,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
                 },
@@ -2687,6 +2688,7 @@ mod bed_rerun {
                     pre_publish: None,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
                 },
@@ -3763,6 +3765,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -4031,6 +4034,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -7551,6 +7555,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -8779,6 +8784,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -16830,6 +16836,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: false,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -16873,6 +16880,113 @@ mod cp007_pre_publish {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
+    /// S3.8 correlated state (WP-D2-08; SEAM-16 §3.11, the request context shared by one request's ordered hooks): the
+    /// real CP-007 worker on storage's own `[dev_worker]` route, granted `state.private`. Its `put.admit` records what
+    /// it admitted under the request's correlation key (the request's ID), and the same request's `object.pre-publish`
+    /// checks the candidate against it.
+    /// - ALLOW: a PUT through `PutExec`, its `put.admit` first under the admitted context, publishes with
+    ///   `schema-version`; a candidate whose request recorded nothing (no `put.admit` ran) is judged on its own.
+    /// - DENY: a candidate whose user metadata is not what the request's `put.admit` admitted, though valid on its
+    ///   own, is Indeterminate (a required gate fails closed): it is not the admitted object.
+    /// - Without the grant, CP-007 runs as before it had correlated state: the same mismatch publishes.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_pre_publish_checks_the_candidate_against_the_requests_admission() {
+        use nv_stx_extension_api::dispatch::{CandidateView, MetadataView, PrePublishOutcome};
+        use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let gate_with = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir().join(format!(
+                "nvstx-storage-s3-8-cs-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: false,
+                capabilities,
+                webhooks: None,
+                pre_publish: true,
+                get_admit: false,
+                put_inspect: false,
+                output_grant: None,
+            })
+            .unwrap_or_else(|e| {
+                panic!("harness: the launcher thread did not start (NO DATA): {e}")
+            });
+            (
+                PrePublishGate {
+                    gate: worker,
+                    package: digest,
+                    optional: false,
+                    receipts: None,
+                },
+                scratch,
+            )
+        };
+        let admit = HookId::from_name("put.admit").unwrap();
+        let pre = HookId::from_name("object.pre-publish").unwrap();
+        const ADMITTED: &[(&[u8], &[u8])] =
+            &[(b"classification", b"internal"), (b"dataset-id", b"ds-7")];
+        const OTHER: &[(&[u8], &[u8])] =
+            &[(b"classification", b"public"), (b"dataset-id", b"ds-7")];
+        let candidate = |md: &'static [(&'static [u8], &'static [u8])]| CandidateView {
+            bucket: b"b",
+            key: b"k",
+            size: 3,
+            content_type: b"text/csv",
+            user_metadata: md,
+        };
+        let d = std::time::Duration::from_secs(5);
+        let (gate, scratch) = gate_with("granted", vec!["state.private".to_owned()]);
+        // ALLOW: the whole PUT, put.admit first under the admitted context, then W5
+        let valid = [("classification", "internal"), ("dataset-id", "ds-7")];
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put_through(Some(&gate), &valid, Some(&|| {})), Ok(want));
+        // DENY: the request admitted one candidate; another, valid on its own, is not the admitted object
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let view = MetadataView {
+            content_type: b"text/csv",
+            user_metadata: ADMITTED,
+        };
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        match gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d) {
+            Ok(PrePublishOutcome::Indeterminate { reason }) => assert!(
+                reason.as_str().contains("not what put.admit admitted"),
+                "{reason:?}"
+            ),
+            other => panic!("the mismatched candidate was answered {other:?}"),
+        }
+        // ALLOW: pre-publish took the request's context, so a candidate whose request recorded nothing is judged alone
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+        // without the grant: no correlated state, so the same mismatch publishes (as before S3.8)
+        let (gate, scratch) = gate_with("ungranted", Vec::new());
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// WP-D2-08 slice 4 (S3.8): CP-007's optional `deny-read` feature, its `get.admit` gate, on storage's own
     /// `[dev_worker]` route with `pre_publish = true` and `get_admit = true`: one supervised worker answers both hooks,
     /// each a required gate, as serve.rs installs them (`with_pre_publish`, `with_get_admit`). A GET runs
@@ -16905,6 +17019,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: true,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -17182,6 +17297,109 @@ mod put_inspect_w2 {
             assert_eq!(state, PutState::Abandoned, "{answer:?}");
             assert_eq!(seen.len(), 1, "{answer:?}");
         }
+    }
+
+    /// S3.8 slice 8 (WP-D2-08 inspect-body): the real CP-007 worker on storage's own `[dev_worker]` route with
+    /// `put_inspect = true`, the supervised gate serve.rs installs as the PUT's put.inspect gate, asked at W2 on a
+    /// whole PutObject's first window before it is staged.
+    /// - ALLOW: a body of records (one flat JSON object per line) that match CP-007's schema stages its window.
+    /// - DENY: a record missing a required field, or of a wrong type, is CP-007's veto (`EXT_HOOK_DENIED`), and the PUT
+    ///   is abandoned before a byte is staged.
+    /// - S3.8 limits, under the binding's default settings: ALLOW a record of exactly 16 KiB (`max_record_bytes`'s
+    ///   default); DENY one byte more, CP-007's `record.length` veto.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21). It needs `dev-worker` too (the module is
+    /// `bed-config-source` only): the bed-features build has no `[dev_worker]` route.
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_inspect_body_checks_the_records_on_the_first_window() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-ib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
+            put_inspect: true,
+            output_grant: None,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        let gate = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        let window = |body: &[u8]| {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            // the d93 reference's [0, 1 MiB) token: the standard one binds [0, 1024), short of a 16 KiB record
+            let mut put = open_crc32c_with(
+                &mut fx,
+                &store,
+                (pv("token-put-a-range-1m"), 1 << 20),
+                body.len() as u64,
+                &RECORD_PATH,
+            );
+            put.set_put_inspect(Some(gate.clone()));
+            let w = px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: u32::try_from(body.len()).unwrap(),
+                ..px::WindowPosted::default()
+            };
+            let r = block_on(put.window(&fx.s, &w, body, fx.at(2)));
+            (r, put.state())
+        };
+        // ALLOW
+        let good: &[u8] = b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"internal\",\"dataset-id\":\"ds-8\",\"record-count\":2}\n";
+        let (r, state) = window(good);
+        assert!(
+            r.is_ok(),
+            "a body of valid records was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
+        // a record of `len` bytes (its newline not counted)
+        let record = |len: usize| {
+            let head = b"{\"classification\":\"public\",\"dataset-id\":\"";
+            let pad = len - head.len() - 2;
+            [&head[..], &vec![b'a'; pad], b"\"}\n"].concat()
+        };
+        let (r, state) = window(&record(16 * 1024));
+        assert!(
+            r.is_ok(),
+            "a 16 KiB record was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
+        // DENY
+        let too_long = record(16 * 1024 + 1);
+        for bad in [
+            &b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"public\"}\n"[..],
+            b"{\"classification\":\"public\",\"dataset-id\":7}\n",
+            &too_long,
+        ] {
+            let (r, state) = window(bad);
+            let Err(r) = r else {
+                panic!("CP-007 let an invalid record through")
+            };
+            assert_eq!(
+                (r.check, r.status, r.error.code()),
+                (PutCheck::PutInspect, RpcStatus::Failed, ext::EXT_HOOK_DENIED)
+            );
+            assert_eq!(state, PutState::Abandoned);
+        }
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     /// DENY (nv-stx6's condition 1): a dispatcher that does not implement put.inspect (any provider but the dev-gate
@@ -17698,6 +17916,14 @@ fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
     let mut fx = Fx::std();
     fx.s.set_bindings(None);
     let env = put_env(&mut fx);
+    admitted(fx.admit(&env, fx.at(1)));
+    // S3.3 task 6 (XO MAJOR on #2912 review M1): a pin above the configured generation (the bucket's head row after a
+    // binding disable/enable) admits here; the gate step compares it with the head row
+    // (`s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation`)
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(1));
+    let mut env = put_env(&mut fx);
+    dmut(&mut env).pins.as_mut().unwrap().binding = 2;
     admitted(fx.admit(&env, fx.at(1)));
 }
 
