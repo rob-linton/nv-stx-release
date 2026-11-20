@@ -2451,7 +2451,9 @@ fn q163_b_a_member_that_returns_before_the_timeout_resolves_with_no_loss_record(
             fenced_at_generation: 0,
         },
     );
-    let (_, xl, xj) = listing_node(&map, x, 9, Arc::new(BenchAck::default()));
+    let (_xa, xl, xj) = listing_node(&map, x, 9, Arc::new(BenchAck::default()));
+    // its start replay left nothing pending: it may rejoin over its Fenced entry (as `serve.rs` sets it)
+    xl.allow_rejoin(super::bench_replay::FinalCounts::default());
     let xr = GenRows::at(2);
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     let back = own_of(&map, x);
