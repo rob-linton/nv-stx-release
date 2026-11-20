@@ -1,0 +1,324 @@
+x-nv-stx-seam = "SEAM-22"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-22 nv-stx-kms codes, domain 0x16 (SEAM-20 §3.4 fragment format; §3.2 row `0x16 | KMS | SEAM-22`).
+# Names, meanings, kinds and retry classes: SEAM-22 §6, the owner's table; ordinals follow that table's order. SEAM-20
+# §3.6 already seeds KMS_SEALED, KMS_HSM_UNAVAILABLE and KMS_QUORUM_UNAVAILABLE with the same kinds and retries.
+# Ordinal 8 is KMS_AUDIT_UNAVAILABLE, retired before first use (31 Oct 2026): it is reserved, never registered and
+# never reused. A full K1 reserve raises SEAM-18's TEL_AUDIT_RESERVE_FULL, which §6 lists for completeness and is not
+# a KMS code. §6 rows that name two codes register them in the row's order.
+# Every code renders its kind's §3.21 status (no `http` override). Effect is `none` for every code: each is a
+# refusal before the KMS commits. The exception is KMS_QUORUM_UNAVAILABLE, which also allows `unknown`: a quorum commit
+# that failed after the proposal left the leader may still have committed, and the client retries the same
+# `request_id` (§6, "Leader crash between commit and response"; SEAM-20 INV-ERR-13).
+# No `params`. The `detail` of a KmsAdmin refusal is the code name only (§3.19). Names, ordinals and kinds are
+# append-only (INV-ERR-03).
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/kms.rs; never edit the generated file by hand.
+
+domain = 0x16
+prefix = "KMS"
+
+[[code]]
+name           = "KMS_SEALED"
+ordinal        = 1
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "kms.sealed"
+message        = "The key authority member is sealed or unsealing."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6; SEAM-20 §3.6 (seeded)"
+
+[[code]]
+name           = "KMS_PROVISIONING"
+ordinal        = 2
+kind           = "not_ready"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "kms.provisioning"
+message        = "The key authority has not finished genesis: no recovery test or backup yet."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_QUORUM_UNAVAILABLE"
+ordinal        = 3
+kind           = "quorum_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "kms.quorum_unavailable"
+message        = "The key authority has no quorum, or the quorum commit of the request failed; a minority cannot extend leases."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L676; COV §3 L91); SEAM-22 §6; SEAM-20 §3.6 (seeded)"
+
+[[code]]
+name           = "KMS_NOT_LEADER"
+ordinal        = 4
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "kms.not_leader"
+message        = "This key authority member is not the leader; follow the leader hint with the same profile."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L676, L730); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_HSM_UNAVAILABLE"
+ordinal        = 5
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "kms.hsm_unavailable"
+message        = "The custody provider is unavailable; there is no classical fallback."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L740); SEAM-22 §6; SEAM-20 §3.6 (seeded)"
+
+[[code]]
+name           = "KMS_PROVIDER_INSUFFICIENT"
+ordinal        = 6
+kind           = "unsupported_feature"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "kms.provider_insufficient"
+message        = "The custody provider's capability enumeration failed."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L732); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_PROFILE_DOWNGRADE"
+ordinal        = 7
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.profile_downgrade"
+message        = "The negotiated transport profile is below the required one."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L730); SEAM-22 §6"
+
+[[reserved]]
+ordinal = 8
+note    = "KMS_AUDIT_UNAVAILABLE, retired before first use (31 Oct 2026): a full K1 reserve raises SEAM-18 TEL_AUDIT_RESERVE_FULL and a failed commit is KMS_QUORUM_UNAVAILABLE (SEAM-22 §6; SEAM-18 OD-TEL-17; SEAM-20 §3.6)"
+
+[[code]]
+name           = "KMS_APPROVAL_REQUIRED"
+ordinal        = 9
+kind           = "precondition_required"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "kms.approval_required"
+message        = "The operation needs approvals that are missing."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §3 L274; §10 L667); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_APPROVAL_SELF"
+ordinal        = 10
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.approval_self"
+message        = "A requester cannot approve their own operation."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §3 L274; §10 L667); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_RETENTION_BLOCKED"
+ordinal        = 11
+kind           = "retention_protected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.retention_blocked"
+message        = "Retained data depends on the key version, or no retention clearance was given."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §18 L1302); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_BACKUP_DEPENDENCY"
+ordinal        = 12
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "kms.backup_dependency"
+message        = "Retained backups depend on the key version."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L667, L680); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_LIVE_LEASES"
+ordinal        = 13
+kind           = "state_conflict"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "kms.live_leases"
+message        = "Leases of the key version may still be live."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_BACKUP_PENDING"
+ordinal        = 14
+kind           = "not_ready"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "kms.backup_pending"
+message        = "The key version is not yet covered by a backup."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_STATE_CONFLICT"
+ordinal        = 15
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.state_conflict"
+message        = "The key version or key domain cannot make that transition from its current state."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6, §3.7"
+
+[[code]]
+name           = "KMS_REASON_REJECTED"
+ordinal        = 16
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.reason_rejected"
+message        = "A billing or licensing reason cannot justify a destructive or revoking key action."
+status         = "active"
+since          = "1.0"
+source         = "(ADMIN §7 L239); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_MEMBER_NOT_ADMITTED"
+ordinal        = 17
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.member_not_admitted"
+message        = "The peer or joining card lacks current admission or membership."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §3 L269); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_CARD_NOT_HARDENED"
+ordinal        = 18
+kind           = "precondition_required"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "kms.card_not_hardened"
+message        = "The card's hardening record failed."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §10 L665); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_SHARE_INVALID"
+ordinal        = 19
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.share_invalid"
+message        = "The share is not from an enrolled officer, has the wrong index, or fails its commitment."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_CEREMONY_EXPIRED"
+ordinal        = 20
+kind           = "deadline_exceeded"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "kms.ceremony_expired"
+message        = "The ceremony window elapsed and its shares were zeroized."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_ROLLBACK_DETECTED"
+ordinal        = 21
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.rollback_detected"
+message        = "An older epoch, term or index, or a binary below the floor, was seen; the member is quarantined."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §18 L1321); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_STATE_FORMAT_UNKNOWN"
+ordinal        = 22
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.state_format_unknown"
+message        = "The struct, schema or store format is unknown to this binary."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §4 L333); SEAM-22 §6"
+
+[[code]]
+name           = "KMS_STATE_CORRUPT"
+ordinal        = 23
+kind           = "integrity_failure"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "kms.state_corrupt"
+message        = "An authentication, commitment or signature check failed in the store or bundle; the member is quarantined."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-22 §6"
+
+[[code]]
+name           = "KMS_DEV_MODE_CONFLICT"
+ordinal        = 24
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "kms.dev_mode_conflict"
+message        = "A development identity met a production authority, or the reverse."
+status         = "active"
+since          = "1.0"
+source         = "(PDE §3 L64); SEAM-22 §6"

@@ -819,6 +819,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             generation: generation.as_bytes().to_vec(),
             // a copied part carries no trailer checksum; storage refuses one other than the upload's
             checksum_alg: px::CHECKSUM_ALG_NONE,
+            // S5.12 step 2b: CP-021 refuses a lock token on UploadPartCopy (owed), so none rides here
+            lock_token: Vec::new(),
         };
         let mut put = exec
             .begin_part(&eh, parts, target)
