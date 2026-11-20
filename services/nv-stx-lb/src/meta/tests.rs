@@ -1681,6 +1681,8 @@ fn s623_m5a_meta_calls_follow_the_membership_and_fall_back_to_all_when_none_is_r
                 instance_generation: 1,
                 protocol: 1,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
                 fenced_at_generation: u64::from(*state == MemberState::Fenced),
             })
             .collect();

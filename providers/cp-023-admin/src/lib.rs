@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
+pub mod kms_admin;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
 // S3.9 slice 5: the namespace job request (`POST /v1/namespaces/{namespace_id}/jobs`)
@@ -26,5 +28,6 @@ pub mod system_role_bindings;
 pub mod tenant_installation;
 /// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
 pub mod tenant_users;
+pub mod time_policy;
 
 pub use provider::serve_listener;

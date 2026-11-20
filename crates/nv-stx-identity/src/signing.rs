@@ -28,7 +28,9 @@
 //! its leaf's and its CA's `notAfter` ([`VerifiedAssertion::not_after_ms`]; INV-ID-49 "an assertion that outlives its
 //! leaf"; `ID_CERT_EXPIRED`).
 //!
-//! The KMS verifies with public material only and presents no `svc` leaf of its own here; this module signs nothing.
+//! The KMS verifies with public material only and presents no `svc` leaf of its own here. (S4.14) The minter's half,
+//! [`sign_authz_assertion`], signs through the minter's own [`ServiceKeyStore`](crate::keystore::ServiceKeyStore)
+//! (storage's CP-018 role for cluster authority) and converts the store's DER signature to COSE's fixed `r ‖ s`.
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use nv_stx_dcbor::DValue;
@@ -310,6 +312,99 @@ pub fn verify_authz_assertion(
         ca: ca.clone(),
         not_after_s: leaf_not_after.min(ca_not_after),
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The minting half (S4.14 keys-list e2e): storage's CP-018 role signs a cluster-authority assertion with its own `svc`
+// leaf key, in its role key store (§3.19.1 "Signers"; INV-ID-14: the key never leaves the store).
+
+/// The earlier of a certificate's `notAfter` and nothing else, in Unix milliseconds (what [`verify_authz_assertion`]
+/// will bound an assertion by on the leaf's side); `None` for DER webpki does not parse.
+pub fn not_after_ms(der: &[u8]) -> Option<u64> {
+    validity_window_s(der).map(|(_, not_after)| not_after.saturating_mul(1000))
+}
+
+/// Why an assertion was not signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintRefusal {
+    /// The key store did not sign (no key, an I/O failure).
+    Store,
+    /// The store's signature is not an ECDSA P-256 DER signature.
+    Signature,
+    /// The COSE layer refused the header or the payload (over [`ASSERTION_CAP`] included).
+    Encoding,
+}
+
+/// Signs `payload` as an `authz-assertion` (module docs' form): ES256, content type [`CONTENT_TYPE`], `x5chain`
+/// `[leaf, issuing_ca]`, external_aad [`EXTERNAL_AAD`], with key `key_name` of `store` (the leaf's key). The store's
+/// ASN.1 DER signature is converted to the fixed `r ‖ s` COSE needs. The result is at most [`ASSERTION_CAP`] bytes, so
+/// [`verify_authz_assertion`] can read it.
+///
+/// # Errors
+/// [`MintRefusal`].
+pub fn sign_authz_assertion(
+    store: &dyn crate::keystore::ServiceKeyStore,
+    key_name: &str,
+    leaf: &[u8],
+    issuing_ca: &[u8],
+    payload: &DValue,
+) -> Result<Vec<u8>, MintRefusal> {
+    let mut header = Sign1Header::new(CoseAlg::Es256);
+    header.content_type = Some(CONTENT_TYPE.to_owned());
+    header.x5chain = vec![leaf.to_vec(), issuing_ca.to_vec()];
+    let mut failed = None;
+    let out = nv_stx_dcbor::cose::sign1(&header, payload, EXTERNAL_AAD, |tbs| {
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        match store.sign(key_name, tbs) {
+            Ok(der) => {
+                let fixed = der_to_fixed(&der);
+                if fixed.is_none() {
+                    failed = Some(MintRefusal::Signature);
+                }
+                fixed.map(|f| f.to_vec())
+            }
+            Err(_) => {
+                failed = Some(MintRefusal::Store);
+                None
+            }
+        }
+    })
+    .map_err(|_| failed.unwrap_or(MintRefusal::Encoding))?;
+    if out.len() > ASSERTION_CAP {
+        return Err(MintRefusal::Encoding);
+    }
+    Ok(out)
+}
+
+/// An ECDSA P-256 signature from ASN.1 DER (`SEQUENCE { INTEGER r, INTEGER s }`, short-form lengths) to the fixed
+/// 64-byte `r ‖ s`; `None` for anything else.
+fn der_to_fixed(der: &[u8]) -> Option<[u8; 64]> {
+    fn int(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let rest = b.strip_prefix(&[0x02])?;
+        let (&len, rest) = rest.split_first()?;
+        let (v, rest) = rest.split_at_checked(usize::from(len))?;
+        let v = match v {
+            [0, tail @ ..] if tail.first().is_some_and(|x| x & 0x80 != 0) => tail,
+            _ => v,
+        };
+        (!v.is_empty() && v.len() <= 32).then_some((v, rest))
+    }
+    let rest = der.strip_prefix(&[0x30])?;
+    let (&len, rest) = rest.split_first()?;
+    if usize::from(len) != rest.len() {
+        return None;
+    }
+    let (r, rest) = int(rest)?;
+    let (s, rest) = int(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    out.get_mut(32usize.checked_sub(r.len())?..32)?
+        .copy_from_slice(r);
+    out.get_mut(64usize.checked_sub(s.len())?..64)?
+        .copy_from_slice(s);
+    Some(out)
 }
 
 #[cfg(test)]

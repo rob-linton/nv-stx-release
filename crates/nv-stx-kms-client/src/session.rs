@@ -376,6 +376,18 @@ impl KmsSession {
         &self.authority_id
     }
 
+    /// (S4.14 keys-list e2e; SEAM-14 owner ruling R2, 16 November 2026) The authority and the deciding member this
+    /// session's `HELLO_ACK` (or a later grant's higher stamp) named: the audience and key 13 `member` of a
+    /// `KmsAdminAssertion` storage mints. `None` before `HELLO_ACK`, or for an authority ID that is not a
+    /// `KeyAuthorityId`.
+    #[must_use]
+    pub fn key_authority(&self) -> Option<(KeyAuthorityId, nv_stx_types::id::KmsMemberId)> {
+        let authority =
+            KeyAuthorityId::from_bytes(<[u8; 16]>::try_from(self.authority_id.as_slice()).ok()?)
+                .ok()?;
+        Some((authority, self.highest_stamp?.member_id()))
+    }
+
     /// (S4.12b part (b), nv-stx7's R1') The highest revocation sequence this session has seen, read only. Known limit:
     /// it moves only on `HELLO_ACK` and on lease grants (this client does not yet consume revocation notices), so an
     /// unchanged value is the best this session can say, never a proof that nothing was revoked.

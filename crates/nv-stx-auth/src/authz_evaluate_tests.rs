@@ -14,7 +14,111 @@ fn request() -> EvaluateRequest {
         action: RACKS.parse().unwrap(),
         tenant: TenantId::from_bytes([0x71; 16]).unwrap(),
         namespace: NamespaceId::from_bytes([0x72; 16]).unwrap(),
+        kms_op: None,
     }
+}
+
+fn kms_request() -> EvaluateRequest {
+    EvaluateRequest {
+        action: "mgmt:namespaces.keys.list".parse().unwrap(),
+        kms_op: Some(KmsOp {
+            op: 0x0228,
+            op_digest: [0x5A; 32],
+            session_id: CredentialId::from_bytes([0x5B; 16]).unwrap(),
+        }),
+        ..request()
+    }
+}
+
+/// (S4.14) field 5 round trips; a zero op, an op above u16, a short digest or a zero session ID is refused.
+#[test]
+fn the_kms_op_round_trips_and_its_malformed_forms_are_refused() {
+    let r = kms_request();
+    assert_eq!(decode_request(&encode_request(&r)).unwrap(), r);
+    let base = || AuthzEvaluateRequest::decode(encode_request(&r).as_slice()).unwrap();
+    let mutate = |f: &dyn Fn(&mut AuthzKmsOp)| {
+        let mut b = base();
+        f(b.kms_op.as_mut().unwrap());
+        b.encode_to_vec()
+    };
+    for bad in [
+        mutate(&|k| k.op = 0),
+        mutate(&|k| k.op = 0x1_0000),
+        mutate(&|k| k.op_body_digest = vec![1; 31]),
+        mutate(&|k| k.session_id = vec![0; 16]),
+        mutate(&|k| k.session_id = vec![1; 15]),
+    ] {
+        assert_eq!(decode_request(&bad), Err(Malformed));
+    }
+    // the KmsOp's Debug never prints the session
+    assert!(!format!("{:?}", r.kms_op.unwrap()).contains("5b"));
+}
+
+/// (S4.14) field 4: an ALLOW to a request with `kms_op` carries the assertion (ALLOW); the encoder drops it on any other
+/// answer and for a request without `kms_op`; the decoder refuses it beside another outcome or above the cap; the
+/// agent's check refuses an ALLOW without one, and one for a request that asked for none (DENY).
+#[test]
+fn the_assertion_rides_only_on_an_allow_that_asked_for_it() {
+    let r = kms_request();
+    let allow = Answer::Allow {
+        policy_generation: 4,
+    };
+    let body = encode_result_minted(&r, allow, Some(b"cose"));
+    let got = decode_result(&body).unwrap().checked_minted(&r).unwrap();
+    assert_eq!(
+        got,
+        Minted::Allow {
+            policy_generation: 4,
+            assertion: b"cose".to_vec()
+        }
+    );
+    assert!(!format!("{got:?}").contains("cose"));
+    // dropped by the encoder: another answer, or a request that asked for none
+    for (rq, a) in [
+        (&r, Answer::Concealed),
+        (&r, Answer::Unavailable(Unavailable::Dependency)),
+        (&request(), allow),
+    ] {
+        let wire = AuthzEvaluateResult::decode(encode_result_minted(rq, a, Some(b"x")).as_slice())
+            .unwrap();
+        assert!(wire.kms_admin_assertion.is_empty());
+    }
+    // a concealed answer is still an answer, with no assertion
+    let c = encode_result_minted(&r, Answer::Concealed, None);
+    assert_eq!(
+        decode_result(&c).unwrap().checked_minted(&r).unwrap(),
+        Minted::Other(Answer::Concealed)
+    );
+    // DENY: an ALLOW without the assertion is not this request's answer
+    let bare = encode_result(&r, allow);
+    assert_eq!(
+        decode_result(&bare).unwrap().checked_minted(&r),
+        Err(EchoMismatch)
+    );
+    // DENY: an assertion beside a concealed outcome, or above the cap, does not decode
+    let mut wire = AuthzEvaluateResult::decode(c.as_slice()).unwrap();
+    wire.kms_admin_assertion = b"x".to_vec();
+    assert_eq!(decode_result(&wire.encode_to_vec()), Err(Malformed));
+    let mut wire = AuthzEvaluateResult::decode(body.as_slice()).unwrap();
+    wire.kms_admin_assertion = vec![1; MAX_ASSERTION + 1];
+    assert_eq!(decode_result(&wire.encode_to_vec()), Err(Malformed));
+    // DENY: an assertion answering a request that asked for none (the racks route) fails its echo check
+    let plain = request();
+    let mut wire = AuthzEvaluateResult::decode(encode_result(&plain, allow).as_slice()).unwrap();
+    wire.kms_admin_assertion = b"cose".to_vec();
+    assert_eq!(
+        decode_result(&wire.encode_to_vec())
+            .unwrap()
+            .checked(&plain),
+        Err(EchoMismatch)
+    );
+    // and checked_minted refuses a request without kms_op outright
+    assert_eq!(
+        decode_result(&encode_result(&plain, allow))
+            .unwrap()
+            .checked_minted(&plain),
+        Err(EchoMismatch)
+    );
 }
 
 #[test]

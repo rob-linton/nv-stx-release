@@ -47,10 +47,20 @@ const DISCARD_ALLOWED: [&str; 2] = [
 ];
 /// Test clock (a): the SCC operation's name, written only by storage's handler and the agent's re-entry client.
 const OPERATION: &str = concat!("\"system.time.test_clock", "_frontier\"");
-/// The paths allowed to name [`OPERATION`].
-const OPERATION_ALLOWED: [&str; 2] = [
+/// The paths allowed to name [`OPERATION`]. Test clock (c)'s script tests name it only as a wrong operation the
+/// script op must refuse (one test file, not the handler).
+const OPERATION_ALLOWED: [&str; 3] = [
     "services/nv-stx-storage/src/scc_metadata/test_clock_frontier",
     "services/nv-stx-agent/src/devmode/test_clock",
+    "services/nv-stx-storage/src/scc_metadata/test_clock_script/tests.rs",
+];
+/// SEAM-06 §3.15.5 (nv-stx5's ruling of 20 November 2026): the operator's TimePolicy change, named only by CP-019 and
+/// storage's `metadata.time_policy.put` handler.
+const UPDATE_METHODS: [&str; 1] = [concat!("update_time", "_policy(")];
+/// The paths allowed to name [`UPDATE_METHODS`].
+const UPDATE_ALLOWED: [&str; 2] = [
+    "providers/cp-019-tikv-metadata/",
+    "services/nv-stx-storage/src/scc_metadata/time_policy",
 ];
 
 fn skipped_dir(name: &str) -> bool {
@@ -83,7 +93,8 @@ fn offends(rel: &str, code: &str) -> bool {
     let method = !in_any(&ALLOWED) && METHODS.iter().any(|m| code.contains(m));
     let discard = !in_any(&DISCARD_ALLOWED) && DISCARD_METHODS.iter().any(|m| code.contains(m));
     let operation = !in_any(&OPERATION_ALLOWED) && code.contains(OPERATION);
-    method || discard || operation || RECORD_IMPLS.iter().any(|r| code.contains(r))
+    let update = !in_any(&UPDATE_ALLOWED) && UPDATE_METHODS.iter().any(|m| code.contains(m));
+    method || discard || operation || update || RECORD_IMPLS.iter().any(|r| code.contains(r))
 }
 
 /// The offending uses, as `path:line`.
@@ -218,6 +229,51 @@ fn tclk_a_only_the_storage_handler_reaches_the_discard_and_only_the_reentry_name
             "services/nv-stx-lb/src/adapter.rs:2".to_owned(),
             "services/nv-stx-storage/src/time_sampler.rs:2".to_owned(),
             "tools/nv-stxctl/src/x.rs:1".to_owned(),
+        ]
+    );
+}
+
+/// SEAM-06 §3.15.5: the operator's TimePolicy change named outside storage's `metadata.time_policy.put` handler
+/// (another storage file, the lb, the agent) is reported (DENY); the handler, its tests and CP-019 are not (ALLOW).
+#[test]
+fn ttp_only_the_storage_handler_reaches_the_time_policy_change() {
+    let root = std::env::temp_dir().join(format!("cp019-ttp-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plant = |rel: &str, body: String| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(p, body).expect("write");
+    };
+    let call = format!(
+        "fn f() {{\n    a.{}&scope, 1, p, ev).await;\n}}\n",
+        UPDATE_METHODS[0]
+    );
+    plant(
+        "services/nv-stx-storage/src/scc_metadata/time_policy.rs",
+        call.clone(),
+    );
+    plant(
+        "services/nv-stx-storage/src/scc_metadata/time_policy/tests.rs",
+        call.clone(),
+    );
+    plant(
+        "providers/cp-019-tikv-metadata/src/time_state.rs",
+        call.clone(),
+    );
+    plant("services/nv-stx-storage/src/time_sampler.rs", call.clone());
+    plant("services/nv-stx-lb/src/adapter.rs", call.clone());
+    plant("services/nv-stx-agent/src/mgmt/routes.rs", call);
+    let (scanned, bad) = offenders(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(scanned, 6, "harness: every planted source scanned");
+    let mut bad = bad;
+    bad.sort();
+    assert_eq!(
+        bad,
+        vec![
+            "services/nv-stx-agent/src/mgmt/routes.rs:2".to_owned(),
+            "services/nv-stx-lb/src/adapter.rs:2".to_owned(),
+            "services/nv-stx-storage/src/time_sampler.rs:2".to_owned(),
         ]
     );
 }
