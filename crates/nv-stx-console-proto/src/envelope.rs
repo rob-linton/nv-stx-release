@@ -88,6 +88,10 @@ const DEV_DUMPS_LAST: u64 = 2;
 const DEV_DUMP_FETCH_LAST: u64 = 3;
 /// The `dev.dumps.fetch` answer's highest key.
 const DEV_DUMP_CHUNK_LAST: u64 = 4;
+/// The `dev.profiles.start` request body's highest key.
+const DEV_PROFILE_START_LAST: u64 = 3;
+/// The `dev.profiles.start` answer's highest key.
+const DEV_PROFILE_STARTED_LAST: u64 = 5;
 /// The `dev.bundles.capture` answer's highest key.
 const DEV_BUNDLE_CONTRIBUTION_LAST: u64 = 6;
 /// The most entries in each list of a `dev.capabilities.get` answer.
@@ -160,6 +164,11 @@ pub const DEV_DUMPS_CAPTURE_OP: &str = "dev.dumps.capture";
 /// body is [`DevDumps`].
 pub const DEV_DUMPS_LIST_OP: &str = "dev.dumps.list";
 /// SEAM-17 §3.18.4 (S2.11 slice 2b, WP-D1-11): one chunk of a controlled dump's core file, for the binding that
+/// SEAM-17 §3.18.4 (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): a bounded CPU profile (`perf record`, at most
+/// [`MAX_DEV_PROFILE_SECONDS`]) of one hosted provider process of an installation the binding created, written on the
+/// card by the helper's profile writer; synchronous (`dev.profiles.stop` is not built). A mutation; its body is
+/// [`DevProfileStart`], its 200 body [`DevProfileStarted`]. The profile is listed and fetched as a dump is.
+pub const DEV_PROFILES_START_OP: &str = "dev.profiles.start";
 /// created the dumped installation. A read; its body is [`DevDumpFetch`], its 200 body [`DevDumpChunk`].
 pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
 /// SEAM-17 §3.18.4 (S2.13 PR-4, WP-D1-13): this card's typed contribution to a development session's repro bundle
@@ -183,6 +192,7 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_DUMPS_CAPTURE_OP
         | DEV_DUMPS_LIST_OP
         | DEV_DUMPS_FETCH_OP
+        | DEV_PROFILES_START_OP
         | DEV_BUNDLES_CAPTURE_OP => Some(ActionGroup::Dev),
         _ => None,
     }
@@ -3039,6 +3049,29 @@ pub struct DevDump {
     pub unreadable_segments: u64,
     /// Key 7: the development epoch the capture was taken in.
     pub development_epoch: NonZeroU64,
+    /// Key 8 (S2.11 slice 3): what the capture holds; absent reads as [`CaptureKind::Core`].
+    pub kind: CaptureKind,
+}
+
+/// What a listed capture holds (key 8 of a dump entry): `"core"` or `"profile"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// A controlled core dump (`dev.dumps.capture`).
+    #[default]
+    Core,
+    /// A CPU profile (`dev.profiles.start`).
+    Profile,
+}
+
+impl CaptureKind {
+    /// The wire text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Profile => "profile",
+        }
+    }
 }
 
 /// The `dev.dumps.list` 200 body.
@@ -3089,6 +3122,7 @@ impl DevDumps {
                 (u(5), u(d.truncated_bytes)),
                 (u(6), u(d.unreadable_segments)),
                 (u(7), u(d.development_epoch.get())),
+                (u(8), DValue::Text(d.kind.as_str().to_owned())),
             ])
         };
         encode_body(
@@ -3150,6 +3184,14 @@ impl DevDumps {
                     need(e, 7, "a dump has no development_epoch")?,
                     "a dump development_epoch is not a uint >= 1",
                 )?,
+                kind: match crate::cbor::field(e, 8) {
+                    None => CaptureKind::Core,
+                    Some(k) => match text(k, "a dump kind is not text")? {
+                        "core" => CaptureKind::Core,
+                        "profile" => CaptureKind::Profile,
+                        _ => return Err(BodyError::Rule("a dump kind is not core or profile")),
+                    },
+                },
             })
         })
         .collect::<Res<Vec<_>>>()?;
@@ -3640,6 +3682,162 @@ impl DevBundleContribution {
             critical_keys: b.critical.clone(),
         };
         r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.profiles.start (S2.11 slice 3, WP-D1-11)
+//
+// The request: `{1: installation_id bstr(16), 2: seconds uint, 3: hz uint}`, seconds 1..=[`MAX_DEV_PROFILE_SECONDS`],
+// hz 1..=[`MAX_DEV_PROFILE_HZ`]. Its 200 body: `{1: capture_id bstr(16), 2: size uint, 3: sha256 bstr(32), 4: seconds
+// uint, 5: hz uint}`, the profile file's size and SHA-256 and the spec the card ran.
+
+/// The most seconds of one `dev.profiles.start`.
+pub const MAX_DEV_PROFILE_SECONDS: u64 = 5;
+/// The highest `hz` of one `dev.profiles.start`.
+pub const MAX_DEV_PROFILE_HZ: u64 = 999;
+
+fn profile_spec_ok(seconds: u64, hz: u64) -> Res<()> {
+    if !(1..=MAX_DEV_PROFILE_SECONDS).contains(&seconds) {
+        return Err(BodyError::Rule("seconds is not 1..=5"));
+    }
+    if !(1..=MAX_DEV_PROFILE_HZ).contains(&hz) {
+        return Err(BodyError::Rule("hz is not 1..=999"));
+    }
+    Ok(())
+}
+
+/// The `dev.profiles.start` request body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevProfileStart {
+    /// Key 1: the installation whose provider process is profiled.
+    pub installation_id: InstallationId,
+    /// Key 2: 1..=[`MAX_DEV_PROFILE_SECONDS`].
+    pub seconds: u64,
+    /// Key 3: 1..=[`MAX_DEV_PROFILE_HZ`].
+    pub hz: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevProfileStart {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for seconds or hz out of range; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        profile_spec_ok(self.seconds, self.hz)?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.installation_id.as_bytes())),
+                (u(2), u(self.seconds)),
+                (u(3), u(self.hz)),
+            ],
+            &self.critical_keys,
+            DEV_PROFILE_START_LAST,
+        )
+    }
+
+    /// Decode a `dev.profiles.start` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, an ID of the wrong size, seconds or hz
+    /// out of range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevProfileStart, BodyError> {
+        const IN: &str = "key 1 installation_id is not a 16-byte installation ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_PROFILE_START_LAST,
+            "the profile start body is not a map",
+        )?;
+        let r = DevProfileStart {
+            installation_id: InstallationId::from_bytes(id16(
+                b.need(1, "key 1 installation_id is missing")?,
+                IN,
+            )?)
+            .map_err(|_| BodyError::Rule(IN))?,
+            seconds: uint(
+                b.need(2, "key 2 seconds is missing")?,
+                "key 2 seconds is not a uint",
+            )?,
+            hz: uint(b.need(3, "key 3 hz is missing")?, "key 3 hz is not a uint")?,
+            critical_keys: b.critical.clone(),
+        };
+        profile_spec_ok(r.seconds, r.hz)?;
+        Ok(r)
+    }
+}
+
+/// The `dev.profiles.start` 200 body: the profile the card wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevProfileStarted {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the profile file's size in bytes.
+    pub size: u64,
+    /// Key 3: the profile file's SHA-256.
+    pub sha256: [u8; 32],
+    /// Key 4: the seconds the card sampled.
+    pub seconds: u64,
+    /// Key 5: the samples per second the card used.
+    pub hz: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevProfileStarted {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for seconds or hz out of range; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        profile_spec_ok(self.seconds, self.hz)?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.capture_id.as_bytes())),
+                (u(2), u(self.size)),
+                (u(3), bytes(&self.sha256)),
+                (u(4), u(self.seconds)),
+                (u(5), u(self.hz)),
+            ],
+            &self.critical_keys,
+            DEV_PROFILE_STARTED_LAST,
+        )
+    }
+
+    /// Decode a `dev.profiles.start` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, an ID or digest of the wrong size,
+    /// seconds or hz out of range).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevProfileStarted, BodyError> {
+        const CP: &str = "key 1 capture_id is not a 16-byte capture ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_PROFILE_STARTED_LAST,
+            "the profile answer is not a map",
+        )?;
+        let r = DevProfileStarted {
+            capture_id: CaptureId::from_bytes(id16(b.need(1, "key 1 capture_id is missing")?, CP)?)
+                .map_err(|_| BodyError::Rule(CP))?,
+            size: uint(
+                b.need(2, "key 2 size is missing")?,
+                "key 2 size is not a uint",
+            )?,
+            sha256: fixed::<32>(
+                b.need(3, "key 3 sha256 is missing")?,
+                "key 3 sha256 is not 32 bytes",
+            )?,
+            seconds: uint(
+                b.need(4, "key 4 seconds is missing")?,
+                "key 4 seconds is not a uint",
+            )?,
+            hz: uint(b.need(5, "key 5 hz is missing")?, "key 5 hz is not a uint")?,
+            critical_keys: b.critical.clone(),
+        };
+        profile_spec_ok(r.seconds, r.hz)?;
         Ok(r)
     }
 }

@@ -1892,6 +1892,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Captures a controlled core dump of an installation's provider process on a session card.",
     ),
     console(
+        "console.dev.sessions.profiles.start",
+        &["console", "dev", "sessions", "profiles", "start"],
+        &[D("dev.sessions.cards.profiles.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+            Arg::req("--seconds", "profile_seconds"),
+            Arg::opt("--hz", "hz"),
+        ],
+        "Takes a CPU profile (perf.data) of an installation's provider process on a session card; fetch it with dumps fetch.",
+    ),
+    console(
         "console.dev.sessions.dumps.fetch",
         &["console", "dev", "sessions", "dumps", "fetch"],
         &[D("dev.sessions.cards.dumps.core.get")],
@@ -2388,6 +2401,7 @@ pub(crate) const VALUES: &[Value] = &[
         "lab-cards",
     ),
     v("heartbeat", "driver or session", "driver"),
+    v("hz", "samples per second, 1..=999 (default 99)", "99"),
     v(
         "hex64",
         "64 lowercase hex digits",
@@ -2520,6 +2534,7 @@ pub(crate) const VALUES: &[Value] = &[
         "jb_00000000000000000000000001",
     ),
     v("profile", "a profile name", "lab"),
+    v("profile_seconds", "whole seconds, 1..=5", "2"),
     v(
         "profile_install",
         "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",

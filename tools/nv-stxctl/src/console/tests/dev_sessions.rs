@@ -368,6 +368,70 @@ fn dev_sessions_dumps_capture_sends_the_exact_body_and_prints_the_capture() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+/// S2.11 slice 3, ALLOW: `profiles start <ds> <nd> --installation <in_…> --seconds <s> [--hz <hz>]` sends
+/// `POST /dev/v1/sessions/{ds}/cards/{nd}/profiles` with exactly `{installation_id, seconds, hz}` (hz 99 when absent),
+/// the options in any order; the 200's view is printed and the exit is 0.
+#[test]
+fn dev_sessions_profiles_start_sends_the_exact_body_and_prints_the_profile() {
+    const STARTED: &str = r#"{"capture_id":"cp_00000000000000000000000001","size":"4096","sha256":"e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3","seconds":"2","hz":"99"}"#;
+    let f = Fixture::new("ds-profile-start");
+    for (verb, hz) in [
+        (
+            vec![
+                "console",
+                "dev",
+                "sessions",
+                "profiles",
+                "start",
+                DS,
+                ND1,
+                "--installation",
+                IN1,
+                "--seconds",
+                "2",
+            ],
+            99,
+        ),
+        (
+            vec![
+                "console",
+                "dev",
+                "sessions",
+                "profiles",
+                "start",
+                "--hz",
+                "999",
+                "--seconds",
+                "5",
+                DS,
+                ND1,
+                "--installation",
+                IN1,
+            ],
+            999,
+        ),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, STARTED)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{STARTED}\n"), "{verb:?}");
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with(&format!(
+                "POST /dev/v1/sessions/{DS}/cards/{ND1}/profiles HTTP/1.1\r\n"
+            )),
+            "{head}"
+        );
+        let seconds = if hz == 99 { 2 } else { 5 };
+        assert_eq!(
+            json(&body),
+            serde_json::json!({"installation_id": IN1, "seconds": seconds, "hz": hz}),
+            "{verb:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
 /// DENY: what the console refuses never exits 0. Stop by another administrator is the router's owner rule, the
 /// concealed 404 (exit 5), the same answer as an unknown session; a card whose binding lacks `dev` is
 /// `CON_ACTION_NOT_DELEGATED` (4); a card the console has not registered is the concealed 404 (5); a console that is
@@ -549,6 +613,12 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         CREATE
             .iter()
             .copied()
+            .chain(extra.iter().copied())
+            .collect()
+    }
+    fn prof<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        ["console", "dev", "sessions", "profiles", "start", DS, ND1]
+            .into_iter()
             .chain(extra.iter().copied())
             .collect()
     }
@@ -905,6 +975,31 @@ fn dev_session_arguments_are_checked_before_any_connection() {
             .copied()
             .chain(["--installation", IN1])
             .collect(),
+        // profiles start (S2.11 slice 3): no --installation or --seconds, seconds 0, 6 or not a decimal, hz 0 or 1000,
+        // an option twice, another verb's option, an extra word; --seconds or --hz on another verb
+        prof(&["--seconds", "2"]),
+        prof(&["--installation", IN1]),
+        prof(&["--installation", IN1, "--seconds", "0"]),
+        prof(&["--installation", IN1, "--seconds", "6"]),
+        prof(&["--installation", IN1, "--seconds", "+2"]),
+        prof(&["--installation", IN1, "--seconds", "2", "--hz", "0"]),
+        prof(&["--installation", IN1, "--seconds", "2", "--hz", "1000"]),
+        prof(&["--installation", IN1, "--seconds", "2", "--seconds", "3"]),
+        prof(&["--installation", IN1, "--seconds", "2", "--out", "/tmp/x"]),
+        prof(&["--installation", IN1, "--seconds", "2", "x"]),
+        prof(&["--installation", DS, "--seconds", "2"]),
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "list",
+            DS,
+            ND1,
+            "--seconds",
+            "2",
+        ],
+        vec!["console", "dev", "sessions", "show", DS, "--hz", "99"],
         // the create options on another verb
         vec!["console", "dev", "sessions", "list", "--card", ND1],
         vec!["console", "dev", "sessions", "show", DS, "--ttl", "60"],

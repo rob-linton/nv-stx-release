@@ -32,8 +32,8 @@ use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::helper::{self, HelperAction, HelperRequest, HostedInstance, Outcome};
 use nv_stx_config::provider_run;
 use nv_stx_console_proto::envelope::{
-    DevBinding, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps,
-    MAX_DEV_DUMPS,
+    CaptureKind, DevBinding, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch,
+    DevDumps, DevProfileStart, DevProfileStarted, MAX_DEV_DUMPS,
 };
 use nv_stx_errors::{ErrorCode, con, err, registry};
 use nv_stx_types::id::{CaptureId, InstallationId, NodeId, OperationId, PrincipalId};
@@ -60,16 +60,7 @@ pub(crate) fn capture(
 ) -> Result<DevDumpCaptured, ErrorCode> {
     let c = DevDumpCapture::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     let id = c.installation_id;
-    let bound = p.install_txn(|t| {
-        let (instance, seq, release) = decide(t.journal.frames(), t.mode, owner, dev, &id)?;
-        let node = t
-            .journal
-            .node_id()
-            .and_then(|n| NodeId::from_bytes(n).ok())
-            .ok_or(err::ERR_INTERNAL)?;
-        Ok((instance, seq, release, node, t.mode.epoch))
-    })?;
-    let (instance, seq, release, node, epoch) = bound;
+    let (instance, seq, release, node, epoch) = bind(p, owner, dev, &id)?;
     let mut rng = OsEntropy(SystemRandom::new());
     let capture_id = CaptureId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
     let request_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
@@ -102,6 +93,164 @@ pub(crate) fn capture(
         release,
     };
     settle(p, &pending, helper::submit(queue, results, &req, wait))
+}
+
+/// Steps 2 and 3 under the store's hold, then the node: the deciding record's instance, seq and release, the node ID
+/// and the node's development epoch.
+fn bind(
+    p: &PackageHost,
+    owner: PrincipalId,
+    dev: &DevBinding,
+    id: &InstallationId,
+) -> Result<
+    (
+        HostedInstance,
+        u64,
+        [u8; 32],
+        NodeId,
+        nv_stx_types::generation::DevelopmentEpoch,
+    ),
+    ErrorCode,
+> {
+    p.install_txn(|t| {
+        let (instance, seq, release) = decide(t.journal.frames(), t.mode, owner, dev, id)?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        Ok((instance, seq, release, node, t.mode.epoch))
+    })
+}
+
+/// `dev.profiles.start` of `body` for the binding's console delegate `owner` (S2.11 slice 3; XO, 18 November 2026):
+/// the capture's steps with a profile. The body decodes with seconds 1..=5 and hz 1..=999 (else
+/// `ERR_MALFORMED_MESSAGE`); steps 2-3 as [`capture`] (ownership, mode and epoch, the deciding record, CT-DEP-45 by
+/// name); one helper `dev_profile` request, waited for at most `wait`; then [`settle_profile`]. Blocking.
+///
+/// # Errors
+/// As [`capture`].
+pub(crate) fn profile(
+    p: &PackageHost,
+    owner: PrincipalId,
+    dev: &DevBinding,
+    body: &[u8],
+    wait: Duration,
+) -> Result<DevProfileStarted, ErrorCode> {
+    let s = DevProfileStart::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let spec = dd::ProfileSpec::new(s.seconds, s.hz).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let id = s.installation_id;
+    let (instance, seq, release, node, epoch) = bind(p, owner, dev, &id)?;
+    let mut rng = OsEntropy(SystemRandom::new());
+    let capture_id = CaptureId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    let request_id = OperationId::generate(&mut rng).map_err(|_| err::ERR_INTERNAL)?;
+    let req = HelperRequest {
+        request_id,
+        node_id: node,
+        journal_seq: seq,
+        expected_development_epoch: epoch,
+        action: HelperAction::DevProfile {
+            installation_id: id,
+            instance,
+            capture_id,
+            session: dev.dev_session_id,
+            spec,
+        },
+    };
+    let (queue, results, _) = p.helper();
+    tracing::info!(f.capture_id = %capture_id, f.installation_id = %id.to_text(), f.instance = instance.as_str(),
+        f.dev_session_id = %dev.dev_session_id.to_text(), f.journal_seq = seq, f.seconds = spec.seconds(),
+        f.hz = spec.hz(), "dev.profiles.start: profile requested");
+    let pending = Pending {
+        principal: owner,
+        node,
+        capture_id,
+        request_id,
+        installation_id: id,
+        instance,
+        dev_session: dev.dev_session_id,
+        development_epoch: dev.development_epoch,
+        journal_seq: seq,
+        release,
+    };
+    settle_profile(p, &pending, helper::submit(queue, results, &req, wait))
+}
+
+/// The profile's step 5, as [`settle`]: executed, its report read and its J1 `tel.profile.created` record (0x000C0005,
+/// action 123; nv-stx3, 18 November 2026) durable before the answer (A1); refused, the helper's code, no record; no
+/// result or a failed request, `ERR_OUTCOME_UNKNOWN`, no record, the warning carrying the capture ID.
+pub(crate) fn settle_profile(
+    p: &PackageHost,
+    w: &Pending,
+    submitted: std::io::Result<Option<(Outcome, Option<String>, String)>>,
+) -> Result<DevProfileStarted, ErrorCode> {
+    let capture_id = w.capture_id;
+    match submitted {
+        Ok(Some((Outcome::Executed, _, detail))) => {
+            let Some(r) =
+                dd::ProfileReport::from_detail(&detail).filter(|r| r.capture_id == capture_id)
+            else {
+                tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id,
+                    "dev.profiles.start: the helper's report does not read; the profile may be written, unrecorded");
+                return Err(err::ERR_INTERNAL);
+            };
+            let c = super::console_audit::ProfileCreated {
+                principal: *w.principal.as_bytes(),
+                capture_id: *capture_id.as_bytes(),
+                installation_id: *w.installation_id.as_bytes(),
+                instance: w.instance.as_str().to_owned(),
+                dev_session: *w.dev_session.as_bytes(),
+                development_epoch: w.development_epoch,
+                journal_seq: w.journal_seq,
+                release: w.release,
+                profile_size: r.size,
+                profile_sha256: r.sha256,
+                seconds: r.spec.seconds(),
+                frequency_hz: r.spec.hz(),
+                samples_lost: None,
+            };
+            let written = p.install_txn(|t| {
+                let at = super::claim_audit::unix_ns(t.now_unix_ms).ok_or(err::ERR_INTERNAL)?;
+                let ev = super::console_audit::profile_created_decoded(*w.node.as_bytes(), at, &c)
+                    .map_err(|_| err::ERR_INTERNAL)?;
+                t.journal
+                    .append_audit_event(&ev)
+                    .map(|_| ())
+                    .map_err(|_| err::ERR_OUTCOME_UNKNOWN)
+            });
+            if written.is_err() {
+                tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id,
+                    "dev.profiles.start: the profile was written but its tel.profile.created record was not; not acknowledged");
+                return Err(err::ERR_OUTCOME_UNKNOWN);
+            }
+            Ok(DevProfileStarted {
+                capture_id,
+                size: r.size,
+                sha256: r.sha256,
+                seconds: r.spec.seconds(),
+                hz: r.spec.hz(),
+                critical_keys: Vec::new(),
+            })
+        }
+        Ok(Some((Outcome::Refused, code, _))) => {
+            let code = code
+                .as_deref()
+                .and_then(registry::lookup_name)
+                .map_or(err::ERR_FAILED_PREREQUISITE, |e| e.code());
+            tracing::warn!(f.capture_id = %capture_id, f.code = %code, "dev.profiles.start: the helper refused");
+            Err(code)
+        }
+        Ok(None) => {
+            tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id,
+                "dev.profiles.start: no helper result in time; the outcome is unknown");
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
+        Err(e) => {
+            tracing::warn!(f.capture_id = %capture_id, f.request_id = %w.request_id, f.error_kind = ?e.kind(),
+                "dev.profiles.start: the helper request failed; the outcome is unknown");
+            Err(err::ERR_OUTCOME_UNKNOWN)
+        }
+    }
 }
 
 /// What a capture's answer and its `tel.capture.created` record need besides the helper's report.
@@ -272,21 +421,13 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
         let Some(label) = read_label(&e.path().join(dd::label_name(capture)), owner_uid) else {
             continue;
         };
-        if label.capture_id != capture || !owned.contains(&label.installation_id) {
+        if label.capture_id() != capture || !owned.contains(&label.installation_id()) {
             continue;
         }
-        found.push(DevDump {
-            capture_id: capture,
-            installation_id: label.installation_id,
-            instance: label.instance.as_str().to_owned(),
-            // the core's size from the sealed directory's listing (root `nvstx-agent` 0750)
-            size: std::fs::symlink_metadata(e.path().join(dd::core_name(capture)))
-                .map_or(0, |m| m.len()),
-            truncated_bytes: label.truncated_bytes,
-            unreadable_segments: label.unreadable_segments,
-            development_epoch: std::num::NonZeroU64::new(label.development_epoch.get())
-                .unwrap_or(std::num::NonZeroU64::MIN),
-        });
+        // the data file's size from the sealed directory's listing (root `nvstx-agent` 0750)
+        let size =
+            std::fs::symlink_metadata(e.path().join(label.file(capture).0)).map_or(0, |m| m.len());
+        found.push(label.entry(size));
     }
     found.sort_by(|a, b| a.capture_id.as_bytes().cmp(b.capture_id.as_bytes()));
     let omitted = u64::try_from(found.len().saturating_sub(MAX_DEV_DUMPS)).unwrap_or(u64::MAX);
@@ -302,9 +443,11 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
 /// 2b; a read). In order, each refusal before the next step:
 /// 1. the body decodes (`length` 1..=61440), else `ERR_MALFORMED_MESSAGE`;
 /// 2. the capture's label is sealed ([`open_sealed`]), names this capture and an installation the delegate created
-///    ([`installations::created_ids`]), and its core is sealed and at most [`dd::MAX_CORE_FILE_BYTES`] long, else
+///    ([`installations::created_ids`]), and its data file (a dump's core, a profile's `perf.data`; S2.11 slice 3) is
+///    sealed and at most [`dd::MAX_CORE_FILE_BYTES`] (a profile's [`dd::MAX_PROFILE_FILE_BYTES`]) long, else
 ///    `ERR_CONCEALED_NOT_FOUND` (another binding's, an unknown and an unreadable capture answer alike);
-/// 3. at every offset: the journal holds the capture's `tel.capture.created` record, else `ERR_FAILED_PREREQUISITE`
+/// 3. at every offset: the journal holds the capture's `tel.capture.created` record (a profile's `tel.profile.created`;
+///    a record of the other kind does not count), else `ERR_FAILED_PREREQUISITE`
 ///    (a capture whose outcome was unknown was never recorded, and no byte of it is fetched: the core may hold keys
 ///    and tenant data, and every byte served has its audit record; XO, 18 November 2026); the answer at offset 0
 ///    carries the record's core SHA-256 for the client's whole-file check;
@@ -332,20 +475,22 @@ pub(crate) fn fetch(
     let owner_uid = std::fs::metadata(dir).map_err(|_| hidden)?.uid();
     let capture_dir = dir.join(cp.to_string());
     let label = read_label(&capture_dir.join(dd::label_name(cp)), owner_uid).ok_or(hidden)?;
-    if label.capture_id != cp || !owned.contains(&label.installation_id) {
+    if label.capture_id() != cp || !owned.contains(&label.installation_id()) {
         return Err(hidden);
     }
-    let core = open_sealed(&capture_dir.join(dd::core_name(cp)), owner_uid).ok_or(hidden)?;
+    let (name, max) = label.file(cp);
+    let core = open_sealed(&capture_dir.join(name), owner_uid).ok_or(hidden)?;
     let total = core
         .metadata()
         .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?
         .len();
-    if total > dd::MAX_CORE_FILE_BYTES {
-        tracing::warn!(f.capture_id = %cp, f.size = total, "dev.dumps.fetch: the core is longer than the writer can write");
+    if total > max {
+        tracing::warn!(f.capture_id = %cp, f.size = total, "dev.dumps.fetch: the file is longer than its writer can write");
         return Err(hidden);
     }
-    let Some(recorded) = recorded else {
-        tracing::warn!(f.capture_id = %cp, f.offset = f.offset, "dev.dumps.fetch: no tel.capture.created record for the capture");
+    // the record must be of the label's kind: tel.capture.created for a core, tel.profile.created for a profile
+    let Some(recorded) = recorded.filter(|(k, _)| *k == label.kind()).map(|(_, h)| h) else {
+        tracing::warn!(f.capture_id = %cp, f.offset = f.offset, "dev.dumps.fetch: no creation record of the capture's kind");
         return Err(err::ERR_FAILED_PREREQUISITE);
     };
     let sha256 = (f.offset == 0).then_some(recorded);
@@ -373,8 +518,12 @@ pub(crate) fn fetch(
     })
 }
 
-/// The core SHA-256 of capture `cp`'s `tel.capture.created` record in `frames` (the newest, if repeated), if any.
-fn recorded_sha256(frames: &[nv_stx_journal::frame::Frame], cp: CaptureId) -> Option<[u8; 32]> {
+/// The kind and data-file SHA-256 of capture `cp`'s creation record in `frames` (`tel.capture.created` or
+/// `tel.profile.created`; the newest, if repeated), if any.
+fn recorded_sha256(
+    frames: &[nv_stx_journal::frame::Frame],
+    cp: CaptureId,
+) -> Option<(CaptureKind, [u8; 32])> {
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     frames
         .iter()
@@ -386,7 +535,10 @@ fn recorded_sha256(frames: &[nv_stx_journal::frame::Frame], cp: CaptureId) -> Op
             let ev = nv_stx_telemetry::audit::decode(&f.payload).ok()?;
             match ev.event().details.as_ref()?.details.as_ref()? {
                 Details::TelCaptureCreated(c) if c.capture_id.as_slice() == cp.as_bytes() => {
-                    hex32(&c.core_sha256)
+                    hex32(&c.core_sha256).map(|h| (CaptureKind::Core, h))
+                }
+                Details::TelProfileCreated(c) if c.capture_id.as_slice() == cp.as_bytes() => {
+                    hex32(&c.profile_sha256).map(|h| (CaptureKind::Profile, h))
                 }
                 _ => None,
             }
@@ -429,13 +581,74 @@ pub(crate) fn open_sealed(path: &Path, owner_uid: u32) -> Option<std::fs::File> 
     (m.file_type().is_file() && m.uid() == owner_uid && m.nlink() == 1).then_some(f)
 }
 
-/// One label, bounded and parsed; `None` when it does not read or is not sealed ([`open_sealed`]).
-fn read_label(path: &Path, owner_uid: u32) -> Option<CaptureLabel> {
+/// A sealed capture's label: a dump's (written by the dump writer) or a profile's (written by the helper).
+enum Sealed {
+    Core(CaptureLabel),
+    Profile(dd::ProfileLabel),
+}
+
+impl Sealed {
+    fn capture_id(&self) -> CaptureId {
+        match self {
+            Self::Core(l) => l.capture_id,
+            Self::Profile(l) => l.capture_id,
+        }
+    }
+    fn installation_id(&self) -> InstallationId {
+        match self {
+            Self::Core(l) => l.installation_id,
+            Self::Profile(l) => l.installation_id,
+        }
+    }
+    fn kind(&self) -> CaptureKind {
+        match self {
+            Self::Core(_) => CaptureKind::Core,
+            Self::Profile(_) => CaptureKind::Profile,
+        }
+    }
+    /// The capture's data file and the most bytes its writer can leave.
+    fn file(&self, cp: CaptureId) -> (String, u64) {
+        match self {
+            Self::Core(_) => (dd::core_name(cp), dd::MAX_CORE_FILE_BYTES),
+            Self::Profile(_) => (dd::profile_name(cp), dd::MAX_PROFILE_FILE_BYTES),
+        }
+    }
+    /// The list entry of the capture, its data file `size` bytes long.
+    fn entry(&self, size: u64) -> DevDump {
+        let (instance, epoch, truncated_bytes, unreadable_segments) = match self {
+            Self::Core(l) => (
+                l.instance,
+                l.development_epoch,
+                l.truncated_bytes,
+                l.unreadable_segments,
+            ),
+            Self::Profile(l) => (l.instance, l.development_epoch, 0, 0),
+        };
+        DevDump {
+            capture_id: self.capture_id(),
+            installation_id: self.installation_id(),
+            instance: instance.as_str().to_owned(),
+            size,
+            truncated_bytes,
+            unreadable_segments,
+            development_epoch: std::num::NonZeroU64::new(epoch.get())
+                .unwrap_or(std::num::NonZeroU64::MIN),
+            kind: self.kind(),
+        }
+    }
+}
+
+/// One label, bounded and parsed as a dump's or a profile's; `None` when it does not read or is not sealed
+/// ([`open_sealed`]).
+fn read_label(path: &Path, owner_uid: u32) -> Option<Sealed> {
     use std::io::Read;
     let f = open_sealed(path, owner_uid)?;
     let mut b = Vec::new();
     f.take(MAX_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut b)
         .ok()?;
-    CaptureLabel::parse(&b).ok()
+    CaptureLabel::parse(&b)
+        .map(Sealed::Core)
+        .or_else(|_| dd::ProfileLabel::parse(&b).map(Sealed::Profile))
+        .ok()
 }

@@ -1493,9 +1493,10 @@ mod dumps {
     use nv_stx_console_proto::action_groups::ActionGroup;
     use nv_stx_console_proto::cbor::BodyError;
     use nv_stx_console_proto::envelope::{
-        DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DevDump, DevDumpCapture,
-        DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps, MAX_DEV_DUMP_CHUNK, MAX_DEV_DUMPS,
-        console_op_group,
+        CaptureKind, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
+        DEV_PROFILES_START_OP, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk,
+        DevDumpFetch, DevDumps, DevProfileStart, DevProfileStarted, MAX_DEV_DUMP_CHUNK,
+        MAX_DEV_DUMPS, MAX_DEV_PROFILE_HZ, MAX_DEV_PROFILE_SECONDS, console_op_group,
     };
     use nv_stx_dcbor::DValue;
     use nv_stx_types::id::{CaptureId, InstallationId};
@@ -1536,6 +1537,7 @@ mod dumps {
             truncated_bytes: 0,
             unreadable_segments: 2,
             development_epoch: NonZeroU64::new(5).unwrap(),
+            kind: CaptureKind::Core,
         }
     }
 
@@ -1549,6 +1551,7 @@ mod dumps {
             (5, u(0)),
             (6, u(2)),
             (7, u(5)),
+            (8, t("core")),
         ]
     }
 
@@ -1570,6 +1573,119 @@ mod dumps {
         let mut m = vec![(1, DValue::Array(entries)), (2, u(omitted))];
         m.extend(extra);
         enc(m)
+    }
+
+    /// ALLOW and DENY of `dev.profiles.start` (S2.11 slice 3): group `dev`; the request and its answer encode to the
+    /// reference map and round trip, the bounds themselves accepted; seconds 0 or above 5, hz 0 or above 999, a
+    /// missing key and a 31-byte digest are refused (`Rule`, on decode and on encode); an unknown critical key is
+    /// refused.
+    #[test]
+    fn profile_start_bodies_encode_to_the_reference_and_refuse_bad_bounds() {
+        assert_eq!(DEV_PROFILES_START_OP, "dev.profiles.start");
+        assert_eq!(
+            console_op_group(DEV_PROFILES_START_OP),
+            Some(ActionGroup::Dev)
+        );
+        assert_eq!((MAX_DEV_PROFILE_SECONDS, MAX_DEV_PROFILE_HZ), (5, 999));
+        let req = DevProfileStart {
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            seconds: 5,
+            hz: 999,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&[0x1a; 16])), (2, u(5)), (3, u(999))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevProfileStart::decode(&want).unwrap(), req);
+        let low = DevProfileStart {
+            seconds: 1,
+            hz: 1,
+            ..req.clone()
+        };
+        assert_eq!(
+            DevProfileStart::decode(&low.encode().unwrap()).unwrap(),
+            low
+        );
+        let ans = DevProfileStarted {
+            capture_id: CaptureId::from_bytes(cp(3)).unwrap(),
+            size: 4096,
+            sha256: [0x5a; 32],
+            seconds: 2,
+            hz: 99,
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 32])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(ans.encode().unwrap(), want);
+        assert_eq!(DevProfileStarted::decode(&want).unwrap(), ans);
+        for (s, h) in [(0, 99), (6, 99), (2, 0), (2, 1000)] {
+            let bad = enc(vec![(1, b(&[0x1a; 16])), (2, u(s)), (3, u(h))]);
+            assert_eq!(
+                DevProfileStart::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+            let r = DevProfileStart {
+                seconds: s,
+                hz: h,
+                ..req.clone()
+            };
+            assert_eq!(r.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let a = DevProfileStarted {
+                seconds: s,
+                hz: h,
+                ..ans.clone()
+            };
+            assert_eq!(a.encode().unwrap_err().class(), "Rule", "{s} {h}");
+            let bad = enc(vec![
+                (1, b(&cp(3))),
+                (2, u(4096)),
+                (3, b(&[0x5a; 32])),
+                (4, u(s)),
+                (5, u(h)),
+            ]);
+            assert_eq!(
+                DevProfileStarted::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{s} {h}"
+            );
+        }
+        for missing in [
+            enc(vec![(2, u(5)), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (3, u(9))]),
+            enc(vec![(1, b(&[0x1a; 16])), (2, u(5))]),
+            enc(vec![(1, b(&[0x1a; 15])), (2, u(5)), (3, u(9))]),
+        ] {
+            assert_eq!(
+                DevProfileStart::decode(&missing).unwrap_err().class(),
+                "Rule"
+            );
+        }
+        let short = enc(vec![
+            (1, b(&cp(3))),
+            (2, u(4096)),
+            (3, b(&[0x5a; 31])),
+            (4, u(2)),
+            (5, u(99)),
+        ]);
+        assert_eq!(
+            DevProfileStarted::decode(&short).unwrap_err().class(),
+            "Rule"
+        );
+        let crit = enc(vec![
+            (0, DValue::Array(vec![u(9)])),
+            (1, b(&[0x1a; 16])),
+            (2, u(5)),
+            (3, u(9)),
+        ]);
+        assert_eq!(
+            DevProfileStart::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
     }
 
     /// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): group `dev`; the request and the chunk encode to the
@@ -1768,6 +1884,7 @@ mod dumps {
                     truncated_bytes: 9,
                     unreadable_segments: 0,
                     development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    kind: CaptureKind::Profile,
                     ..dump(2)
                 },
             ],
@@ -1785,6 +1902,7 @@ mod dumps {
                     (5, u(9)),
                     (6, u(0)),
                     (7, u(u64::MAX)),
+                    (8, t("profile")),
                 ]),
             ],
             3,
@@ -1796,9 +1914,18 @@ mod dumps {
         assert_eq!(empty.encode().unwrap(), list(vec![], 0, vec![]));
         assert_eq!(DevDumps::decode(&list(vec![], 0, vec![])).unwrap(), empty);
         let mut wide = dump_value(1);
-        wide.push((8, u(1)));
+        wide.push((9, u(1)));
         let ignored = list(vec![map(wide)], 0, vec![(9, u(1))]);
         assert_eq!(DevDumps::decode(&ignored).unwrap().dumps, vec![dump(1)]);
+        // S2.11 slice 3: an entry without key 8 (an older card) is a core dump
+        let mut old = dump_value(1);
+        old.pop();
+        assert_eq!(
+            DevDumps::decode(&list(vec![map(old)], 0, vec![]))
+                .unwrap()
+                .dumps,
+            vec![dump(1)]
+        );
         // the bound itself is accepted
         let full: Vec<DValue> = (1..=MAX_DEV_DUMPS)
             .map(|i| map(dump_value(u8::try_from(i).unwrap())))
@@ -1911,6 +2038,11 @@ mod dumps {
                 "Rule",
                 "{what}"
             );
+        }
+        // S2.11 slice 3: a kind that is not "core" or "profile", or not text
+        for k in [t("heap"), t("Core"), u(1)] {
+            let raw = list(vec![dump_with(1, 8, Some(k.clone()))], 0, vec![]);
+            assert_eq!(DevDumps::decode(&raw).unwrap_err().class(), "Rule", "{k:?}");
         }
         let bad_instance = DevDump {
             instance: "CP-023".to_owned(),
