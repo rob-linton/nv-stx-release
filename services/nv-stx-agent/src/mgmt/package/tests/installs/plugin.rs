@@ -811,8 +811,9 @@ fn s16_withdraw_beta_awaiting_reconciliation_is_pending_until_the_restart_reconc
         );
         (x, p_op)
     };
+    // the restart: the node is already claimed, so the administrator logs in again (no second claim)
     let h = install_host(&d.0, Duration::from_secs(10));
-    let (_, admin) = tokens(&h);
+    let admin = login(&h);
     refused_while_pending(&h, &admin, "ik_withdraw_remove_0001", &x);
     let _helper = FakeHelper::start(&d.0, executes);
     assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
