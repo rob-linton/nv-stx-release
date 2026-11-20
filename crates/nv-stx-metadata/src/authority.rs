@@ -41,6 +41,7 @@ use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
+use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -324,6 +325,14 @@ pub enum ScopePurpose {
     /// delete, other family, key or domain is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked.
     BudgetGrantAdmin = 41,
     BucketAdmin = 10,
+    /// (q143 PR 3; SEAM-03 owners nv-stx and nv-stx5, one purpose per mutator; 22, 27 and 33-35 are held by open PRs,
+    /// so 36) One forwarded `metadata.bucket_integrity.get` or `.update` under a kernel-minted [`NamespaceProfileGrant`]
+    /// of [`NamespaceAdminOp::BucketIntegrity`] ([`MetadataScope::for_bucket_integrity`]): its own namespace's
+    /// BucketRecord `0x03` rows (point get, and a write only as a compare-and-set at the revision read), its own
+    /// namespace's bucket PolicyStripes (put, never a namespace stripe), its actor's Idempotency `0x0B` rows, outbox
+    /// partition 0, and the owner check's two exact administrative point gets; every delete, insert of a record, range
+    /// read and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked.
+    BucketIntegrityAdmin = 36,
     Catalog = 3,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
     /// `ClusterSessionRead`) One `internal.auz.account_lookup` dispatch's read-only lookup under a kernel-minted
@@ -394,6 +403,17 @@ pub enum ScopePurpose {
     /// [`MetadataScope::for_admin_audit`], [`GuardedTxn::join_admin_audit`]). Every other family, key, range read,
     /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     IngressGroupsWrite = 46,
+    /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; 54: 47-53
+    /// are held by open branches on 20 November 2026; 54 confirmed by nv-stx5 the same day) CP-023's TimePolicy change under
+    /// a kernel-minted [`TimePolicyWriteGrant`] ([`MetadataScope::for_time_policy_write`]), minted only on the storage
+    /// path that has already decided `mgmt:system.time_policy.update`. It is the authority of CP-019's
+    /// `time_state::update_time_policy` (a CP-019-internal raw-key transaction on infrastructure `0x0F` and the
+    /// infrastructure audit stream, nv-stx's ruling (b) of 10 November 2026), which refuses every other purpose before any
+    /// transaction. Through the scope gate it reaches nothing: every family, key, range read, write, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its key encoders name exactly two administrative rows (XO ruling
+    /// M1): the grant principal's system-home `0x04` and the granting System `0x06`, which that transaction locks and
+    /// re-checks ([`MetadataScope::time_policy_write`]).
+    TimePolicyWrite = 54,
     /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
     /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
     /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
@@ -677,7 +697,16 @@ pub struct MetadataScope {
     /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
     /// scope (the S3 CreatePrincipal's included).
     system_allow: Option<IngressWriteFacts>,
+    /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
+    /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
+    time_policy_write: Option<TimePolicyWriteFacts>,
 }
+
+/// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) What a `TimePolicyWrite` scope carries from its kernel-minted
+/// grant: the same four facts as [`IngressWriteFacts`] (the principal, its state generation, the granting System
+/// binding and that row's record revision). CP-019's `update_time_policy` locks exactly that principal's system-home
+/// `0x04` and that `0x06` row in its one transaction and writes nothing unless both still stand as evaluated.
+pub type TimePolicyWriteFacts = IngressWriteFacts;
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
 /// its kernel-minted grant: the principal the System evaluation allowed, its state generation, and the System
@@ -1198,6 +1227,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1319,6 +1349,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1447,6 +1478,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1482,6 +1514,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1703,6 +1736,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1731,6 +1765,45 @@ impl MetadataScope {
         scope.purpose = ScopePurpose::RoleBindingAdmin;
         scope.binding_subject = subject;
         Ok(scope)
+    }
+
+    /// (q143 PR 3) The `BucketIntegrityAdmin` scope (purpose 36) of a kernel-minted [`NamespaceProfileGrant`] (consumed:
+    /// one grant, one scope), built as [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant,
+    /// namespace, epoch and deadline, `commit` as its reconcile identity (self-marked), `actor` the dispatch's principal,
+    /// which only narrows which `0x0B` and administrative `0x04` rows the scope reaches. What the store admits under it
+    /// is [`crate::scope_gate`]'s (purpose 36).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_bucket_integrity(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3) of 14 November 2026) a grant authorises its own operation only
+        if grant.op() != NamespaceAdminOp::BucketIntegrity {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::BucketIntegrityAdmin;
+        Ok(scope)
+    }
+
+    /// (q143 PR 3) A test `BucketIntegrityAdmin` scope that no kernel minted, as [`MetadataScope::for_bucket_integrity`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_bucket_integrity(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::BucketIntegrityAdmin;
+        s
     }
 
     /// (S4.7 slice 5) A test `RoleBindingAdmin` scope that no kernel minted, as
@@ -1857,6 +1930,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -1970,6 +2044,60 @@ impl MetadataScope {
             system_allow: Some(facts),
             ..Self::cluster_session_read(deadline)
         }
+    }
+
+    /// (SEAM-06 §3.15.5; nv-stx5's SEAM-03 ruling of 20 November 2026, condition 4) The `TimePolicyWrite` scope of a
+    /// kernel-minted [`TimePolicyWriteGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant or
+    /// namespace, the grant's principal as the change's actor ([`MetadataScope::time_policy_writer`]), the grant's
+    /// evaluated facts (principal, state generation, binding and its record revision; XO ruling M1) that the change's
+    /// transaction locks and re-checks ([`MetadataScope::time_policy_write`]) and the grant's deadline. CP-019's
+    /// `update_time_policy` takes it; the scope gate admits nothing under it.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_time_policy_write(grant: TimePolicyWriteGrant) -> Self {
+        Self::time_policy_write_of(
+            TimePolicyWriteFacts {
+                principal: grant.principal(),
+                principal_state_generation: grant.principal_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
+            grant.deadline(),
+        )
+    }
+
+    /// A test `TimePolicyWrite` scope that no kernel minted, as [`MetadataScope::for_time_policy_write`] builds one.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_time_policy_write(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self::time_policy_write_of(facts, deadline)
+    }
+
+    fn time_policy_write_of(facts: TimePolicyWriteFacts, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::TimePolicyWrite,
+            binding_subject: Some(facts.principal),
+            time_policy_write: Some(facts),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (SEAM-06 §3.15.5) A `TimePolicyWrite` scope's actor, the principal whose System write was allowed: `Some` only for
+    /// an infrastructure `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other
+    /// scope.
+    pub fn time_policy_writer(&self) -> Option<PrincipalId> {
+        self.time_policy_write().map(|f| f.principal)
+    }
+
+    /// (SEAM-06 §3.15.5, XO ruling M1) A `TimePolicyWrite` scope's evaluated facts: `Some` only for an infrastructure
+    /// `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other scope.
+    pub fn time_policy_write(&self) -> Option<&TimePolicyWriteFacts> {
+        let ok = self.purpose == ScopePurpose::TimePolicyWrite
+            && self.domain == DomainClass::Infrastructure
+            && self.tenant.is_none()
+            && self.namespace.is_none();
+        self.time_policy_write.as_ref().filter(|_| ok)
     }
 
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (B), "the first wired mutator") The product `AdminAudit` scope of the
@@ -2132,6 +2260,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2321,6 +2450,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2419,6 +2549,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             ownership_bucket: None,
+            time_policy_write: None,
         }
     }
 
@@ -2474,6 +2605,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             ownership_bucket: None,
+            time_policy_write: None,
         }
     }
 
@@ -2542,6 +2674,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             ownership_bucket: None,
+            time_policy_write: None,
         }
     }
 
@@ -4153,7 +4286,9 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::BackupPolicyAdmin
-        | ScopePurpose::BucketOwnershipAdmin => {
+        | ScopePurpose::BucketOwnershipAdmin
+        // (q143 PR 3) the bucket-integrity read and update make the same owner check
+        | ScopePurpose::BucketIntegrityAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
         // (S2.7 task 3 slice 1, nv-stx5's ruling) the tenant installation create's owner check reads the same two rows
@@ -4608,6 +4743,12 @@ impl RecordKey for PrincipalKey {
             && scope
                 .tenant_user_allow()
                 .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, XO ruling M1) a TimePolicyWrite scope names exactly its grant principal's
+        // row at the system home, the one 0x04 CP-019's change transaction locks: never another principal or home
+        let time_policy_principal = self.home.is_none()
+            && scope
+                .time_policy_write()
+                .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home
         let system_grant = self.home.is_none()
@@ -4626,6 +4767,7 @@ impl RecordKey for PrincipalKey {
             && !inventory_user
             && !ingress_write_principal
             && !tenant_user_actor
+            && !time_policy_principal
             && !system_grant
         {
             cluster_session_scope(scope)?;
@@ -5358,7 +5500,9 @@ pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
 /// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
 /// tenant; (S2.7 task 3 slice 1, nv-stx5's SEAM-03 ruling of 14 November 2026) the verified `InstallationAdmin` scope
 /// under its own tenant; and (S4.2-C) a `SystemRoleBindingAdmin` scope, for its own actor only, under the System header
-/// (`01 20 00 0B`). Any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+/// (`01 20 00 0B`); and (S3.6 slice 2, nv-stx's M1 ruling) the grant-built tenant-user `PrincipalAdmin` scope
+/// ([`MetadataScope::for_tenant_user_create`]), for its own actor only, under its own tenant. Any other scope, actor or
+/// header answers `MD_SCOPE_VIOLATION`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminIdempotencyKey {
     pub actor_id: [u8; 16],
@@ -5385,6 +5529,15 @@ impl RecordKey for AdminIdempotencyKey {
             }
             None if crate::admin_audit::is_system_role_binding_admin(scope) && own_actor => {
                 crate::key::AdminScope::System
+            }
+            // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (i)) a grant-built tenant-user PrincipalAdmin scope's
+            // own actor under its own tenant's header; the S3 CreatePrincipal scope (no allow) builds none
+            Some(t)
+                if scope.purpose == ScopePurpose::PrincipalAdmin
+                    && scope.tenant_user_allow().is_some()
+                    && own_actor =>
+            {
+                crate::key::AdminScope::Tenant(*t.as_bytes())
             }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };

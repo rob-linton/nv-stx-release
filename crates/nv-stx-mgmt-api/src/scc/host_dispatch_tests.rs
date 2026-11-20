@@ -238,9 +238,9 @@ fn kms2e_ii_a2_one_session_serves_dispatches_and_forwards_byte_for_byte() {
         let r = s.dispatch(HandlerRole::Authorization, &request()).unwrap();
         assert_eq!(r.status, 200);
     }
-    // the provider's own encoding, with an unknown field 15 the agent never re-encodes away
+    // the provider's own encoding, with an unknown field 31 the agent never re-encodes away (15 is S4.14's kms_admin)
     let mut encoded = request().encode_to_vec();
-    encoded.extend([0x78, 0x01]);
+    encoded.extend([0xF8, 0x01, 0x01]);
     let origin = ProviderOrigin {
         provider_code: crate::scc::HOST_METHOD_METADATA_DISPATCH,
         provider: "cp-023".to_owned(),

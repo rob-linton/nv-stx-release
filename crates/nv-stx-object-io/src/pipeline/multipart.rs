@@ -70,10 +70,10 @@ use nv_stx_format::manifest::{
     decode_manifest_page, encode_manifest_page,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    OutboxEventDraft, PolicyStripeKey, RecordDirectoryKey, ScopePurpose, StripeScope, TxnOptions,
-    Versioned,
+    BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
+    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
+    ObjectVersionKey, OutboxEventDraft, PolicyStripeKey, RecordDirectoryKey, ScopePurpose,
+    StripeScope, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::records::multipart::{
     MAX_UPLOAD_COMPLETIONS, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
@@ -87,6 +87,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
 };
+use nv_stx_metadata::records::writer_lock::WriterLock;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
     AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId,
@@ -419,6 +420,14 @@ pub async fn create_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
+        // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", initiate needs the owner's token while the key is
+        // locked, and no multipart step carries one yet, so a held lock refuses Create here (row 5's code by state).
+        // Locked like a publication's, so a Create racing an acquire serializes with it; once per upload, never per part
+        txn.guard(Guard::NoWriterLock {
+            bucket: req.bucket,
+            key: req.key.clone(),
+        })
+        .await?;
         super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
         // S4.6 Object Lock slice 2 step 2d: a default rule Complete could not apply refuses here first (advisory, as
         // the versioning decision above; Complete's G11 is authoritative)
@@ -663,6 +672,24 @@ async fn commit_part_with<Md: MetadataAuthority>(
             }
             Err(e) => return Err(e),
         };
+        // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", parts need the owner's token while the key is locked,
+        // and none carries one yet, so a held lock refuses the part, with the code `Guard::NoWriterLock` gives
+        // (`publish_refusal`). A snapshot read, never the guard's lock: every concurrent part of one upload would queue
+        // on that one key (the 7 November ten-parts finding above). An answered part (q87 MP1) is an orphan, never a
+        // failure: it stays unreferenced staging, so Complete never finds it
+        let lock = txn
+            .get::<WriterLock>(&WriterLockKey {
+                bucket,
+                key: key.clone(),
+            })
+            .await?;
+        if let Some(code) = lock.and_then(|l| l.record.publish_refusal()) {
+            if by_order {
+                fate = PartFate::Orphaned;
+                return settled_part_handoff(txn, req, bucket).await;
+            }
+            return Err(NvStxError::builder(code).build());
+        }
         // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
         // under the upload (S3: the upload's checksum type is fixed at Create)
         let wanted = upload.record.checksum_alg;

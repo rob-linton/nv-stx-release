@@ -314,6 +314,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::LK_TIME_POLICY_UPDATED, &LEAF),
         (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -351,11 +352,13 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
         (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -442,6 +445,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::LkTimePolicyUpdated(_) => kinds::LK_TIME_POLICY_UPDATED,
         Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -481,6 +485,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
@@ -490,6 +495,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
         }
+        Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1543,10 +1549,30 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
         }
+        Details::MgtBucketIntegrityUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new generations; a bucket policy generation starts at 1, and a write
+            // either advances it by one or (already in the asked state) leaves it
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(
+                m.to_generation == m.from_generation
+                    || m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtDevmodeTestClockFrontierDiscarded(m) => {
             // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only
             ensure(m.generation >= 1, "details.generation")?;
             ensure(id16(&m.node), "details.node")
+        }
+        Details::MgtDevmodeTestClockScriptSet(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (c), owner ruling "(C)") only what storage confirmed: the node, the
+            // development epoch, the held script's step count (the script's bound, 16) and offset
+            ensure(id16(&m.node), "details.node")?;
+            ensure(m.epoch >= 1, "details.epoch")?;
+            ensure(m.step_count <= 16, "details.step_count")
         }
         Details::MgtSystemIngressGroupUpdated(m) => {
             common_ok(m.common.as_ref())?;
@@ -1724,6 +1750,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 b.expected_fencing_counter >= 1,
                 "details.expected_fencing_counter",
+            )
+        }
+        Details::LkTimePolicyUpdated(t) => {
+            // SEAM-18 INV-TEL-54: (SEAM-06 §3.15.5, nv-stx3's ruling) the generations and the counts only; one step,
+            // at most 16 sources, and the bar's two independent operators
+            ensure(
+                t.old_generation.checked_add(1) == Some(t.new_generation),
+                "details.new_generation",
+            )?;
+            ensure((1..=16).contains(&t.source_count), "details.source_count")?;
+            ensure(
+                (2..=t.source_count).contains(&t.operator_count),
+                "details.operator_count",
             )
         }
         Details::ConSourceChanged(c) => {

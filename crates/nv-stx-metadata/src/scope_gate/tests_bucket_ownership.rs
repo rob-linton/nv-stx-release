@@ -67,6 +67,8 @@ fn record(owner: [u8; 16], policy_generation: u64) -> BucketRecord {
         pipeline_generation: 1,
         bucket_policy_generation: policy_generation,
         state: BucketState::Active as i32,
+        // q143 PR 3's BucketRecord field 12; a transfer never touches it
+        require_whole_sha256: false,
         context: BucketContext {
             bucket: BucketId::from_bytes(BUCKET).unwrap(),
             bucket_generation: BucketGeneration::new(1).unwrap(),

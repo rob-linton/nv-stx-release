@@ -82,6 +82,7 @@ fn request(if_match: Option<u64>) -> DispatchRequest {
             actor_key_digest: vec![0xa7; 32],
         }),
         principal_state_generation: PSG,
+        kms_admin: None,
         query: Vec::new(),
         development_epoch: 0,
     }

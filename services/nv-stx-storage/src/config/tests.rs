@@ -1623,7 +1623,7 @@ fn s627c_data_write_direct_is_on_by_default() {
 }
 
 /// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
-/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// as the measured number (64 MiB on x86_64, off elsewhere; q121g). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
 /// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
 /// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
 #[cfg(feature = "data-path")]
@@ -1636,7 +1636,7 @@ fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
         EngineLimits::DEFAULT.direct_min_object_bytes
     );
     let measured: u64 = if cfg!(target_arch = "x86_64") {
-        134_217_728
+        67_108_864
     } else {
         0
     };
@@ -2210,6 +2210,43 @@ fn product_config_takes_the_metering_switch_default_off() {
     let mut v = values("p-meter-unknown");
     v["billing"] = json!({ "metering_enabled": true, "metering": true });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.29 P5 (q150): a product build reads `namespace_profiles.writer_lock_acquire`. ALLOW: absent and false are off,
+/// true is on. DENY: a value that is not a boolean is refused (exit 78), and every other bed switch in the table
+/// (`inline_max_bytes`, `get_whole_digest_on`, `content_type_index`, `size_index`) stays an unknown key in a product,
+/// never read.
+#[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
+#[test]
+fn s629_p5_product_config_reads_the_writer_lock_acquire_switch_only() {
+    assert!(
+        !parse_t(&file(values("p5-absent"), ROLE))
+            .expect("valid")
+            .writer_lock_acquire,
+        "absent is off"
+    );
+    for (tag, on) in [("p5-off", false), ("p5-on", true)] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p5-bad");
+    v["namespace_profiles"] = json!({ "writer_lock_acquire": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    for (tag, other) in [
+        ("p5-inline", json!({ "inline_max_bytes": 0 })),
+        ("p5-digest", json!({ "get_whole_digest_on": [] })),
+        ("p5-cti", json!({ "content_type_index": true })),
+        ("p5-size", json!({ "size_index": true })),
+    ] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = other;
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{tag}");
+    }
 }
 
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
