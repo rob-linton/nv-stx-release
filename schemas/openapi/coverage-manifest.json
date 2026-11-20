@@ -517,9 +517,11 @@
         "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
         "S4.14 adds GET /v1/namespaces/{namespace_id}/keys (namespaces.keys.list, mgmt:namespaces.keys.list held by namespace.key-admin): the agent asks internal.auz.evaluate with kms_op, storage mints the SEAM-14 KmsAdminAssertion on ALLOW, the agent sends DispatchRequest.kms_admin to CP-023, which posts the KmsAdminRequest over mTLS to the KMS card's /v1/system/kms/admin-requests and answers the KmsAdminResult unchanged;",
         "the agent maps it to KeyList.",
+        "Its item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get, mgmt:namespaces.keys.get held by namespace.key-admin) takes the same path with GetKeyBody sub_op GET for the path's key_id (a key_id that is not ky_ text is 400 before anything is asked) and maps GetKeyAnswer to KeyDetail.",
         "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119)."
       ],
       "operations": [
+        "namespaces.keys.get",
         "namespaces.keys.list",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",

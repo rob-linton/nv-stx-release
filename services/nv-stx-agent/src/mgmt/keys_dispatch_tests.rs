@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use nv_stx_auth::authz_evaluate::{Answer, EvaluateRequest, decode_request, encode_result_minted};
 use nv_stx_auth::session::{Assurance, Restriction};
-use nv_stx_kms_proto::admin::KeySummary;
+use nv_stx_kms_proto::admin::{KeySummary, KeyVersionInfo};
 use nv_stx_mgmt_api::discovery::ProviderRole;
 use nv_stx_mgmt_api::dispatch::DispatchResponse;
 use nv_stx_mgmt_api::scc::{HandlerRole, ProviderOrigin};
@@ -25,6 +25,13 @@ use super::super::cluster_session::SccFailure;
 use super::*;
 
 const PATH: &str = "/v1/namespaces/ns_01h00000000000000000000035/keys";
+/// The item route's path: the list's, then a lineage's `ky_` text.
+fn get_path() -> String {
+    format!("{PATH}/{}", key().to_text())
+}
+fn key() -> KeyId {
+    KeyId::from_bytes([0x4B; 16]).unwrap()
+}
 const MINTED: &[u8] = b"\x84cose-sign1-as-storage-minted";
 
 /// Storage: answers `answer` with `assertion` and records each decoded request.
@@ -126,7 +133,73 @@ fn list_result() -> Vec<u8> {
     .to_vec()
 }
 
+/// A `KmsAdminResult` with status OK carrying `body`.
+fn ok_result(body: Vec<u8>) -> Vec<u8> {
+    KmsAdminResult {
+        status: STATUS_OK,
+        body,
+        approval_id: Vec::new(),
+        audit_index: 9,
+        detail: String::new(),
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+/// The KMS's `GetKey` answer for [`key`]: version 1 `DecryptOnly`, version 2 `Active`, next 3.
+fn get_result() -> Vec<u8> {
+    ok_result(
+        GetKeyAnswer {
+            key_id: key().as_bytes().to_vec(),
+            current_active: 2,
+            next_version: 3,
+            versions: vec![
+                KeyVersionInfo {
+                    version: 1,
+                    state: 2,
+                    decrypt_only_since_ms: 0,
+                },
+                KeyVersionInfo {
+                    version: 2,
+                    state: 1,
+                    decrypt_only_since_ms: 0,
+                },
+            ],
+            more: false,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec(),
+    )
+}
+
+/// A `KmsAdminResult` refusing with the KMS's code `detail`.
+fn refused(detail: &str) -> Vec<u8> {
+    KmsAdminResult {
+        status: STATUS_REFUSED,
+        body: Vec::new(),
+        approval_id: Vec::new(),
+        audit_index: 0,
+        detail: detail.into(),
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
 fn run(
+    answer: Answer,
+    assertion: Option<&'static [u8]>,
+) -> (Result<Routed, Refused>, Arc<Storage>, Arc<Cp023>) {
+    run_at(PATH, &session(), list_result(), answer, assertion)
+}
+
+/// The route at `path` for `session`, storage answering `answer` with `assertion` and CP-023 answering `kms`.
+fn run_at(
+    path: &str,
+    session: &VerifiedClusterSession,
+    kms: Vec<u8>,
     answer: Answer,
     assertion: Option<&'static [u8]>,
 ) -> (Result<Routed, Refused>, Arc<Storage>, Arc<Cp023>) {
@@ -136,17 +209,17 @@ fn run(
         seen: Mutex::new(Vec::new()),
     });
     let cp023 = Arc::new(Cp023 {
-        answer: list_result(),
+        answer: kms,
         seen: Mutex::new(Vec::new()),
     });
     let d = KeysDispatch::new(
         Arc::clone(&cp023) as Arc<dyn RouteHandler>,
         Arc::clone(&storage) as Arc<dyn StorageScc>,
     );
-    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", PATH).unwrap();
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
     let input = RouteInput {
         row,
-        path: PATH,
+        path,
         params: &params,
         if_match: Ok(None),
         idempotency_key: Ok(None),
@@ -154,14 +227,18 @@ fn run(
         query: None,
     };
     let rid = RequestId::from_bytes([0x16; 16]).unwrap();
-    let out = d.run(
-        &session(),
-        || panic!("no STALE in these cases"),
-        &input,
-        &rid,
-    );
+    let out = d.run(session, || panic!("no STALE in these cases"), &input, &rid);
     (out, storage, cp023)
 }
+
+/// The management HTTP status of `code`.
+fn status_of(code: ErrorCode) -> u16 {
+    nv_stx_errors::map::problem::http_status_for(nv_stx_errors::registry::lookup(code).unwrap())
+}
+
+const ALLOW: Answer = Answer::Allow {
+    policy_generation: 5,
+};
 
 /// ALLOW: the evaluate carried `kms_op` for exactly the body sent; the hop is (op, that body, storage's assertion)
 /// byte for byte, to `ProductAdmin`, at field 14 = the session's generation; the answer is the `KeyList` JSON.
@@ -240,17 +317,6 @@ fn s414_an_allow_without_its_assertion_sends_nothing() {
 /// The answer mapping: a KMS refusal is 403 `AUZ_DENIED`; a body that is not a list is 503.
 #[test]
 fn s414_the_kms_answer_maps_to_json_or_a_refusal() {
-    let refused = |detail: &str| {
-        KmsAdminResult {
-            status: STATUS_REFUSED,
-            body: Vec::new(),
-            approval_id: Vec::new(),
-            audit_index: 0,
-            detail: detail.into(),
-        }
-        .encode_body()
-        .unwrap()
-    };
     // (pilot review H1) only the KMS's own authorization decision is final
     assert_eq!(
         key_list(&refused("AUZ_DENIED")),
@@ -279,6 +345,138 @@ fn s414_the_kms_answer_maps_to_json_or_a_refusal() {
     }
     assert_eq!(
         key_list(b"\x00junk"),
+        Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
+    );
+}
+
+/// ALLOW (`namespaces.keys.get`): the path's `{key_id}` routes to the item row; the evaluate is asked for
+/// `mgmt:namespaces.keys.get` with `kms_op` over exactly the body sent, `GetKeyBody { key_id: the path's, sub_op: GET,
+/// after_version: 0 }`; the hop carries storage's assertion; the KMS's `GetKeyAnswer` is the 200 `KeyDetail` JSON.
+#[test]
+fn s414_get_allow_sends_the_get_body_and_maps_the_key_detail() {
+    let path = get_path();
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    assert_eq!(row.operation.0, GET_OPERATION);
+    assert_eq!(params[1], ("key_id", key().to_text().as_str()));
+    let (out, storage, cp023) = run_at(&path, &session(), get_result(), ALLOW, Some(MINTED));
+    let Ok(Routed::Ok(200, body, None)) = out else {
+        panic!("not a 200: {out:?}")
+    };
+    let rq = storage.seen.lock().unwrap()[0].clone();
+    assert_eq!(rq.action.as_str(), "mgmt:namespaces.keys.get");
+    let body_sent = get_op_body(key()).unwrap();
+    let kms_op = rq.kms_op.expect("kms_op asked");
+    assert_eq!(u32::from(kms_op.op), kms::OP_GET_KEY);
+    assert_eq!(kms_op.op_digest, nv_stx_package::sha256(&body_sent));
+    let seen = cp023.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (role, outer) = &seen[0];
+    assert_eq!(*role, ProviderRole::ProductAdmin);
+    assert_eq!(outer.operation, GET_OPERATION);
+    let hop = outer.kms_admin.as_ref().expect("the hop");
+    assert_eq!(hop.kms_op, kms::OP_GET_KEY);
+    assert_eq!(hop.op_body, body_sent);
+    assert_eq!(hop.authorization_assertion, MINTED);
+    assert_eq!(
+        GetKeyBody::decode_body(&hop.op_body).unwrap(),
+        GetKeyBody {
+            key_id: key().as_bytes().to_vec(),
+            after_version: 0,
+            sub_op: kms::KEY_QUERY_GET,
+        }
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "key_id": key().to_text(),
+            "current_active": "2",
+            "next_version": "3",
+            "versions": [
+                { "version": "1", "state": "decrypt_only" },
+                { "version": "2", "state": "active" },
+            ],
+            "more": false,
+        })
+    );
+}
+
+/// DENY (`namespaces.keys.get`): a tenant principal storage does not allow (no `namespace.key-admin` on the namespace:
+/// CONCEALED) gets the concealed 404 and nothing reaches CP-023; a system principal is 403 `AUZ_DENIED` before storage
+/// is even asked.
+#[test]
+fn s414_get_deny_without_key_admin_nothing_reaches_the_kms_hop() {
+    let (out, storage, cp023) = run_at(
+        &get_path(),
+        &session(),
+        get_result(),
+        Answer::Concealed,
+        None,
+    );
+    assert_eq!(out, Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)));
+    assert_eq!(storage.seen.lock().unwrap().len(), 1);
+    assert!(cp023.seen.lock().unwrap().is_empty());
+    let system = VerifiedClusterSession {
+        principal_home: PrincipalHome::System,
+        ..session()
+    };
+    let (out, storage, cp023) = run_at(&get_path(), &system, get_result(), ALLOW, Some(MINTED));
+    assert_eq!(out, Err(Refused::Code(auz::AUZ_DENIED)));
+    assert_eq!(status_of(auz::AUZ_DENIED), 403);
+    assert!(storage.seen.lock().unwrap().is_empty());
+    assert!(cp023.seen.lock().unwrap().is_empty());
+}
+
+/// A `{key_id}` that is not `ky_` text (another kind's prefix, garbage, the all-zero ID) is 400 `DM_INVALID_ID`, and
+/// neither storage nor CP-023 is asked.
+#[test]
+fn s414_get_a_malformed_key_id_is_400_and_nothing_is_dispatched() {
+    let zero = format!("ky_{}", "0".repeat(26));
+    let other_kind = NamespaceId::from_bytes([0x4B; 16]).unwrap().to_text();
+    for bad in ["not-a-key", zero.as_str(), other_kind.as_str()] {
+        let (out, storage, cp023) = run_at(
+            &format!("{PATH}/{bad}"),
+            &session(),
+            get_result(),
+            ALLOW,
+            Some(MINTED),
+        );
+        assert_eq!(out, Err(Refused::Code(dm::DM_INVALID_ID)), "{bad}");
+        assert!(storage.seen.lock().unwrap().is_empty(), "{bad}");
+        assert!(cp023.seen.lock().unwrap().is_empty(), "{bad}");
+    }
+    assert_eq!(status_of(dm::DM_INVALID_ID), 400);
+}
+
+/// The KMS's answer to the item: its `AUZ_NOT_FOUND` (no such lineage in the namespace) is a 404, its `AUZ_DENIED` a
+/// 403; an answer for another lineage, a list answer or an unknown version state is 503, never rendered.
+#[test]
+fn s414_get_kms_refusals_and_foreign_answers_map() {
+    let (out, _, cp023) = run_at(
+        &get_path(),
+        &session(),
+        refused("AUZ_NOT_FOUND"),
+        ALLOW,
+        Some(MINTED),
+    );
+    assert_eq!(out, Err(Refused::Code(auz::AUZ_NOT_FOUND)));
+    assert_eq!(status_of(auz::AUZ_NOT_FOUND), 404);
+    assert_eq!(cp023.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        key_detail(&refused("AUZ_DENIED"), key()),
+        Err(Refused::Code(auz::AUZ_DENIED))
+    );
+    assert_eq!(
+        key_detail(&refused("KMS_SEALED"), key()),
+        Err(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE))
+    );
+    let other = KeyId::from_bytes([0x4C; 16]).unwrap();
+    assert_eq!(
+        key_detail(&get_result(), other),
+        Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
+    );
+    assert_eq!(
+        key_detail(&list_result(), key()),
         Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
     );
 }
