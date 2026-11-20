@@ -4079,6 +4079,32 @@ fn an_inflight_get_the_double_completes_fails_its_assertion() {
 }
 
 #[test]
+fn an_inflight_get_answered_200_with_the_wrong_bytes_fails_its_assertion() {
+    // pilot HIGH-1: a complete 200 across the fault with a flipped byte is the wrong object (CT-TR-12: no early reuse
+    // of a retired buffer), never a pass
+    let b = bed(Faults {
+        flip_get: true,
+        ..Faults::default()
+    });
+    let ctl = Ctl::new("inflight-get-wrong", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.observed_status, f.observed_body_bytes, f.result),
+        (Some(200), Some(262144), StepResult::Mismatch)
+    );
+    assert!(
+        f.detail.as_deref().unwrap_or("").contains("WRONG object"),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "inflight-get-wrong");
+}
+
+#[test]
 fn an_inflight_get_broken_by_the_stop_passes() {
     let ctl = Ctl::new("inflight-get-cut", "running");
     ctl.flag("stall-get");

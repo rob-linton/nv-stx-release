@@ -1187,27 +1187,35 @@ async fn fault_inflight(
         }
     };
     let d = record_end(&mut rep, &end);
-    // the request must not have succeeded across the fault: no 2xx for a put; for a get, not the whole object intact
-    let succeeded = match (&end, f.op) {
-        (InflightEnd::Answered { status, .. }, InflightOp::Put) => (200..300).contains(status),
+    // the request must not have succeeded across the fault: no complete 2xx answer, put or get (pilot HIGH-1: a get
+    // answered 2xx with the wrong bytes or length is the wrong object CT-TR-12 guards against, never a pass); for a get
+    // the record says whether the bytes it got were the object's
+    let succeeded = match &end {
+        InflightEnd::Answered { status, .. } => (200..300).contains(status),
+        _ => false,
+    };
+    let intact = match (&end, f.op) {
         (
             InflightEnd::Answered {
-                status,
                 body_bytes,
                 body_sha256,
+                ..
             },
             InflightOp::Get,
-        ) => {
-            *status == 200
-                && *body_bytes == rep.size
-                && *body_sha256 == gen_data::sha256(sc.seed, oi, rep.size)
+        ) if succeeded => {
+            Some(*body_bytes == rep.size && *body_sha256 == gen_data::sha256(sc.seed, oi, rep.size))
         }
-        _ => false,
+        _ => None,
     };
     (rep.result, rep.detail) = if succeeded {
         (
             StepResult::Mismatch,
-            Some(format!("succeeded across the fault: {d}")),
+            Some(match intact {
+                Some(false) => format!(
+                    "succeeded across the fault with the WRONG object (bytes or length): {d}"
+                ),
+                _ => format!("succeeded across the fault: {d}"),
+            }),
         )
     } else {
         (
