@@ -115,6 +115,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-worker")]
     #[serde(default)]
     dev_worker: Option<DevWorkerValues>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WebhookEgressValues`]); only a `data-path` build
+    /// accepts it (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    webhook_egress: Option<WebhookEgressValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -255,6 +260,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     scrub: ScrubValues,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`, XO MAJOR of 17 November 2026): the bytes one reclaimer pass may move
+    /// off pools past high-water to pools below it; absent is 1 GiB, 0 is no rebalance. `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    rebalance: RebalanceValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -327,6 +338,30 @@ pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECT
 struct ScrubValues {
     #[serde(default)]
     bytes_per_s: u64,
+}
+
+/// S4.4 task 5b: the `[rebalance]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RebalanceValues {
+    #[serde(default = "rebalance_bytes_per_pass_default")]
+    bytes_per_pass: u64,
+}
+
+#[cfg(feature = "data-path")]
+impl Default for RebalanceValues {
+    fn default() -> Self {
+        Self {
+            bytes_per_pass: rebalance_bytes_per_pass_default(),
+        }
+    }
+}
+
+/// S4.4 task 5b: 1 GiB per reclaimer pass (one pass a minute: 60 GiB an hour off pools past high-water).
+#[cfg(feature = "data-path")]
+const fn rebalance_bytes_per_pass_default() -> u64 {
+    1 << 30
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -1209,7 +1244,7 @@ struct DevWorkerValues {
 /// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
 /// broker signs with the key (a 0600 or 0400 regular file, never followed through a symlink) and the worker never
 /// sees it.
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WebhookDestinationValues {
@@ -1226,7 +1261,7 @@ struct WebhookDestinationValues {
 
 /// S4.23 piece B: a validated webhook destination; its key is read at start, by the broker's reader. `Debug` names the
 /// destination and its namespace only (the URL is class S3, the key file's path is not needed in a log).
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DevWebhookDestination {
     pub(crate) name: String,
@@ -1235,7 +1270,7 @@ pub(crate) struct DevWebhookDestination {
     pub(crate) namespace: [u8; 16],
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 impl std::fmt::Debug for DevWebhookDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DevWebhookDestination")
@@ -1245,13 +1280,34 @@ impl std::fmt::Debug for DevWebhookDestination {
     }
 }
 
-/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]`.
-#[cfg(feature = "dev-worker")]
+/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]` (S4.23 slice 1c: and of a product start's
+/// `[webhook_egress]`).
+#[cfg(feature = "data-path")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DevWebhooks {
     pub(crate) trust_anchors: PathBuf,
     pub(crate) destinations: Vec<DevWebhookDestination>,
 }
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`, the webhook destinations the bindings' workers may reach
+/// (each worker only its own namespace's, and only when its release declares `egress:https-webhook-v1`). Absent: no
+/// worker gets egress. A bad table refuses the start (exit 78); a key or anchor file that cannot be read stops it.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookEgressValues {
+    /// The PEM certificates the destinations' servers must chain to (never the OS store); absolute. Required with a
+    /// destination.
+    #[serde(default)]
+    webhook_trust_anchors: Option<String>,
+    /// The destinations (`[[webhook_egress.webhook_destination]]`), each for one namespace.
+    #[serde(default)]
+    webhook_destination: Vec<WebhookDestinationValues>,
+}
+
+/// The key path of a product start's webhook destinations (S4.23 task 5 slice 1c).
+#[cfg(feature = "data-path")]
+pub(crate) const WEBHOOK_EGRESS_KEY: &str = "webhook_egress";
 
 /// The key path of the supervised worker's table.
 #[cfg(feature = "dev-worker")]
@@ -1360,8 +1416,27 @@ fn dev_worker_grant(
             "capabilities need slot_uid: only the worker unit route applies a grant",
         ));
     }
-    if v.webhook_destination.is_empty() {
-        return Ok((v.capabilities.clone(), None));
+    Ok((
+        v.capabilities.clone(),
+        webhook_destinations(
+            DEV_WORKER_KEY,
+            v.webhook_trust_anchors.as_deref(),
+            &v.webhook_destination,
+        )?,
+    ))
+}
+
+/// S4.23 piece B (slice 1c: shared with the product's `[webhook_egress]`): the webhook destinations of table `key`.
+/// DENY (exit 78): a destination without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two
+/// destinations of one name. No destination: `None`.
+#[cfg(feature = "data-path")]
+fn webhook_destinations(
+    key: &'static str,
+    trust_anchors: Option<&str>,
+    destination: &[WebhookDestinationValues],
+) -> Result<Option<DevWebhooks>, StorageConfigError> {
+    if destination.is_empty() {
+        return Ok(None);
     }
     let absolute = |p: &str| {
         let p = PathBuf::from(p);
@@ -1369,34 +1444,30 @@ fn dev_worker_grant(
             Ok(p)
         } else {
             Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_trust_anchors and every key_file must be absolute paths",
             ))
         }
     };
-    let trust_anchors = match &v.webhook_trust_anchors {
+    let trust_anchors = match trust_anchors {
         Some(p) => absolute(p)?,
         None => {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "a webhook_destination needs webhook_trust_anchors",
             ));
         }
     };
     let mut destinations: Vec<DevWebhookDestination> = Vec::new();
-    for d in &v.webhook_destination {
+    for d in destination {
         if destinations.iter().any(|e| e.name == d.name) {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_destination: two destinations have one name",
             ));
         }
-        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace).map_err(|_| {
-            field(
-                DEV_WORKER_KEY,
-                "webhook_destination: namespace is not an ns_ ID",
-            )
-        })?;
+        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace)
+            .map_err(|_| field(key, "webhook_destination: namespace is not an ns_ ID"))?;
         destinations.push(DevWebhookDestination {
             name: d.name.clone(),
             url: d.url.clone(),
@@ -1404,13 +1475,10 @@ fn dev_worker_grant(
             namespace: *namespace.as_bytes(),
         });
     }
-    Ok((
-        v.capabilities.clone(),
-        Some(DevWebhooks {
-            trust_anchors,
-            destinations,
-        }),
-    ))
+    Ok(Some(DevWebhooks {
+        trust_anchors,
+        destinations,
+    }))
 }
 
 /// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
@@ -2113,6 +2181,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
     #[cfg(feature = "dev-worker")]
     pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WEBHOOK_EGRESS_KEY`]); `None`: no worker egress.
+    #[cfg(feature = "data-path")]
+    pub(crate) webhook_egress: Option<DevWebhooks>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -2157,6 +2228,9 @@ pub(crate) struct StorageConfig {
     /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
     #[cfg(feature = "data-path")]
     pub(crate) scrub_bytes_per_s: u64,
+    /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
+    #[cfg(feature = "data-path")]
+    pub(crate) rebalance_bytes_per_pass: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2842,6 +2916,15 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-worker")]
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
+        #[cfg(feature = "data-path")]
+        webhook_egress: match &v.webhook_egress {
+            None => None,
+            Some(w) => webhook_destinations(
+                WEBHOOK_EGRESS_KEY,
+                w.webhook_trust_anchors.as_deref(),
+                &w.webhook_destination,
+            )?,
+        },
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
@@ -2878,6 +2961,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
+        rebalance_bytes_per_pass: v.rebalance.bytes_per_pass,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]

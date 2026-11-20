@@ -1541,7 +1541,7 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
 
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
 /// `body` verbatim.
-fn binding_request(body: &str) -> DispatchRequest {
+pub(super) fn binding_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();
     r.operation = plugin_binding::OP_BINDING_CREATE.into();
     r.target_chain.push(ScopeRef {
@@ -1553,7 +1553,7 @@ fn binding_request(body: &str) -> DispatchRequest {
     r
 }
 
-fn binding_body(subs: &str) -> String {
+pub(super) fn binding_body(subs: &str) -> String {
     let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
         .unwrap()
         .to_text();
@@ -1592,6 +1592,17 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     );
     let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
     assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
+    assert_eq!(i.output, None);
+    // (S3.5 (b)) an output grant is carried as the 16 bytes its 32 hex digits name, read later by CP-019
+    let with = binding_body(subs).replace(
+        r#""subscriptions""#,
+        &format!(
+            r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+            "6d".repeat(16)
+        ),
+    );
+    let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
+    assert_eq!(i.output.map(|g| *g.as_bytes()), Some([0x6d; 16]));
 }
 
 /// S3.3: the create's 201 body says whether the binding is Active or Pending, as `effective_state` in lowercase, beside
@@ -1659,6 +1670,36 @@ fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
         binding_body("[]"),
         format!(
             r#"{{"installation_id":"{install}","release_digest":"sha256:AB","subscriptions":[{{"hook":"put.admit","mode":"sync","deadline_ms":5}}]}}"#
+        ),
+        // (S3.5 (b)) an output grant that is not 32 lower-case hex digits, all zero, missing, or with the unbuilt prefix
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6D".repeat(16)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6d".repeat(15)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "00".repeat(16)
+            ),
+        ),
+        ok.replace(r#""subscriptions""#, r#""output":{},"subscriptions""#),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}","prefix":"out/"}},"subscriptions""#,
+                "6d".repeat(16)
+            ),
         ),
     ];
     for (i, body) in bad.iter().enumerate() {
@@ -2170,6 +2211,8 @@ fn stored_binding() -> nv_stx_metadata::records::plugin_binding::PluginBinding {
         ],
         order: 1,
         settings: None,
+        output: None,
+        created_by: None,
     }
 }
 
@@ -2395,6 +2438,8 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
         }],
         order: 1,
         settings: None,
+        output: None,
+        created_by: None,
     };
     assert_eq!(
         plan_from(std::slice::from_ref(&active), Some(release)),
@@ -2746,11 +2791,12 @@ fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
         required: true,
         deadline_ms: 1_000,
     };
+    // (S4.23 task 5 slice 1c) object.committed (8) is delivered to the binding's own worker by the committed feed
     assert_eq!(
-        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(8), sub(9)]),
         None
     );
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(3)]), Some(3));
     assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
 }
 

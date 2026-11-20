@@ -40,6 +40,9 @@ pub const INNER: &str = "metadata.system_role_binding.create";
 /// SEAM-14 §3.9 built-in role `system.super-admin` (`nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN`; CP-023 has no
 /// `nv-stx-auth` edge). CP-019 checks the role it receives itself, so a drift here is refused, never granted.
 const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
+/// SEAM-14 §3.9 built-in role `system.infrastructure-admin` (`ROLE_SYSTEM_INFRASTRUCTURE_ADMIN`; S5.8 slice 3).
+const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,15 +53,17 @@ struct CreateBody {
     not_after: Option<String>,
 }
 
-/// The inner body: the subject, `system.super-admin`, the System scope and the expiry, nothing else.
+/// The inner body: the subject, the role, the System scope and the expiry, nothing else.
 fn create_body(body: &[u8]) -> Result<RoleBinding, ErrorCode> {
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
     let b: CreateBody = serde_json::from_slice(body).map_err(|_| invalid)?;
     let subject = PrincipalId::parse_text(&b.principal_id).map_err(|_| invalid)?;
-    // the one role this route grants (SEAM-14 §3.9 row 1; ruling item 3)
-    if b.role != "system.super-admin" {
-        return Err(invalid);
-    }
+    // the two roles this route grants (SEAM-14 §3.9 rows 1 and 3; ruling item 3; S5.8 slice 3)
+    let role = match b.role.as_str() {
+        "system.super-admin" => ROLE_SYSTEM_SUPER_ADMIN,
+        "system.infrastructure-admin" => ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        _ => return Err(invalid),
+    };
     let not_after_ns = match b.not_after {
         None => None,
         Some(t) => Some(
@@ -71,7 +76,7 @@ fn create_body(body: &[u8]) -> Result<RoleBinding, ErrorCode> {
     };
     Ok(RoleBinding {
         subject: Some(Subject::PrincipalId(subject.as_bytes().to_vec())),
-        role_id: ROLE_SYSTEM_SUPER_ADMIN.to_vec(),
+        role_id: role.to_vec(),
         scope: Some(BindingScope {
             kind: BindingScopeKind::System as i32,
             ..BindingScope::default()

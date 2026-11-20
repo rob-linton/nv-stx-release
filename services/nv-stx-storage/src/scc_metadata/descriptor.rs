@@ -14,8 +14,16 @@
 //! Canonical bytes: the lint admits property names `[a-z][a-z0-9_]{0,63}` only, numbers as integers or exact-number
 //! strings, and this workspace's `serde_json` keeps object keys sorted (no `preserve_order`), so `serde_json::to_vec`
 //! of a validated value is its JCS form. MD checks that form again on write (`binding_settings::check_settings`).
+//!
+//! (S2.8) A release that declares a `validate` callback for the `bucket_binding` scope has it run on the schema-valid
+//! candidate by the broker's [`SettingsCallback`] (the binding resolver on a product start; SEAM-17 §3.16.6 step 8).
+//! Its verdict decides: VALID stores the settings, INVALID refuses them (`MGT_FIELD_INVALID`), and anything else (no
+//! runner, a candidate the query cannot carry, a failed, crashed or late callback) is `MGT_VALIDATION_UNAVAILABLE`,
+//! never an accepted value (SEAM-17 INV-MGT-39).
 
 use nv_stx_errors::ErrorCode;
+use nv_stx_extension::rpc::callback::{CallbackScope, ValidateQuery, ValidateVerdict};
+use nv_stx_extension_api::errors::ExtError;
 use nv_stx_mgmt_api::pcfg::settings::FieldError;
 use serde_json::Value;
 
@@ -149,6 +157,93 @@ fn field_code(errors: &[FieldError]) -> ErrorCode {
     }
 }
 
+/// (S2.8) The broker's runner of a release's `config.validate` callback (module docs).
+pub(crate) trait SettingsCallback: Send + Sync {
+    /// Runs the `config.validate` callback of `release` on `query`, for a binding of `namespace`. `Ok` is the verdict
+    /// the worker stated; every `Err` is an unavailable validator, never valid.
+    ///
+    /// # Errors
+    /// The worker's or the launch's own (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`, a timeout, a crash).
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &ValidateQuery,
+    ) -> Result<ValidateVerdict, ExtError>;
+}
+
+/// (S2.8) Where a binding's declared callback runs: the release the binding pins, the broker-derived scope of the
+/// create (the `[tenant, namespace, bucket]` the kernel's grant was minted for, over the live view) with the
+/// namespace's live policy generation, and the runner (`None`: no runner in this build, every write under a declared
+/// callback is refused `MGT_VALIDATION_UNAVAILABLE`).
+pub(crate) struct CallbackSite<'a> {
+    pub(crate) runner: Option<&'a dyn SettingsCallback>,
+    pub(crate) release: [u8; 32],
+    pub(crate) scope: nv_stx_types::NamespaceScope,
+    pub(crate) bucket: [u8; 16],
+    pub(crate) policy_generation: u64,
+}
+
+/// (S2.8) Runs the declared callback on `candidate` (one value per top-level field, as JSON text) under the
+/// descriptor's `schema_digest` (module docs for the verdicts).
+fn run_callback(
+    site: &CallbackSite<'_>,
+    callback: &str,
+    schema_digest: [u8; 32],
+    candidate: &Value,
+) -> Result<(), ErrorCode> {
+    let unavailable = nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE;
+    let Some(runner) = site.runner else {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding create: the release declares a validate callback this build cannot run; settings refused"
+        );
+        return Err(unavailable);
+    };
+    // the query carries the candidate's fields only; one it cannot carry (no field, or outside its bounds) is never
+    // validated by omission
+    let mut fields = candidate.as_object().into_iter().flatten();
+    let query = fields
+        .next()
+        .ok_or(())
+        .and_then(|(f, v)| ValidateQuery::new(f, &v.to_string()).map_err(|_| ()))
+        .and_then(|q| fields.try_fold(q, |q, (f, v)| q.value(f, &v.to_string()).map_err(|_| ())));
+    let Ok(query) = query else {
+        tracing::info!(
+            callback,
+            "binding create: the candidate settings do not fit a validate query; settings refused"
+        );
+        return Err(unavailable);
+    };
+    // Rule (SEAM-17 §3.16.7): the scope is the broker's (the verified chain), never the plugin's
+    let query = query.scope(CallbackScope {
+        authority: 0,
+        tenant_id: Some(*site.scope.tenant.as_bytes()),
+        namespace_id: Some(*site.scope.namespace.as_bytes()),
+        bucket_id: Some(site.bucket),
+        schema_digest: Some(schema_digest),
+        policy_generation: site.policy_generation,
+        development_epoch: 0,
+    });
+    match runner.validate(site.release, *site.scope.namespace.as_bytes(), &query) {
+        Ok(ValidateVerdict::Valid) => Ok(()),
+        Ok(ValidateVerdict::Invalid(findings)) => {
+            // the finding's field and code only: its message is the author's text about tenant values
+            let found: Vec<(&str, &str)> = findings
+                .iter()
+                .map(|f| (f.field_id.as_str(), f.code.as_str()))
+                .collect();
+            tracing::info!(callback, findings = ?found, "binding create: the validate callback refused the settings");
+            Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+        }
+        Err(e) => {
+            tracing::warn!(callback, error = ?e, "binding create: the validate callback did not answer; settings refused");
+            Err(unavailable)
+        }
+    }
+}
+
 /// A binding create's settings under `descriptor` (`None`: no descriptor configured, a configless release): the
 /// schema digest the binding must pin and the canonical settings it stores.
 ///
@@ -158,11 +253,13 @@ fn field_code(errors: &[FieldError]) -> ErrorCode {
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` (settings where none are taken, or a refused field), `MGT_FIELD_NOT_INTEGER` (the first
-/// refused field needs an integer), `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the
-/// scope, which this broker cannot run yet; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
+/// refused field needs an integer), `MGT_FIELD_INVALID` too when (S2.8) the declared validate callback refused the
+/// settings, `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the scope that `site`
+/// cannot run or that did not answer; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
 pub(crate) fn binding_settings(
     descriptor: Option<&StagedDescriptor>,
     settings: Option<Value>,
+    site: &CallbackSite<'_>,
 ) -> Result<([u8; 32], Option<Vec<u8>>), ErrorCode> {
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
     let Some(d) = descriptor.filter(|d| d.has_binding_settings()) else {
@@ -174,16 +271,6 @@ pub(crate) fn binding_settings(
     };
     let candidate = settings.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let linted = d.linted().ok_or(invalid)?;
-    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted; this broker cannot run
-    // one yet, so the write is refused (dependency_unavailable) and nothing is stored, never accepted unchecked
-    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
-        tracing::info!(
-            scope = BINDING_SCOPE,
-            callback,
-            "binding create: the release declares a validate callback this broker cannot run; settings refused"
-        );
-        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
-    }
     linted
         .validate_settings(BINDING_SCOPE, &candidate)
         .map_err(|errors| {
@@ -191,6 +278,11 @@ pub(crate) fn binding_settings(
             tracing::info!(fields = ?pointers, "binding create: settings refused by the descriptor");
             field_code(&errors)
         })?;
+    // SEAM-17 INV-MGT-39: (S2.8) a declared validate callback runs on the schema-valid candidate before any value is
+    // accepted (§3.16.6 step 8); only its explicit VALID verdict lets the settings be stored
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        run_callback(site, callback, d.schema_digest, &candidate)?;
+    }
     let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
     Ok((d.schema_digest, Some(bytes)))
 }
