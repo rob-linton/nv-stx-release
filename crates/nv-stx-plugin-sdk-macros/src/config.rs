@@ -12,10 +12,15 @@
 //! | `i8`..`i64`, `u8`..`u64` | `#[config(min = A, max = B)]`, A ≤ B, both in the type's range | `{"maximum":B,"minimum":A,"type":"integer"}` |
 //! | `i8`..`i64`, `u8`..`u64` | `#[config(min = A, max = B, step = S)]`, as above, S ≥ 1, B = A + k·S | `{"maximum":B,"minimum":A,"type":"integer","x-nv-stx-step":{"base":"A","size":"S"}}` |
 //! | `bool` | none | `{"type":"boolean"}` |
+//! | `Decimal` | `#[config(min = "A", max = "B", step = "S")]`, canonical decimal strings, A ≤ B, S > 0, B = A + k·S, at most 18 digits before and 18 after the point | `{"maxLength":N,"type":"string","x-nv-stx-exact-number":{"kind":"decimal","maximum":"B","minimum":"A","step":"S","step_base":"A"}}` |
 //!
 //! A stepped integer admits A, A + S, A + 2S, .. up to B: the step's base is the minimum, and the maximum must be on
 //! the grid so that it can be chosen (SEAM-17 §3.16.4 `x-nv-stx-step`, admitted by `nv_stx_mgmt_api::pcfg` since the
 //! exact-number engine; its size and base are canonical decimal strings).
+//!
+//! A `Decimal` (`nv_stx_plugin_sdk::Decimal`, PCFG §2 exact numbers) travels as a canonical exact-number string, so no
+//! client rounds it through a binary float; its grid is the same A + k·S, and `N` is the longest canonical value on
+//! it (the sign, the integer digits of the larger bound, the point and the grid's fraction digits).
 //!
 //! `Option<T>` of any row is the same node, left out of `required`; every other field is required. The root is
 //! `{"additionalProperties":false,"properties":{..},"required":[..],"type":"object"}`. Anything else (another type, a
@@ -40,6 +45,9 @@ pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) node: String,
     pub(crate) required: bool,
+    /// (slice C2) The field's `nv_stx_plugin_sdk::settings::Rule` as a Rust expression: the same constraints `node`
+    /// states, which the generated `from_fields` checks the bound value against.
+    pub(crate) rule: String,
 }
 
 /// What `#[config(..)]` said about one field.
@@ -50,6 +58,10 @@ struct Opts {
     min: Option<i128>,
     max: Option<i128>,
     step: Option<i128>,
+    /// A `Decimal` field's `min`, `max` and `step`: canonical decimal strings.
+    dmin: Option<String>,
+    dmax: Option<String>,
+    dstep: Option<String>,
 }
 
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
@@ -68,11 +80,20 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
     g.set_span(body.span());
     out.extend([TokenTree::Group(g)]);
     out.extend(tokens[body_at + 1..].iter().cloned());
+    // slice C2: each field taken from the settings object under its own rule (an unknown key is refused after)
+    let takes: Vec<String> = fields
+        .iter()
+        .map(|f| format!("{n}: fields.take({n:?}, &{r})?,", n = f.name, r = f.rule))
+        .collect();
     let impl_ = format!(
         "impl ::nv_stx_plugin_sdk::Config for {name} {{ \
          const SCHEMA: &'static str = {schema:?}; \
-         const EMBEDDED: &'static [u8] = {}; }}",
-        byte_literal(&embedded(&schema)?)
+         const EMBEDDED: &'static [u8] = {}; \
+         fn from_fields(fields: &mut ::nv_stx_plugin_sdk::settings::Fields) \
+         -> ::core::result::Result<Self, ::nv_stx_plugin_sdk::settings::ConfigError> {{ \
+         ::core::result::Result::Ok(Self {{ {} }}) }} }}",
+        byte_literal(&embedded(&schema)?),
+        takes.join(" ")
     );
     out.extend(
         impl_
@@ -215,17 +236,20 @@ fn parse_opts(rest: &[TokenTree]) -> Result<Opts, String> {
                 dup(o.one_of.is_some())?;
                 o.one_of = Some(string_list(v)?);
             }
-            "min" => {
-                dup(o.min.is_some())?;
-                o.min = Some(integer(v)?);
-            }
-            "max" => {
-                dup(o.max.is_some())?;
-                o.max = Some(integer(v)?);
-            }
-            "step" => {
-                dup(o.step.is_some())?;
-                o.step = Some(integer(v)?);
+            "min" | "max" | "step" => {
+                let (int, dec) = match k.to_string().as_str() {
+                    "min" => (&mut o.min, &mut o.dmin),
+                    "max" => (&mut o.max, &mut o.dmax),
+                    _ => (&mut o.step, &mut o.dstep),
+                };
+                dup(int.is_some() || dec.is_some())?;
+                // a string literal is a Decimal field's bound; an integer literal an integer field's
+                match v {
+                    [TokenTree::Literal(l)] if l.to_string().starts_with('"') => {
+                        *dec = Some(decimal_literal(&l.to_string())?);
+                    }
+                    _ => *int = Some(integer(v)?),
+                }
             }
             other => {
                 return Err(format!(
@@ -250,6 +274,54 @@ fn integer(v: &[TokenTree]) -> Result<i128, String> {
         .parse()
         .map_err(|_| format!("#[config(..)]: {s} is not a plain integer"))?;
     Ok(if neg { -n } else { n })
+}
+
+/// The text of a `"…"` literal holding a canonical decimal: `-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?`, never `-0`, with at
+/// most [`MAX_DECIMAL_DIGITS`] digits on each side of the point.
+fn decimal_literal(text: &str) -> Result<String, String> {
+    let s = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or_default();
+    if decimal_parts(s).is_none() {
+        return Err(format!(
+            "#[config(..)]: {text} is not a canonical decimal (no exponent, plus sign, redundant zero or -0; at most \
+             {MAX_DECIMAL_DIGITS} digits before and after the point)"
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+/// The most digits before, and after, the point of a `Decimal` field's bounds and step, so that every value on its grid
+/// fits the SDK's `Decimal` (36 digits).
+const MAX_DECIMAL_DIGITS: usize = 18;
+
+/// A canonical decimal's sign, integer digits and fraction digits.
+fn decimal_parts(s: &str) -> Option<(bool, &str, &str)> {
+    let (neg, rest) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
+    let ok = digits(int)
+        && !(int.len() > 1 && int.starts_with('0'))
+        && (!rest.contains('.') || (digits(frac) && !frac.ends_with('0')))
+        && !(neg && int == "0" && frac.is_empty())
+        && int.len() <= MAX_DECIMAL_DIGITS
+        && frac.len() <= MAX_DECIMAL_DIGITS;
+    ok.then_some((neg, int, frac))
+}
+
+/// A canonical decimal on `scale` fraction digits (`scale` ≥ its own, ≤ [`MAX_DECIMAL_DIGITS`]): below 10^36, so it
+/// fits.
+fn decimal_scaled(s: &str, scale: usize) -> i128 {
+    let Some((neg, int, frac)) = decimal_parts(s) else {
+        return 0;
+    };
+    let digits = format!(
+        "{int}{frac}{}",
+        "0".repeat(scale.saturating_sub(frac.len()))
+    );
+    let m: i128 = digits.parse().unwrap_or(0);
+    if neg { -m } else { m }
 }
 
 /// `["a", "b"]`: 1-64 unique plain string literals.
@@ -290,7 +362,7 @@ fn plain_string(text: &str) -> Result<String, String> {
 }
 
 /// The field's name, type and schema node (attributes already removed).
-fn field_node(tokens: &[TokenTree], o: Opts) -> Result<Field, String> {
+fn field_node(tokens: &[TokenTree], mut o: Opts) -> Result<Field, String> {
     // skip other attributes (doc comments) and the visibility
     let mut i = 0;
     while let (Some(TokenTree::Punct(p)), Some(TokenTree::Group(_))) =
@@ -338,18 +410,55 @@ fn field_node(tokens: &[TokenTree], o: Opts) -> Result<Field, String> {
             r#"{"type":"boolean"}"#.to_owned()
         }
         [t] if int_range(t).is_some() => int_node(&name, t, &o)?,
+        [t] if t == "Decimal" => {
+            let (node, n) = decimal_node(&name, &o)?;
+            // the SDK checks the value's length too, as the schema's maxLength
+            o.max_len = Some(n);
+            node
+        }
         _ => {
             return Err(format!(
-                "#[config]: field {name}: the type is String, bool, an integer type or Option of one (the admitted \
-                 subset; no float, list or nested struct yet)"
+                "#[config]: field {name}: the type is String, bool, an integer type, Decimal or Option of one (the \
+                 admitted subset; no float, list or nested struct yet)"
             ));
         }
     };
+    let rule = rule_expr(&o);
     Ok(Field {
         name,
         node,
         required,
+        rule,
     })
+}
+
+/// (slice C2) `o` as a `nv_stx_plugin_sdk::settings::Rule` expression.
+fn rule_expr(o: &Opts) -> String {
+    let opt = |v: Option<String>| {
+        v.map_or_else(
+            || "::core::option::Option::None".to_owned(),
+            |v| format!("::core::option::Option::Some({v})"),
+        )
+    };
+    let one_of = o.one_of.as_ref().map(|set| {
+        let items: Vec<String> = set.iter().map(|s| format!("{s:?}")).collect();
+        format!("&[{}]", items.join(", "))
+    });
+    let decimal = match (&o.dmin, &o.dmax, &o.dstep) {
+        (Some(min), Some(max), Some(step)) => Some(format!(
+            "::nv_stx_plugin_sdk::settings::DecimalRule {{ min: {min:?}, max: {max:?}, step: {step:?} }}"
+        )),
+        _ => None,
+    };
+    format!(
+        "::nv_stx_plugin_sdk::settings::Rule {{ max_len: {}, one_of: {}, min: {}, max: {}, step: {}, decimal: {} }}",
+        opt(o.max_len.map(|n| format!("{n}u64"))),
+        opt(one_of),
+        opt(o.min.map(|n| format!("{n}i128"))),
+        opt(o.max.map(|n| format!("{n}i128"))),
+        opt(o.step.map(|n| format!("{n}i128"))),
+        opt(decimal),
+    )
 }
 
 fn valid_name(n: &str) -> bool {
@@ -362,7 +471,7 @@ fn valid_name(n: &str) -> bool {
 }
 
 fn string_node(name: &str, o: &Opts) -> Result<String, String> {
-    if o.min.is_some() || o.max.is_some() || o.step.is_some() {
+    if o.min.is_some() || o.max.is_some() || o.step.is_some() || o.has_decimal() {
         return Err(format!(
             "#[config]: field {name}: a String takes max_len or one_of, not min/max/step"
         ));
@@ -405,9 +514,9 @@ fn int_range(t: &str) -> Option<(i128, i128)> {
 }
 
 fn int_node(name: &str, t: &str, o: &Opts) -> Result<String, String> {
-    if o.max_len.is_some() || o.one_of.is_some() {
+    if o.max_len.is_some() || o.one_of.is_some() || o.has_decimal() {
         return Err(format!(
-            "#[config]: field {name}: an integer takes min and max"
+            "#[config]: field {name}: an integer takes min and max (integer literals)"
         ));
     }
     let (Some(min), Some(max)) = (o.min, o.max) else {
@@ -436,6 +545,61 @@ fn int_node(name: &str, t: &str, o: &Opts) -> Result<String, String> {
     }
     Ok(format!(
         r#"{{"maximum":{max},"minimum":{min},"type":"integer","x-nv-stx-step":{{"base":"{min}","size":"{step}"}}}}"#
+    ))
+}
+
+impl Opts {
+    fn has_decimal(&self) -> bool {
+        self.dmin.is_some() || self.dmax.is_some() || self.dstep.is_some()
+    }
+}
+
+/// A `Decimal` field's node (an `x-nv-stx-exact-number` string of kind `decimal`) and its `maxLength`.
+fn decimal_node(name: &str, o: &Opts) -> Result<(String, u64), String> {
+    let usage = || {
+        format!(
+            "#[config]: field {name}: a Decimal takes exactly #[config(min = \"A\", max = \"B\", step = \"S\")], \
+             decimal strings"
+        )
+    };
+    if o.max_len.is_some()
+        || o.one_of.is_some()
+        || o.min.is_some()
+        || o.max.is_some()
+        || o.step.is_some()
+    {
+        return Err(usage());
+    }
+    let (Some(min), Some(max), Some(step)) = (&o.dmin, &o.dmax, &o.dstep) else {
+        return Err(usage());
+    };
+    fn parts(s: &str) -> (bool, &str, &str) {
+        decimal_parts(s).unwrap_or((false, "0", ""))
+    }
+    let ((min_neg, min_int, min_frac), (_, max_int, max_frac), (_, _, step_frac)) =
+        (parts(min), parts(max), parts(step));
+    let scale = min_frac.len().max(max_frac.len()).max(step_frac.len());
+    let (lo, hi, size) = (
+        decimal_scaled(min, scale),
+        decimal_scaled(max, scale),
+        decimal_scaled(step, scale),
+    );
+    // the step's base is the minimum; a maximum off the grid could never be chosen, so it is refused here
+    if lo > hi || size <= 0 || (hi - lo) % size != 0 {
+        return Err(format!(
+            "#[config]: field {name}: min ≤ max, step > 0, and max - min is a multiple of step"
+        ));
+    }
+    // the longest canonical value on the grid: a value's fraction is never finer than the base's or the step's
+    let grid_frac = min_frac.len().max(step_frac.len());
+    let n = usize::from(min_neg)
+        + min_int.len().max(max_int.len())
+        + if grid_frac > 0 { 1 + grid_frac } else { 0 };
+    Ok((
+        format!(
+            r#"{{"maxLength":{n},"type":"string","x-nv-stx-exact-number":{{"kind":"decimal","maximum":"{max}","minimum":"{min}","step":"{step}","step_base":"{min}"}}}}"#
+        ),
+        u64::try_from(n).unwrap_or(u64::MAX),
     ))
 }
 
@@ -501,6 +665,7 @@ mod tests {
             name: name.into(),
             node: node.into(),
             required,
+            rule: String::new(),
         }
     }
 
@@ -533,7 +698,7 @@ mod tests {
             one_of: one_of.map(|v| v.iter().map(|s| (*s).to_owned()).collect()),
             min,
             max,
-            step: None,
+            ..Opts::default()
         };
         assert_eq!(
             string_node("k", &o(Some(64), None, None, None)).unwrap(),
@@ -604,5 +769,81 @@ mod tests {
     #[test]
     fn byte_literal_escapes_every_byte() {
         assert_eq!(byte_literal(b"\0A"), r#"b"\x00\x41""#);
+    }
+
+    /// PCFG §7 golden values: 0.85 on a 0.05 quantum (base 0), 0.3 on base 0.1 and step 0.2.
+    #[test]
+    fn a_decimal_pairs_allow_and_deny() {
+        let o = |min: &str, max: &str, step: &str| Opts {
+            dmin: Some(min.to_owned()),
+            dmax: Some(max.to_owned()),
+            dstep: Some(step.to_owned()),
+            ..Opts::default()
+        };
+        assert_eq!(
+            decimal_node("r", &o("0", "1", "0.05")).unwrap(),
+            (
+                r#"{"maxLength":4,"type":"string","x-nv-stx-exact-number":{"kind":"decimal","maximum":"1","minimum":"0","step":"0.05","step_base":"0"}}"#.to_owned(),
+                4
+            )
+        );
+        assert_eq!(decimal_node("r", &o("0.1", "0.9", "0.2")).unwrap().1, 3);
+        // a negative minimum and a wider integer part count in the longest value: -12.5
+        assert_eq!(decimal_node("r", &o("-12.5", "3", "0.5")).unwrap().1, 5);
+        assert!(decimal_node("r", &o("0", "1", "0")).is_err(), "step 0");
+        assert!(
+            decimal_node("r", &o("0", "1", "-0.05")).is_err(),
+            "step < 0"
+        );
+        assert!(
+            decimal_node("r", &o("1", "0", "0.05")).is_err(),
+            "min > max"
+        );
+        assert!(
+            decimal_node("r", &o("0.1", "1", "0.2")).is_err(),
+            "max off the grid"
+        );
+        let mut no_step = o("0", "1", "0.05");
+        no_step.dstep = None;
+        assert!(
+            decimal_node("r", &no_step).is_err(),
+            "a Decimal takes a step"
+        );
+        let mut with_int = o("0", "1", "0.05");
+        with_int.max_len = Some(4);
+        assert!(decimal_node("r", &with_int).is_err(), "no max_len");
+        assert!(
+            string_node(
+                "k",
+                &Opts {
+                    max_len: Some(4),
+                    ..o("0", "1", "0.05")
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            int_node(
+                "n",
+                "u8",
+                &Opts {
+                    min: Some(0),
+                    max: Some(1),
+                    ..o("0", "1", "0.05")
+                }
+            )
+            .is_err()
+        );
+        for bad in [
+            "\"0.50\"", "\"+1\"", "\"-0\"", "\"1e2\"", "\"01\"", "\".5\"", "\"x\"",
+        ] {
+            assert!(decimal_literal(bad).is_err(), "{bad}");
+        }
+        assert!(
+            decimal_literal(&format!("\"{}\"", "9".repeat(19))).is_err(),
+            "19 digits"
+        );
+        assert_eq!(decimal_literal("\"-0.05\"").unwrap(), "-0.05");
+        assert_eq!(decimal_scaled("-0.05", 3), -50);
     }
 }

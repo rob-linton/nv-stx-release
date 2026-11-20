@@ -513,6 +513,8 @@ fn page(f: &Fx<'_>, body: &[u8]) -> SearchPage {
         BrokerAnswer::Refused(c) => panic!("refused {c:?}"),
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
         BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
+        BrokerAnswer::Health(_) => panic!("a meta-health view answered a search"),
+        BrokerAnswer::Roll(_) => panic!("a roll state answered a search"),
     }
 }
 
@@ -522,6 +524,10 @@ fn refused(f: &Fx<'_>, body: &[u8]) -> (Vec<u8>, nv_stx_errors::ErrorCode) {
         (_, BrokerAnswer::Page(p)) => panic!("answered {} hits", p.hits.len()),
         (_, BrokerAnswer::Indexes(l)) => panic!("answered {} indexes", l.indexes.len()),
         (_, BrokerAnswer::Counts(c)) => panic!("answered {} versions", c.versions),
+        (_, BrokerAnswer::Health(h)) => panic!("answered {} PD members", h.members.len()),
+        (_, BrokerAnswer::Roll(r)) => {
+            panic!("answered the roll state of PD leader {}", r.pd_leader)
+        }
     }
 }
 
@@ -1897,3 +1903,8 @@ mod indexes;
 #[cfg(test)]
 #[path = "lb_adapter_counts_tests.rs"]
 mod counts;
+
+// OQ-D0-17 (B) slice 1: the meta-health read, over this module's fixture
+#[cfg(test)]
+#[path = "lb_adapter_meta_health_tests.rs"]
+mod meta_health;

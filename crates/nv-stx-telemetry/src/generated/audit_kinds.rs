@@ -16,6 +16,9 @@ pub const AUZ_CREDENTIAL_SEAL_INTEGRITY_FAILED: u32 = 0x0001_0003;
 /// `auz.peer.namespace_mismatch` (owner SEAM-14).
 pub const AUZ_PEER_NAMESPACE_MISMATCH: u32 = 0x0001_0004;
 
+/// `auz.principal.created` (owner SEAM-14).
+pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -142,6 +145,9 @@ pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
 /// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 
+/// `mgt.frontend_config.internal_read` (owner SEAM-12).
+pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -189,6 +195,9 @@ pub const EXT_BINDING_DISABLED: u32 = 0x0008_000F;
 
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
+
+/// `ext.binding.config_updated` (owner SEAM-16).
+pub const EXT_BINDING_CONFIG_UPDATED: u32 = 0x0008_0012;
 
 /// `ext.job.finished` (owner SEAM-16).
 pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
@@ -328,6 +337,12 @@ pub const TEL_AUDIT_REFUSAL_CEILING_REACHED: u32 = 0x000C_0002;
 /// `tel.observability.config_changed` (owner SEAM-18).
 pub const TEL_OBSERVABILITY_CONFIG_CHANGED: u32 = 0x000C_0003;
 
+/// `tel.capture.created` (owner SEAM-18).
+pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
+
+/// `tel.profile.created` (owner SEAM-18).
+pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
+
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
 
@@ -385,6 +400,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_PRINCIPAL_CREATED,
+        name: "auz.principal.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
@@ -767,6 +791,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_FRONTEND_CONFIG_INTERNAL_READ,
+        name: "mgt.frontend_config.internal_read",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-12",
+    },
+    KindRow {
         code: EXT_PACKAGE_VERIFIED,
         name: "ext.package.verified",
         streams: &[Stream::Node],
@@ -907,6 +940,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationChange",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_CONFIG_UPDATED,
+        name: "ext.binding.config_updated",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingConfigUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
@@ -1321,6 +1363,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#TelObservabilityConfigChanged",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_CAPTURE_CREATED,
+        name: "tel.capture.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelCaptureCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_PROFILE_CREATED,
+        name: "tel.profile.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
     },
