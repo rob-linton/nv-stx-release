@@ -6918,13 +6918,30 @@ impl<S: ExecSource> SessionExec<S> {
         // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
-        if super::complete_sync::may_try_one_sync(
+        let gate_in = (
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
             expected_head.is_some() || t.if_none_match_any,
             super::route_put::metered(self.host.metering),
-        ) && resolved.is_none()
-        {
+        );
+        let may_try =
+            super::complete_sync::may_try_one_sync(gate_in.0, gate_in.1, gate_in.2, gate_in.3)
+                && resolved.is_none();
+        if !may_try {
+            super::complete_sync::note_two_sync(
+                "gate",
+                &format!(
+                    "bench={} object_meta={} pre_publish={} pinned={} metered={} resolved={}",
+                    self.host.bench.is_some(),
+                    gate_in.0,
+                    gate_in.1,
+                    gate_in.2,
+                    gate_in.3,
+                    resolved.is_some()
+                ),
+            );
+        }
+        if may_try {
             let tmpl = CompleteRequest {
                 expected_head: None,
                 if_none_match_any: false,
@@ -7335,8 +7352,14 @@ impl<S: ExecSource> SessionExec<S> {
         use super::bench_ack::READ_BARRIER;
         use super::complete_sync::{EarlyComplete, EarlyIds, LivePorts, complete_early};
         use nv_stx_types::id::{RecordKind, StagingLeaseKind};
-        let ack = self.host.bench.as_ref()?;
-        let data = self.host.data.get()?;
+        let Some(ack) = self.host.bench.as_ref() else {
+            super::complete_sync::note_two_sync("no_bench", "");
+            return None;
+        };
+        let Some(data) = self.host.data.get() else {
+            super::complete_sync::note_two_sync("no_data_host", "");
+            return None;
+        };
         let bucket = tmpl.bucket;
         let key = tmpl.key.as_bytes();
         // the key's earlier answered publications end first, then two-sync (answer order per key)
@@ -7398,6 +7421,7 @@ impl<S: ExecSource> SessionExec<S> {
             },
         );
         if !unlimited {
+            super::complete_sync::note_two_sync("limited", "");
             return two_sync();
         }
         // S6.20 E3b-3 B8 (nv-stx6's finding): the namespace's T1 audit reserve before the place, as a one-sync PUT's,
@@ -7405,7 +7429,10 @@ impl<S: ExecSource> SessionExec<S> {
         // nothing taken or written, Unknown two-sync, below the floor unchanged
         match super::audit_reserve::complete_gate(ack, &a.ctx, bucket) {
             super::audit_reserve::CompleteGate::Refused(e) => return Some(complete_answer(Err(e))),
-            super::audit_reserve::CompleteGate::TwoSync => return two_sync(),
+            super::audit_reserve::CompleteGate::TwoSync => {
+                super::complete_sync::note_two_sync("audit_reserve", "");
+                return two_sync();
+            }
             super::audit_reserve::CompleteGate::OneSync => {}
         }
         // SEAM-02 INV-DM-24: kernel-issued and random
@@ -7481,6 +7508,7 @@ impl<S: ExecSource> SessionExec<S> {
             lease,
         ) else {
             // a bucket with a transform: its carrier would not be a raw record
+            super::complete_sync::note_two_sync("commit_lane", "");
             drop(slot);
             return two_sync();
         };
@@ -7504,6 +7532,7 @@ impl<S: ExecSource> SessionExec<S> {
             // dropping the slot ends its thread with nothing published
             EarlyComplete::Answer(done) => Some(complete_answer(done)),
             EarlyComplete::TwoSync => {
+                super::complete_sync::note_two_sync("complete_early", "");
                 drop(slot);
                 two_sync()
             }

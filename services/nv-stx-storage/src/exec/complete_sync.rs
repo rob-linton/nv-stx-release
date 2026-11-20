@@ -79,6 +79,28 @@ pub(crate) fn may_try_one_sync(
     object_meta && !pre_publish_bound && !pinned && !metered
 }
 
+/// q150 P1 (arm64 smoke 20 Nov, instrumentation before a fix): a Complete that took two-sync at a step that counts
+/// nothing else, logged per `reason` on its first occurrence and every 100th after, with `detail` (the step's inputs).
+/// Diagnostic only: decides nothing.
+pub(crate) fn note_two_sync(reason: &'static str, detail: &str) {
+    static SEEN: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+    let n = {
+        let mut seen = SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(e) = seen.iter_mut().find(|e| e.0 == reason) {
+            e.1 = e.1.saturating_add(1);
+            e.1
+        } else {
+            seen.push((reason, 1));
+            1
+        }
+    };
+    if n == 1 || n.is_multiple_of(100) {
+        tracing::info!(reason, detail, n, "q150 P1: a Complete takes two-sync");
+    }
+}
+
 /// q150 P1: whether a Complete on a start that keeps no NodeWindow rows (a product start; the bed's gate is
 /// [`one_sync_membership`]) may try one-sync: only on a windowless node (`windowless`: `BenchAck::windowless` set, a
 /// product one-sync start) with a writer lease set (`lease`: its membership is on). This gate decides nothing else: the
