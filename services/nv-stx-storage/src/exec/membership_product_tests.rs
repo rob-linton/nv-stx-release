@@ -796,10 +796,7 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
         let w = Arc::new(super::membership::Windowless {
             gate: super::membership::PeerGate::unread(),
             flaggable: true,
-            settled: Arc::new(move || {
-                weak.upgrade()
-                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-            }),
+            settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
             list: super::membership::PendingList::default(),
         });
         // q162 C2: the listing port, as `start_lease` sets it
@@ -920,10 +917,7 @@ fn product_node_on(
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
         flaggable: one_sync,
-        settled: Arc::new(move || {
-            weak.upgrade()
-                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-        }),
+        settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
         list: super::membership::PendingList::default(),
     });
     // q162 C2: the listing port, as `start_lease` sets it
@@ -1813,7 +1807,7 @@ fn listing_node_hooked(
             let Some(a) = weak.upgrade() else {
                 return false;
             };
-            let ok = a.pending_all() == 0 && !a.replay_pending();
+            let ok = a.windowless_settled();
             if let Some(h) = hook.as_ref().filter(|_| ok) {
                 h(&a);
             }

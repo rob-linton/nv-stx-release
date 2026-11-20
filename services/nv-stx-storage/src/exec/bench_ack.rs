@@ -1904,6 +1904,16 @@ impl BenchAck {
         self.object_meta() && !self.replayed.load(Ordering::Acquire)
     }
 
+    /// SKEW-STALE-READ / q162 C2 (`membership::Windowless::settled`): every one-sync ack this process answered is
+    /// published or withdrawn: none in flight ([`Self::pending_all`] 0), the start replay done, and (q163 review M1)
+    /// no answered write kept unpublished for a later start ([`super::bench_replay::GivenUp`]): a kept ack's only copy
+    /// is on this node, so its bucket stays listed and its member is not released by silence.
+    pub(crate) fn windowless_settled(&self) -> bool {
+        self.pending_all() == 0
+            && !self.replay_pending()
+            && self.given_up.get().is_none_or(|g| g.is_empty())
+    }
+
     /// Option (A): whether the start chose the 1-sync form.
     pub(crate) fn one_sync(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) == 2

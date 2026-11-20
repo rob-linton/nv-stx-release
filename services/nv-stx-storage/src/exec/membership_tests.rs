@@ -1394,10 +1394,7 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
         flaggable: true,
-        settled: Arc::new(move || {
-            weak.upgrade()
-                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-        }),
+        settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
         list: super::membership::PendingList::default(),
     });
     // q162 C2: the listing port, as `start_lease` sets it

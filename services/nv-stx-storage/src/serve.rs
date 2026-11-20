@@ -1124,8 +1124,7 @@ pub(crate) async fn product_prestart(
                         gate: crate::exec::membership::PeerGate::unread(),
                         flaggable: cfg.object_meta_one_sync,
                         settled: Arc::new(move || {
-                            weak.upgrade()
-                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                            weak.upgrade().is_some_and(|a| a.windowless_settled())
                         }),
                         // q162 C2: the start's lease setup sets its port (`start_lease`)
                         list: crate::exec::membership::PendingList::default(),
