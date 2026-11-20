@@ -80,6 +80,11 @@
 //! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
 //! the kernel's acceptance's alone).
 //!
+//! (q143 PR 3; SEAM-03 owners nv-stx and nv-stx5) [`ScopePurpose::BucketIntegrityAdmin`] has the same shape with other
+//! own rows: its namespace's BucketRecord `0x03` rows by point get and rewritten only by a compare-and-set at the
+//! revision read (never inserted, never a plain overwrite), and that namespace's bucket PolicyStripes `0x05` by put
+//! (never a namespace stripe); no range read, no delete.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -275,6 +280,7 @@ use crate::authority::PrincipalMirrorKey;
 use crate::authority::PublicationMarkerKey;
 use crate::authority::Record;
 use crate::authority::RecordKey;
+use crate::authority::STRIPE_SCOPE_BUCKET;
 use crate::authority::STRIPE_SCOPE_NAMESPACE;
 use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
@@ -299,12 +305,13 @@ use crate::records::role_binding::{
 };
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
-/// `RoleBindingAdmin`, and (S4.18 B4) `BackupPolicyAdmin`): they share the owner check's exact administrative reads,
-/// the actor's own `0x0B` rows and outbox partition 0.
+/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin` and (q143 PR 3) `BucketIntegrityAdmin`): they share the owner
+/// check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::RoleBindingAdmin
     )
@@ -339,6 +346,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::BindingAdmin
+            | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::ClusterSessionIssue
@@ -744,6 +752,17 @@ pub fn family_admitted(
             (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
                 | (FAMILY_BUCKET_RECORD, Get)
                 | (FAMILY_DESTINATION_GRANT, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (q143 PR 3) the namespace's own BucketRecord 0x03 rows, point get and a compare-and-set
+        // write (narrowed by `ScopeGate::put`), its bucket PolicyStripes (`profile_key` refuses a namespace stripe), and
+        // the same idempotency record and outbox emit as NamespaceProfileAdmin; no range read, no delete
+        ScopePurpose::BucketIntegrityAdmin => matches!(
+            (family, op),
+            (FAMILY_BUCKET_RECORD, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -1290,8 +1309,11 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-16: (S4.7 slice 5) the namespace's own NsPolicy stripes only, never a bucket's
             FAMILY_POLICY_STRIPE => {
-                self.purpose == ScopePurpose::RoleBindingAdmin
-                    && tail.first() == Some(&STRIPE_SCOPE_NAMESPACE)
+                (self.purpose == ScopePurpose::RoleBindingAdmin
+                    && tail.first() == Some(&STRIPE_SCOPE_NAMESPACE))
+                    // SEAM-03 INV-MD-16: (q143 PR 3) a bucket's stripes only, never the namespace's
+                    || (self.purpose == ScopePurpose::BucketIntegrityAdmin
+                        && tail.first() == Some(&STRIPE_SCOPE_BUCKET))
             }
             // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
             // refuses every write of them; a limits scope never reads them
@@ -1312,6 +1334,10 @@ impl ScopeGate {
             // pinned to the scope's namespace header by `own_key`; `family_admitted` keeps them read-only
             FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD => {
                 self.purpose == ScopePurpose::LimitsAdmin
+                    // SEAM-03 INV-MD-02: (q143 PR 3) the namespace's own bucket records, already pinned to the scope's
+                    // namespace header by `own_key`; `family_admitted` keeps the counters out
+                    || (self.purpose == ScopePurpose::BucketIntegrityAdmin
+                        && family == FAMILY_BUCKET_RECORD)
             }
             _ => false,
         };
@@ -2190,6 +2216,20 @@ impl ScopeGate {
                 FAMILY_NAMESPACE_ROLE_BINDING => {
                     expected == Some(None) || self.revokes(key, v, expected)
                 }
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                FAMILY_POLICY_STRIPE => true,
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
+        // SEAM-03 INV-MD-02: (q143 PR 3) a bucket record is rewritten only by a compare-and-set at the revision this
+        // transaction read, never inserted or plainly overwritten; the idempotency record and the outbox event are
+        // inserted, the partition head moves by compare-and-set, the bucket stripes are put
+        if self.purpose == ScopePurpose::BucketIntegrityAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_BUCKET_RECORD => matches!(expected, Some(Some(_))),
                 FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
                 FAMILY_POLICY_STRIPE => true,
                 _ => expected == Some(None),

@@ -748,7 +748,7 @@ fn storage_account(
 /// session's inputs, the `lb.s3` inputs; then `NOTIFY_SOCKET`; a refusal is 78, a product build's unsynchronised clock
 /// 75, all before any HELLO or bind), then on the service runtime: the storage session (75 for no session, 70 for a
 /// local failure), the `lb.s3` bind (78 or 70), and only then `READY=1`. After READY: a stop signal is `STOPPING=1`,
-/// GOAWAY on the session, the listener closed, exit 0; with CP-021 a lost session is re-established in its place with
+/// (with `[readiness]`, S5.8 slice 8) the bounded drain window, GOAWAY on the session, the listener closed, exit 0; with CP-021 a lost session is re-established in its place with
 /// no exit (q81), and in the zero-plugin build a lost session is exit 75.
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let Loaded {
@@ -924,6 +924,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let feed_watch = watch_feed(&status, feed.clone(), feed_unconfigured);
         // S5.8 slice 4: lb.readiness from READY on, beside lb.s3; its live inputs are written below
         let probe = readiness.as_ref().map(readiness::Prepared::signals);
+        // S5.8 slice 8: the stop's drain window bound, and lb.s3's open connections it waits on
+        let drain_bound = readiness.as_ref().map(|r| r.drain);
+        let open = std::sync::Arc::new(serve::OpenConnections::default());
         let probes = async move {
             match readiness {
                 Some(r) => r.serve(serve::Limits::probe()).await,
@@ -934,12 +937,19 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // closes lb.s3 and every connection
         let stop = async {
             stopped(&mut signals).await;
-            // SEAM-12 INV-NET-12: readiness answers draining (404) before anything closes
+            // SEAM-12 INV-NET-12: readiness answers draining (404), re-evaluated at once, before anything closes
             if let Some(p) = &probe {
                 p.drain();
             }
             // plan §0: STOPPING=1 first, then GOAWAY (the session task's stop path), then the listener
             notify_stopping(&notifier);
+            // S5.8 slice 8 (WP-D4-08 task 3): with lb.readiness, this future stays pending through the bounded drain
+            // window, while the caller's loop keeps lb.readiness answering 404 and lb.s3 serving; only then do the
+            // stop paths below run (GOAWAY, or with metering appends the lb.s3 close and the final flush). A second
+            // stop signal ends the window at once
+            if let (Some(p), Some(bound)) = (&probe, drain_bound) {
+                let _end = readiness::drain_window(p, &open, bound, stopped(&mut signals)).await;
+            }
         };
         // P5-3d-2: with CP-021, the session's stream client goes to the S3 front end; without it, the listener keeps
         // the not-ready 503 and the session is only held
@@ -1056,6 +1066,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 start.serve,
                 Some(front),
                 &mut connections,
+                &open,
             );
             let (ins, params) = (&targets, &start.session);
             // WP-D3-17 L2: the lb's current identity; the agent poll replaces it with each refreshed decision
@@ -1226,6 +1237,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
                         never = &mut probes => match never {},
+                        // S5.8 slice 8: `stop` resolves only after the drain window, so lb.readiness has answered 404
+                        // throughout it before either path below drops it
                         () = &mut stop, if !stopping => {
                             if appends {
                                 break None;
@@ -1258,6 +1271,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 start.serve,
                 None,
                 &mut connections,
+                &open,
             );
             tokio::select! {
                 h = session::hold(ready, stop) => h,

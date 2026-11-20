@@ -445,13 +445,54 @@
     {
       "feature_id": "API-B10",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "q143 PR 3: GET/PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, forwarded to CP-019 over storage's SCC (metadata.bucket_integrity.get/update).",
+        "Owner only (the tenant's Active root, CP-019's owner check);",
+        "another namespace's bucket, another tenant's and any other caller get the concealed 404.",
+        "require_whole_sha256 true makes every later PutObject into the bucket get a SHA-256 permit (nv-stx-lb;",
+        "never CRC-32C, refused rather than downgraded), so storage computes and stores the whole-body SHA-256 also for UNSIGNED-PAYLOAD clients;",
+        "storage does not enforce the flag.",
+        "A change advances the bucket policy generation and its stripes;",
+        "the change, its idempotency record and its T1 mgt.bucket.integrity_updated row (0x00070017, audit_code 125) commit in one transaction;",
+        "asking for the current state advances nothing.",
+        "Clearing rewrites no object.",
+        "An older release cannot read a bucket with this flag set;",
+        "clear it before a rollback.",
+        "The ETag is \"r<bucket_policy_generation>\".",
+        "Planned, not user-callable: the agent's cluster session verifier is not on main;",
+        "the rest of API-B10 is planned."
+      ],
+      "operations": [
+        "namespaces.buckets.integrity.get",
+        "namespaces.buckets.integrity.update"
+      ],
+      "owner": {
+        "provider": "product_admin",
+        "seam": "SEAM-17"
+      },
       "requirement_refs": [
-        "COV API-B10"
+        "COV API-B10",
+        "SEAM-03 BucketRecord field 12",
+        "SEAM-17 §3.2 ProductDispatch"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "q143_a_flagged_bucket_refuses_a_permit_that_is_not_sha256",
+        "q143_a_flagged_buckets_put_always_gets_a_sha256_permit",
+        "q143_a_no_op_bumps_nothing_and_a_replay_writes_nothing",
+        "q143_a_write_without_its_t1_row_is_outcome_unknown_and_refusals_pass_through",
+        "q143_allow_a_set_forwards_the_bucket_and_flag_and_answers_the_view",
+        "q143_allow_set_then_clear_each_bumps_the_generation_and_stripes_and_the_clear_is_byte_identical",
+        "q143_an_update_is_checked_before_any_grant",
+        "q143_deny_a_write_outside_its_shape_forwards_nothing",
+        "q143_deny_another_namespaces_bucket_is_concealed_and_nothing_is_written",
+        "q143_deny_another_tenant_a_non_root_a_stale_if_match_and_another_scope",
+        "q143_the_allowlist_names_the_two_integrity_operations_for_cp023_only",
+        "q143_the_audit_draft_carries_this_namespaces_t1_integrity_event",
+        "q143_the_bucket_integrity_rows_carry_the_bucket_as_field_6",
+        "q143_the_read_reaches_cp019_for_the_buckets_own_tenant_only"
+      ],
       "title": "immutable version, upload and publication correctness"
     },
     {

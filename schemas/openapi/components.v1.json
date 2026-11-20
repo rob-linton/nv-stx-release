@@ -2788,6 +2788,27 @@
           }
         }
       },
+      "BucketIntegrityUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity (q143 PR 3, API-B10; SEAM-03 BucketRecord field 12): true makes every later PUT into the bucket compute and store the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; false clears it and rewrites no object. An older release cannot read a bucket with this flag set; clear it before a rollback. Any other member is refused",
+        "required": ["require_whole_sha256"],
+        "properties": {
+          "require_whole_sha256": { "type": "boolean" }
+        }
+      },
+      "BucketIntegrityView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One bucket's integrity setting as recorded (q143 PR 3, API-B10): its namespace, its ID, require_whole_sha256 and its revision (the bucket's policy generation; the ETag is \"r<revision>\"), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "required": ["namespace_id", "bucket_id", "require_whole_sha256", "revision"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "require_whole_sha256": { "type": "boolean" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "MembershipView": {
         "type": "object",
         "additionalProperties": false,

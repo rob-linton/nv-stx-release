@@ -1590,6 +1590,9 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
+    /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
+    BucketIntegrity,
 }
 
 impl NamespaceProfileGrant {
