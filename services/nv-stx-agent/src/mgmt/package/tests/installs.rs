@@ -1054,6 +1054,7 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
     let cfg = ProviderConfig {
         release_digest: digest,
         host_uid: uid,
+        frontend: None,
     };
     let served = std::thread::spawn(move || cp023::serve_listener(&listener, &cfg, &s2));
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
