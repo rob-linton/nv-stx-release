@@ -22,7 +22,8 @@ use nv_stx_cp_019_tikv_metadata::system_authz::facts_digest;
 use nv_stx_kernel::authority::DispatchOriginRef;
 use nv_stx_metadata::authority::RoleBindingKey;
 use nv_stx_metadata::records::role_binding::{
-    BindingScope, BindingScopeKind, RoleBinding, RoleBindingState, binding_subject::Subject,
+    BindingCondition, BindingScope, BindingScopeKind, RoleBinding, RoleBindingState,
+    binding_condition, binding_subject::Subject,
 };
 use nv_stx_mgmt_api::dispatch::PathParam;
 use nv_stx_types::generation::PrincipalStateGeneration;
@@ -92,6 +93,18 @@ impl Deps {
     }
     /// A System-scope `0x06` binding `id` of `who` to `role` in `state`.
     fn system_bind(&self, id: u8, who: [u8; 16], role: [u8; 16], state: RoleBindingState) {
+        self.system_bind_timed(id, who, role, state, Vec::new(), None);
+    }
+    /// (S4.19 T1 slice 5) [`Self::system_bind`] with its conditions and expiry.
+    fn system_bind_timed(
+        &self,
+        id: u8,
+        who: [u8; 16],
+        role: [u8; 16],
+        state: RoleBindingState,
+        conditions: Vec<BindingCondition>,
+        not_after_ns: Option<u64>,
+    ) {
         let b = RoleBinding {
             binding_id: vec![id; 16],
             subject: Some(Subject::PrincipalId(who.to_vec())),
@@ -103,12 +116,12 @@ impl Deps {
                 bucket_id: Vec::new(),
                 prefix: Vec::new(),
             }),
-            conditions: Vec::new(),
+            conditions,
             delegable: false,
             granted_by: vec![0x5A; 16],
             generation: 1,
             state: state as i32,
-            not_after_ns: None,
+            not_after_ns,
         };
         self.put_system(
             &RoleBindingKey {
@@ -214,6 +227,7 @@ fn s42d_the_system_root_reads_only_through_an_explicit_binding() {
         SystemAnswer::Allow {
             snapshot_ts: 1,
             facts_digest: facts_digest(&[(&id[..], 1)], Some(1)),
+            binding: Some(id),
         }
     );
 }
@@ -236,6 +250,7 @@ fn s58_i_allow_an_active_system_binding_and_deny_a_revoked_or_foreign_one() {
         SystemAnswer::Allow {
             snapshot_ts: 1,
             facts_digest: facts_digest(&[(&id[..], 1)], Some(1)),
+            binding: Some(id),
         }
     );
     let d = system_deps();
@@ -456,6 +471,114 @@ fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
     assert_eq!(detail_code(&resp), "AUZ_DENIED");
     assert_eq!(d.counts(), (0, 0, 0));
     assert!(matches!(ask(&d, &r), SystemAnswer::Allow { .. }));
+}
+
+/// (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026) `mgmt:tenants.get` and `mgmt:tenants.list` on
+/// the System target, decided by storage before any tenant row is read. ALLOW: an Active System `system.super-admin`
+/// binding and an Active System `system.read-only` binding, timeless and inside a time window on the qualified reading,
+/// each answer naming its granting binding (echo field 10). DENY (`CONCEALED`, the system deny): no binding (the system
+/// root included: its implicit role holds no tenant read), a Revoked binding, an expired one (its `not_after_ns` and a
+/// `NotAfterMs` condition), a not-yet-active one (`NotBeforeMs`), another principal's, and the other System role
+/// (`system.infrastructure-admin`). STALE: a moved session generation. (S4.19 T1 slice 6) The same, case for case, for
+/// `mgmt:tenants.namespaces.list` and `mgmt:namespaces.get`.
+#[test]
+fn s419_t1e_the_tenant_reads_are_decided_by_a_super_admin_or_read_only_binding_alone() {
+    use nv_stx_auth::catalogue::{ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN};
+    let cond = |c| BindingCondition { condition: Some(c) };
+    let ns = |ms: u64| ms * 1_000_000;
+    // (S4.19 T1 slice 6, conditions 5 and 8) and the namespace reads, case for case
+    for action in [
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get",
+    ] {
+        let r = srq(fresh(), action, GEN);
+        for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_SYSTEM_READ_ONLY] {
+            let d = system_deps();
+            d.system_bind(0x41, PID, role, RoleBindingState::Active);
+            let SystemAnswer::Allow { binding, .. } = ask(&d, &r) else {
+                panic!("{action}")
+            };
+            assert_eq!(binding, Some([0x41; 16]), "{action}");
+            let d = system_deps();
+            d.system_bind_timed(
+                0x42,
+                PID,
+                role,
+                RoleBindingState::Active,
+                vec![
+                    cond(binding_condition::Condition::NotBeforeMs(T0 - 60_000)),
+                    cond(binding_condition::Condition::NotAfterMs(T0 + 60_000)),
+                ],
+                Some(ns(T0 + 60_000)),
+            );
+            let SystemAnswer::Allow { binding, .. } = ask(&d, &r) else {
+                panic!("{action}: inside its window")
+            };
+            assert_eq!(binding, Some([0x42; 16]), "{action}: inside its window");
+            for (conditions, not_after_ns, state, who, what) in [
+                (vec![], None, RoleBindingState::Revoked, PID, "revoked"),
+                (
+                    vec![],
+                    Some(ns(T0 - 60_000)),
+                    RoleBindingState::Active,
+                    PID,
+                    "expired",
+                ),
+                (
+                    vec![cond(binding_condition::Condition::NotAfterMs(T0 - 60_000))],
+                    None,
+                    RoleBindingState::Active,
+                    PID,
+                    "past its NotAfter",
+                ),
+                (
+                    vec![cond(binding_condition::Condition::NotBeforeMs(T0 + 60_000))],
+                    None,
+                    RoleBindingState::Active,
+                    PID,
+                    "not yet active",
+                ),
+                (
+                    vec![],
+                    None,
+                    RoleBindingState::Active,
+                    OTHER_PID,
+                    "another principal's",
+                ),
+            ] {
+                let d = system_deps();
+                d.system_bind_timed(0x43, who, role, state, conditions, not_after_ns);
+                assert_eq!(ask(&d, &r), SystemAnswer::Concealed, "{action}: {what}");
+            }
+            let d = system_deps();
+            d.system_bind(0x44, PID, role, RoleBindingState::Active);
+            assert_eq!(
+                ask(&d, &srq(fresh(), action, GEN + 1)),
+                SystemAnswer::Stale,
+                "{action}: a moved generation"
+            );
+        }
+        let d = system_deps();
+        d.make_root();
+        assert_eq!(
+            ask(&d, &r),
+            SystemAnswer::Concealed,
+            "{action}: the root, unbound"
+        );
+        d.system_bind(
+            0x45,
+            PID,
+            ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+            RoleBindingState::Active,
+        );
+        assert_eq!(
+            ask(&d, &r),
+            SystemAnswer::Concealed,
+            "{action}: system.infrastructure-admin"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -1,0 +1,28 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.8.3 (S4.19 T3 follow-up; SEAM-21 owner nv-stx8, SEAM-03 owner nv-stx5, 18 November 2026): the `data` of
+// one SEAM-03 OutboxEvent `0x70` of class `limits.changed` (`type` `nvstx.limits.changed.v1`, SEAM-03 §3.6.6, §3.12),
+// emitted into the namespace's outbox partition 0 by the transaction that commits that scope's enforced limits, and
+// carried to nv-stx-lb by `SubscribeInvalidations` (SEAM-03 §3.16). Not a record body: no `schema_id`.
+//
+// The Rust mirror is `nv-stx-metadata::records::limits_changed::LimitsChanged` (hand-written).
+//
+// Rules (a decoder refuses as malformed, never defaults; unknown fields are tolerated):
+// - scope_kind: a registered SEAM-21 §3.3 `scope_kind` (0x01..0x06), never 0x00; this release emits and accepts only
+//   0x03 Namespace.
+// - scope_id: the scope's own ID, exactly 16 bytes, not all zero (here the namespace_id; there is no separate
+//   namespace field).
+// - limits_generation: >= 1, the scope's enforced generation, the value /limits reports as `enforced_generation`
+//   (for a namespace, the installed NamespaceGrant's `grant_generation`); monotonic per scope, never the configured
+//   document's generation.
+// - The encoded message is at most 16 KiB (SEAM-03 §3.6.6), far above its largest form.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+message LimitsChanged {
+  uint32 scope_kind = 1;         // SEAM-21 §3.3; 0x03 Namespace in this release
+  bytes scope_id = 2;            // 16 bytes, not all zero
+  uint64 limits_generation = 3;  // >= 1
+}

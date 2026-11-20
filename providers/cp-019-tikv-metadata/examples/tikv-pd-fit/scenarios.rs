@@ -3118,7 +3118,8 @@ pub(crate) async fn run(
     if std::env::var("NV_STX_FIT_ONLY").as_deref() == Ok("s31") {
         out.push((
             "s31_crashed_publication_locks",
-            s31_crashed_publication_locks(auth, raw, bucket).await,
+            // boxed: S4.19 T3's ownership bucket and the budget grant together grew the scope past large_futures
+            Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
         ));
         return out;
     }
@@ -3468,8 +3469,8 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    // boxed: its two racing transactions' futures sit just over clippy's `large_futures` bound (S4.19 T3 grew the
-    // metadata scope by the transfer's bucket)
+    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey, the wider ScopedRange and the transfer's bucket
+    // in the metadata scope grew this future past clippy's large_futures bound
     out.push((
         "s21_abandon_race",
         Box::pin(s21_abandon_race(auth, &a, bucket)).await,
@@ -3478,9 +3479,10 @@ pub(crate) async fn run(
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,
     ));
+    // (S4.19 T3 re-merge) boxed: the fold's grant fields beside main's S5.8 `ingress_write` grew MetadataScope, and this
+    // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        // boxed: past clippy's large_futures limit (16448 B) once S4.19 T3 widened the authority (train u1011)
         Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
@@ -3494,6 +3496,8 @@ pub(crate) async fn run(
     out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
+        // boxed: `MetadataScope`'s S4.19 user-grant `target_user` field, on top of `binding_bucket` and `budget_grant`,
+        // pushed this future past clippy's large_futures bound
         out.push((
             "s17_one_phase_commit",
             traced(
@@ -3563,8 +3567,8 @@ pub(crate) async fn run(
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
     if let Some(p) = probe {
-        // boxed: `MetadataScope` grew by S2.7's `binding_bucket` and S4.19 T3's `ownership_bucket` fields together,
-        // which pushed this future past clippy's large_futures bound
+        // boxed: `MetadataScope` grew by S2.7's `binding_bucket`, S4.19's `budget_grant` and S4.19 T3's
+        // `ownership_bucket` fields together, which pushed this future past clippy's large_futures bound
         out.push((
             "s27_async_commit",
             traced(
@@ -3588,13 +3592,15 @@ pub(crate) async fn run(
     #[cfg(feature = "test-doubles")]
     out.push((
         "s31_crashed_publication_locks",
-        s31_crashed_publication_locks(auth, raw, bucket).await,
+        // boxed: S4.19 T3's ownership bucket and the budget grant together grew the scope past large_futures
+        Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
     ));
     // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
     #[cfg(feature = "bed-config-source")]
     out.push((
         "s32_bed_replay_reads",
-        s32_bed_replay_reads(auth, raw, bucket, &g1).await,
+        // boxed (clippy large_futures, --all-features): 16680 bytes with #3237's cp-019 types
+        Box::pin(s32_bed_replay_reads(auth, raw, bucket, &g1)).await,
     ));
     // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction
     #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
@@ -4814,7 +4820,8 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    let result = async {
+    // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe
+    let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);
         let instance = run_bytes(0x47)?;
@@ -5010,7 +5017,7 @@ async fn s45_member_methods_product(
             Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => Ok(()),
             m => Err(format!("the withdraw's marker: {m:?}")),
         }
-    }
+    })
     .await;
     raw_write(raw, rkey, None).await?;
     raw_write(raw, lkey, None).await?;

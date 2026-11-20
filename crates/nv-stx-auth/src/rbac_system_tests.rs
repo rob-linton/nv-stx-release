@@ -581,3 +581,203 @@ fn s42c_only_a_super_admin_binding_or_the_roots_first_grant_holds_the_system_gra
     };
     assert_eq!(ask(SYS, false, &grant, &[revoked]), DENIED);
 }
+
+fn system_binding(role: [u8; 16]) -> HeldBinding {
+    HeldBinding {
+        role: RoleId::from_bytes(role).unwrap(),
+        ..held(ResourceScope::System)
+    }
+}
+
+/// (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, conditions 1-6) `mgmt:tenants.get` and
+/// `mgmt:tenants.list` on the System target. ALLOW: an Active System-scope `system.super-admin` binding and an Active
+/// System-scope `system.read-only` binding, each inside a time window. DENY on the same fixture (the system deny,
+/// `NotPermitted`): no binding (the system-home root included: its implicit `system.infrastructure-admin` holds no
+/// tenant read), a Revoked binding, an expired one (`not_after_ns` and a `NotAfter` condition), a not-yet-active one
+/// (`NotBefore`), another principal's, one at Tenant scope, and the other System role
+/// (`system.infrastructure-admin`); a tenant-home principal holding the binding (flagged root too: the tenant root) is
+/// `SystemOnly`. (S4.19 T1 slice 6, conditions 5 and 8) The same, case for case, for the namespace reads
+/// `mgmt:tenants.namespaces.list` and `mgmt:namespaces.get`.
+#[test]
+fn s419_t1e_only_super_admin_and_read_only_bindings_hold_the_tenant_reads() {
+    use crate::catalogue::{
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+    };
+    let now_ms = NOW / 1_000_000;
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_SYSTEM_READ_ONLY] {
+            let b = system_binding(role);
+            assert_eq!(
+                ask(SYS, false, &a, std::slice::from_ref(&b)),
+                by_binding(),
+                "{id}"
+            );
+            let windowed = HeldBinding {
+                conditions: vec![
+                    Condition::NotBefore(now_ms - 1),
+                    Condition::NotAfter(now_ms + 1),
+                ],
+                not_after_ns: Some(NOW + 1),
+                ..b.clone()
+            };
+            assert_eq!(ask(SYS, false, &a, &[windowed]), by_binding(), "{id}");
+            let denied = [
+                HeldBinding {
+                    active: false,
+                    ..b.clone()
+                },
+                HeldBinding {
+                    not_after_ns: Some(NOW),
+                    ..b.clone()
+                },
+                HeldBinding {
+                    conditions: vec![Condition::NotAfter(now_ms)],
+                    ..b.clone()
+                },
+                HeldBinding {
+                    conditions: vec![Condition::NotBefore(now_ms + 1)],
+                    ..b.clone()
+                },
+                HeldBinding {
+                    principal: who(0x51),
+                    ..b.clone()
+                },
+                HeldBinding {
+                    scope: ResourceScope::Tenant(
+                        nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap(),
+                    ),
+                    ..b.clone()
+                },
+            ];
+            for d in denied {
+                assert_eq!(
+                    ask(SYS, false, &a, std::slice::from_ref(&d)),
+                    DENIED,
+                    "{id}: {d:?}"
+                );
+            }
+            let tenant =
+                PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap());
+            for root in [false, true] {
+                assert_eq!(
+                    ask(tenant, root, &a, std::slice::from_ref(&b)),
+                    Permission::Deny(Denied::SystemOnly),
+                    "{id}"
+                );
+            }
+        }
+        for root in [false, true] {
+            assert_eq!(ask(SYS, root, &a, &[]), DENIED, "{id}: root {root}");
+        }
+        assert_eq!(
+            ask(SYS, true, &a, &[held(ResourceScope::System)]),
+            DENIED,
+            "{id}: system.infrastructure-admin"
+        );
+    }
+}
+
+/// (S4.19 T1 slice 5) The closed sets. DENY: a custom role (a CSPRNG-shaped RoleId naming no built-in role, whatever it
+/// was meant to be a preset of) grants no tenant read, and the namespace role bound at System grants nothing; a
+/// super-admin binding reaches no Tenant-scope action outside `SYSTEM_TENANT_READ_ACTIONS` (the tenant user and bucket
+/// reads are `UnknownAction` on the System target). `system.read-only` holds reads only: every action it
+/// holds is a `.get` / `.list`, and its binding is refused every catalogue action that is not one of its reads.
+/// (S4.19 T1 slice 6, condition 5: a deliberate change of the closed set, not a weakening) The set is exactly the tenant
+/// reads and the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, which a custom role cannot
+/// grant either.
+#[test]
+fn s419_t1e_a_custom_role_cannot_widen_and_read_only_holds_no_write() {
+    use crate::catalogue::{
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANT_USERS_GET,
+        ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+        SYSTEM_TENANT_READ_ACTIONS,
+    };
+    let custom = [
+        0x8E, 0x21, 0x4F, 0x07, 0xA9, 0x33, 0x5D, 0xC2, 0x10, 0x9B, 0x66, 0x4E, 0xD1, 0x72, 0x01,
+        0x05,
+    ];
+    assert!(crate::catalogue::builtin_role(&RoleId::from_bytes(custom).unwrap()).is_none());
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(custom)]),
+            DENIED,
+            "{id}"
+        );
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(ROLE_NAMESPACE_ADMIN)]),
+            DENIED,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        SYSTEM_TENANT_READ_ACTIONS,
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
+    );
+    for id in [
+        ACTION_TENANT_USERS_GET,
+        crate::catalogue::ACTION_TENANT_USERS_LIST,
+        crate::catalogue::ACTION_NAMESPACE_BUCKETS_GET,
+        crate::catalogue::ACTION_NAMESPACE_BUCKETS_LIST,
+    ] {
+        let a: ActionId = id.parse().unwrap();
+        assert_eq!(
+            ask(SYS, false, &a, &[system_binding(ROLE_SYSTEM_SUPER_ADMIN)]),
+            Permission::Deny(Denied::UnknownAction),
+            "{id}"
+        );
+    }
+    let ro = crate::catalogue::builtin_role(&RoleId::from_bytes(ROLE_SYSTEM_READ_ONLY).unwrap())
+        .unwrap();
+    assert_eq!(ro.name, "system.read-only");
+    assert_eq!(ro.scope_kind, ScopeKind::System);
+    assert!(ro.system_only);
+    assert_eq!(
+        ro.actions,
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
+    );
+    assert!(
+        ro.actions
+            .iter()
+            .all(|a| a.ends_with(".get") || a.ends_with(".list")),
+        "reads only"
+    );
+    assert!(ROLE_SYSTEM_READ_ONLY[..14].iter().all(|b| *b == 0));
+    assert_eq!(ROLE_SYSTEM_READ_ONLY[14..], [0x01, 0x05]);
+    for row in ACTIONS {
+        if ro.actions.contains(&row.id) {
+            continue;
+        }
+        let a: ActionId = row.id.parse().unwrap();
+        assert!(
+            matches!(
+                ask(SYS, false, &a, &[system_binding(ROLE_SYSTEM_READ_ONLY)]),
+                Permission::Deny(_)
+            ),
+            "{}: read-only holds nothing else",
+            row.id
+        );
+    }
+}

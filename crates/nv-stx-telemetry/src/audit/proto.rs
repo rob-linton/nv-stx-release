@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458778, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458778, 458779, 458781, 458783, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -702,9 +702,21 @@ pub mod audit_details {
         /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
         #[prost(message, tag = "458778")]
         MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
+        /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
+        #[prost(message, tag = "458779")]
+        AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
+        /// 0x00010005 `auz.system_read.allowed` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65541")]
+        AuzSystemReadAllowed(super::AuzSystemReadAllowed),
+        /// 0x00010006 `auz.system_read.denied` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65542")]
+        AuzSystemReadDenied(super::AuzSystemReadDenied),
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
+        #[prost(message, tag = "458783")]
+        MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1170,6 +1182,19 @@ pub struct MgtSystemRoleBindingCreated {
     pub not_after_ns: u64,
 }
 
+/// `MgtDevmodeTestClockFrontierDiscarded` (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4): a
+/// production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own transaction
+/// (T2). The generation and the node only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevmodeTestClockFrontierDiscarded {
+    /// The discarded frontier's generation, at least 1.
+    #[prost(uint64, tag = "1")]
+    pub generation: u64,
+    /// 16 B: the node whose storage discarded it, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node: Vec<u8>,
+}
+
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
 /// payload.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1267,6 +1292,59 @@ pub struct MgtAccountChanged {
     /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
     #[prost(uint32, tag = "3")]
     pub role_set: u32,
+}
+
+/// `AuzSystemReadAllowed` (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 November 2026): a system-role caller's
+/// tenant read, recorded by the agent on its J1 node stream before the 200. The actor is the caller with its session;
+/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`; S4.19 T1 slice 6: 129
+/// `tenants.namespaces.list`, 130 `namespaces.get`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadAllowed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the System-scope RoleBinding that granted the read, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_id: Vec<u8>,
+    /// `tenants.get`, `tenants.namespaces.list` and `namespaces.get`: 16 B, the target tenant, never all zero;
+    /// `tenants.list`: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub tenant_id: Vec<u8>,
+    /// `tenants.list` and `tenants.namespaces.list`: the rows answered (0-256); absent on the gets.
+    #[prost(uint32, optional, tag = "4")]
+    pub returned: Option<u32>,
+    /// (S4.19 T1 slice 6) `namespaces.get`: 16 B, the namespace read, never all zero; empty (absent) on every other
+    /// route, so a tenant read's record is byte-identical to slice 5's.
+    #[prost(bytes = "vec", tag = "5")]
+    pub namespace_id: Vec<u8>,
+}
+
+/// `AuzSystemReadDenial`: why a system caller's read was refused (internal only; the client sees `AUZ_DENIED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuzSystemReadDenial {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Storage's evaluate answered `CONCEALED`: no Active binding grants the read.
+    NoGrant = 1,
+    /// The principal moved again after the session was re-resolved.
+    StaleSession = 2,
+    /// A restricted session never reaches a product row.
+    RestrictedSession = 3,
+    /// A session that is not the cluster's (a node-only caller).
+    OtherAudience = 4,
+}
+
+/// `AuzSystemReadDenied` (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny; the
+/// outcome is denied with the client's code, the reason here internal only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadDenied {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// [`AuzSystemReadDenial`], required (never 0).
+    #[prost(enumeration = "AuzSystemReadDenial", tag = "2")]
+    pub reason: i32,
 }
 
 /// `LocalOnlyTransport`.
@@ -1983,6 +2061,28 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+}
+
+/// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
+/// BudgetGrant, on the infrastructure T2 stream, committed in the issuing transaction of a namespace limits PUT. Ids
+/// only: never a limit value or an amount.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdmBudgetGrantIssued {
+    /// 16 bytes, the grant's `TenantId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes, the grant's `NamespaceId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes, the `GrantId`; required.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
+    /// The issued grant's generation; at least 1.
+    #[prost(uint64, tag = "4")]
+    pub grant_generation: u64,
+    /// 16 bytes, the PUT's `PrincipalId`; required.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

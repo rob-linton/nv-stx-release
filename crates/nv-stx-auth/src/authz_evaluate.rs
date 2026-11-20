@@ -123,6 +123,10 @@ pub struct AuthzEvaluateEcho {
     /// (S5.8 slice 1) A System `ALLOW`'s facts digest, 32 B; empty otherwise.
     #[prost(bytes = "vec", tag = "9")]
     pub facts_digest: Vec<u8>,
+    /// (S4.19 T1 slice 5; SEAM-18 audit of a system read) A System `ALLOW`'s granting RoleBindingId, 16 B, when a
+    /// binding granted it; empty for the system root's implicit grant and on every other outcome and namespace answer.
+    #[prost(bytes = "vec", tag = "10")]
+    pub granting_binding_id: Vec<u8>,
 }
 
 /// One evaluate request, typed. The agent builds it from the verified session and the matched path only.
@@ -368,6 +372,7 @@ pub fn encode_result(request: &EvaluateRequest, answer: Answer) -> Vec<u8> {
             system_cluster_id: Vec::new(),
             snapshot_ts: 0,
             facts_digest: Vec::new(),
+            granting_binding_id: Vec::new(),
         }),
         unavailable_code,
     }
@@ -424,7 +429,10 @@ pub fn decode_result(body: &[u8]) -> Result<Decoded, Malformed> {
     let r = AuthzEvaluateResult::decode(body).map_err(|_| Malformed)?;
     let echo = r.echo.ok_or(Malformed)?;
     // (S5.8 slice 1) a System answer never reads as a namespace one
-    if !echo.system_cluster_id.is_empty() || echo.snapshot_ts != 0 || !echo.facts_digest.is_empty()
+    if !echo.system_cluster_id.is_empty()
+        || echo.snapshot_ts != 0
+        || !echo.facts_digest.is_empty()
+        || !echo.granting_binding_id.is_empty()
     {
         return Err(Malformed);
     }
@@ -453,6 +461,8 @@ pub enum SystemAnswer {
         snapshot_ts: u64,
         /// CP-019's facts digest over the rows the decision read.
         facts_digest: [u8; 32],
+        /// (S4.19 T1 slice 5) The RoleBindingId that granted it; `None` for the system root's implicit grant.
+        binding: Option<[u8; 16]>,
     },
     /// Every "no" (the agent renders 403 `AUZ_DENIED` on the System target).
     Concealed,
@@ -470,6 +480,7 @@ pub fn encode_system_result(request: &SystemEvaluateRequest, answer: SystemAnswe
         SystemAnswer::Allow {
             snapshot_ts,
             facts_digest,
+            ..
         } => (
             AuthzEvaluateOutcome::Allow,
             snapshot_ts,
@@ -490,6 +501,12 @@ pub fn encode_system_result(request: &SystemEvaluateRequest, answer: SystemAnswe
             u.code_name().to_owned(),
         ),
     };
+    let granting_binding_id = match answer {
+        SystemAnswer::Allow {
+            binding: Some(b), ..
+        } => b.to_vec(),
+        _ => Vec::new(),
+    };
     AuthzEvaluateResult {
         outcome: outcome as i32,
         echo: Some(AuthzEvaluateEcho {
@@ -502,6 +519,7 @@ pub fn encode_system_result(request: &SystemEvaluateRequest, answer: SystemAnswe
             system_cluster_id: request.cluster.as_bytes().to_vec(),
             snapshot_ts,
             facts_digest,
+            granting_binding_id,
         }),
         unavailable_code,
     }
@@ -554,10 +572,22 @@ pub fn decode_system_result(body: &[u8]) -> Result<SystemDecoded, Malformed> {
     let outcome = AuthzEvaluateOutcome::try_from(r.outcome).map_err(|_| Malformed)?;
     let unavailable = (!r.unavailable_code.is_empty()).then_some(r.unavailable_code.as_str());
     let digest = (!echo.facts_digest.is_empty()).then_some(echo.facts_digest.as_slice());
+    // (S4.19 T1 slice 5) a granting binding is 16 B, non-zero, and only on an ALLOW
+    let binding = match echo.granting_binding_id.as_slice() {
+        [] => None,
+        b => {
+            let id = <[u8; 16]>::try_from(b).map_err(|_| Malformed)?;
+            if id == [0; 16] || outcome != AuthzEvaluateOutcome::Allow {
+                return Err(Malformed);
+            }
+            Some(id)
+        }
+    };
     let answer = match (outcome, echo.snapshot_ts, digest, unavailable) {
         (AuthzEvaluateOutcome::Allow, ts, Some(d), None) if ts != 0 => SystemAnswer::Allow {
             snapshot_ts: ts,
             facts_digest: <[u8; 32]>::try_from(d).map_err(|_| Malformed)?,
+            binding,
         },
         (AuthzEvaluateOutcome::Concealed, 0, None, None) => SystemAnswer::Concealed,
         (AuthzEvaluateOutcome::Stale, 0, None, None) => SystemAnswer::Stale,

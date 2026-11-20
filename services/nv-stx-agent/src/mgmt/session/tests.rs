@@ -1127,11 +1127,17 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
-    // (ProductAdmin) and S2.7's plugin binding create, enable, disable, read and config read and change
-    // (ProductAdmin). By name, one "METHOD path" per line in byte order, as SERVED above.
+    // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
+    // (ProductAdmin), and S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits. By name, one
+    // "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
+        // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
+        "GET /v1/namespaces/{namespace_id}/buckets",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
@@ -1143,12 +1149,25 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
+        // S4.19 task 1: the tenant list and get (ProductAdmin)
+        "GET /v1/tenants",
+        "GET /v1/tenants/{tenant_id}",
         "GET /v1/tenants/{tenant_id}/limits",
+        // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/namespaces",
+        // S3.6 task 1: the tenant installation list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/plugin-installations",
+        "GET /v1/tenants/{tenant_id}/plugin-installations/{installation_id}",
         "GET /v1/tenants/{tenant_id}/usage",
+        // S4.19 task 1 slice 3: the tenant user list and get (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/users",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
         "PATCH /v1/tenants/{tenant_id}/limits",
+        "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
@@ -2921,7 +2940,7 @@ fn the_node_capabilities_are_self_only_and_need_a_node_role() {
 
 /// Ruling R24 (amended): the capabilities' development projection is the state machine's, and its re-entry list is
 /// exactly the local development view's `reentry_requirements` (one source, `reentry_states`; SEAM-17 §3.18.3).
-/// ALLOW: before the enable `production` with none; in development all four requirements owed (`pending`), the same as
+/// ALLOW: before the enable `production` with none; in development all five requirements owed (`pending`), the same as
 /// the local view; after the disable `production_ineligible` at the disable's epoch with the local view's list; each
 /// `development` equals readiness's.
 #[test]
@@ -2964,14 +2983,16 @@ fn the_node_capabilities_reentry_is_the_local_views() {
         .unwrap();
     let v = caps();
     assert_eq!(v["development"]["mode"], "development");
-    // a development node owes all four, remotely as locally (never `[]`)
+    // a development node owes all five, remotely as locally (never `[]`); (test clock (a)) the fifth is pending with
+    // no frontier source on this card (fail closed)
     assert_eq!(
         v["production_reentry"],
         serde_json::json!([
             {"requirement": "verified_core_restored", "state": "pending"},
             {"requirement": "unsigned_artifacts_removed", "state": "pending"},
             {"requirement": "credentials_rotated", "state": "pending"},
-            {"requirement": "fresh_admission", "state": "pending"}
+            {"requirement": "fresh_admission", "state": "pending"},
+            {"requirement": "test_clock_frontiers_discarded", "state": "pending"}
         ])
     );
     assert_eq!(v["production_reentry"], local());
@@ -2995,7 +3016,7 @@ fn the_node_capabilities_reentry_is_the_local_views() {
     assert_eq!(v["production_reentry"], local());
     assert_eq!(
         v["production_reentry"].as_array().map(Vec::len),
-        Some(4),
+        Some(5),
         "{v}"
     );
     assert_eq!(v["integrations"], serde_json::json!([]));

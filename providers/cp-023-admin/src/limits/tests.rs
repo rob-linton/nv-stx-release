@@ -511,3 +511,107 @@ fn s419c_the_tenant_usage_read_reaches_cp019_for_its_own_tenant_only() {
         assert_eq!(fwd.sent(), 0);
     }
 }
+
+/// (S4.19 T3 user grant) A user limits request: `[tenant]`, the `user_id` path parameter (field 6) as the agent fills it.
+fn user_request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
+    let mut r = request(operation, false, if_match);
+    r.path_params = vec![dispatch::PathParam {
+        name: "user_id".into(),
+        value: "pr_00000000000000000000000077".into(),
+    }];
+    r.body = format!(
+        r#"{{"namespaces":[{{"namespace_id":"ns_00000000000000000000000081","limits":{PATCH}}}]}}"#
+    )
+    .into_bytes();
+    r
+}
+
+/// (S4.19 T3 user grant) ALLOW: a principal of the target's own tenant's user PATCH is FORWARDED as
+/// `metadata.user_limits.update` with fields 4, 6 (the `user_id`), 9 and 14, the body and If-Match - 1, no field 3 and
+/// no role; its 200 passes with this tenant's T2 head AuditRef, the ETag `"r<g + 1>"`; the GET is forwarded as
+/// `metadata.user_limits.get` and passed through. DENY, nothing forwarded: a principal of another tenant and a system
+/// principal (AUZ_DENIED), no If-Match, `"r0"`, no field 9 or 14. Outcome: a 200 with no T2 AuditRef or another
+/// tenant's is `ERR_OUTCOME_UNKNOWN`; CP-019's concealed not-found passes through unchanged.
+#[test]
+fn s419_t3_a_user_grant_change_reaches_cp019_for_its_own_tenant_only() {
+    assert!(serves(OP_TENANT_USER_GET) && serves(OP_TENANT_USER_UPDATE));
+    let fwd = Fwd::answering(Forwarded::Answered(ok(1, t2(TENANT))));
+    let r = route(&user_request(OP_TENANT_USER_UPDATE, Some(1)), &fwd);
+    assert_eq!((r.status, r.etag_revision), (200, Some(2)));
+    assert_eq!(problem(&r)["etag"], "\"r2\"");
+    {
+        let seen = fwd.seen.borrow();
+        let inner = &seen[0];
+        assert_eq!(inner.operation, "metadata.user_limits.update");
+        assert_eq!(inner.if_match, Some(0));
+        assert_eq!(inner.path_params.len(), 1);
+        assert_eq!(inner.path_params[0].name, "user_id");
+        assert_eq!(inner.target_chain, vec![sref(ScopeKind::Tenant, TENANT)]);
+        assert_eq!(inner.principal, Some(principal(&TENANT)));
+        assert!(inner.authority.is_none());
+    }
+    for home in [&[0x62; 16][..], &[][..]] {
+        for op in [OP_TENANT_USER_UPDATE, OP_TENANT_USER_GET] {
+            let fwd = Fwd::answering(Forwarded::NotSent);
+            let mut req = user_request(op, Some(1));
+            req.principal = Some(principal(home));
+            assert_eq!(
+                detail_code(&route(&req, &fwd)),
+                "AUZ_DENIED",
+                "{op} {home:?}"
+            );
+            assert_eq!(fwd.sent(), 0);
+        }
+    }
+    type Mutation = fn(&mut DispatchRequest);
+    let refused: [(&str, Mutation, &str); 4] = [
+        (
+            "no If-Match",
+            |r| r.if_match = None,
+            "ERR_PRECONDITION_REQUIRED",
+        ),
+        ("r0", |r| r.if_match = Some(0), "ERR_REVISION_CONFLICT"),
+        (
+            "no field 9",
+            |r| r.idempotency = None,
+            "ERR_MALFORMED_MESSAGE",
+        ),
+        (
+            "no field 14",
+            |r| r.principal_state_generation = 0,
+            "ERR_MALFORMED_MESSAGE",
+        ),
+    ];
+    for (why, f, want) in refused {
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut req = user_request(OP_TENANT_USER_UPDATE, Some(1));
+        f(&mut req);
+        assert_eq!(detail_code(&route(&req, &fwd)), want, "{why}");
+        assert_eq!(fwd.sent(), 0, "{why}");
+    }
+    for audit in [Vec::new(), t1(TENANT, NS), t2([0x62; 16])] {
+        let fwd = Fwd::answering(Forwarded::Answered(ok(1, audit)));
+        assert_eq!(
+            detail_code(&route(&user_request(OP_TENANT_USER_UPDATE, Some(1)), &fwd)),
+            "ERR_OUTCOME_UNKNOWN"
+        );
+    }
+    let concealed = dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, &RID).unwrap();
+    let fwd = Fwd::answering(Forwarded::Answered(concealed.clone()));
+    assert_eq!(
+        route(&user_request(OP_TENANT_USER_UPDATE, Some(1)), &fwd),
+        concealed
+    );
+    // the GET: forwarded with the user, CP-019's view passed through unchanged
+    let view = DispatchResponse {
+        status: 200,
+        body: br#"{"tenant_id":"t","user_id":"u","namespaces":[]}"#.to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let fwd = Fwd::answering(Forwarded::Answered(view.clone()));
+    assert_eq!(route(&user_request(OP_TENANT_USER_GET, None), &fwd), view);
+    let seen = fwd.seen.borrow();
+    assert_eq!(seen[0].operation, "metadata.user_limits.get");
+    assert_eq!(seen[0].path_params.len(), 1);
+}
