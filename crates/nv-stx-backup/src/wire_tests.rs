@@ -217,8 +217,8 @@ fn ct_bak_46_the_family_table_against_seam_03s_key_layout() {
         .filter(|f| !families::TABLE.iter().any(|(t, _)| t == f))
         .collect();
     // not in §3.7.4 today: excluded until the seam names them (reported for the docs PR); 0x1C UnstampedDeleteMark
-    // is main's (#2977); 0x64 UsageDelta is main's (S4.19, #3080)
-    assert_eq!(unnamed, [0x86, 0xE7, 0x2B, 0x1B, 0x1C, 0x64]);
+    // is main's (#2977); 0x1D HeldKeyMarker is main's (S6.23, #2997); 0x64 UsageDelta is main's (S4.19, #3080)
+    assert_eq!(unnamed, [0x86, 0xE7, 0x2B, 0x1B, 0x1C, 0x1D, 0x64]);
     for f in &unnamed {
         assert_eq!(families::coverage(*f), Coverage::Excluded);
     }
