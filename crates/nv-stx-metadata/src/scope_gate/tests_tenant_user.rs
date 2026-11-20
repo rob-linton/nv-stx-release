@@ -5,8 +5,9 @@
 
 use super::*;
 use crate::authority::{
-    IngressWriteFacts, NamespaceFenceKey, OP_CREATE_PRINCIPAL, PrincipalMirrorKey, RoleBindingKey,
-    S3CredentialByIdKey, S3CredentialKey, ScopedRange,
+    AdminIdempotencyKey, AdminIdempotencyRecord, IngressWriteFacts, NamespaceFenceKey,
+    OP_CREATE_PRINCIPAL, PrincipalMirrorKey, RoleBindingKey, S3CredentialByIdKey, S3CredentialKey,
+    ScopedRange,
 };
 use crate::key::{AdminScope, KeyBuf, ScopeHeader};
 use crate::records::cluster_session::PrincipalRecord;
@@ -296,6 +297,18 @@ fn s36u_the_allow_arms_admit_only_the_grants_actor_and_binding() {
         .unwrap();
     og.get::<NamespaceFence>(&fence_key(2)).unwrap();
 
+    // (nv-stx's M1 ruling) neither does the op-55 scope reach an administrative 0x0B: its codec builds none, and the
+    // tenant user scope's own key is refused on its gate
+    let idem = AdminIdempotencyKey {
+        actor_id: ACTOR,
+        idem_key: "k".repeat(16),
+    };
+    scope_violation(idem.encode(&o).map(|_| ()), "op 55: the 0x0B key");
+    scope_violation(
+        og.get::<AdminIdempotencyRecord>(&idem.encode(&s).unwrap()),
+        "op 55: the tenant user scope's 0x0B",
+    );
+
     // another purpose's reach of 0x04/0x06 is unchanged: the ingress write still reads its own two rows
     let w = scope(ScopePurpose::IngressGroupsWrite, 2);
     let wg = ScopeGate::new(&w).unwrap();
@@ -304,4 +317,109 @@ fn s36u_the_allow_arms_admit_only_the_grants_actor_and_binding() {
         .unwrap();
     wg.get::<RoleBinding>(&binding_at(AdminScope::System, *wf.binding.as_bytes()))
         .unwrap();
+}
+
+/// An AdminIdempotency `0x0B` key written out from its layout: `scope`'s administrative header, the family byte, the
+/// actor, then `tail` (the escaped `idem_key`).
+fn idem_at(scope: AdminScope, actor: [u8; 16], tail: &[u8]) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(scope, FAMILY_ADMIN_IDEMPOTENCY).unwrap();
+    k.id(&actor).unwrap();
+    let mut k = k.finish().unwrap();
+    k.extend_from_slice(tail);
+    k
+}
+
+/// (Pilot review M1 of #3342; SEAM-03 owner nv-stx's M1 ruling (iii) and test (4)) The fourth `PrincipalAdmin` arm.
+/// ALLOW: the grant-built scope point-gets and inserts (expected absent) its own actor's AdminIdempotency `0x0B` under
+/// its own tenant's administrative header (the codec builds exactly the written-out key, the same for any namespace of
+/// the tenant). DENY: another tenant's `0x0B`, another actor's, the System header's, the bare prefix; a range read, an
+/// overwrite (plain or compare-and-set) and a delete of its own; and any other administrative family under its tenant's
+/// header (TenantRecord `0x01`, LimitsConfig `0x09`, AdminAuditEvent `0x20`). PRESERVE: its own `0x0B` and its
+/// CreatePrincipal rows on the same gate after every refusal.
+#[test]
+fn s36u_the_idempotency_arm_admits_only_the_grants_own_tenant_and_actor() {
+    use crate::records::admin_audit::AdminAuditEvent;
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::limits_config::LimitsConfigDocument;
+    use crate::records::tenant_record::TenantRecord;
+    let s = user_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let t = *tenant().as_bytes();
+    let key = AdminIdempotencyKey {
+        actor_id: ACTOR,
+        idem_key: "k".repeat(16),
+    };
+    let own = key.encode(&s).unwrap();
+    assert_eq!(
+        own,
+        key.encode(&user_scope(3)).unwrap(),
+        "one key per tenant"
+    );
+    let prefix = idem_at(AdminScope::Tenant(t), ACTOR, &[]);
+    assert!(own.len() > prefix.len() && own.starts_with(&prefix));
+    let tail = own[prefix.len()..].to_vec();
+    let rec = AdminIdempotencyRecord(IdempotencyRecord::default());
+    // ALLOW
+    g.get::<AdminIdempotencyRecord>(&own).unwrap();
+    g.put(&own, &rec, Some(None)).unwrap();
+    // DENY: another tenant's, another actor's, the System header's, the bare prefix
+    for (k, what) in [
+        (
+            idem_at(AdminScope::Tenant([0x7E; 16]), ACTOR, &tail),
+            "another tenant's 0x0B",
+        ),
+        (
+            idem_at(AdminScope::Tenant(t), [0xA2; 16], &tail),
+            "another actor's 0x0B",
+        ),
+        (idem_at(AdminScope::System, ACTOR, &tail), "the System 0x0B"),
+        (prefix.clone(), "the bare prefix"),
+    ] {
+        scope_violation(g.get::<AdminIdempotencyRecord>(&k), what);
+        scope_violation(g.put(&k, &rec, Some(None)), what);
+    }
+    // DENY: no range read, overwrite or delete of its own
+    scope_violation(g.scan_of::<AdminIdempotencyRecord>(), "a 0x0B range read");
+    scope_violation(
+        g.scan_range::<AdminIdempotencyRecord>(&crate::key::KeyRange {
+            start: prefix.clone(),
+            end: crate::key::strinc(&prefix).unwrap(),
+        }),
+        "a 0x0B range",
+    );
+    scope_violation(g.put(&own, &rec, None), "a 0x0B plain put");
+    scope_violation(g.put(&own, &rec, Some(Some(1))), "a 0x0B overwrite");
+    scope_violation(g.delete::<AdminIdempotencyRecord>(&own), "a 0x0B delete");
+    // DENY: any other administrative family under the tenant's header
+    let at = |family: u8| {
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(t), family).unwrap();
+        k.id(&[0x44; 16]).unwrap();
+        k.finish().unwrap()
+    };
+    scope_violation(g.get::<TenantRecord>(&at(0x01)), "a 0x01 read");
+    scope_violation(g.get::<LimitsConfigDocument>(&at(0x09)), "a 0x09 read");
+    scope_violation(
+        g.put(&at(0x09), &LimitsConfigDocument::default(), Some(None)),
+        "a 0x09 insert",
+    );
+    scope_violation(
+        g.put(
+            &at(0x20),
+            &AdminAuditEvent::new(vec![0x5E; 32]).unwrap(),
+            Some(None),
+        ),
+        "a 0x20 insert",
+    );
+    // PRESERVE on the same gate
+    g.get::<AdminIdempotencyRecord>(&own).unwrap();
+    g.put(&own, &rec, Some(None)).unwrap();
+    let mirror = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    g.put(&mirror, &PrincipalMirror::default(), Some(None))
+        .unwrap();
+    // the namespace's own fence read is unchanged
+    g.get::<NamespaceFence>(&fence_key(2)).unwrap();
 }

@@ -69,8 +69,12 @@ impl EngineLimits {
 /// drives, ABBA plus A/A, MinIO paired: x86_64 (i4i.16xlarge) even at 64 MiB (+1.4 %), direct faster from 128 MiB
 /// (+6.2 %) to 1 GiB (+5.9..+7.0 %), so 128 MiB; aarch64 (i4g.16xlarge) even at every size 64 MiB..1 GiB (within
 /// 0.6 %), so 0 (off: every PUT on the pool's `data_write_direct`). Every other architecture is unmeasured and off.
+/// x86_64 lowered to 64 MiB (q121g, XO GO of 20 November 2026 under q121/q133): with the held one-sync record on the
+/// PUT's hint (#3446), a 64 MiB PUT c32 on i4i.2xlarge instance store wrote all 16 records direct at gate 64 MiB vs 16
+/// buffered at 128 MiB: CPU -4.2 % (3.650 / 3.742 vs 3.855 s/GiB), MiB/s equal or better (1,038.9 / 1,006.0 vs
+/// 1,006.0); aarch64 unchanged (its pool already writes direct: no mechanism, no regression).
 #[cfg(target_arch = "x86_64")]
-pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 128 << 20;
+pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 64 << 20;
 /// S6.29 q121: off on every architecture but x86_64 (see the x86_64 definition for the measurement).
 #[cfg(not(target_arch = "x86_64"))]
 pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 0;
