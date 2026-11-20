@@ -698,6 +698,19 @@ mod binary {
         }
     }
 
+    impl Provider {
+        /// Kill the provider and return everything it wrote to its piped stderr (empty if already taken).
+        fn kill_and_stderr(&mut self) -> String {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let mut err = String::new();
+            if let Some(mut pipe) = self.child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
+            }
+            err
+        }
+    }
+
     /// The binary with its two socket-unit listeners and `fast_addr` as its unit's NVSTX_CP020_FAST_ADDR; the agent's
     /// management session (this test's account) after the exclusive handshake.
     fn start(tag: &str, fast_addr: &str) -> Provider {
@@ -800,18 +813,54 @@ mod binary {
             .port()
     }
 
+    /// The test's own retry note on its stderr, so a retried run is visible in the train log (test tooling, SEAM-01
+    /// §3.11).
+    #[allow(clippy::print_stderr)]
+    fn report_retry(line: &str) {
+        eprintln!("{line}");
+    }
+
     /// ALLOW: with an address the shipped build binds the fast listener; the sessions route answers what the agent
     /// signs into a ticket (no `ERR_FEATURE_DISABLED`), and a native client presenting that ticket gets hello-ack.
     #[tokio::test]
     async fn the_default_build_with_an_address_answers_sessions_and_admits_the_ticket() {
-        let port = free_port();
-        let mut p = start("allow", &format!("127.0.0.1:{port}"));
+        // Harness workaround: `free_port` releases its port before the provider binds it, so another process can take
+        // it in between. Only that lost race (route disabled AND the provider's stderr says its bind found the
+        // address in use) is retried on a fresh port; any other failure fails at once.
+        const ATTEMPTS: u32 = 3;
         let rng = aws_lc_rs::rand::SystemRandom::new();
         let issuer =
             Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
                 .unwrap();
-        let (status, doc) = sessions(&mut p, issuer.public_key().as_ref());
-        assert_eq!(status, "", "the sessions route is served");
+        let mut attempt = 1;
+        let (port, _provider, doc) = loop {
+            let port = free_port();
+            let mut p = start(&format!("allow{attempt}"), &format!("127.0.0.1:{port}"));
+            let (status, doc) = sessions(&mut p, issuer.public_key().as_ref());
+            if status.is_empty() {
+                break (port, p, doc);
+            }
+            let err = p.kill_and_stderr();
+            let lost_race = (status == "ERR_FEATURE_DISABLED")
+                .then(|| {
+                    err.lines().find(|l| {
+                        l.contains("fast listener not bound")
+                            && (l.contains("Address already in use") || l.contains("os error 98"))
+                    })
+                })
+                .flatten();
+            assert!(
+                lost_race.is_some() && attempt < ATTEMPTS,
+                "the sessions route is served: status {status:?} on 127.0.0.1:{port} \
+                 (attempt {attempt}/{ATTEMPTS}); provider stderr:\n{err}"
+            );
+            report_retry(&format!(
+                "attempt {attempt}/{ATTEMPTS}: port 127.0.0.1:{port} was taken before the provider bound it, \
+                 retrying on a fresh port: {}",
+                lost_race.unwrap_or_default()
+            ));
+            attempt += 1;
+        };
         let doc = doc.unwrap();
         assert_eq!(
             doc["url"],
