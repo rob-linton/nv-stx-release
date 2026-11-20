@@ -77,6 +77,9 @@
 //!   exactly one releases, and its PROVISIONAL `top.membership.changed` record is the one infrastructure AuditEvent
 //!   `0x12` the race wrote, at the head's `next_seq` with the head moved by one; the loser (`Changed` or `MD_CONFLICT`)
 //!   writes none.
+//! - S48 (S4.18 T2-1b; test-doubles builds): checkpoint tickets: each concurrent ticket's barrier equals the outbox
+//!   head at its `T`; two concurrent opens of one policy open once; a GC advancement stops below every open `T` and the
+//!   page still reads at `T`; namespace B never reaches A's ticket or rows; an expired ticket is `Abandoned`.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -3638,6 +3641,10 @@ pub(crate) async fn run(
         "s47_drain_remove_cluster_member",
         Box::pin(s47_drain_remove_cluster_member(auth, raw)).await,
     ));
+    // S48 (S4.18 T2-1b): checkpoint tickets (barrier, concurrent opens, a GC tick, isolation, expiry), on its own
+    // broker lease; about 70 s (it waits out a ticket's 60 s lease)
+    #[cfg(feature = "test-doubles")]
+    out.push(("s48_backup_ticket", Box::pin(s48_backup_ticket(raw)).await));
     // S49 (S6.23 L1): a product member released after its silence, never while it renews, once
     out.push((
         "s49_release_member_product",
@@ -6205,6 +6212,634 @@ async fn s43_listing_after_delete_bucket_lock(
     result
 }
 
+#[cfg(feature = "test-doubles")]
+use {
+    nv_stx_cp_019_tikv_metadata::backup_ticket::TicketOpen,
+    nv_stx_metadata::authority::OutboxEventDraft,
+    nv_stx_types::id::{BackupPolicyId, CheckpointId},
+};
+
+/// S48 (S4.18 T2-1b; test-doubles builds): checkpoint tickets on real TiKV, through an authority with its own broker
+/// lease (GC test timings: 2 s history). Namespaces A and B are drawn for this run; policies are written raw. Each
+/// sub-case prints one `tikv-pd-fit: s48 <case>: pass` line.
+/// - `barrier`: four tickets of four policies open at once, all emitting into partition 0: each ticket's barrier
+///   `last_order[0]` equals the head a raw snapshot at its own `T` holds (`next_order - 1`).
+/// - `concurrent-open`: two opens of one policy at once: exactly one opens; the other is `Busy` naming it or
+///   `MD_CONFLICT`; BackupState names the winner and the loser's Checkpoint row does not exist.
+/// - `gc-tick`: a GC advancement taken while the tickets are open stops below every ticket's `T`, and the snapshot page
+///   at `T` still reads A's policy rows byte for byte (and the recount is 0: XO R6, no `0x22` row).
+/// - `isolation`: B's ticket and policy never appear in A's page; B's scope asking for A's ticket is
+///   `MD_LEASE_FENCED`, and A's resume key under B is `MD_SCOPE_VIOLATION`.
+/// - `expiry`: an `Expired` abandon while the ticket's lease protects `T` is `StillLeased`; past its
+///   `expires_at_tso_ms` it is `Abandoned` (`BAK_SNAPSHOT_FENCED`), the open ticket is cleared and the lease row gone.
+/// - `concurrent-accept` (T2-1b-3): two accepts of one ticket at once give exactly one `Accepted`
+///   ([`s48_concurrent_accept`]).
+///
+/// Every ticket still open at the end is abandoned (its lease released), pass or fail.
+#[cfg(feature = "test-doubles")]
+async fn s48_backup_ticket(raw: &TransactionClient) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
+    let cfg = GcConfig::for_test(Duration::from_secs(2), Duration::from_secs(30));
+    let lease = BrokerLease::new(cfg).map_err(|e| format!("{:?}", e.code()))?;
+    let auth = TikvAuthority::new(raw.clone()).with_gc_lease(lease.clone());
+    s48_renew(&auth).await?;
+    let mut open: Vec<(NamespaceId, BackupPolicyId, CheckpointId)> = Vec::new();
+    let result = Box::pin(s48_cases(&auth, raw, &lease, cfg, &mut open)).await;
+    for (ns, p, ck) in open {
+        let _ = s48_renew(&auth).await;
+        if let Ok(s) = s48_scope(ns) {
+            let cause = nv_stx_cp_019_tikv_metadata::backup_ticket::AbandonCause::Requested {
+                code: "BAK_PROPOSAL_FENCED".into(),
+            };
+            let _ = s48_abandon(&auth, &s, p, ck, cause).await;
+        }
+    }
+    result
+}
+
+#[cfg(feature = "test-doubles")]
+async fn s48_renew(auth: &TikvAuthority) -> Result<(), String> {
+    match auth.renew_gc_lease().await {
+        Some(Ok(_)) => Ok(()),
+        r => Err(format!(
+            "broker lease: {:?}",
+            r.map(|x| x.map_err(|e| e.code()))
+        )),
+    }
+}
+
+/// A self-marked ticket scope of tenant 1's namespace `ns` (a fresh CommitId each) acting as actor `0x5A…`.
+#[cfg(feature = "test-doubles")]
+fn s48_scope(ns: NamespaceId) -> Result<MetadataScope, String> {
+    Ok(MetadataScope::for_test_backup_ticket(
+        ids(TenantId::from_bytes([1; 16]), "tenant")?,
+        ns,
+        ids(CommitId::from_bytes(run_bytes(0xC0)?), "commit")?,
+        Deadline::after(Instant::now(), Duration::from_secs(20)),
+        Some(ids(PrincipalId::from_bytes([0x5A; 16]), "actor")?),
+    ))
+}
+
+#[cfg(feature = "test-doubles")]
+fn s48_draft(s: &MetadataScope) -> Result<(OutboxEventDraft, [u8; 16]), String> {
+    use nv_stx_metadata::outbox::EventClass;
+    let id = run_bytes(0xE0)?;
+    Ok((
+        OutboxEventDraft {
+            event_id: ids(nv_stx_types::id::OutboxEventId::from_bytes(id), "event")?,
+            class: EventClass::AuditRequired,
+            partition: 0,
+            time_ns: 1,
+            commit_id: s.self_marked_commit().copied(),
+            policy_generation: 1,
+            trace_id: None,
+            data: b"s48".to_vec(),
+        },
+        id,
+    ))
+}
+
+/// One open of `policy` under a fresh scope of `ns`, with fresh ticket IDs and Idempotency-Key.
+#[cfg(feature = "test-doubles")]
+async fn s48_open(
+    auth: &TikvAuthority,
+    ns: NamespaceId,
+    policy: BackupPolicyId,
+) -> Result<(CheckpointId, Result<TicketOpen, MdError>), String> {
+    use nv_stx_cp_019_tikv_metadata::backup_ticket::TicketRequest;
+    use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
+    let s = s48_scope(ns)?;
+    let checkpoint = ids(CheckpointId::from_bytes(run_bytes(0xCC)?), "ck")?;
+    let attempt = ids(
+        nv_stx_types::id::BackupAttemptId::from_bytes(run_bytes(0xBB)?),
+        "bt",
+    )?;
+    let mut fp = [0u8; 8];
+    fp.copy_from_slice(&run_bytes(0xF0)?[8..]);
+    let idem = ProfileIdempotency {
+        actor: ids(PrincipalId::from_bytes([0x5A; 16]), "actor")?,
+        key_fingerprint: fp,
+        binding_digest: [0x43; 32],
+        operation: "namespaces.backups.create".into(),
+        committed_unix_ms: 1_800_000_000_000,
+        principal_state_generation: 1,
+    };
+    let draft = s48_draft(&s)?;
+    let req = TicketRequest {
+        policy,
+        checkpoint,
+        attempt,
+        idem: &idem,
+    };
+    let r = auth.open_backup_ticket(&s, req, move |_| Ok(draft)).await;
+    Ok((checkpoint, r))
+}
+
+#[cfg(feature = "test-doubles")]
+async fn s48_abandon(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    policy: BackupPolicyId,
+    checkpoint: CheckpointId,
+    cause: nv_stx_cp_019_tikv_metadata::backup_ticket::AbandonCause,
+) -> Result<nv_stx_cp_019_tikv_metadata::backup_ticket::TicketClose, String> {
+    let (draft, _) = s48_draft(s)?;
+    auth.abandon_backup_ticket(s, policy, checkpoint, cause, move |_| Ok(draft))
+        .await
+        .map_err(|e| format!("abandon: {:?}", e.code()))
+}
+
+/// The record at `key` in a raw snapshot at `at` (a fresh timestamp for `None`), decoded through its header.
+#[cfg(feature = "test-doubles")]
+async fn s48_read<B: nv_stx_metadata::records::publication::Body>(
+    raw: &TransactionClient,
+    key: &[u8],
+    at: Option<u64>,
+) -> Result<Option<(B, Vec<u8>)>, String> {
+    use tikv_client::TimestampExt;
+    let ts = match at {
+        Some(v) => tikv_client::Timestamp::from_version(v),
+        None => raw.current_timestamp().await.map_err(|e| e.to_string())?,
+    };
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    let Some(v) = snap.get(key.to_vec()).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let (kh, _) = validate_key(key).map_err(|e| format!("key: {e}"))?;
+    let value = nv_stx_metadata::value::decode_value(&kh, &v, &[]).map_err(|e| format!("{e}"))?;
+    let body = nv_stx_metadata::records::publication::decode_body::<B>(&value.body)
+        .map_err(|e| format!("{e}"))?;
+    Ok(Some((body, v)))
+}
+
+/// The value bytes CP-019 stores for `r` at `key` of `s`'s namespace (revision 1).
+#[cfg(feature = "test-doubles")]
+fn s48_value<R: Record>(s: &MetadataScope, key: &[u8], r: &R) -> Result<Vec<u8>, String> {
+    let header = ValueHeader {
+        domain: R::DOMAIN,
+        family: R::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: R::SCHEMA_ID,
+        schema_version: R::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *s.tenant_id().ok_or("tenant")?.as_bytes(),
+        owner_namespace: *s.namespace_id().ok_or("namespace")?.as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let mut body = Vec::new();
+    r.encode_body(&mut body)
+        .map_err(|e| format!("encode body: {:?}", e.code()))?;
+    let (kh, _) = validate_key(key).map_err(|e| format!("key: {e}"))?;
+    encode_value(&kh, &header, &body).map_err(|e| format!("encode value: {e}"))
+}
+
+#[cfg(feature = "test-doubles")]
+async fn s48_cases(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    lease: &std::sync::Arc<nv_stx_cp_019_tikv_metadata::gc_safepoint::BrokerLease>,
+    cfg: nv_stx_cp_019_tikv_metadata::gc_safepoint::GcConfig,
+    open: &mut Vec<(NamespaceId, BackupPolicyId, CheckpointId)>,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::backup_ticket::{AbandonCause, TicketClose};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcCoordinator, Tick, physical_ms};
+    use nv_stx_metadata::authority::{
+        BackupPolicyKey, BackupStateKey, CheckpointKey, OutboxPartitionHeadKey,
+    };
+    use nv_stx_metadata::key::ScopeHeader;
+    use nv_stx_metadata::records::backup_policy::{BackupPolicy, ENCRYPTION_NONE, STATE_ACTIVE};
+    use nv_stx_metadata::records::backup_state::{BackupState, Checkpoint, CheckpointState};
+    use nv_stx_metadata::records::deployment_gc as dg;
+    use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+    use tikv_client::TimestampExt;
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let ns_a = ids(NamespaceId::from_bytes(run_bytes(0x43)?), "namespace A")?;
+    let ns_b = ids(NamespaceId::from_bytes(run_bytes(0x44)?), "namespace B")?;
+    let (sa, sb) = (s48_scope(ns_a)?, s48_scope(ns_b)?);
+    // the policies, written raw: pe (expiry), p[0..4] (barrier), pc (concurrent opens) in A; pb in B
+    let new_policy = |s: &MetadataScope| -> Result<(BackupPolicyId, Vec<u8>, Vec<u8>), String> {
+        let id = ids(BackupPolicyId::from_bytes(run_bytes(0xB1)?), "policy")?;
+        let rec = BackupPolicy {
+            policy_id: id.as_bytes().to_vec(),
+            generation: 1,
+            dest_id: run_bytes(0x0D)?.to_vec(),
+            egress_grant: run_bytes(0x49)?.to_vec(),
+            repository_id: run_bytes(0xB2)?.to_vec(),
+            interval_s: 3600,
+            verify_every_s: 86_400,
+            state: STATE_ACTIVE,
+            required: false,
+            backup_encryption: ENCRYPTION_NONE,
+        };
+        let key = BackupPolicyKey { policy: id }
+            .encode(s)
+            .map_err(|e| code(&e))?;
+        let value = s48_value(s, &key, &rec)?;
+        Ok((id, key, value))
+    };
+    let mut planted = Vec::new();
+    for s in [&sa, &sa, &sa, &sa, &sa, &sa, &sb] {
+        planted.push(new_policy(s)?);
+    }
+    for (_, k, v) in &planted {
+        raw_write(raw, k.clone(), Some(v.clone())).await?;
+    }
+    let pe = planted[0].0;
+    let ps: Vec<BackupPolicyId> = planted[1..5].iter().map(|p| p.0).collect();
+    let pc = planted[5].0;
+    let pb = planted[6].0;
+    let state_of = |s: &MetadataScope, p: BackupPolicyId| {
+        let key = BackupStateKey { policy: p }.encode(s).map_err(|e| code(&e));
+        async move { s48_read::<BackupState>(raw, &key?, None).await }
+    };
+    let opened = |r: Result<TicketOpen, MdError>, what: &str| match r {
+        Ok(TicketOpen::Opened(o)) if !o.replayed => Ok(o),
+        other => Err(format!("{what}: {other:?}")),
+    };
+
+    // expiry (early half): the lease protects T, so an Expired abandon writes nothing
+    let (ck_e, r) = s48_open(auth, ns_a, pe).await?;
+    let e = opened(r, "expiry open")?;
+    open.push((ns_a, pe, ck_e));
+    let ticket_e = state_of(&sa, pe)
+        .await?
+        .and_then(|(s, _)| s.open)
+        .ok_or("expiry ticket")?;
+    match s48_abandon(auth, &sa, pe, ck_e, AbandonCause::Expired).await? {
+        TicketClose::StillLeased => {}
+        other => {
+            return Err(format!(
+                "expiry: an Expired abandon under a live lease answered {other:?}"
+            ));
+        }
+    }
+
+    // barrier: four opens at once, every one emitting into partition 0
+    s48_renew(auth).await?;
+    let got = join_all(ps.iter().map(|p| s48_open(auth, ns_a, *p)).collect()).await;
+    let head_key = OutboxPartitionHeadKey { partition: 0 }
+        .encode(&sa)
+        .map_err(|e| code(&e))?;
+    let mut ts = vec![e.barrier_ts];
+    for (p, g) in ps.iter().zip(got) {
+        let (ck, r) = g?;
+        let o = opened(r, "barrier open")?;
+        open.push((ns_a, *p, ck));
+        let t = state_of(&sa, *p)
+            .await?
+            .and_then(|(s, _)| s.open)
+            .ok_or("barrier ticket")?;
+        let b = t.barrier.ok_or("barrier")?;
+        let at_t = s48_read::<OutboxPartitionHead>(raw, &head_key, Some(b.barrier_ts))
+            .await?
+            .map_or(0, |(h, _)| h.next_order.saturating_sub(1));
+        if b.barrier_ts != o.barrier_ts
+            || b.last_order.first() != Some(&at_t)
+            || b.last_order.len() != 256
+        {
+            return Err(format!(
+                "barrier: ticket at {} holds {:?} for partition 0, the head at T says {at_t}",
+                b.barrier_ts,
+                b.last_order.first()
+            ));
+        }
+        ts.push(b.barrier_ts);
+    }
+    let final_head = s48_read::<OutboxPartitionHead>(raw, &head_key, None)
+        .await?
+        .map_or(0, |(h, _)| h.next_order.saturating_sub(1));
+    eprintln!("tikv-pd-fit: s48 barrier: pass (4 concurrent opens, partition 0 at {final_head})");
+
+    // concurrent-open: two opens of one policy at once
+    s48_renew(auth).await?;
+    let two = join_all(vec![s48_open(auth, ns_a, pc), s48_open(auth, ns_a, pc)]).await;
+    let mut winners = Vec::new();
+    let mut losers = Vec::new();
+    for g in two {
+        let (ck, r) = g?;
+        match r {
+            Ok(TicketOpen::Opened(_)) => winners.push(ck),
+            Ok(TicketOpen::Busy { open }) => losers.push((ck, Some(open))),
+            Err(e) if e.code() == md::MD_CONFLICT => losers.push((ck, None)),
+            other => {
+                return Err(format!(
+                    "concurrent-open: {:?}",
+                    other.map_err(|e| e.code())
+                ));
+            }
+        }
+    }
+    let [winner] = winners.as_slice() else {
+        return Err(format!("concurrent-open: {} opened", winners.len()));
+    };
+    open.push((ns_a, pc, *winner));
+    let held = state_of(&sa, pc)
+        .await?
+        .and_then(|(s, _)| s.open)
+        .ok_or("concurrent ticket")?;
+    for (ck, busy) in &losers {
+        let ckey = CheckpointKey { checkpoint: *ck }
+            .encode(&sa)
+            .map_err(|e| code(&e))?;
+        if busy.is_some_and(|b| b != *winner)
+            || s48_read::<Checkpoint>(raw, &ckey, None).await?.is_some()
+            || held.checkpoint_id.as_slice() != winner.as_bytes()
+        {
+            return Err(
+                "concurrent-open: the loser wrote, or the state names another ticket".into(),
+            );
+        }
+    }
+    eprintln!(
+        "tikv-pd-fit: s48 concurrent-open: pass (loser {})",
+        if losers.first().is_some_and(|l| l.1.is_some()) {
+            "Busy"
+        } else {
+            "MD_CONFLICT"
+        }
+    );
+
+    // gc-tick: an advancement while the tickets are open stops below every T, and the page still reads at T
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s48_renew(auth).await?;
+    let c = GcCoordinator::new(lease.instance(), cfg);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let sp = loop {
+        match auth.gc_tick(&c).await {
+            Tick::Advanced { safe_point, .. } => break safe_point,
+            t if Instant::now() < deadline => {
+                eprintln!("tikv-pd-fit: s48 gc-tick: waiting ({t:?})");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                s48_renew(auth).await?;
+            }
+            t => return Err(format!("gc-tick: no advancement: {t:?}")),
+        }
+    };
+    let low = ts.iter().copied().min().unwrap_or(0);
+    if sp >= low {
+        return Err(format!(
+            "gc-tick: the safe point {sp} passed a ticket's T {low}"
+        ));
+    }
+    let (ck1, p1) = (open[1].2, open[1].1);
+    let page = auth
+        .backup_snapshot_page(&sa, p1, ck1, None, 1_000, 4 << 20)
+        .await
+        .map_err(|e| format!("gc-tick page: {}", code(&e)))?;
+    for (_, key, value) in &planted[..6] {
+        if !page.rows.iter().any(|(k, v)| k == key && v == value) {
+            return Err("gc-tick: a policy row of A is not in the page verbatim".into());
+        }
+    }
+    let rc = auth
+        .backup_recount(&sa, p1, ck1)
+        .await
+        .map_err(|e| code(&e))?;
+    if (rc.records, rc.stored_bytes) != (0, 0) || page.next.is_some() {
+        return Err(format!(
+            "gc-tick: recount {rc:?}, next {:?}",
+            page.next.is_some()
+        ));
+    }
+    eprintln!(
+        "tikv-pd-fit: s48 gc-tick: pass (safe point {sp} below T {low}, page of {} rows at T)",
+        page.rows.len()
+    );
+
+    // isolation: B's ticket and rows never appear in A's page, and B never reaches A's ticket
+    s48_renew(auth).await?;
+    let (ck_b, r) = s48_open(auth, ns_b, pb).await?;
+    opened(r, "isolation open")?;
+    open.push((ns_b, pb, ck_b));
+    let hb = ScopeHeader::namespace(&[1; 16], ns_b.as_bytes()).map_err(|e| format!("{e}"))?;
+    if page.rows.iter().any(|(k, _)| k.starts_with(hb.as_bytes())) {
+        return Err("isolation: A's page holds a row of B".into());
+    }
+    let pb_page = auth
+        .backup_snapshot_page(&sb, pb, ck_b, None, 1_000, 4 << 20)
+        .await
+        .map_err(|e| format!("isolation page: {}", code(&e)))?;
+    let ha = ScopeHeader::namespace(&[1; 16], ns_a.as_bytes()).map_err(|e| format!("{e}"))?;
+    if pb_page
+        .rows
+        .iter()
+        .any(|(k, _)| k.starts_with(ha.as_bytes()))
+        || !pb_page.rows.iter().any(|(k, _)| *k == planted[6].1)
+    {
+        return Err("isolation: B's page holds a row of A, or misses its own policy".into());
+    }
+    expect_code(
+        auth.backup_snapshot_page(&sb, p1, ck1, None, 10, 1 << 20)
+            .await,
+        md::MD_LEASE_FENCED,
+    )
+    .map_err(|e| format!("isolation, B asks for A's ticket: {e}"))?;
+    expect_code(
+        auth.backup_snapshot_page(&sb, pb, ck_b, Some(&planted[1].1), 10, 1 << 20)
+            .await,
+        md::MD_SCOPE_VIOLATION,
+    )
+    .map_err(|e| format!("isolation, A's resume key under B: {e}"))?;
+    eprintln!("tikv-pd-fit: s48 isolation: pass");
+
+    // expiry (late half): past expires_at_tso_ms the Expired abandon records Abandoned and releases the lease
+    loop {
+        let now = physical_ms(
+            raw.current_timestamp()
+                .await
+                .map_err(|e| e.to_string())?
+                .version(),
+        );
+        if now > ticket_e.expires_at_tso_ms.saturating_add(1_000) {
+            break;
+        }
+        s48_renew(auth).await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    s48_renew(auth).await?;
+    let sa2 = s48_scope(ns_a)?;
+    match s48_abandon(auth, &sa2, pe, ck_e, AbandonCause::Expired).await? {
+        TicketClose::Abandoned { .. } => {}
+        other => {
+            return Err(format!(
+                "expiry: past its expiry the ticket answered {other:?}"
+            ));
+        }
+    }
+    open.retain(|o| o.2 != ck_e);
+    let ckey = CheckpointKey { checkpoint: ck_e }
+        .encode(&sa)
+        .map_err(|e| code(&e))?;
+    let row = s48_read::<Checkpoint>(raw, &ckey, None)
+        .await?
+        .ok_or("expiry: no Checkpoint row")?
+        .0;
+    let lease_id =
+        <[u8; 16]>::try_from(ticket_e.snapshot_lease.as_slice()).map_err(|_| "lease id")?;
+    let lkey = dg::lease_key(&lease_id).map_err(|e| format!("{e}"))?;
+    let mut snap = raw.snapshot(
+        raw.current_timestamp().await.map_err(|e| e.to_string())?,
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    let lease_left = snap.get(lkey).await.map_err(|e| e.to_string())?.is_some();
+    if row.state != CheckpointState::Abandoned as i32
+        || row.code != "BAK_SNAPSHOT_FENCED"
+        || state_of(&sa, pe).await?.and_then(|(s, _)| s.open).is_some()
+        || lease_left
+    {
+        return Err(format!(
+            "expiry: state {} code {:?}, lease row left {lease_left}",
+            row.state, row.code
+        ));
+    }
+    eprintln!("tikv-pd-fit: s48 expiry: pass");
+
+    // concurrent-accept (T2-1b-3): two accepts of one ticket at once
+    s48_renew(auth).await?;
+    Box::pin(s48_concurrent_accept(auth, raw, ns_a, open)).await
+}
+
+/// S48 `concurrent-accept` (S4.18 T2-1b-3): a fresh policy of `ns` with its Destination (written raw) opens a ticket;
+/// two accepts of its all-good proposal run at once. Exactly one answers `Accepted`; the other is `Replayed` (it read
+/// the committed `Accepted`) or `MD_CONFLICT`. The Checkpoint is `Accepted`, BackupState holds `accepted.seq == 1` and
+/// no open ticket, and the ticket's lease row is gone.
+#[cfg(feature = "test-doubles")]
+async fn s48_concurrent_accept(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    ns: NamespaceId,
+    open: &mut Vec<(NamespaceId, BackupPolicyId, CheckpointId)>,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::backup_accept::{
+        AcceptRequest, CheckpointAccept, ticket_view,
+    };
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{
+        Kernel, profile_bytes, proposal, readback,
+    };
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::destination;
+    use nv_stx_metadata::authority::{
+        BackupPolicyKey, BackupStateKey, CheckpointKey, DestinationKey,
+    };
+    use nv_stx_metadata::records::backup_policy::{BackupPolicy, ENCRYPTION_NONE, STATE_ACTIVE};
+    use nv_stx_metadata::records::backup_state::{BackupState, Checkpoint, CheckpointState};
+    use nv_stx_metadata::records::deployment_gc as dg;
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let s = s48_scope(ns)?;
+    let tenant = ids(TenantId::from_bytes([1; 16]), "tenant")?;
+    let dest = run_bytes(0x0D)?;
+    let policy = ids(BackupPolicyId::from_bytes(run_bytes(0xB1)?), "policy")?;
+    let rec = BackupPolicy {
+        policy_id: policy.as_bytes().to_vec(),
+        generation: 1,
+        dest_id: dest.to_vec(),
+        egress_grant: vec![0x49; 16],
+        repository_id: run_bytes(0xB2)?.to_vec(),
+        interval_s: 3600,
+        verify_every_s: 86_400,
+        state: STATE_ACTIVE,
+        required: false,
+        backup_encryption: ENCRYPTION_NONE,
+    };
+    let pkey = BackupPolicyKey { policy }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let pval = s48_value(&s, &pkey, &rec)?;
+    raw_write(raw, pkey, Some(pval)).await?;
+    let dkey = DestinationKey { dest_id: dest }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let dval = s48_value(&s, &dkey, &destination(dest, profile_bytes()))?;
+    raw_write(raw, dkey, Some(dval)).await?;
+    let (ck, r) = s48_open(auth, ns, policy).await?;
+    match r {
+        Ok(TicketOpen::Opened(o)) if !o.replayed => {}
+        other => {
+            return Err(format!(
+                "concurrent-accept open: {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    open.push((ns, policy, ck));
+    let skey = BackupStateKey { policy }.encode(&s).map_err(|e| code(&e))?;
+    let ticket = s48_read::<BackupState>(raw, &skey, None)
+        .await?
+        .and_then(|(st, _)| st.open)
+        .ok_or("concurrent-accept: no open ticket")?;
+    let t = ticket_view(&tenant, &ns, policy, &ticket).map_err(|e| code(&e))?;
+    // the recount at T is 0: XO R6 opened the ticket only with no live 0x22 row
+    let p = proposal(&t, 0, vec![]);
+    let k = Kernel {
+        read: Some(readback(&t, &p)),
+        proposal: p,
+        tenant,
+        namespace: ns,
+    };
+    let one = || {
+        let k = &k;
+        async move {
+            let s = s48_scope(ns)?;
+            let (draft, _) = s48_draft(&s)?;
+            let req = AcceptRequest {
+                proposal: &k.proposal,
+                key_provider: b"kms-1",
+            };
+            Ok::<_, String>(
+                auth.accept_backup_checkpoint(&s, req, k, move |_| Ok(draft))
+                    .await,
+            )
+        }
+    };
+    let mut accepted = 0;
+    for g in join_all(vec![one(), one()]).await {
+        match g? {
+            Ok(CheckpointAccept::Accepted { .. }) => accepted += 1,
+            Ok(CheckpointAccept::Replayed { .. }) => {}
+            Err(e) if e.code() == md::MD_CONFLICT => {}
+            other => return Err(format!("concurrent-accept: {other:?}")),
+        }
+    }
+    if accepted != 1 {
+        return Err(format!("concurrent-accept: {accepted} answered Accepted"));
+    }
+    open.retain(|o| o.2 != ck);
+    let ckey = CheckpointKey { checkpoint: ck }
+        .encode(&s)
+        .map_err(|e| code(&e))?;
+    let row = s48_read::<Checkpoint>(raw, &ckey, None)
+        .await?
+        .ok_or("concurrent-accept: no Checkpoint row")?
+        .0;
+    let st = s48_read::<BackupState>(raw, &skey, None)
+        .await?
+        .ok_or("concurrent-accept: no BackupState")?
+        .0;
+    let lease_id =
+        <[u8; 16]>::try_from(ticket.snapshot_lease.as_slice()).map_err(|_| "lease id")?;
+    let lkey = dg::lease_key(&lease_id).map_err(|e| format!("{e}"))?;
+    let mut snap = raw.snapshot(
+        raw.current_timestamp().await.map_err(|e| e.to_string())?,
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    let lease_left = snap.get(lkey).await.map_err(|e| e.to_string())?.is_some();
+    if row.state != CheckpointState::Accepted as i32
+        || st.open.is_some()
+        || st.accepted.as_ref().map(|a| a.seq) != Some(1)
+        || lease_left
+    {
+        return Err(format!(
+            "concurrent-accept: checkpoint state {}, open {}, accepted {:?}, lease row left {lease_left}",
+            row.state,
+            st.open.is_some(),
+            st.accepted.map(|a| a.seq)
+        ));
+    }
+    eprintln!("tikv-pd-fit: s48 concurrent-accept: pass");
+    Ok(())
+}
+
 /// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
 /// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
@@ -6866,6 +7501,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s24_mvcc_safe_point",
             "s42_listing_vs_delete_bucket",
             "s43_listing_after_delete_bucket_lock",
+            "s48_backup_ticket",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -6878,6 +7514,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s27_async_commit",
             "s24_mvcc_safe_point",
             "s32_bed_replay_reads",
+            "s48_backup_ticket",
         ]
     }
 }

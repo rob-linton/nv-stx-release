@@ -1423,6 +1423,19 @@ impl Identity {
         )
     }
 
+    /// S4.18 T2-1c-2: the checkpoint seal's signer (nv-stx7's SEAM-13 ruling, OD-BAK-04 (a)): storage's own `svc` leaf
+    /// key, with the chain `[leaf, svc-issuing CA]`. `None` without both certificates: no fallback key exists.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn backup_seal_key(&self) -> Option<crate::recovery_methods::seal::BackupSealer> {
+        crate::recovery_methods::seal::BackupSealer::new(
+            Arc::clone(&self.keystore),
+            KEY_NAME,
+            &self.chain,
+            self.node_id,
+            self.held.current().service_key_spki_sha256,
+        )
+    }
+
     /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
     /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
     /// result with that verified decision's mode and development epoch for the `HELLO`. The private key never leaves

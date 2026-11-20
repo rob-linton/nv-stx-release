@@ -305,6 +305,17 @@ pub enum ScopePurpose {
     /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     BackupPolicyAdmin = 23,
     BackupRead = 5,
+    /// (S4.18 T2-1b; SEAM-03 owner nv-stx5's ledger, XO renumber of 16 November 2026: 32 and 34 held, 33 is nv-stx8's
+    /// RetireCensus, so 35) CP-019's backup ticket and acceptance
+    /// transactions for one namespace (`backup_ticket`, `backup_accept`; the test constructor
+    /// [`MetadataScope::for_test_backup_ticket`]; the kernel-minted product constructor arrives with T2-1c's storage
+    /// methods): its own namespace's BackupRecord `0xB0` rows of kinds `0x01` (point get), `0x03` and `0x04` (point get,
+    /// insert-if-absent or compare-and-set), `0x0B` and `0x0C` (point get, insert-if-absent or compare-and-set; owner
+    /// ruling of 17 November 2026: the acceptance's key-dependency rows, SEAM-24 INV-BAK-28), its Destination `0x0E`
+    /// rows (point get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other
+    /// family, kind, range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    /// Self-marked.
+    BackupTicket = 35,
     /// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, conditions 1-5) One forwarded
     /// `metadata.plugin_bindings.*` mutation under a kernel-minted [`BucketBindingGrant`]
     /// ([`MetadataScope::for_binding_admin`]): its one bucket's PluginBinding `0x80` rows and head row (point gets,
@@ -1578,6 +1589,36 @@ impl MetadataScope {
         scope
     }
 
+    /// (S4.18 T2-1c-2; SEAM-03 owner nv-stx5, 17 November 2026) The `BackupTicket` scope (purpose 35) of a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed: one grant, one scope): the namespace's backup grant, the same live-view checks
+    /// and deadline cap as a policy create, so no second grant type exists for the ticket. The grant's tenant,
+    /// namespace, epoch and deadline, no principal, `commit` its reconcile identity (self-marked), and `actor` the
+    /// ticket open's caller (`None` for an adopt, a snapshot read, an acceptance or an abandon, which write no `0x0B`
+    /// row). The store admits under it only what [`ScopePurpose::BackupTicket`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_backup_ticket(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = actor;
+        scope
+    }
+
     /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
     /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
@@ -1591,6 +1632,36 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::BackupPolicyAdmin;
+        s
+    }
+
+    /// (S4.18 T2-1b) A test `BackupTicket` scope that no kernel minted: `tenant`/`namespace`, self-marked with `commit`,
+    /// acting as `actor` (the `POST N/backups` caller whose `0x0B` rows a ticket open writes; `None` for an acceptance,
+    /// which writes none). `test-doubles` only, like [`MetadataScope::for_test`]; the product constructor arrives with
+    /// T2-1c's storage methods, from a kernel-minted grant.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_backup_ticket(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = actor;
         s
     }
 
@@ -3952,7 +4023,111 @@ impl ReadSetKey for BackupPolicyKey {
     }
 }
 
-read_set_key!(BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey);
+/// BackupRecord kind `0x03` BackupState (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_STATE: u8 = 0x03;
+/// BackupRecord kind `0x04` Checkpoint (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_CHECKPOINT: u8 = 0x04;
+
+/// BackupState key (SEAM-24 §3.3): `(kind 0x03, id = policy_id)`, one row per policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupStateKey {
+    pub policy: nv_stx_types::id::BackupPolicyId,
+}
+
+impl ReadSetKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_STATE).id(self.policy.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// Checkpoint key (SEAM-24 §3.3): `(kind 0x04, id = checkpoint_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointKey {
+    pub checkpoint: nv_stx_types::id::CheckpointId,
+}
+
+impl ReadSetKey for CheckpointKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_CHECKPOINT)
+            .id(self.checkpoint.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(
+    BackupCoverageKey,
+    BackupKeyDependencyKey,
+    BackupPolicyKey,
+    BackupStateKey,
+    CheckpointKey
+);
+
+/// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
+fn body_id<K: nv_stx_types::id::IdKind>(
+    b: &[u8],
+    what: &'static str,
+) -> Result<nv_stx_types::id::TypedId<K>, MdError> {
+    let id: [u8; 16] = b
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed(what))?;
+    Ok(nv_stx_types::id::TypedId::<K>::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed(what))?)
+}
+
+macro_rules! backup_state_record {
+    ($body:ty, $key:ident, $field:ident, $kind:ty, $what:literal, $make:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+            const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(
+                    schema_version,
+                    crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION,
+                )?;
+                Ok(bodies::decode_body(body)?)
+            }
+            fn self_key(&self) -> Result<Option<$key>, MdError> {
+                // SEAM-03 INV-MD-38: the body names the id it is stored under; a row naming another is refused
+                let make: fn(nv_stx_types::id::TypedId<$kind>) -> $key = $make;
+                Ok(Some(make(body_id::<$kind>(&self.$field, $what)?)))
+            }
+            fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+                // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+                match self.self_key()? {
+                    Some(k) => Ok(Some(k.encode_in(ns)?)),
+                    None => Ok(None),
+                }
+            }
+        }
+    };
+}
+
+backup_state_record!(
+    crate::records::backup_state::BackupState,
+    BackupStateKey,
+    policy_id,
+    nv_stx_types::id::BackupPolicyKind,
+    "state policy_id is not a BackupPolicyId",
+    |policy| BackupStateKey { policy }
+);
+backup_state_record!(
+    crate::records::backup_state::Checkpoint,
+    CheckpointKey,
+    checkpoint_id,
+    nv_stx_types::id::CheckpointKind,
+    "checkpoint_id is not a CheckpointId",
+    |checkpoint| CheckpointKey { checkpoint }
+);
 
 impl Record for crate::records::backup_policy::BackupPolicy {
     const DOMAIN: DomainClass = DomainClass::Namespace;
@@ -5079,6 +5254,9 @@ impl Record for crate::records::local_account::LocalCredentialBody {
 /// never-accepted row becomes `accepted_seq`. CP-019's commit refuses a `0x0B` put without that coverage put, so a
 /// writer that bypasses this function cannot commit either.
 ///
+/// Both rows are written by compare-and-set: the coverage at the revision this function reads, `dep` at
+/// `dep_revision`, the revision of `k` the caller read in this transaction (`None`: absent, so insert-if-absent).
+///
 /// # Errors
 /// The transaction's read and write errors.
 pub async fn upsert_key_dependency<T: GuardedTxn>(
@@ -5086,21 +5264,25 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
     namespace: nv_stx_types::id::NamespaceId,
     k: &BackupKeyDependencyKey,
     dep: &backup::BackupKeyDependency,
+    dep_revision: Option<u64>,
     accepted_seq: core::num::NonZeroU64,
 ) -> Result<(), MdError> {
     let ck = BackupCoverageKey { namespace };
-    let stored = txn
-        .get_for_update::<backup::BackupCoverage>(&ck)
-        .await?
-        .and_then(|v| v.record.first_accepted_seq);
-    let first = stored.unwrap_or(accepted_seq.get());
-    txn.put(
+    let held = txn.get_for_update::<backup::BackupCoverage>(&ck).await?;
+    let first = held
+        .as_ref()
+        .and_then(|v| v.record.first_accepted_seq)
+        .unwrap_or(accepted_seq.get());
+    // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by insert-if-absent or compare-and-set at the revision
+    // this transaction read, never a plain put (owner ruling of 17 November 2026: 0x0B under the 0x0C rules)
+    txn.put_if_revision(
         &ck,
         &backup::BackupCoverage {
             first_accepted_seq: Some(first),
         },
+        held.map(|v| v.revision),
     )?;
-    txn.put(k, dep)
+    txn.put_if_revision(k, dep, dep_revision)
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).

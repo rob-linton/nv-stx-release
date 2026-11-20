@@ -26,8 +26,13 @@ use std::time::Duration;
 
 use nv_stx_provider_sdk::nvpv::{self, ProviderHello, ServeEnd};
 
-/// The family CP-005 offers its host: `(id, major, minor)` (SEAM-24 §3.6 `nv-stx.recovery.v1`).
-pub const FAMILY: (&str, u32, u32) = ("nv-stx.recovery.v1", 1, 0);
+/// The family CP-005 offers its host: `(id, major, minor)` (SEAM-24 §3.6 `nv-stx.recovery.v1`), from the constants
+/// its host shares ([`nv_stx_backup::recovery_family`]).
+pub const FAMILY: (&str, u32, u32) = (
+    nv_stx_backup::recovery_family::FAMILY_ID,
+    nv_stx_backup::recovery_family::FAMILY_MAJOR,
+    nv_stx_backup::recovery_family::FAMILY_MINOR,
+);
 
 /// The admitted release digest, 64 lowercase hex characters, which the agent writes through the unit. The provider
 /// echoes it in `HELLO` and never computes it itself.

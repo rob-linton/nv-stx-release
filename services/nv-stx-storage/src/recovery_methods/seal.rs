@@ -1,0 +1,132 @@
+//! S4.18 T2-1c-2: the kernel's two keys of a checkpoint attempt.
+//!
+//! - **The attempt MAC** ([`AttemptMac`], ruling R4; SEAM-24 §3.9.3): HMAC-SHA-256 under a 256-bit key drawn from the OS
+//!   CSPRNG when `OpenCheckpoint` adopts the ticket, held in memory only and never persisted or sent. Every receipt's
+//!   `binding_mac` (the loopback put) and every `ReadSnapshot` cursor tag is made under it, and A8 checks them under it;
+//!   a restart forgets it, so a receipt or cursor of an earlier process is never accepted.
+//! - **The seal signer** ([`BackupSealer`], nv-stx7's SEAM-13 ruling of 16 November 2026, OD-BAK-04 (a)): storage's own
+//!   `svc` leaf signs the `CheckpointAcceptance` over `"nv-stx backup-seal v1"` ‖ the seal input inside its key store
+//!   (only the input and the signature cross, the `audit_sealer` pattern), and the answer carries the chain
+//!   `[leaf DER, svc-issuing CA DER]`. There is no fallback key: without both certificates the sealer is not built,
+//!   and `ProposeCheckpoint` is refused before any acceptance, never answered unsigned.
+
+use std::sync::Arc;
+
+use nv_stx_backup::manifest::seal_signing_input;
+use nv_stx_backup::receipt::{ReceiptMac, mac_matches};
+use nv_stx_backup::wire::Acceptance;
+use nv_stx_errors::{ErrorCode, err};
+use nv_stx_identity::keystore::ServiceKeyStore;
+use nv_stx_types::topology::ServiceRole;
+use zeroize::Zeroizing;
+
+/// The cursor tag's domain: a `ReadSnapshot` cursor is `after ‖ HMAC(domain ‖ after)` under the attempt's key.
+const CURSOR_DOMAIN: &[u8] = b"nvstx-bak-cursor-v1";
+
+/// One attempt's in-memory HMAC-SHA-256 key (module docs).
+pub(crate) struct AttemptMac(aws_lc_rs::hmac::Key);
+
+impl AttemptMac {
+    /// A fresh key from the OS CSPRNG.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the CSPRNG fails (nothing is opened then).
+    pub(crate) fn fresh() -> Result<Self, ErrorCode> {
+        use aws_lc_rs::rand::SecureRandom as _;
+        let mut k = Zeroizing::new([0u8; 32]);
+        aws_lc_rs::rand::SystemRandom::new()
+            .fill(&mut *k)
+            .map_err(|_| err::ERR_INTERNAL)?;
+        Ok(Self(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            &*k,
+        )))
+    }
+}
+
+impl ReceiptMac for AttemptMac {
+    fn mac(&self, input: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(aws_lc_rs::hmac::sign(&self.0, input).as_ref());
+        out
+    }
+}
+
+/// The cursor CP-005 passes back for the page after stored key `after` (module docs).
+pub(crate) fn cursor(mac: &dyn ReceiptMac, after: &[u8]) -> Vec<u8> {
+    let tag = mac.mac(&[CURSOR_DOMAIN, after].concat());
+    [after, tag.as_slice()].concat()
+}
+
+/// The stored key a cursor names, when its tag is this attempt's; `None` for another attempt's or a forged cursor.
+pub(crate) fn cursor_key(mac: &dyn ReceiptMac, cursor: &[u8]) -> Option<Vec<u8>> {
+    let split = cursor.len().checked_sub(32)?;
+    let (after, tag) = cursor.split_at(split);
+    let tag: [u8; 32] = tag.try_into().ok()?;
+    // SEAM-24 INV-BAK-07: a cursor never moves between attempts (another attempt's key cannot have tagged it)
+    mac_matches(mac, &[CURSOR_DOMAIN, after].concat(), &tag).then(|| after.to_vec())
+}
+
+/// Storage's seal signer (module docs).
+pub(crate) struct BackupSealer {
+    store: Arc<dyn ServiceKeyStore + Send + Sync>,
+    name: &'static str,
+    /// `[leaf DER, svc-issuing CA DER]`.
+    chain: Vec<Vec<u8>>,
+    node: [u8; 16],
+    spki_sha256: [u8; 32],
+}
+
+impl core::fmt::Debug for BackupSealer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BackupSealer").finish_non_exhaustive()
+    }
+}
+
+impl BackupSealer {
+    /// The signer over key `name` of `store` for `node`, whose chain starts `[leaf, issuing CA]` (more is dropped)
+    /// and whose leaf SPKI SHA-256 is `spki_sha256`; `None` without both certificates (no fallback key).
+    pub(crate) fn new(
+        store: Arc<dyn ServiceKeyStore + Send + Sync>,
+        name: &'static str,
+        chain: &[Vec<u8>],
+        node: [u8; 16],
+        spki_sha256: [u8; 32],
+    ) -> Option<Self> {
+        let [leaf, ca, ..] = chain else {
+            return None;
+        };
+        if leaf.is_empty() || ca.is_empty() {
+            return None;
+        }
+        Some(Self {
+            store,
+            name,
+            chain: vec![leaf.clone(), ca.clone()],
+            node,
+            spki_sha256,
+        })
+    }
+
+    /// `a` signed: the signer fields set, then the signature over the seal signing input, then the chain.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the key store does not sign (never an unsigned answer).
+    pub(crate) fn seal(&self, mut a: Acceptance) -> Result<Acceptance, ErrorCode> {
+        a.signer_node = self.node.to_vec();
+        a.signer_role = u32::from(ServiceRole::Storage.code());
+        a.signer_spki_sha256 = self.spki_sha256.to_vec();
+        a.signature = Vec::new();
+        a.chain = Vec::new();
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        a.signature = self
+            .store
+            .sign(self.name, &seal_signing_input(&a))
+            .map_err(|_| {
+                tracing::error!("recovery: the svc leaf key did not sign a checkpoint seal");
+                err::ERR_INTERNAL
+            })?;
+        a.chain.clone_from(&self.chain);
+        Ok(a)
+    }
+}
