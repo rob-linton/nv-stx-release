@@ -1166,6 +1166,8 @@ fn every_d_route_answers_only_the_sessions_creator() {
                 serde_json::json!({"label": "repro-1", "artifact_digests": [digest]}),
                 201,
             ),
+            // export (S2.13): served to the creator (a bundle not captured: 501 failed prerequisite), concealed to others
+            (format!("{base}/bundles/1/export"), serde_json::json!({}), 501),
             (
                 format!("{base}/core-bootstraps"),
                 serde_json::json!({
