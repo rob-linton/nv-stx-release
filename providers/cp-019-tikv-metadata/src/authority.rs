@@ -2486,6 +2486,9 @@ pub struct TikvAuthority {
     /// S6.23 M6a: this process's membership fence on its write commits (a storage node's that is a declared member, set once before its start
     /// replay, [`TikvAuthority::install_member_fence`]); unset everywhere else.
     member_fence: OnceLock<MemberFence>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health reader over the PD endpoints and link [`TikvAuthority::connect`]
+    /// was given; `None` for an authority built from a bare client.
+    meta_health: Option<crate::meta_health::MetaHealthReader>,
 }
 
 /// (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
@@ -3881,6 +3884,7 @@ impl TikvAuthority {
             sealer: None,
             selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             member_fence: OnceLock::new(),
+            meta_health: None,
         }
     }
 
@@ -4290,10 +4294,23 @@ impl TikvAuthority {
             return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
         };
         let cfg = cfg.with_kv_connections_per_store(kv_connections);
+        // OQ-D0-17 (B) slice 1: the broker's meta-health read goes to the same PD endpoints over the same link
+        let reader = crate::meta_health::MetaHealthReader::new(pd_endpoints.clone(), link.clone());
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
-            .map(Self::new)
+            .map(|c| {
+                let mut a = Self::new(c);
+                a.meta_health = Some(reader);
+                a
+            })
             .map_err(|e| map_client_error(&e, None))
+    }
+
+    /// The meta-health reader over this authority's own PD endpoints and link (OQ-D0-17 (B) slice 1); `None` for an
+    /// authority not built by [`TikvAuthority::connect`].
+    #[must_use]
+    pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
+        self.meta_health.clone()
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
