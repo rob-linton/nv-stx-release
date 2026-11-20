@@ -32,8 +32,8 @@ fn id(n: u8) -> NodeId {
 /// B) (c): with the members' lease rows and TiKV time (ms), it answers `activity` and commits a `release` under CP-019's
 /// `release_apply` rule (a product keeps no window rows).
 #[derive(Default)]
-struct Map {
-    record: Mutex<Option<(ClusterMembership, u64)>>,
+pub(super) struct Map {
+    pub(super) record: Mutex<Option<(ClusterMembership, u64)>>,
     puts: AtomicU64,
     rows: Mutex<std::collections::BTreeMap<[u8; 16], MemberLease>>,
     now_ms: AtomicU64,
@@ -189,7 +189,7 @@ fn s623_m9_1_a_product_join_needs_its_own_entry_and_never_creates_the_record() {
 /// The lease row as a counting port: acquire writes generation 1, each renewal the next revision; `fence` turns every
 /// later write into `Fenced` (the thread then ends).
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     acquires: AtomicU64,
     renewals: AtomicU64,
     fence: AtomicBool,
@@ -459,7 +459,7 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     );
     let replay = at("let(scopes,upto,reconcile)=super::bench_ack::replay_until_done(");
     let lease = at(
-        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b);}",
+        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b,product_release_list(product_window.as_ref()));}",
     );
     assert!(
         fence < replay && replay < lease,
@@ -478,7 +478,7 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
     assert!(!body.contains("start_window"), "{body}");
     assert!(
-        body.contains("self.start_lease(bench,node.ok(),&[],"),
+        body.contains("self.start_lease(bench,node.ok(),&[],release,"),
         "{body}"
     );
     assert!(body.contains("true,);}"), "required: {body}");
@@ -780,7 +780,7 @@ fn resolve_read(bucket: nv_stx_types::id::BucketId, key: &[u8]) -> Vec<u8> {
 
 /// A product node's `BenchAck` with its windowless gate (as `serve.rs` sets them): `one_sync` false is the reader-only
 /// form (`bench_ack::product_reader_only`, the flag never set).
-fn product_node(
+pub(super) fn product_node(
     map: &Arc<Map>,
     me: NodeId,
     inst: u8,
@@ -981,7 +981,11 @@ fn mode_lines<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 }
 
 /// The mode this pass's record gives `lease` ([`super::membership::one_sync_mode`]).
-fn mode_of(map: &Map, lease: &WriterLease, join: &Join) -> (bool, Option<usize>, &'static str) {
+pub(super) fn mode_of(
+    map: &Map,
+    lease: &WriterLease,
+    join: &Join,
+) -> (bool, Option<usize>, &'static str) {
     let rec = map.record.lock().unwrap().clone().map(|(r, _)| r);
     super::membership::one_sync_mode(lease, join.windowless.as_ref().unwrap(), rec.as_ref())
 }

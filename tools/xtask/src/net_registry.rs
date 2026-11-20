@@ -73,13 +73,14 @@ const TLS_POLICIES: [&str; 6] = [
     "tls.quic",
 ];
 /// §3.7 pre-authentication classes.
-const PREAUTH: [(&str, &str); 6] = [
+const PREAUTH: [(&str, &str); 7] = [
     ("s3", "S3"),
     ("mgmt", "Management"),
     ("service-mtls", "Service"),
     ("kms", "Kms"),
     ("local", "Local"),
     ("telemetry", "Telemetry"),
+    ("probe", "Probe"),
 ];
 /// SEAM-11 §3.8 `DeploymentRole` names.
 const ROLES: [(&str, &str); 11] = [

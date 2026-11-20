@@ -564,13 +564,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // position, and then no report is held (503)
     let report_seq = claim_host.store.journal_head().ok().flatten();
     let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
-        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
-            &i.snapshot,
-            i.memory_bytes,
-            i.nic_names,
-            seq,
-            at,
-        )),
+        (Some(i), Some(seq), Some(at)) => Some(
+            mgmt::inventory::InventoryFacts::from_startup(
+                &i.snapshot,
+                i.memory_bytes,
+                i.nic_names,
+                seq,
+                at,
+            )
+            // S2.11 task 1: the debug qualification, read once here, read-only, from /proc and /sys
+            .with_debug(mgmt::inventory::debug_qualification(std::path::Path::new(
+                "/",
+            ))),
+        ),
         _ => None,
     };
     // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
@@ -645,15 +651,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
-    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
-    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
-    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
-    #[cfg(feature = "dev-failpoints")]
-    if let Some(dm) = devmode.as_ref() {
-        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
-            runtime_dir.join("supervisor/storage/supervisor.sock"),
-        )));
-    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -778,6 +775,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             p.set_card_facts(std::sync::Arc::clone(c));
         }
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // OQ-D0-17 (B) slice 1: a third-party-runtime member roll's quorum gate reads PD's view from the CP-019 broker
+        // in storage (storage.broker.local, the search's client); the agent holds no meta-plane credential
+        p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
+            &runtime_dir,
+        )));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
@@ -1012,6 +1014,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket on this same
+    // handle, so the token the storage launch below holds is the one each relay checks storage's HelloAck against;
+    // with no launch held nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::console::faults::StorageFaults>);
+    }
     // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. On an lb card the lb
     // launcher below (S4.22, the lb an activated role) holds each launch's token here; until then it holds none, dials
     // nothing and the store stays empty
