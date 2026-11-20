@@ -2944,6 +2944,53 @@
           "publishers": { "type": "object" }
         }
       },
+      "KeyList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys, ListKeysAnswer): the namespace's key lineages in KeyId byte order, at most 256, with each lineage's Active version (\"0\" when it has none) and the next version it will create, both u64 as decimal strings; nothing of any key's material, wrap or provider. more is true when lineages follow the last one listed",
+        "required": ["keys", "more"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "current_active", "next_version"],
+              "properties": {
+                "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+                "current_active": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "next_version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+              }
+            }
+          },
+          "more": { "type": "boolean" }
+        }
+      },
+      "KeyDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys/{key_id} (S4.14; SEAM-22 §3.19 op 0x0228 GetKey, GetKeyAnswer): one key lineage with its Active version (\"0\" when it has none), the next version it will create, both u64 as decimal strings as KeyList renders them, and its versions in ascending order from the first, at most 128, each with its SEAM-22 §3.7 state; nothing of any key's material, wrap or provider. more is true when versions follow the last one listed",
+        "required": ["key_id", "current_active", "next_version", "versions", "more"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "current_active": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "next_version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "versions": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "state"],
+              "properties": {
+                "version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "state": { "type": "string", "enum": ["active", "decrypt_only", "retired", "revoked", "destroy_pending", "destroyed"] }
+              }
+            }
+          },
+          "more": { "type": "boolean" }
+        }
+      },
       "IngressGroupView": {
         "type": "object",
         "additionalProperties": false,
@@ -3008,6 +3055,65 @@
           "drain_bound_s": { "type": "integer", "minimum": 0 },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "etag": { "type": "string" }
+        }
+      },
+      "TimePolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "required": ["generation", "sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
+        }
+      },
+      "TimePolicyPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "required": ["sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
         }
       },
       "IngressGroupNet": {

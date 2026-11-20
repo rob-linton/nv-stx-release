@@ -91,11 +91,14 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
     let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
         .expect("namespace.key-admin");
     assert_eq!(key_admin.name, "namespace.key-admin");
-    // (S4.3 slices (a)+(b)) the profile update and the key-rewrap step, nothing else
+    // the security-profile route, (S4.14) the namespace key list and item and (S4.3 slices (a)+(b)) the key-rewrap
+    // step, nothing else
     assert_eq!(
         key_admin.actions,
         &[
             format!("mgmt:{ROUTE_OPERATION}").as_str(),
+            "mgmt:namespaces.keys.list",
+            "mgmt:namespaces.keys.get",
             "mgmt:namespaces.keys.rewrap"
         ]
     );
@@ -201,6 +204,74 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
     assert_eq!(json_holders, ["namespace.admin"]);
 }
 
+/// (S4.14 keys-list e2e) the namespace key list: its row in both files; held by `namespace.key-admin` alone (ALLOW),
+/// never by `namespace.admin` (DENY: storage and key administrators stay separate, INV-AUZ-47).
+#[test]
+fn the_keys_list_row_is_held_by_key_admin_only() {
+    const KEYS: &str = "mgmt:namespaces.keys.list";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == KEYS)
+        .expect("the keys list is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["min_assurance"], 1);
+    let rust = catalogue::action(KEYS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_KEYS_LIST);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(KEYS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.key-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == KEYS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.key-admin"]);
+}
+
+/// (S4.14) the namespace key item: its row in both files; held by `namespace.key-admin` alone (ALLOW),
+/// never by `namespace.admin` (DENY: storage and key administrators stay separate, INV-AUZ-47).
+#[test]
+fn the_keys_get_row_is_held_by_key_admin_only() {
+    const KEYS: &str = "mgmt:namespaces.keys.get";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == KEYS)
+        .expect("the keys get is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["min_assurance"], 1);
+    let rust = catalogue::action(KEYS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_KEYS_GET);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(KEYS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.key-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == KEYS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.key-admin"]);
+}
+
 /// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in
 /// the JSON and the Rust catalogue alike: System scope, system only, exactly the catalogue action
 /// `mgmt:tenants.limits.update` and no wildcard. The action: System scope, system only, no reason, assurance 1, held by
@@ -215,20 +286,30 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
     // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S5.8 slice 3, nv-stx7 SEAM-14
-    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov,
-    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) and the tenant user's create:
-    // exactly these five
+    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) the ingress-group read and (XO ruling 19 Nov,
+    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the tenant user's create; (SEAM-06
+    // §3.15.5, nv-stx7's ruling of 20 November 2026) and the time policy's read and change, exactly these seven
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const USERS: &str = "mgmt:tenants.users.create";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
+    const TP_READ: &str = "mgmt:system.time_policy.read";
+    const TP_UPDATE: &str = "mgmt:system.time_policy.update";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
     assert_eq!(
         rust.actions,
-        [LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE]
+        [
+            LIMITS,
+            GRANT,
+            USERS,
+            INGRESS_READ,
+            INGRESS_WRITE,
+            TP_READ,
+            TP_UPDATE
+        ]
     );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
@@ -242,7 +323,15 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["system_only"], true);
     assert_eq!(
         row["actions"],
-        serde_json::json!([LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE])
+        serde_json::json!([
+            LIMITS,
+            GRANT,
+            USERS,
+            INGRESS_READ,
+            INGRESS_WRITE,
+            TP_READ,
+            TP_UPDATE
+        ])
     );
     // every system.infrastructure-admin action is super-admin's too, so may_grant rule 6 lets a super administrator
     // grant that role (in both files)

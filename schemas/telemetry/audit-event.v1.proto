@@ -308,11 +308,13 @@ message AuditDetails {
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
+    MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
     IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
+    LkTimePolicyUpdated lk_time_policy_updated = 196615;              // 0x00030007, SEAM-06 (§3.15.5)
     TopMembershipChanged top_membership_changed = 393217;             // 0x00060001, SEAM-11 (S6.23 M6b-1)
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
@@ -575,6 +577,16 @@ message MgtNamespaceKeyRewrapStep {
 message MgtDevmodeTestClockFrontierDiscarded {
   uint64 generation = 1;                        // the discarded frontier's generation, at least 1
   bytes node = 2;                               // 16 B: the node whose storage discarded it, never all zero
+}
+
+// mgt.devmode.test_clock_script_set (test-clock slice (c); owner ruling "(C)" of 19 November 2026): a development
+// session's test-clock script, accepted by the card's storage, written by the agent on its J1 node stream after
+// storage's answer and before the route's. Only what storage confirmed: never the steps themselves.
+message MgtDevmodeTestClockScriptSet {
+  bytes node = 1;                               // 16 B: the node whose storage holds the script, never all zero
+  uint64 epoch = 2;                             // the development epoch storage holds it for, at least 1
+  uint32 step_count = 3;                        // the held script's steps, at most 16
+  int64 offset_ms = 4;                          // the held script's offset from the real clock, ms (0 is a real value)
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -867,6 +879,16 @@ message ConDevSessionFault {
 message LkWriterLockBroken {
   string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
   uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
+}
+
+// lk.time_policy.updated: a super administrator replaced the cluster's trusted-time policy (SEAM-06 §3.15.5; nv-stx3's
+// ruling of 20 November 2026), committed by CP-019 in the policy's own compare-and-swap transaction (T2). The actor is
+// the envelope's; never a source's id, endpoint, trust anchor or operator name.
+message LkTimePolicyUpdated {
+  uint64 old_generation = 1;                    // the stored generation before; 0: no policy was stored
+  uint64 new_generation = 2;                    // old_generation + 1, at least 1
+  uint32 source_count = 3;                      // 1-16, the stored policy's sources
+  uint32 operator_count = 4;                    // 2..=source_count, its distinct operators
 }
 
 // --- SEAM-18 members ---

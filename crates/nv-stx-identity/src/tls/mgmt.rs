@@ -369,3 +369,51 @@ pub fn mgmt_client_config(pin: MgmtPin) -> Result<ClientConfig, TlsConfigError> 
     cfg.alpn_protocols = MGMT_ALPN.iter().map(|p| p.to_vec()).collect();
     Ok(cfg)
 }
+
+/// (S4.14 keys-list e2e) [`mgmt_client_config`] for a service caller of `agent.mgmt` (SEAM-13 §3.13.1 rule 2: CP-023's
+/// `plugin-worker/q/cp-023` on E-23): the same server pin, and the caller's own `svc` chain (`chain`, DER, leaf first)
+/// presented as the client certificate, signed by `key` inside its key store (INV-ID-14). Resumption is disabled: each
+/// request is one fresh handshake under the current leaf, so a revoked or rotated leaf never rides an old session.
+///
+/// # Errors
+/// [`TlsConfigError::Rustls`] if rustls refuses the protocol and provider combination.
+pub fn mgmt_client_config_with_leaf(
+    pin: MgmtPin,
+    chain: Vec<CertificateDer<'static>>,
+    key: KeyStoreTlsKey,
+) -> Result<ClientConfig, TlsConfigError> {
+    let certified = Arc::new(CertifiedKey::new(chain, Arc::new(key)));
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(mgmt_crypto_provider()))
+        // SEAM-13 INV-ID-30: TLS 1.3 only.
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Rustls)?
+        // SEAM-13 INV-ID-54: the server is authenticated by the pin alone; verification is not disabled
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MgmtPinVerifier::new(pin)))
+        .with_client_cert_resolver(Arc::new(FixedLeaf(certified)));
+    // SEAM-13 INV-ID-21: the client never sends early data.
+    cfg.enable_early_data = false;
+    cfg.key_log = Arc::new(NoKeyLog);
+    cfg.resumption = rustls::client::Resumption::disabled();
+    // the service routes speak HTTP/1.1 (one of MGMT_ALPN): offering only it never lands a caller on h2
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+/// Always presents the one chain and key (the caller's own leaf), whatever the server's hints.
+#[derive(Debug)]
+struct FixedLeaf(Arc<CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for FixedLeaf {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
