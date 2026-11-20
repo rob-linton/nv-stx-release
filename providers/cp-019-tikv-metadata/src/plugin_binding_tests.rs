@@ -118,6 +118,7 @@ fn req(binding: u8, hooks: &[u32]) -> BindingCreate {
             .collect(),
         settings: None,
         schema_digest: SCHEMA,
+        output: None,
     }
 }
 
@@ -210,6 +211,8 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
     assert_eq!(b.installation_id, INSTALL.to_vec());
     // the binding pins the installation's schema digest (the route body carries none)
     assert_eq!(b.schema_digest, SCHEMA.to_vec());
+    // field 30: the creator is the verified dispatch's principal, the scope's own actor
+    assert_eq!(b.creator().unwrap(), Some(actor(OWNER)));
     let head = mem
         .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
         .unwrap();
@@ -429,6 +432,124 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
     assert_ne!(planted, before);
 }
 
+/// S3.5 (b): a store whose transactions run the real `ScopeGate` (as `TikvTxn` does), with bucket [`BK`] of namespace
+/// [`A`] owned by [`OWNER`], the installation, and the DestinationGrant `g` that the namespace owner created through
+/// CP-019's own create for `grant_bucket` of [`A`] (a second bucket, when it is not [`BK`]).
+fn gated_store(g: u8, grant_bucket: u8) -> Mem {
+    let mem = Mem::gated();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s, BK, b"photos", 0x50))).unwrap();
+    if grant_bucket != BK {
+        block_on(create_bucket(
+            &mem,
+            &create(&s, grant_bucket, b"derived", 0x51),
+        ))
+        .unwrap();
+    }
+    install(&mem, [1; 16], &installation());
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, grant_bucket, g, 0x60),
+    ))
+    .unwrap();
+    mem
+}
+
+/// S3.5 (b) ALLOW (tenancy): an output grant of the binding's own namespace covering its bucket and release is checked
+/// under the BindingAdmin gate, read with a lock, and stored as field 17; the binding reads back with the grant, and its
+/// value header names `md.binding-output` (0x0008).
+#[test]
+fn s35b_an_own_grant_covering_the_bucket_is_stored_and_read_back() {
+    let mem = gated_store(0xD8, BK);
+    let s = bscope([1; 16], OWNER);
+    let r = BindingCreate {
+        output: Some(grant_id(0xD8)),
+        ..req(0xB1, &[1, 8])
+    };
+    let c = run(&mem, &s, &r, &idem(OWNER, 1, 0xD1), true).unwrap();
+    assert!(!c.replayed);
+    let key = PluginBindingKey::binding(bucket(BK), c.binding, 1).unwrap();
+    let b = mem.get::<PluginBinding>(&s, &key).unwrap().record;
+    assert_eq!(b.output.unwrap().grant().unwrap(), grant_id(0xD8));
+    let raw = key.encode(&s).unwrap();
+    let (kh, _) = validate_key(&raw).unwrap();
+    let header = decode_value(&kh, &mem.snapshot()[&raw], crate::authority::KNOWN_CAPS)
+        .unwrap()
+        .header;
+    // md.binding-output (field 17) and md.binding-created-by (field 30, every create stamps its creator)
+    assert_eq!(header.required_caps, vec![0x0008, 0x0009]);
+    // the grant was read with a lock (a concurrent revoke conflicts with this commit)
+    let gk = DestinationGrantKey {
+        grant: grant_id(0xD8),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(mem.read_log().contains(&(gk, true)));
+    // a binding created without output stores none and its header names no capability
+    let c2 = run(&mem, &s, &req(0xB2, &[8]), &idem(OWNER, 2, 0xD2), true).unwrap();
+    let key2 = PluginBindingKey::binding(bucket(BK), c2.binding, 1).unwrap();
+    assert_eq!(
+        mem.get::<PluginBinding>(&s, &key2).unwrap().record.output,
+        None
+    );
+}
+
+/// S3.5 (b) DENY (tenancy), each with nothing written: another namespace's grant of the same ID (its owner created it
+/// for its own bucket; the scope cannot name its key) and an absent grant are the concealed 404; a grant of this
+/// namespace for another bucket, and a revoked grant of this bucket, are `MGT_FIELD_INVALID`.
+#[test]
+fn s35b_a_foreign_or_non_covering_grant_is_refused_and_nothing_written() {
+    let s = bscope([1; 16], OWNER);
+    let with = |g: u8| BindingCreate {
+        output: Some(grant_id(g)),
+        ..req(0xB1, &[1])
+    };
+    // another namespace's grant: namespace B's owner grants its own bucket under the same grant ID
+    let mem = gated_store(0xD9, BK);
+    let sb = scope(B, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&sb, BK, b"photos", 0x52))).unwrap();
+    let cgb = scope(B, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cgb, BK, 0xE1, 0x61),
+    ))
+    .unwrap();
+    assert!(
+        grant_of(&mem, &cgb, 0xE1).is_some(),
+        "harness: B's grant exists"
+    );
+    let before = mem.snapshot();
+    for g in [0xE1, 0xE3] {
+        assert_eq!(
+            code(run(&mem, &s, &with(g), &idem(OWNER, 1, 0xD1), true)),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "grant {g:#x}"
+        );
+        assert_eq!(mem.snapshot(), before, "grant {g:#x}");
+    }
+    // a grant of this namespace for another bucket
+    let mem = gated_store(0xE2, 0x31);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(run(&mem, &s, &with(0xE2), &idem(OWNER, 1, 0xD1), true)),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    );
+    assert_eq!(mem.snapshot(), before);
+    // a revoked grant of this bucket
+    let mem = gated_store(0xE4, BK);
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    block_on(revoke_destination_grant(&mem, &revoke(&rv, BK, 0xE4, 0x62)))
+        .unwrap()
+        .unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        code(run(&mem, &s, &with(0xE4), &idem(OWNER, 1, 0xD1), true)),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
 // S2.7 task 3 slice 3: the owner's enable and disable (`change_binding`).
 
 use crate::plugin_binding::{
@@ -537,7 +658,7 @@ fn coupling_of(before: &BTreeMap<Vec<u8>, Vec<u8>>, after: &BTreeMap<Vec<u8>, Ve
         match (before.get(k), after.get(k)) {
             (b, Some(a)) if b != Some(a) => {
                 let (kh, _) = validate_key(k).unwrap();
-                let v = decode_value(&kh, a, &[]).unwrap();
+                let v = decode_value(&kh, a, crate::authority::KNOWN_CAPS).unwrap();
                 puts.push((
                     k.clone(),
                     v.header.schema_id,
@@ -852,7 +973,9 @@ fn plant_binding(mem: &Mem, key_bucket: u8, owner_namespace: u8, b: &PluginBindi
         owner_tenant: [1; 16],
         owner_namespace: [owner_namespace; 16],
         record_revision: 1,
-        required_caps: Vec::new(),
+        // the capabilities the record's own fields require, as the broker's writer stamps them (a planted row is
+        // wrong only where the test means it to be)
+        required_caps: <PluginBinding as Record>::required_caps(b),
         ext: Vec::new(),
     };
     let (kh, _) = validate_key(&stamped_key).unwrap();
