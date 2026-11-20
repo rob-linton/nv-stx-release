@@ -1373,6 +1373,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
         *claim_host.password_policy(),
     );
+    // S4.19 T1 slice 5: a system-role caller's tenant reads are recorded through this node's J1 audit-only door
+    let system_read_audit =
+        mgmt::system_read_audit::journal_sink(claim_host.store.clone(), claim_host.node);
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
@@ -1414,6 +1417,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     let s = mode.as_deref()?.state();
                     (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
                 }))
+                // S4.19 T1 slice 5: the allowed record is durable before the 200, or the read is refused
+                .with_system_read_audit(system_read_audit)
             })))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW

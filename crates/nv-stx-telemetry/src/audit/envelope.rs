@@ -306,6 +306,8 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_SYSTEM_READ_ALLOWED, &MGT_MEMBER),
+        (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
@@ -351,6 +353,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
+        (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
@@ -480,6 +483,9 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
+        Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
+        Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
+        Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
@@ -1354,6 +1360,53 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.claim_id), "details.claim_id")?;
             ensure(m.secret_generation >= 1, "details.secret_generation")
         }
+        Details::AuzSystemReadAllowed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.19 T1 slice 5) the granting binding by its 16-byte ID, never a name
+            ensure(id16(&m.binding_id), "details.binding_id")?;
+            // a get names its tenant and no count; a list names no tenant and its count (0-256); (S4.19 T1 slice 6) the
+            // namespace list names its tenant and its count, the namespace get its tenant and its namespace: each route's
+            // shape, by the operation the record names (any other operation is refused)
+            let shape = match m.common.as_ref().map(|c| c.operation_name.as_str()) {
+                Some("tenants.get") => Some((true, false, false)),
+                Some("tenants.list") => Some((false, true, false)),
+                Some("tenants.namespaces.list") => Some((true, true, false)),
+                Some("namespaces.get") => Some((true, false, true)),
+                _ => None,
+            };
+            let Some((tenant, counted, namespace)) = shape else {
+                return ensure(false, "details.common.operation_name");
+            };
+            ensure(
+                (if tenant {
+                    id16(&m.tenant_id)
+                } else {
+                    m.tenant_id.is_empty()
+                }) && match m.returned {
+                    Some(n) => counted && n <= 256,
+                    None => !counted,
+                },
+                "details.tenant_id",
+            )?;
+            ensure(
+                if namespace {
+                    id16(&m.namespace_id)
+                } else {
+                    m.namespace_id.is_empty()
+                },
+                "details.namespace_id",
+            )
+        }
+        Details::AuzSystemReadDenied(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                !matches!(
+                    proto::AuzSystemReadDenial::try_from(m.reason),
+                    Err(_) | Ok(proto::AuzSystemReadDenial::Unspecified)
+                ),
+                "details.reason",
+            )
+        }
         Details::MgtLocalOnlyRefused(m) => {
             common_ok(m.common.as_ref())?;
             ensure(!m.route.is_empty() && m.route.len() <= 128, "details.route")?;
@@ -1653,6 +1706,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
         Details::TopMembershipChanged(m) => membership_changed_ok(m),
+        Details::AdmBudgetGrantIssued(g) => {
+            // SEAM-18 INV-TEL-54: (S4.19 T3, nv-stx3's ruling of 18 November 2026) ids only, each a 16-byte SEAM-02 id
+            // that is never all zero, and a generation of at least 1; never a limit value or an amount
+            ensure(id16(&g.tenant_id), "details.tenant_id")?;
+            ensure(id16(&g.namespace_id), "details.namespace_id")?;
+            ensure(id16(&g.grant_id), "details.grant_id")?;
+            ensure(g.grant_generation >= 1, "details.grant_generation")?;
+            ensure(id16(&g.actor), "details.actor")
+        }
         Details::LkWriterLockBroken(b) => {
             ensure(
                 (1..=1024).contains(&b.reason.len())
@@ -2187,6 +2249,48 @@ fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `adm.budget_grant.issued` (S4.19 T3; nv-stx3's ruling of 18 November 2026): the infrastructure T2 stream at system
+/// scope, partition 0, and a system-scope target, so no tenant or namespace appears outside `details` (SEAM-18 0.16);
+/// the actor is the PUT's principal, the one `details.actor` names.
+fn budget_grant_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let system = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| {
+            matches!(
+                proto::ScopeKind::try_from(s.kind),
+                Ok(proto::ScopeKind::System)
+            )
+        })
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        system(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::T2 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition == [0, 0]),
+        "stream.partition",
+    )?;
+    ensure(
+        system(ev.target.as_ref().and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    let actor = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::AdmBudgetGrantIssued(g)) => &g.actor,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::Principal(p)) if p.principal_id == *actor
+        ),
+        "details.actor",
+    )
+}
+
 /// `ext.hook.denied` (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition, the
 /// outcome denied with the details' `refusal_code`, storage's own system actor and the refused request's `RequestId`.
 /// A key's record has the namespace's scope on its stream and target (the forwarder's T1 stream); an overflow record
@@ -2249,6 +2353,9 @@ fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
+    }
+    if ev.kind_code == kinds::ADM_BUDGET_GRANT_ISSUED {
+        return budget_grant_rules(ev);
     }
     if ev.kind_code == kinds::EXT_HOOK_DENIED {
         return hook_denied_rules(ev);

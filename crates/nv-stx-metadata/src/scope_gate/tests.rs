@@ -211,6 +211,20 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
+    // builds it
+    if purpose == ScopePurpose::TenantInventoryRead {
+        return MetadataScope::for_test_tenant_inventory_read(
+            Some(tenant()),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        );
+    }
+    // (S4.19 T1 slice 5, purpose 44) the system inventory read is the System's Administrative scope, no tenant, as its
+    // product constructor builds it
+    if purpose == ScopePurpose::SystemInventoryRead {
+        return MetadataScope::for_test_system_inventory_read(None, deadline());
+    }
     // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
@@ -1122,15 +1136,20 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x06, Get | Scan)
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
-                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either; (S4.19 metering-on
-                    // follow-up) UsageDelta 0x64 by range read only
+                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put of 0x03, any delete of either
+                    // (S4.19 T3) and the grant install: GrantInstance 0x62 get and put, a 0x61 put (the key pins of
+                    // `tests_budget_grant.rs` keep it to the scope's own 0x03 shards; a bucket shard put stays refused
+                    // below); still no delete of either. (S4.19 T3 orchestration) the `/limits` read's range read of
+                    // 0x62 (`scan_of` keeps it to a namespace target); (S4.19 metering-on follow-up) UsageDelta 0x64
+                    // by range read only
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
                             | (0x70, Put)
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
-                            | (0x61, Get | Scan)
+                            | (0x61, Get | Put | Scan)
+                            | (0x62, Get | Put | Scan)
                             | (0x64, Scan)
                     ),
                     _ => false,
@@ -1144,8 +1163,9 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    // 12 administrative + 10 namespace (S4.19 metering-on follow-up: + UsageDelta 0x64 range read)
-    assert_eq!(admitted, 22);
+    // 12 administrative + 14 namespace (S4.19 T3: + 0x61 put, 0x62 get/put/scan; S4.19 metering-on follow-up:
+    // + UsageDelta 0x64 range read)
+    assert_eq!(admitted, 26);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1228,11 +1248,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         use crate::records::quota::UsageCounterShard;
         use nv_stx_types::id::BucketId;
         let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
-        let counter = UsageCounterShardKey {
-            bucket,
-            dimension: 0x0004,
-            shard: 0,
-        };
+        let counter = UsageCounterShardKey::bucket(bucket, 0x0004, 0);
         g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
             .unwrap();
         g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
@@ -1450,11 +1466,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     use crate::records::quota::UsageCounterShard;
     let s = scope(ScopePurpose::MeteringReconcile, 2);
     let mut g = ScopeGate::new(&s).unwrap();
-    let shard = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([3; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    };
+    let shard = UsageCounterShardKey::bucket(BucketId::from_bytes([3; 16]).unwrap(), 1, 0);
     let own = shard.encode(&s).unwrap();
     // ALLOW
     g.get::<UsageCounterShard>(&own).unwrap();
@@ -1595,6 +1607,7 @@ every_purpose! {
     BackupPolicyAdmin,
     BackupRead,
     BindingAdmin,
+    BudgetGrantAdmin,
     BucketAdmin,
     BucketOwnershipAdmin,
     Catalog,
@@ -1626,7 +1639,9 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantInventoryRead,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2103,6 +2118,18 @@ mod installation_admin;
 #[path = "tests_retire_census.rs"]
 mod retire_census;
 
+// (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
+#[path = "tests_inventory.rs"]
+mod inventory;
+
+// (S4.19 T1 slice 5, purpose 44) the SystemInventoryRead scope
+#[path = "tests_system_inventory.rs"]
+mod system_inventory;
+
+// (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
+#[path = "tests_limits_scan.rs"]
+mod limits_scan;
+
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
@@ -2192,3 +2219,11 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
 }
+
+// S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
+#[path = "tests_budget_grant.rs"]
+mod budget_grant;
+
+// S4.19 T3 user grant: the kind-0x02 BudgetGrantAdmin pins, the TenantUser writer and the user install
+#[path = "tests_user_grant.rs"]
+mod user_grant;

@@ -194,6 +194,8 @@ fn put_in(
     patch: &LimitsPatch,
     key: &ProfileIdempotency,
 ) -> Result<NamespaceLimitsWritten, MdError> {
+    // (S4.19 T3) the enforced-first steps' scopes, of the same tenant, namespace and actor as `s`
+    let steps = crate::budget_grant::tests::Steps::of(s);
     block_on(put_namespace_limits(
         mem,
         &PutScopeLimitsRequest {
@@ -203,6 +205,7 @@ fn put_in(
             registry: &DimensionRegistry::production(),
             idem: key,
         },
+        &steps.enforce(),
         audit_of,
     ))
 }
@@ -261,9 +264,31 @@ fn rows_of(mem: &Mem, family: u8) -> usize {
         })
         .count()
 }
-/// (T1 audit rows, idempotency records) stored.
+/// The stored namespace-domain OutboxEvent `0x70` rows of `class`.
+pub(crate) fn events_of(mem: &Mem, class: nv_stx_metadata::outbox::EventClass) -> usize {
+    mem.snapshot()
+        .iter()
+        .filter(|(k, _)| {
+            nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| {
+                h.family == 0x70 && h.domain == nv_stx_metadata::key::DomainClass::Namespace
+            })
+        })
+        .filter(|(k, v)| {
+            crate::authority::decode_record::<nv_stx_metadata::records::outbox::OutboxEvent>(k, v)
+                .unwrap()
+                .record
+                .r#type
+                == nv_stx_metadata::records::outbox::event_type(class)
+        })
+        .count()
+}
+/// (T1 audit rows, idempotency records) stored: the `audit.required` events only (S4.19 T3 follow-up: an install's
+/// `limits.changed` shares partition 0 and is counted on its own).
 fn audit_and_records(mem: &Mem) -> (usize, usize) {
-    (rows_of(mem, 0x70), rows_of(mem, 0x0B))
+    (
+        events_of(mem, nv_stx_metadata::outbox::EventClass::AuditRequired),
+        rows_of(mem, 0x0B),
+    )
 }
 
 #[test]
@@ -273,15 +298,25 @@ fn allow_a_namespace_ceiling_within_its_tenants_with_one_t1_row_per_commit() {
     assert_eq!(read(&mem, Some(2)).generation, 0);
     seed_tenant(&mem, 1000);
     assert_eq!(read(&mem, None).generation, 1);
-    for (g, max) in [(0, 1000), (1, 400)] {
+    // (S4.19 T3) both within the tenant's 1000, raised rather than lowered: the namespace's grant follows each change
+    // enforced-first, and a lowered ceiling is a grant decrease, refused until reclaim exists (budget_grant_tests)
+    for (g, max) in [(0, 400), (1, 1000)] {
         let w = put(&mem, Some(2), g, &bytes(max)).unwrap();
         assert_eq!((w.generation, w.replayed), (g + 1, false));
         assert_eq!(w.audit.partition, 0);
         // exactly one T1 row and one idempotency record per committed change
         assert_eq!(audit_and_records(&mem), (g as usize + 1, g as usize + 1));
+        // and (S4.19 T3 follow-up) one limits.changed per install: each raise installs a new grant generation
+        assert_eq!(
+            events_of(&mem, nv_stx_metadata::outbox::EventClass::LimitsChanged),
+            g as usize + 1
+        );
     }
     let n = read(&mem, Some(2));
-    assert_eq!((n.generation, ceiling(&n)), (2, Some(LimitValue::Max(400))));
+    assert_eq!(
+        (n.generation, ceiling(&n)),
+        (2, Some(LimitValue::Max(1000)))
+    );
     // the stored document records the scope's CommitId, under the tenant's administrative header
     let s = limits_scope(Some(2), 0x70);
     let doc = mem

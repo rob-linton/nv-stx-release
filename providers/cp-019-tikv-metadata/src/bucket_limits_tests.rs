@@ -396,13 +396,9 @@ fn a_stored_document_this_binary_cannot_read_is_refused_never_defaulted() {
 /// writes it (below the fold).
 fn plant_shard(mem: &Mem, b: u8, shard: u16, committed: i64, coverage: u32) {
     let s = scope(A, OWNER, None);
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    }
-    .encode(&s)
-    .unwrap();
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard)
+        .encode(&s)
+        .unwrap();
     let body = UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
@@ -436,11 +432,7 @@ fn shard_of(mem: &Mem, b: u8, shard: u16) -> Option<(i64, u32, bool)> {
     let s = scope(A, OWNER, None);
     mem.get::<UsageCounterShard>(
         &s,
-        &UsageCounterShardKey {
-            bucket: bucket(b),
-            dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-            shard,
-        },
+        &UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard),
     )
     .map(|v| (v.record.committed, v.record.coverage, v.record.sealed))
 }
@@ -578,13 +570,9 @@ fn s419_a_limit_folds_the_buckets_deltas_into_shard_zero() {
 
 /// The §3.5 `schema_version` of the value stored at bucket `b`'s shard `shard` in namespace [`A`].
 fn stored_version(mem: &Mem, b: u8, shard: u16) -> u16 {
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    }
-    .encode(&scope(A, OWNER, None))
-    .unwrap();
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard)
+        .encode(&scope(A, OWNER, None))
+        .unwrap();
     let (kh, _) = validate_key(&key).unwrap();
     let bytes = mem.snapshot().get(&key).cloned().unwrap();
     nv_stx_metadata::value::decode_value(&kh, &bytes, &[])

@@ -77,10 +77,7 @@ fn reservation(md: &Mem, ctx: &RequestContext, bucket: BucketId, id: [u8; 16]) -
     read::<QuotaReservation>(
         md,
         ctx,
-        &QuotaReservationKey {
-            bucket,
-            reservation: ReservationId::from_bytes(id).unwrap(),
-        },
+        &QuotaReservationKey::bucket(bucket, ReservationId::from_bytes(id).unwrap()),
     )
     .is_some()
 }
@@ -226,6 +223,26 @@ fn a_put_over_the_limit_is_refused_and_one_under_it_goes_through() {
     let fits = case_at(0x13, b"photos/c.jpg", 40);
     put(&md, &ctx, &fits, [0x53; 16]);
     assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+}
+
+/// S4.19 T3 PRESERVE: the namespace grant's shards carry an allowance, a fence and a constraint generation, but a
+/// BUCKET shard written by W1 and by E8 still carries all three as 0 (R2: one shard, no allowance), whatever a
+/// namespace grant holds.
+#[test]
+fn s419_t3_a_bucket_shard_still_carries_no_allowance_fence_or_generation() {
+    let (md, ctx, b) = limited(100);
+    let c = Case::new(0x11, 0x61, &[60]);
+    let zeros = |md: &Mem| {
+        let s = read::<UsageCounterShard>(md, &ctx, &shard_key(b))
+            .unwrap()
+            .record;
+        (s.allowance, s.fence, s.constraint_generation)
+    };
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap().unwrap();
+    assert_eq!(zeros(&md), (0, 0, 0), "after W1");
+    publish(&md, &ctx, &c, Some(q)).unwrap();
+    assert_eq!(zeros(&md), (0, 0, 0), "after E8");
+    assert_eq!(shard(&md, &ctx, b), Some((60, 0)));
 }
 
 /// XO ruling (11 November 2026), DENY + ALLOW: a derived output takes a PUT's bucket-limits decision ([`derived`]).
@@ -380,10 +397,7 @@ fn f7_an_abandoned_reservation_carries_an_expiry_past_its_puts_deadline() {
     let r = read::<QuotaReservation>(
         &md,
         &ctx,
-        &QuotaReservationKey {
-            bucket: b,
-            reservation: ReservationId::from_bytes(RES).unwrap(),
-        },
+        &QuotaReservationKey::bucket(b, ReservationId::from_bytes(RES).unwrap()),
     )
     .unwrap()
     .record;
@@ -409,10 +423,7 @@ fn reservation_record(
     read::<QuotaReservation>(
         md,
         ctx,
-        &QuotaReservationKey {
-            bucket,
-            reservation: ReservationId::from_bytes(id).unwrap(),
-        },
+        &QuotaReservationKey::bucket(bucket, ReservationId::from_bytes(id).unwrap()),
     )
     .unwrap()
     .record
@@ -530,12 +541,9 @@ fn f7_a_reservation_written_before_expiries_is_released() {
     r.expires_tso_ms = 0;
     let mut body = Vec::new();
     r.encode_body(&mut body).unwrap();
-    let k = QuotaReservationKey {
-        bucket: b,
-        reservation: ReservationId::from_bytes(RES).unwrap(),
-    }
-    .encode(&scope(&ctx))
-    .unwrap();
+    let k = QuotaReservationKey::bucket(b, ReservationId::from_bytes(RES).unwrap())
+        .encode(&scope(&ctx))
+        .unwrap();
     md.0.lock().unwrap().rows.insert(k, (body, 9));
     assert_eq!(sweep(&md, &ctx).released, 1);
     assert_eq!(shard(&md, &ctx, b), Some((0, 0)));
@@ -830,16 +838,8 @@ fn delete_of(
 fn shards_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> Vec<(u16, i64, u32, bool)> {
     (0..64u16)
         .filter_map(|s| {
-            read::<UsageCounterShard>(
-                md,
-                ctx,
-                &UsageCounterShardKey {
-                    bucket,
-                    dimension: DIMENSION,
-                    shard: s,
-                },
-            )
-            .map(|v| (s, v.record.committed, v.record.coverage, v.record.sealed))
+            read::<UsageCounterShard>(md, ctx, &UsageCounterShardKey::bucket(bucket, DIMENSION, s))
+                .map(|v| (s, v.record.committed, v.record.coverage, v.record.sealed))
         })
         .collect()
 }
@@ -891,13 +891,9 @@ fn plant_shard(
     };
     let mut b = Vec::new();
     body.encode_body(&mut b).unwrap();
-    let k = UsageCounterShardKey {
-        bucket,
-        dimension: DIMENSION,
-        shard,
-    }
-    .encode(&scope(ctx))
-    .unwrap();
+    let k = UsageCounterShardKey::bucket(bucket, DIMENSION, shard)
+        .encode(&scope(ctx))
+        .unwrap();
     md.0.lock().unwrap().rows.insert(k, (b, 1));
 }
 
@@ -1285,13 +1281,9 @@ fn s419a_c_a_counter_conflict_on_delete_retries_then_slows_down_never_deleting_w
     let k = case_at(0x12, b"k", 10);
     put_on(&md, &ctx, &k, [0x52; 16]);
     assert_eq!(sum_of(&md, &ctx, b), 10);
-    let shard5 = UsageCounterShardKey {
-        bucket: b,
-        dimension: DIMENSION,
-        shard: 5,
-    }
-    .encode(&scope(&ctx))
-    .unwrap();
+    let shard5 = UsageCounterShardKey::bucket(b, DIMENSION, 5)
+        .encode(&scope(&ctx))
+        .unwrap();
     let (rows, begins, commits) = {
         let mut s = md.0.lock().unwrap();
         s.held.insert(shard5.clone());
@@ -1425,11 +1417,7 @@ fn s419a_med3_shards_are_written_as_v1_unless_a_v2_field_is_set() {
         let s = read::<UsageCounterShard>(
             &md,
             &ctx,
-            &UsageCounterShardKey {
-                bucket: b,
-                dimension: DIMENSION,
-                shard,
-            },
+            &UsageCounterShardKey::bucket(b, DIMENSION, shard),
         )
         .unwrap();
         <UsageCounterShard as Record>::schema_version(&s.record)

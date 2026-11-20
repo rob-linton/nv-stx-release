@@ -51,9 +51,36 @@
       "actions": [
         "mgmt:tenants.limits.update",
         "mgmt:system.role_bindings.create",
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get",
         "mgmt:tenants.users.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000107",
+      "name": "tenant.admin",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "actions": [
+        "mgmt:tenants.users.limits.update"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000105",
+      "name": "system.read-only",
+      "scope_kind": "system",
+      "system_only": true,
+      "actions": [
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get"
       ],
       "never_combined_with": []
     }

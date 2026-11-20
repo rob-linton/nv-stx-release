@@ -458,6 +458,26 @@ def superseded_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+K_BUDGET_GRANT_ISSUED = 0x0007001B  # S4.19 T3: adm.budget_grant.issued
+
+
+def budget_grant_rules(ev):
+    """adm.budget_grant.issued (S4.19 T3; nv-stx3's ruling of 18 November 2026): the infrastructure T2 stream at system
+    scope, partition 0, and a system-scope target, so no tenant or namespace appears outside details (SEAM-18 0.16);
+    the actor is the PUT's principal, the one details.actor names."""
+    system = lambda s: s is not None and s.get("kind", 0) == 1  # noqa: E731
+    st = ev.get("stream", {})
+    need(system(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 2, "stream.stream_kind")
+    need(st.get("partition", b"") == b"\x00\x00", "stream.partition")
+    need(system(ev.get("target", {}).get("scope")), "target.scope")
+    g = ev.get("details", {}).get("adm_budget_grant_issued")
+    if g is None:
+        raise Reject("Missing(details)")
+    a = ev.get("actor", {})
+    need("principal" in a and a["principal"].get("principal_id", b"") == g.get("actor", b""), "details.actor")
+
+
 K_HOOK_DENIED, HOOK_DENIED_ACTION = 0x00080015, 132  # ext.hook.denied (S3.7 task 4b; nv-stx3, 18 November 2026)
 
 
@@ -493,6 +513,9 @@ def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
         superseded_rules(ev)
+        return
+    if ev.get("kind_code") == K_BUDGET_GRANT_ISSUED:
+        budget_grant_rules(ev)
         return
     if ev.get("kind_code") == K_HOOK_DENIED:
         hook_denied_rules(ev)
@@ -565,6 +588,25 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("secret_generation", 0) >= 1, "details.secret_generation")
+    elif name == "auz_system_read_allowed":
+        # S4.19 T1 slice 5: the granting binding by its 16-byte ID; a get names its tenant and no count, a list no
+        # tenant and its count (0-256)
+        # S4.19 T1 slice 6: each route's shape by the operation the record names: the namespace list names its tenant
+        # and its count, the namespace get its tenant and its namespace; any other operation is refused
+        common_ok(m.get("common"))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        shape = {"tenants.get": (True, False, False), "tenants.list": (False, True, False),
+                 "tenants.namespaces.list": (True, True, False), "namespaces.get": (True, False, True)}
+        op = m["common"].get("operation_name", "")
+        need(op in shape, "details.common.operation_name")
+        tenant, counted, namespace = shape[op]
+        t, n, ns = m.get("tenant_id", b""), m.get("returned"), m.get("namespace_id", b"")
+        need((id16(t) if tenant else t == b"") and ((n is not None and n <= 256) if counted else n is None),
+             "details.tenant_id")
+        need(id16(ns) if namespace else ns == b"", "details.namespace_id")
+    elif name == "auz_system_read_denied":
+        common_ok(m.get("common"))
+        need(m.get("reason", 0) in (1, 2, 3, 4), "details.reason")
     elif name == "mgt_local_only_refused":
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
@@ -802,6 +844,13 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "adm_budget_grant_issued":
+        # S4.19 T3 (nv-stx3's ruling of 18 November 2026): ids only, each a 16-byte SEAM-02 id never all zero, and a
+        # generation of at least 1; never a limit value or an amount
+        for f in ("tenant_id", "namespace_id", "grant_id"):
+            need(id16(m.get(f, b"")), f"details.{f}")
+        need(m.get("grant_generation", 0) >= 1, "details.grant_generation")
+        need(id16(m.get("actor", b"")), "details.actor")
     elif name == "top_membership_changed":
         # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
         # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
@@ -1259,6 +1308,16 @@ ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved within one namespace; MGT audit_code 120
 K_BUCKET_OWNERSHIP_TRANSFERRED, BUCKET_OWNERSHIP_TRANSFER = 0x0007001A, 120
 NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's target principal
+# S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
+K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
+TENANTS_GET, TENANTS_LIST = 127, 128
+# S4.19 T1 slice 6: the namespace reads, actions 129 tenants.namespaces.list and 130 namespaces.get
+TENANTS_NAMESPACES_LIST, NAMESPACES_GET = 129, 130
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026, code first under pilot): adm.budget_grant.issued, written by
+# CP-019 on the infrastructure T2 stream in a namespace limits PUT's issuing transaction; MGT audit code 122, a
+# non-route sub-step of metadata.namespace_limits.update (K_BUDGET_GRANT_ISSUED is with its kind rules, above)
+BUDGET_GRANT_ISSUE = 122
+BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 GrantId (0x00B1)
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
@@ -1668,6 +1727,20 @@ def goldens():
     ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
     ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
     g["top-membership-changed-self-added"] = ev
+    # S4.19 T3: adm.budget_grant.issued, CP-019 issuing a namespace's BudgetGrant at generation 3 in a namespace limits
+    # PUT's infrastructure transaction: the infrastructure T2 stream (system scope, partition 0; no tenant or namespace
+    # outside details), the PUT's principal as the actor, the grant as the target, action 122; details ids only
+    ev = base(177, K_BUDGET_GRANT_ISSUED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "budget_grant",
+                      "resource_id": BUDGET_GRANT},
+              action=BUDGET_GRANT_ISSUE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"adm_budget_grant_issued": {"tenant_id": TENANT, "namespace_id": NAMESPACE,
+                                                 "grant_id": BUDGET_GRANT,
+                                                 "grant_generation": 3, "actor": PRINCIPAL}}
+    g["kind-adm-budget-grant-issued"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2253,6 +2326,39 @@ def goldens():
               action=LOCAL_DEVELOPMENT_REQUALIFY, request_id=b"",
               details={"mgt_devmode_test_clock_frontier_discarded": {"generation": 7, "node": NODE}})
     g["kind-mgt-devmode-test-clock-frontier-discarded"] = ev
+    # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
+    # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
+    # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
+    # denied with the client's code and the real reason (internal only)
+    for n, name, action, target, details in (
+            (89, "kind-auz-system-read-allowed-get", TENANTS_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.get", origin=2), "binding_id": eid(189),
+                                          "tenant_id": REQ2}}),
+            (90, "kind-auz-system-read-allowed-list", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_allowed": {"common": common("tenants.list", origin=2), "binding_id": eid(190),
+                                          "returned": 0}}),
+            (91, "kind-auz-system-read-denied", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_denied": {"common": common("tenants.list", origin=2), "reason": 1}}),
+            # S4.19 T1 slice 6: the namespace list of one tenant (its tenant and its count) and the namespace get (the
+            # namespace's owner tenant and the namespace, in the one optional field 5 the tenant reads never carry)
+            (92, "kind-auz-system-read-allowed-namespaces-list", TENANTS_NAMESPACES_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.namespaces.list", origin=2),
+                                          "binding_id": eid(192), "tenant_id": REQ2, "returned": 1}}),
+            (93, "kind-auz-system-read-allowed-namespace-get", NAMESPACES_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "namespace", "resource_id": NAMESPACE},
+             {"auz_system_read_allowed": {"common": common("namespaces.get", origin=2), "binding_id": eid(193),
+                                          "tenant_id": REQ2, "namespace_id": NAMESPACE}})):
+        kind = K_AUZ_SYSTEM_READ_DENIED if "denied" in name else K_AUZ_SYSTEM_READ_ALLOWED
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=REQ, claim_class=3, target=target, details=details,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}})
+        if kind == K_AUZ_SYSTEM_READ_DENIED:
+            ev["outcome"] = {"denied": {"reason": "AUZ_DENIED"}}
+        g[name] = ev
     # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
     # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
     # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
@@ -2781,6 +2887,46 @@ def refusals(g):
            "Invalid(details.generation)", lambda e: e["details"][tcf].update(generation=0))
     mutate("refuse-test-clock-frontier-discarded-no-node", "kind-mgt-devmode-test-clock-frontier-discarded",
            "Invalid(details.node)", lambda e: e["details"][tcf].update(node=bytes(16)))
+    # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
+    # no count or a count past the cap, a denial with no reason or an unknown one
+    sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
+    mutate("refuse-system-read-no-binding", "kind-auz-system-read-allowed-get",
+           "Invalid(details.binding_id)", lambda e: e["details"][sra].update(binding_id=bytes(16)))
+    mutate("refuse-system-read-get-with-count", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-get-no-tenant", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=b""))
+    mutate("refuse-system-read-list-with-tenant", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=REQ2))
+    mutate("refuse-system-read-list-no-count", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-list-past-cap", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=257))
+    mutate("refuse-system-read-denied-no-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=0))
+    mutate("refuse-system-read-denied-unknown-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=5))
+    # S4.19 T1 slice 6: a namespace get without its namespace, its tenant or with a count; a namespace list without its
+    # tenant, without its count or naming a namespace; a tenant get naming a namespace; an operation of no system read
+    nsl, nsg = "kind-auz-system-read-allowed-namespaces-list", "kind-auz-system-read-allowed-namespace-get"
+    mutate("refuse-system-read-namespace-get-no-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].pop("namespace_id"))
+    mutate("refuse-system-read-namespace-get-zero-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=bytes(16)))
+    mutate("refuse-system-read-namespace-get-no-tenant", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespace-get-with-count", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-namespaces-list-no-tenant", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespaces-list-no-count", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-namespaces-list-with-namespace", nsl,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-tenant-get-with-namespace", "kind-auz-system-read-allowed-get",
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-unknown-operation", nsg, "Invalid(details.common.operation_name)",
+           lambda e: e["details"][sra]["common"].update(operation_name="namespaces.list"))
     # S3.6 slice 2: a tenant-user record naming no principal, a short credential, or an access key ID off its shape
     # (lowercase, or a 40-character secret-text-sized value)
     apc = "auz_principal_created"
@@ -3415,6 +3561,34 @@ def refusals(g):
            lambda e: mfd(e).update(release_tso=0))
     mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
            lambda e: mfd(e).pop("released_by"))
+    # S4.19 T3 (nv-stx3's ruling of 18 November 2026): adm.budget_grant.issued names ids only, each 16 bytes and never
+    # all zero, and a generation of at least 1; its envelope is the system-scope infrastructure T2 stream, partition 0,
+    # with a system-scope target (no tenant or namespace outside details) and the actor details.actor names
+    bg, bgd = "kind-adm-budget-grant-issued", lambda e: e["details"]["adm_budget_grant_issued"]
+    mutate("refuse-budget-grant-tenant-short", bg, "Invalid(details.tenant_id)",
+           lambda e: bgd(e).update(tenant_id=bytes([1] * 15)))
+    mutate("refuse-budget-grant-namespace-zero", bg, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(16)))
+    mutate("refuse-budget-grant-no-grant-id", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).pop("grant_id"))
+    mutate("refuse-budget-grant-grant-id-long", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).update(grant_id=BUDGET_GRANT + b"\x01"))
+    mutate("refuse-budget-grant-generation-zero", bg, "Invalid(details.grant_generation)",
+           lambda e: bgd(e).update(grant_generation=0))
+    mutate("refuse-budget-grant-actor-short", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=PRINCIPAL[:15]))
+    mutate("refuse-budget-grant-actor-not-the-principal", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=ACCOUNT))
+    mutate("refuse-budget-grant-namespace-stream", bg, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope={"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}))
+    mutate("refuse-budget-grant-tenant-target", bg, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope={"kind": 3, "tenant_id": TENANT}))
+    mutate("refuse-budget-grant-s1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=3, partition=b""))
+    mutate("refuse-budget-grant-partition-1", bg, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x01"))
+    mutate("refuse-budget-grant-on-j1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=4, partition=b""))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
