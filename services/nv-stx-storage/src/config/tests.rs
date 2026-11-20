@@ -2190,6 +2190,43 @@ fn product_config_takes_the_metering_switch_default_off() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// S6.29 P5 (q150): a product build reads `namespace_profiles.writer_lock_acquire`. ALLOW: absent and false are off,
+/// true is on. DENY: a value that is not a boolean is refused (exit 78), and every other bed switch in the table
+/// (`inline_max_bytes`, `get_whole_digest_on`, `content_type_index`, `size_index`) stays an unknown key in a product,
+/// never read.
+#[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
+#[test]
+fn s629_p5_product_config_reads_the_writer_lock_acquire_switch_only() {
+    assert!(
+        !parse_t(&file(values("p5-absent"), ROLE))
+            .expect("valid")
+            .writer_lock_acquire,
+        "absent is off"
+    );
+    for (tag, on) in [("p5-off", false), ("p5-on", true)] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p5-bad");
+    v["namespace_profiles"] = json!({ "writer_lock_acquire": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    for (tag, other) in [
+        ("p5-inline", json!({ "inline_max_bytes": 0 })),
+        ("p5-digest", json!({ "get_whole_digest_on": [] })),
+        ("p5-cti", json!({ "content_type_index": true })),
+        ("p5-size", json!({ "size_index": true })),
+    ] {
+        let mut v = values(tag);
+        v["namespace_profiles"] = other;
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{tag}");
+    }
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
