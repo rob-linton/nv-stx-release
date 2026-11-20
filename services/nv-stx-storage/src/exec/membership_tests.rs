@@ -171,6 +171,10 @@ impl MembershipPort for Record {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
+            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                &old,
+                victim.as_bytes(),
+            ),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -937,9 +941,15 @@ fn s623_m6a_a_heartbeating_member_is_never_released_and_a_silent_one_is() {
 #[test]
 fn s623_m6a_the_per_victim_rule_both_ways() {
     use super::membership::release_allowed;
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true) && release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(
+        release_allowed(false, true, true, false) && release_allowed(false, false, false, false)
+    );
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a member declaring windowless acks is never released
+    assert!(
+        !release_allowed(true, true, false, true) && !release_allowed(false, true, false, true)
+    );
 }
 
 /// S6.23 M6a XO test (1): a named-namespace bed (record `created_on_empty` false) whose seeded member never booted (no

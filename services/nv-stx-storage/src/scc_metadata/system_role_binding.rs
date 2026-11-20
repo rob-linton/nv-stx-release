@@ -17,7 +17,8 @@
 //!   `AUZ_ESCALATION_REJECTED`. Otherwise the system root ([`crate::scc_session::SessionResolveDeps::system_root`]),
 //!   system-home, `Active` at its session's generation, allowed by the same decision with its closed implicit set
 //!   (S4.2-D: `rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, this action only), is the first-grant ground, which CP-019 opens
-//!   only while its single-use marker is absent. Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
+//!   only while its single-use marker is absent, and only for `system.super-admin` (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D
+//!   items 2-4: any other role there is `AUZ_ESCALATION_REJECTED`). Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
 //!   `AUZ_TIME_UNTRUSTED`, a dependency code).
 //! - **Answer.** 201 with the binding ID as its 16-byte body, revision 1 and the encoded T2 `AuditRef` of its event in
 //!   the System administrative stream; a replay answers the same. `MD_AMBIGUOUS_COMMIT` carries the commit to reconcile
@@ -140,14 +141,20 @@ fn valid_now(h: &rbac::HeldBinding, now: Option<&ServedTime>) -> bool {
         })
 }
 
-/// SEAM-14 `may_grant` for a super administrator's grant of `system.super-admin` to `subject` until `not_after_ns`: the
-/// granter's own `Active` System bindings valid now (time-limited ones only on trusted time) are the sources; an expiry
-/// travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to its own expiry.
+/// SEAM-14 `may_grant` for a super administrator's grant of `role` to `subject` until `not_after_ns`, the real rule 6
+/// over the granter's bindings: every action of `role` must be covered by one DELEGABLE System binding of the granter
+/// (S5.8 slice 3). A `system.super-admin` grant is as #2942 had it; a `system.infrastructure-admin` grant is covered by a
+/// delegable super-admin binding, since super-admin holds every infrastructure-admin action (nv-stx7 SEAM-14 ruling
+/// 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas), and by nothing that lacks one (`ActionsNotCovered`) or is not
+/// delegable (`NonDelegableSource`). The granter's own `Active` System bindings valid now (time-limited ones only on trusted time)
+/// are the sources; an expiry travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to
+/// its own expiry.
 fn may_grant(
     rq: &SystemEvaluateRequest,
     facts: &SystemAuthzFacts,
     now: Option<&ServedTime>,
     subject: PrincipalId,
+    role: RoleId,
     not_after_ns: Option<u64>,
 ) -> Result<(), rbac::Escalation> {
     let with_expiry = |mut cs: Vec<Condition>, na: Option<u64>| {
@@ -190,8 +197,7 @@ fn may_grant(
     };
     let new = rbac::RoleBindingSpec {
         subject: rbac::Subject::Principal(subject),
-        role: RoleId::from_bytes(nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN)
-            .map_err(|_| rbac::Escalation::UnknownRole)?,
+        role,
         scope: ResourceScope::System,
         conditions: with_expiry(Vec::new(), not_after_ns),
         delegable: true,
@@ -207,19 +213,22 @@ pub(crate) fn grant_grounds(
     now: Option<&ServedTime>,
     root: Option<PrincipalId>,
     subject: PrincipalId,
+    role: RoleId,
     not_after_ns: Option<u64>,
 ) -> Result<SystemGrantGrounds, ErrorCode> {
     // the actor's own bindings first, with no implicit ground: an allow here is a super administrator's
     let by_binding = crate::scc_session::evaluate_system::decide_timed(rq, facts, now, None);
     match by_binding {
         // SEAM-14 INV-AUZ-17: (ruling item 4) a super administrator grants within its delegable authority only
-        Ok(SystemAnswer::Allow { .. }) => match may_grant(rq, facts, now, subject, not_after_ns) {
-            Ok(()) => Ok(SystemGrantGrounds::SuperAdmin),
-            Err(e) => {
-                tracing::info!(escalation = ?e, "SCC system role binding: may_grant refused");
-                Err(auz::AUZ_ESCALATION_REJECTED)
+        Ok(SystemAnswer::Allow { .. }) => {
+            match may_grant(rq, facts, now, subject, role, not_after_ns) {
+                Ok(()) => Ok(SystemGrantGrounds::SuperAdmin),
+                Err(e) => {
+                    tracing::info!(escalation = ?e, "SCC system role binding: may_grant refused");
+                    Err(auz::AUZ_ESCALATION_REJECTED)
+                }
             }
-        },
+        }
         // SEAM-14 INV-AUZ-17: (ruling item 2; S4.2-D, nv-stx7's ruling of 18 November 2026) the system root, as a
         // record names it, system-home and Active at its session's generation, holds the action only as its closed
         // implicit set's one member: its single-use first grant (CP-019 checks the marker in the write's transaction)
@@ -235,6 +244,14 @@ pub(crate) fn grant_grounds(
                     && p.record.state_generation == rq.principal_state_generation.get()
             }) =>
         {
+            // SEAM-14 INV-AUZ-17: (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4) the root's first grant is
+            // system.super-admin only; any other role is refused here, and CP-019 refuses it again before its marker
+            if role.as_bytes() != &nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN {
+                tracing::info!(
+                    "SCC system role binding: the root's first grant is system.super-admin only"
+                );
+                return Err(auz::AUZ_ESCALATION_REJECTED);
+            }
             Ok(SystemGrantGrounds::FirstGrant)
         }
         other => match super::limits::super_admin_answer(other) {
@@ -346,7 +363,7 @@ impl GrantEvent {
                             accepted_async: false,
                         }),
                         principal_id: a.subject.as_bytes().to_vec(),
-                        role_id: nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN.to_vec(),
+                        role_id: a.role.as_bytes().to_vec(),
                         first_grant: a.first_grant,
                         not_after_ns: a.not_after_ns.unwrap_or(0),
                     },
@@ -542,9 +559,10 @@ impl ProductHandler {
             .time()
             .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
         let root = self.system_root();
-        let (subject, not_after_ns) = (input.subject, input.spec.not_after_ns);
+        let (subject, role, not_after_ns) =
+            (input.subject, input.spec.role, input.spec.not_after_ns);
         let decide = move |facts: &SystemAuthzFacts| {
-            grant_grounds(&rq, facts, now.as_ref(), root, subject, not_after_ns)
+            grant_grounds(&rq, facts, now.as_ref(), root, subject, role, not_after_ns)
         };
         let result = self.rt.block_on(create_system_role_binding(
             self.authority.authority(),

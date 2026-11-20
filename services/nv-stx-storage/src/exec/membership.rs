@@ -1264,9 +1264,19 @@ pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'
 ///   writer answers a CAS conflict by re-reading its row and writing its still-pending buckets back over the settled
 ///   one, and it keeps acking with no writer lease). Residual (the M7 rollout class): a pre-protocol binary that first
 ///   boots on a released node at or after its release.
+/// - q162 option A (XO, 20 Nov 2026): a member whose entry declares windowless acks: NO, ever. No window row lists
+///   the keys it may hold unpublished, so its release would let every other member serve them at their prior
+///   version (the S1 window); kept, their META reads stay refused (retryable, the SKEW-STALE-READ gate) until it
+///   returns, publishes and clears its flag. No administrator path passes it yet (a DELETE refuses an Active member);
+///   the dead-disk step is q134's, and option C (per-bucket pending list) replaces this cluster-wide pause.
 #[must_use]
-pub(crate) fn release_allowed(created_on_empty: bool, lease_seen: bool, window_rows: bool) -> bool {
-    created_on_empty || lease_seen || !window_rows
+pub(crate) fn release_allowed(
+    created_on_empty: bool,
+    lease_seen: bool,
+    window_rows: bool,
+    windowless_acks: bool,
+) -> bool {
+    !windowless_acks && (created_on_empty || lease_seen || !window_rows)
 }
 
 /// A member's entry (state, instance generation), and its lease and window row revisions.
@@ -1280,6 +1290,8 @@ struct Watched {
     first_ms: u64,
     /// A lease row of it was seen at some observation.
     lease_seen: bool,
+    /// q162 option A: the one WARN for a silent member kept because it declares windowless acks was written.
+    kept_warned: bool,
 }
 
 /// S6.23 M6a, the release observer's memory (design rev 2 §3 M6, TiKV time, cond. 4): per other member that may hold
@@ -1314,20 +1326,34 @@ impl ReleaseWatch {
                 seen: seen.clone(),
                 first_ms: now_ms,
                 lease_seen: lease,
+                kept_warned: false,
             });
             e.lease_seen |= lease;
             if e.seen != seen {
                 e.seen = seen;
                 e.first_ms = now_ms;
             }
-            if now_ms.saturating_sub(e.first_ms) >= t_ms
-                && release_allowed(
-                    rec.created_on_empty,
-                    e.lease_seen,
-                    act.windows.iter().any(Option::is_some),
-                )
-            {
+            let flagged = rec
+                .member(node.as_bytes())
+                .is_some_and(|m| m.windowless_acks);
+            if now_ms.saturating_sub(e.first_ms) < t_ms {
+                e.kept_warned = false;
+            } else if release_allowed(
+                rec.created_on_empty,
+                e.lease_seen,
+                act.windows.iter().any(Option::is_some),
+                flagged,
+            ) {
                 due.push(k);
+            } else if flagged && !e.kept_warned {
+                e.kept_warned = true;
+                tracing::warn!(
+                    member = %node.to_text(),
+                    silent_ms = now_ms.saturating_sub(e.first_ms),
+                    "S6.23 M6a (q162 A): a member silent for release_after_ms is NOT released: its entry declares \
+                     windowless one-sync acks no window lists; this cluster's META reads stay refused until it returns \
+                     and publishes them"
+                );
             }
         }
         due
