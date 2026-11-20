@@ -353,6 +353,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -482,6 +483,9 @@ fn member_number(d: &Details) -> u32 {
         Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
         Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
+            kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
+        }
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1534,6 +1538,11 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtDevmodeTestClockFrontierDiscarded(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only
+            ensure(m.generation >= 1, "details.generation")?;
+            ensure(id16(&m.node), "details.node")
         }
         Details::MgtSystemIngressGroupUpdated(m) => {
             common_ok(m.common.as_ref())?;
