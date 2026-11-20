@@ -95,6 +95,8 @@ fn plant_binding(mem: &Mem, ns: u8, bk: u8, b: [u8; 16], effective: EffectiveSta
         }],
         order: 1,
         settings: None,
+        created_by: None,
+        output: None,
     };
     let key = PluginBindingKey::binding(bucket(bk), binding(b), 1)
         .unwrap()

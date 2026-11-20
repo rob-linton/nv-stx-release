@@ -656,6 +656,8 @@ impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
             namespace: Some(namespace),
             // no derived-output grant: a preview worker publishes nothing
             output: None,
+            tenant: None,
+            bucket: None,
             // no stored read names a preview: it writes no gate receipt and no release row
             set_generation: 0,
         };

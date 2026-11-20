@@ -280,6 +280,8 @@ fn seed_binding(store: &Store, binding: [u8; 16], effective: EffectiveState) {
         }],
         order: 1,
         settings: None,
+        created_by: None,
+        output: None,
     };
     let key = PluginBindingKey::binding(at(binding).bucket, at(binding).binding, 1)
         .unwrap()
@@ -442,6 +444,7 @@ fn bound(binding: [u8; 16], release: [u8; 32]) -> Bound {
         generation: 1,
         release,
         settings: None,
+        output: None,
         namespace: Some(NS),
         tenant: Some(TENANT),
         bucket: Some(BUCKET),
