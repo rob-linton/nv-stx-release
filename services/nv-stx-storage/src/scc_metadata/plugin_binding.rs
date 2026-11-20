@@ -5,7 +5,8 @@
 //! 1. the request: `target_chain` is exactly `[tenant, namespace, bucket]`, the agent filled fields 4, 9 and 14
 //!    (`ERR_MALFORMED_MESSAGE` otherwise); an `If-Match` is `ERR_REVISION_CONFLICT` (a create has no revision); the
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
-//!    and names each hook once (`MGT_FIELD_INVALID`, 422);
+//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is 32 lower-case hex digits, not all
+//!    zero (`MGT_FIELD_INVALID`, 422);
 //! 2. a staged release on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree of the body's
 //!    release, `releases/<hex>/`, whose subscriptions must all be hooks the binding resolver runs): none is
 //!    `EXT_PROVIDER_MISSING` (503), a refused tree `EXT_PROVIDER_UNAVAILABLE`, so no binding is ever created that this
@@ -16,7 +17,7 @@
 //! 3. this process's audit boot epoch, then the dispatch's deadline on the kernel clock and the live namespace view for
 //!    the kernel's `BucketBindingGrant` (unknown namespace or another tenant's: `ERR_CONCEALED_NOT_FOUND`);
 //! 4. `nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding` under `MetadataScope::for_binding_admin`: the owner
-//!    check, the replay, the pin and the one transaction with the binding, its events, its T1 audit row
+//!    check, the replay, the pin, (S3.5 (b)) the output grant and the one transaction with the binding, its events, its T1 audit row
 //!    (`ext.binding.created`, action 107) and its idempotency record.
 //!
 //! A commit or a replay answers 201 `{"binding_id","generation":"1","effective_state"}` with ETag 1 and the T1 row's
@@ -39,7 +40,7 @@ use nv_stx_metadata::records::plugin_binding::{
     EffectiveState, HookMode, PluginBinding, Subscription,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
-use nv_stx_types::id::{BindingId, BucketId, InstallationId};
+use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId, InstallationId};
 
 /// The operation CP-023 names through `metadata.dispatch` for the route.
 pub(crate) const OP_BINDING_CREATE: &str = "metadata.plugin_bindings.create";
@@ -52,13 +53,15 @@ const BINDING_ACTION: u32 = 107;
 
 /// (S2.7 3e) The hooks the binding resolver runs on a product start, by code: `put.admit` (0x0001),
 /// (S3.8) `put.inspect` (0x0002, the W2 window gate `put_admit` installs), `object.pre-publish` (0x0006) and
-/// `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that subscribes to any other hook is refused
-/// before anything is read.
-pub(crate) const RESOLVED_HOOKS: [u32; 4] = [
+/// `get.admit` (0x0009); (S4.23 task 5 slice 1c) and `object.committed` (0x0008), delivered by the committed feed to
+/// the binding's own worker. With no `[dev_gate]` release staged, a binding that subscribes to any other hook is
+/// refused before anything is read.
+pub(crate) const RESOLVED_HOOKS: [u32; 5] = [
     crate::exec::binding_gate::PUT_ADMIT,
     crate::exec::binding_gate::PUT_INSPECT,
     crate::exec::binding_gate::PRE_PUBLISH,
     crate::exec::binding_gate::GET_ADMIT,
+    crate::exec::binding_gate::OBJECT_COMMITTED,
 ];
 
 /// (S3.3) The 201 body (`PluginBindingCreated`): the binding's ID, its generation as a JSON decimal string, and its
@@ -103,6 +106,18 @@ struct CreateBody {
     /// (slice 2) the binding's `bucket_binding` settings, checked against the staged release's descriptor.
     #[serde(default)]
     settings: Option<serde_json::Value>,
+    /// (S3.5 (b)) the binding's derived output: its DestinationGrant, checked by CP-019 in the create transaction.
+    #[serde(default)]
+    output: Option<OutputBody>,
+}
+
+/// (S3.5 (b)) SEAM-16 §3.8 `output`: only `destination_grant` is built (`prefix` is unbuilt and refused as an unknown
+/// member).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputBody {
+    /// 32 lower-case hex digits, not all zero (the `[dev_worker] output_grant` form).
+    destination_grant: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -129,6 +144,20 @@ pub(super) struct CreateInput {
     /// (slice 2) The sent settings, not yet checked: [`super::descriptor::binding_settings`] checks them once the
     /// staged release is known.
     pub(super) settings: Option<serde_json::Value>,
+    /// (S3.5 (b)) The output grant as sent, not yet read: CP-019 reads and checks it in the create transaction.
+    pub(super) output: Option<DestinationGrantId>,
+}
+
+/// (S3.5 (b)) A DestinationGrant ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
+fn grant_hex(hex: &str) -> Option<DestinationGrantId> {
+    if hex.len() != 32 || !hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    DestinationGrantId::from_bytes(out).ok()
 }
 
 /// The `[tenant, namespace, bucket]` a request's `target_chain` names, or `None` for any other chain.
@@ -211,6 +240,10 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
         .map_err(|_| invalid)?;
     let release_digest = sha256_text(&body.release_digest).ok_or(invalid)?;
     let subscriptions = subscriptions_of(body.subscriptions).ok_or(invalid)?;
+    let output = match body.output {
+        Some(o) => Some(grant_hex(&o.destination_grant).ok_or(invalid)?),
+        None => None,
+    };
     Ok(CreateInput {
         scope,
         bucket,
@@ -219,6 +252,7 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
         release_digest,
         subscriptions,
         settings: body.settings,
+        output,
     })
 }
 
@@ -554,6 +588,7 @@ impl super::ProductHandler {
             subscriptions: input.subscriptions,
             settings,
             schema_digest,
+            output: input.output,
         };
         let idem = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateIdempotency {
             actor: input.caller.principal,
