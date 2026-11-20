@@ -210,8 +210,8 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
 /// (S4.2-C, nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) `mgmt:system.role_bindings.create` is `mgmt:` +
 /// the operation name SEAM-17's route registry gives `POST /v1/system/role-bindings` (read from the registry file, the
 /// codegen's own source, never copied from the catalogue), in both catalogue files with the ruled fields; row 1
-/// (`system.super-admin`) holds it and no other built-in role does, `system.infrastructure-admin` (the root's implicit
-/// role) included.
+/// (`system.super-admin`) holds it and no other built-in role does, `system.infrastructure-admin` included. (S4.2-D)
+/// The system root holds it through its closed implicit set, never through a role.
 #[test]
 fn s42c_the_system_grant_action_is_the_registry_operation_and_only_super_admin_holds_it() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -254,7 +254,7 @@ fn s42c_the_system_grant_action_is_the_registry_operation_and_only_super_admin_h
     .unwrap();
     assert!(
         !infra.allows(&want),
-        "the root's implicit role never holds it"
+        "system.infrastructure-admin never holds it"
     );
 }
 
