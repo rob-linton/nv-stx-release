@@ -24,6 +24,13 @@
 //! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
 //! instance list.
 //!
+//! `withdraw_release` (SEAM-19 ruling of 20 November 2026, nv-stx3, (i) and amendments A-C) withdraws a removed plugin
+//! release node-wide, bound to the plugin installation's `removed` record; no path either:
+//!
+//! ```json
+//! {"verb": "withdraw_release", "artifact": "sha256:<hex>"}
+//! ```
+//!
 //! `install_unit` (S1.4 (a)) is §3.6 `InstallUnit` with only its preset drop-in half: a `.service` unit and the
 //! typed values of its `50-nv-stx-preset.conf` ([`PresetDropIn`]), never file text or a path:
 //!
@@ -293,6 +300,15 @@ pub enum HelperAction {
         /// The verified artifact.
         artifact: ArtifactDigest,
     },
+    /// Withdraw the plugin release `artifact` node-wide (SEAM-19 ruling of 20 November 2026, nv-stx3, (i) and
+    /// amendments A-C): the helper writes the empty marker `releases-withdrawn/<hex>` beside `releases/`, never inside
+    /// a release tree, and deletes no release byte. Bound to the plugin installation's `removed` record (the request's
+    /// `journal_seq`), as `InstallRelease` is bound to the `installed` one; the agent asks it when the removal ends the
+    /// last live plugin installation of `artifact`. No path: the helper derives the marker from `artifact`.
+    WithdrawRelease {
+        /// The removed release.
+        artifact: ArtifactDigest,
+    },
     /// Point `installations/<instance>/active` at `releases/<hex>` and advance its generation (§3.17 step 3).
     ActivateGeneration {
         /// What to activate.
@@ -348,6 +364,7 @@ impl HelperAction {
         match self {
             Self::UnitControl { .. } => "unit_control",
             Self::InstallRelease { .. } => "install_release",
+            Self::WithdrawRelease { .. } => "withdraw_release",
             Self::ActivateGeneration { .. } => "activate_generation",
             Self::InstallUnit { .. } => "install_unit",
             Self::DevDump { .. } => "dev_dump",
@@ -406,6 +423,9 @@ enum RawAction {
         instance_token: Option<String>,
     },
     InstallRelease {
+        artifact: String,
+    },
+    WithdrawRelease {
         artifact: String,
     },
     ActivateGeneration {
@@ -531,6 +551,9 @@ impl HelperRequest {
             RawAction::InstallRelease { artifact } => HelperAction::InstallRelease {
                 artifact: text(&artifact, "artifact is not an artifact digest")?,
             },
+            RawAction::WithdrawRelease { artifact } => HelperAction::WithdrawRelease {
+                artifact: text(&artifact, "artifact is not an artifact digest")?,
+            },
             RawAction::ActivateGeneration {
                 target,
                 artifact,
@@ -652,6 +675,10 @@ impl HelperRequest {
             }
             HelperAction::InstallRelease { artifact } => {
                 action.insert("verb".into(), Value::String("install_release".into()));
+                action.insert("artifact".into(), Value::String(artifact.to_string()));
+            }
+            HelperAction::WithdrawRelease { artifact } => {
+                action.insert("verb".into(), Value::String("withdraw_release".into()));
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
             }
             HelperAction::ActivateGeneration {
@@ -1140,6 +1167,36 @@ mod tests {
             let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
             assert_eq!(wire, d, "{action}");
             assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        }
+    }
+
+    /// `withdraw_release` reads, round-trips through `to_json` and refuses a path, a bad digest or no artifact.
+    #[test]
+    fn s16_withdraw_release_reads_round_trips_and_refuses_other_shapes() {
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        let mut d = doc();
+        d["action"] = json!({"verb": "withdraw_release", "artifact": digest});
+        let r = parse(&d).unwrap();
+        assert_eq!(r.action.verb(), "withdraw_release");
+        assert_eq!(
+            r.action,
+            HelperAction::WithdrawRelease {
+                artifact: ArtifactDigest([0xcd; 32])
+            }
+        );
+        let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+        assert_eq!(wire, d);
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        // DENY: a path, an uppercase digest, a missing artifact; `remove_release` stays an unknown verb
+        for bad in [
+            json!({"verb": "withdraw_release", "artifact": digest, "path": "/var/lib/nv-stx/releases"}),
+            json!({"verb": "withdraw_release", "artifact": format!("sha256:{}", "CD".repeat(32))}),
+            json!({"verb": "withdraw_release"}),
+            json!({"verb": "remove_release", "artifact": digest}),
+        ] {
+            let mut d = doc();
+            d["action"] = bad.clone();
+            assert!(parse(&d).is_err(), "{bad} was accepted");
         }
     }
 
