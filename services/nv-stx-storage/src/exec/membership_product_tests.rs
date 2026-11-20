@@ -1398,7 +1398,7 @@ fn q150_p3_2_allow_a_released_or_removed_peer_makes_the_survivor_one_sync_from_i
 /// well past T (60 s) never release X: X stays Active and flagged, Y's barrier keeps refusing (retryable) at every
 /// pass, so Y never serves the key at its prior version, and an administrator's DELETE is refused while X is Active.
 /// ALLOW twin: a silent X whose entry declares no windowless acks (a reader-only node) is released at T and Y's
-/// barrier passes.
+/// barrier passes. q163: X is a pre-list member (protocol 2, floor 2, no list), where option A still holds.
 #[test]
 fn q162_a_deny_a_silent_flagged_member_is_never_released_and_the_newcomer_never_serves_its_prior_version()
  {
@@ -1420,6 +1420,23 @@ fn q162_a_deny_a_silent_flagged_member_is_never_released_and_the_newcomer_never_
         if x_one_sync {
             // the ack stays unpublished: X stops before it publishes
             let _ack = xa.admit(b, b"k").expect("X alone answers one-sync");
+            // q163 (C2 implements B instead of the A default, 20 Nov 2026): option A now holds where no list covers
+            // the acks, so X is set back to the pre-list shape a pre-C2 X writes (protocol 2, floor 2, no list). Its
+            // list-capable twin (released, only the listed bucket refused) is
+            // `q162_c2_after_a_release_the_newcomer_refuses_only_the_listed_bucket`.
+            let mut g = map.record.lock().unwrap();
+            let (mut rec, rev) = g.clone().unwrap();
+            rec.protocol_floor = 2;
+            for m in rec
+                .members
+                .iter_mut()
+                .filter(|m| m.node.as_slice() == x.as_bytes())
+            {
+                m.protocol = 2;
+                m.pending_buckets.clear();
+                m.pending_all = false;
+            }
+            *g = Some((rec, rev + 1));
         }
         let flagged = |map: &Map| {
             map.record
