@@ -71,6 +71,18 @@ libucp = { path = "opt/ucx/lib/libucp.so.0", soname = "libucp.so.0", file = "lib
 libucs = { path = "opt/ucx/lib/libucs.so.0", soname = "libucs.so.0", file = "libucs.so.0.0.0", sha256 = "not-pinned:built-from-source" }
 libuct = { path = "opt/ucx/lib/libuct.so.0", soname = "libuct.so.0", file = "libuct.so.0.0.0", sha256 = "not-pinned:built-from-source" }
 libucm = { path = "opt/ucx/lib/libucm.so.0", soname = "libucm.so.0", file = "libucm.so.0.0.0", sha256 = "not-pinned:built-from-source" }
+# NIXL 1.5.2 (commit nixl_commit above), built by make-sysroot.sh --with-nixl on the aarch64 builder (S0.9 task 4,
+# probe B 20 Nov 2026): meson 1.12.1, ninja 1.13.2, gcc/g++ 11.4.0, cmake 3.22.1, Python 3.10.12, buildtype release,
+# b_lundef true (every library linked --no-undefined; ldd -r resolves all 14 installed objects), only the UCX plugin
+# (with NIXL's always-built prometheus telemetry exporters), Python bindings left out (no Python headers on the
+# builder). Highest GLIBC_ required by any installed object: 2.34 (<= 2.35). Inputs: the INDEX.md rows of the tarball,
+# its six subprojects and the four tool wheels (recorded per build in opt/nixl/share/nvstx/build-facts.txt). As for
+# UCX, only soname and file are pinned: the libraries carry the build tree in RUNPATH (libnixl.so, libplugin_UCX.so).
+# The shim (NVSTX_UCX_NIXL) needs libnixl.so; its chain also loads libserdes.so and libstream.so (NIXL-internal).
+libnixl = { path = "opt/nixl/lib/libnixl.so", soname = "libnixl.so", file = "libnixl.so", sha256 = "not-pinned:built-from-source" }
+libnixl_build = { path = "opt/nixl/lib/libnixl_build.so", soname = "libnixl_build.so", file = "libnixl_build.so", sha256 = "not-pinned:built-from-source" }
+libnixl_common = { path = "opt/nixl/lib/libnixl_common.so", soname = "libnixl_common.so", file = "libnixl_common.so", sha256 = "not-pinned:built-from-source" }
+libplugin_ucx = { path = "opt/nixl/lib/plugins/libplugin_UCX.so", soname = "libplugin_UCX.so", file = "libplugin_UCX.so", sha256 = "not-pinned:built-from-source" }
 
 # UCX process-global pins (S0.9 task 4, WP-M0-09; XO rulings of 20 Nov 2026 (a) and (b)). UCX 1.22.0 at its defaults
 # changes process-wide state when libucs/libucm load: a SIGHUP handler (DEBUG_SIGNO) and bistro patches of libc mmap,
