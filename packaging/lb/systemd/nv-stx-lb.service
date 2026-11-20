@@ -33,6 +33,16 @@ Slice=nvstx-data.slice
 # since chmod(2) clears S_ISGID for a caller outside the file's group. No "-": a failure stops the start. The parent
 # /run/nv-stx/supervisor is root's 0755, so no role can put a link at this name
 ExecStartPre=+/usr/bin/chmod 2750 /run/nv-stx/supervisor/lb
+# UCX process-global pins for the NVIDIA shim (CP-015): native/nvidia-shim/vendor-pins.toml [profile.*.process_env]
+Environment=UCX_HANDLE_ERRORS=none
+Environment=UCX_ERROR_SIGNALS=
+Environment=UCX_DEBUG_SIGNO=0
+Environment=UCX_MEM_EVENTS=n
+Environment=UCX_MEM_MMAP_HOOK_MODE=none
+Environment=UCX_MEM_MALLOC_HOOKS=n
+Environment=UCX_MEM_MALLOC_RELOC=n
+Environment=UCX_RCACHE_ENABLE=n
+Environment=UCX_VFS_ENABLE=n
 ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx/services/lb/current.json
 Restart=on-failure
 RestartSec=30

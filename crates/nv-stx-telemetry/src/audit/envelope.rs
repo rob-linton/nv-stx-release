@@ -306,11 +306,13 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::LK_TIME_POLICY_UPDATED, &LEAF),
         (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -350,6 +352,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -430,11 +434,13 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::LkTimePolicyUpdated(_) => kinds::LK_TIME_POLICY_UPDATED,
         Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -476,6 +482,10 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
+            kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
+        }
+        Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -596,6 +606,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// An access key ID's text (SEAM-14 §3.8): `NX` and 18 characters of the RFC 4648 base32 alphabet (`A-Z`, `2-7`).
+fn access_key_id_text(k: &str) -> bool {
+    k.len() == 20
+        && k.starts_with("NX")
+        && k.bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
@@ -1473,6 +1492,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
         }
+        Details::MgtDevmodeTestClockFrontierDiscarded(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only
+            ensure(m.generation >= 1, "details.generation")?;
+            ensure(id16(&m.node), "details.node")
+        }
+        Details::MgtDevmodeTestClockScriptSet(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (c), owner ruling "(C)") only what storage confirmed: the node, the
+            // development epoch, the held script's step count (the script's bound, 16) and offset
+            ensure(id16(&m.node), "details.node")?;
+            ensure(m.epoch >= 1, "details.epoch")?;
+            ensure(m.step_count <= 16, "details.step_count")
+        }
         Details::MgtSystemIngressGroupUpdated(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.ingress_group_id), "details.ingress_group_id")?;
@@ -1483,6 +1514,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.new_revision",
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
+        }
+        Details::AuzPrincipalCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;
@@ -1622,6 +1664,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 b.expected_fencing_counter >= 1,
                 "details.expected_fencing_counter",
+            )
+        }
+        Details::LkTimePolicyUpdated(t) => {
+            // SEAM-18 INV-TEL-54: (SEAM-06 §3.15.5, nv-stx3's ruling) the generations and the counts only; one step,
+            // at most 16 sources, and the bar's two independent operators
+            ensure(
+                t.old_generation.checked_add(1) == Some(t.new_generation),
+                "details.new_generation",
+            )?;
+            ensure((1..=16).contains(&t.source_count), "details.source_count")?;
+            ensure(
+                (2..=t.source_count).contains(&t.operator_count),
+                "details.operator_count",
             )
         }
         Details::ConSourceChanged(c) => {

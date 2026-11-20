@@ -949,8 +949,8 @@ impl ExecHost<ProductSource> {
     /// META host's one authority `meta` and `source` (the signed catalog and the delivered rings). It reads no
     /// environment variable ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused
     /// retryable), and has no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It
-    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5), and the
-    /// coordinator is deferred (XO residual R-GC: product MVCC history grows without bound until it lands).
+    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5) and runs the GC
+    /// coordinator beside it (S6.29-P2, `product_meta::serve`).
     #[allow(clippy::too_many_arguments, reason = "the host's inputs, one each")]
     pub(crate) fn product(
         meta: SharedAuthority,
@@ -3262,15 +3262,14 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
 
 /// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
 /// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
-/// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
-/// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
-/// safe point once per `cycle`.
+/// the authority refuses new transactions (fail closed). The other is the GC coordinator
+/// ([`crate::meta_serve::spawn_gc_coordinator`], shared with the product META host).
 fn spawn_gc(meta: SharedAuthority, rt: Handle) {
-    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::GcConfig;
     let cfg = GcConfig::default();
-    let Some(lease) = meta.authority().gc_lease().cloned() else {
+    if meta.authority().gc_lease().is_none() {
         return;
-    };
+    }
     let keeper_meta = meta.clone();
     let keeper_rt = rt.clone();
     let keeper = std::thread::Builder::new()
@@ -3288,30 +3287,7 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
             "exec: the MVCC lease thread did not start; metadata requests stop when the lease lapses"
         );
     }
-    let coordinator = GcCoordinator::new(lease.instance(), cfg);
-    let spawned = std::thread::Builder::new()
-        .name("nvstx-mvcc-gc".into())
-        .spawn(move || {
-            let mut last = None;
-            loop {
-                std::thread::sleep(cfg.coordinator_renew_every);
-                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
-                // a role change is worth one line; a steady state is not
-                let role = std::mem::discriminant(&t);
-                if last != Some(role) {
-                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
-                    last = Some(role);
-                }
-                if let Tick::Advanced { .. } = t {
-                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
-                }
-            }
-        });
-    if spawned.is_err() {
-        tracing::error!(
-            "exec: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
-        );
-    }
+    crate::meta_serve::spawn_gc_coordinator(meta, rt);
 }
 
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
@@ -4583,46 +4559,101 @@ fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
     Some(s)
 }
 
-/// S1.14 task 3, after admission: mints the principal, its credential, the access key ID, the 30-byte secret and the
-/// `CommitId`, runs `create` (CP-019's `create_principal` in the product) and answers `PrincipalDone`.
+/// (S3.6 slice 2) Everything one principal create draws before anything is written: the principal, its credential,
+/// the `CommitId`, the creation time, the access key ID and the 30-byte secret. Shared by the S3 CreatePrincipal
+/// ([`create_principal_with`]) and the management `POST /v1/tenants/{tenant_id}/users`
+/// (`scc_metadata::tenant_user`), so the identifiers and the secret are drawn in one place. No `Debug`: the secret and
+/// the access key ID are never rendered (SEAM-07 INV-S3-39, SEAM-14 INV-AUZ-42).
+pub(crate) struct PrincipalMaterial {
+    pub(crate) principal: nv_stx_types::id::PrincipalId,
+    pub(crate) credential: nv_stx_types::id::CredentialId,
+    pub(crate) commit_id: nv_stx_types::id::CommitId,
+    pub(crate) created_at_ms: u64,
+    pub(crate) access_key_id: String,
+    /// Wiped on drop.
+    pub(crate) secret: zeroize::Zeroizing<[u8; SECRET_LEN]>,
+}
+
+impl PrincipalMaterial {
+    /// CP-019's request of this material under `scope`.
+    pub(crate) fn request<'a>(&'a self, scope: &'a MetadataScope) -> CreatePrincipalRequest<'a> {
+        CreatePrincipalRequest {
+            scope,
+            principal: self.principal,
+            credential: self.credential,
+            access_key_id: &self.access_key_id,
+            secret: &self.secret,
+            created_at_ms: self.created_at_ms,
+            commit_id: self.commit_id,
+        }
+    }
+}
+
+/// Why [`mint_principal_material`] drew nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialRefused {
+    /// The entropy or the random source failed.
+    Internal,
+    /// No creation time could be read.
+    TimeUntrusted,
+}
+
+/// (S3.6 slice 2) Draws a principal create's identifiers and secret ([`PrincipalMaterial`]), at `created_at_ms`.
 ///
 /// SEAM-02 INV-DM-03: every identifier is storage-minted (L4: `ids::mint::<Storage, …>`, the pilot kinds of
 /// `STORAGE_PILOT_ISSUED` for the principal and credential), never taken from the request, which names none.
-pub(crate) fn create_principal_with(
-    md_scope: &MetadataScope,
-    stamp: crate::stamp::StampClock,
-    create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
-) -> proto::ResponseEnvelope {
+///
+/// # Errors
+/// [`MaterialRefused::Internal`] when an ID or the secret cannot be drawn; [`MaterialRefused::TimeUntrusted`] without a
+/// creation time. Nothing is drawn that a refusal would leave behind.
+pub(crate) fn mint_principal_material(
+    created_at_ms: Option<u64>,
+) -> Result<PrincipalMaterial, MaterialRefused> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
-    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for
-    // CreateTenantPrincipal only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026)
+    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for a tenant
+    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slice 2 shares
+    // it, never a second call site)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
         ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {
-        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        return Err(MaterialRefused::Internal);
     };
     // P3b-2 S2: the record's creation time is informational (no decision reads it); no stamp, nothing is created
-    let Some(created_at_ms) = stamp.unix_ms() else {
-        return time_untrusted();
-    };
+    let created_at_ms = created_at_ms.ok_or(MaterialRefused::TimeUntrusted)?;
     let rng = SystemRandom::new();
     // SEAM-14 INV-AUZ-42: the secret comes from the OS CSPRNG alone, held wiped-on-drop; an RNG failure creates nothing
     let mut secret = zeroize::Zeroizing::new([0u8; SECRET_LEN]);
     let Some(access_key_id) = mint_access_key_id(&rng).filter(|_| rng.fill(&mut *secret).is_ok())
     else {
-        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        return Err(MaterialRefused::Internal);
     };
-    let req = CreatePrincipalRequest {
-        scope: md_scope,
+    Ok(PrincipalMaterial {
         principal,
         credential,
-        access_key_id: &access_key_id,
-        secret: &secret,
-        created_at_ms,
         commit_id,
+        created_at_ms,
+        access_key_id,
+        secret,
+    })
+}
+
+/// S1.14 task 3, after admission: mints the principal, its credential, the access key ID, the 30-byte secret and the
+/// `CommitId` ([`mint_principal_material`]), runs `create` (CP-019's `create_principal` in the product) and answers
+/// `PrincipalDone`.
+pub(crate) fn create_principal_with(
+    md_scope: &MetadataScope,
+    stamp: crate::stamp::StampClock,
+    create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
+) -> proto::ResponseEnvelope {
+    let m = match mint_principal_material(stamp.unix_ms()) {
+        Ok(m) => m,
+        Err(MaterialRefused::Internal) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        Err(MaterialRefused::TimeUntrusted) => return time_untrusted(),
     };
+    let commit_id = m.commit_id;
+    let req = m.request(md_scope);
     match create(&req) {
         Ok(created) => {
             // SEAM-07 INV-S3-39: the secret and the access key ID are never logged; the principal is not a secret
@@ -4631,8 +4662,8 @@ pub(crate) fn create_principal_with(
                 outcome: Some(px::Outcome {
                     kind: Some(px::outcome::Kind::Principal(px::PrincipalDone {
                         principal_id: created.principal.as_bytes().to_vec(),
-                        access_key_id: access_key_id.into_bytes(),
-                        secret: secret.to_vec(),
+                        access_key_id: m.access_key_id.as_bytes().to_vec(),
+                        secret: m.secret.to_vec(),
                         commit_id: commit_id.as_bytes().to_vec(),
                     })),
                 }),
@@ -4896,6 +4927,7 @@ impl<S: ExecSource> SessionExec<S> {
                 self.host.meta.authority(),
                 |f| rt.block_on(f),
                 &a.ctx,
+                a.binding,
                 view,
             ) {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
@@ -5318,6 +5350,8 @@ impl<S: ExecSource> SessionExec<S> {
                 .put_inspect
                 .or_else(|| self.host.put_inspect.clone()),
             part_ready: self.host.part_ready.clone(),
+            // S3.3 G6: the required earlier gates whose receipts the release needs
+            prior: resolved.prior,
             // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
             hook_audit: self
                 .host
@@ -7451,6 +7485,7 @@ impl<S: ExecSource> SessionExec<S> {
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
                     &a.ctx,
+                    a.binding,
                 ) {
                     Ok(g) => g,
                     Err((status, c)) => {
@@ -8294,6 +8329,9 @@ pub(super) fn complete_gated_audited<R>(
             // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
+            // a Complete runs no earlier gate here: a bucket bound to put.admit, put.inspect or part-ready refuses the
+            // create (an upload created before such a binding is not covered yet)
+            &[],
         )
         .map_err(|(_, code)| {
             super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
@@ -8761,6 +8799,7 @@ impl<S: ExecSource> SessionExec<S> {
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
+                let pinned = admitted.binding;
                 let early = d.early_windows;
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
@@ -8779,6 +8818,7 @@ impl<S: ExecSource> SessionExec<S> {
                         package.map(|_| (list.as_deref(), meta.authority())),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         || self.put(admitted, scope, early, io, Default::default()),
                     ),
@@ -8788,6 +8828,7 @@ impl<S: ExecSource> SessionExec<S> {
                         meta.authority(),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         |gates| self.put(admitted, scope, early, io, gates),
                     ),

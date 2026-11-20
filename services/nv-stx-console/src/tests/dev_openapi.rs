@@ -282,13 +282,20 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     CardRead::Processes
                 } else if template.ends_with("/dumps") {
                     CardRead::Dumps
+                } else if template.ends_with("/test-clock") {
+                    CardRead::TestClock
                 } else {
                     CardRead::State
                 };
                 assert_eq!(read, (ds.as_str(), card.as_str(), want), "{what}");
-                // the dump capture is the one card call that is a POST (S2.11 slice 2); it needs the same active
-                // session and live channel
-                assert!(m == "GET" || (m == "POST" && want == CardRead::Dumps), "{what}");
+                // the dump capture is the one card call that is a POST (S2.11 slice 2) and the test-clock set the one
+                // that is a PUT (SEAM-06 test-clock slice (c)); both need the same active session and live channel
+                assert!(
+                    m == "GET"
+                        || (m == "POST" && want == CardRead::Dumps)
+                        || (m == "PUT" && want == CardRead::TestClock),
+                    "{what}"
+                );
                 assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
@@ -344,9 +351,10 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
         // the third card read, D/cards/{node_id}/processes, since S2.11, the two D/cards/{node_id}/dumps operations
-        // (list and capture) since S2.11 slice 2, the core fetch since slice 2b, the profile start since slice 3, and
-        // D/bundles/{seq}/export since S2.13 EX-D1-15 (here a requested bundle's export: ERR_FAILED_PREREQUISITE)
-        assert_eq!((served, held), (42, 11));
+        // (list and capture) since S2.11 slice 2, the core fetch since slice 2b, the profile start since slice 3,
+        // D/bundles/{seq}/export since S2.13 EX-D1-15 (here a requested bundle's export: ERR_FAILED_PREREQUISITE), and the
+        // two D/cards/{node_id}/test-clock operations (read and set) since test-clock slice (c) of SEAM-06
+        assert_eq!((served, held), (44, 11));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
