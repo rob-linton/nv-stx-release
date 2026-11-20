@@ -1006,6 +1006,27 @@ fn start(
                     "service upgrade: third-party-runtime start refused before any write (no single member)");
                 code(err::ERR_FAILED_PREREQUISITE)
             })?;
+            // pilot review HIGH-2 (a): one metadata member roll at a time on this node. Another third-party-runtime
+            // upgrade still running or awaiting reconciliation has a worker that drains, restarts and resumes (its
+            // abort would also undo this one's drain), so this start is refused before anything is journalled or
+            // spawned, as the data-service gate refuses a role's second admission
+            let frames = t.journal.frames();
+            if let Some(other) = t.ops.newest().into_iter().find(|r| {
+                r.operation_id != id
+                    && r.kind == OperationKind::ServiceUpgrade
+                    && matches!(
+                        r.state,
+                        OperationState::Running | OperationState::AwaitingReconciliation
+                    )
+                    && digest_of_target(&r.target).is_some_and(|d| {
+                        kind_of(staged.get(&d.0), frames, &d) == ArtifactKind::ThirdPartyRuntime
+                    })
+            }) {
+                tracing::warn!(f.artifact = %digest, f.upgrade_id = %id.to_text(),
+                    f.other_upgrade_id = %other.operation_id.to_text(), state = ?other.state,
+                    "service upgrade: third-party-runtime start refused before any write (another metadata member roll is unsettled on this node)");
+                return Err(code(err::ERR_FAILED_PREREQUISITE));
+            }
             Some(super::meta_roll::role_of(target))
         } else {
             None

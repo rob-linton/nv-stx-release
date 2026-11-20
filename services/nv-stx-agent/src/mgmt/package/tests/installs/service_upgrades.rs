@@ -611,7 +611,7 @@ impl crate::mgmt::search::BrokerClient for RollBroker {
                 match r.action {
                     RollAction::Drain => *e = true,
                     RollAction::Resume => *e = false,
-                    RollAction::Read => {}
+                    RollAction::Read | RollAction::Hold => {}
                 }
                 let state = RollState {
                     evicting: *e,
@@ -619,6 +619,9 @@ impl crate::mgmt::search::BrokerClient for RollBroker {
                     pd_leader: "pd-1".into(),
                     // a fresh start mark on every read: the double's store has always started again since
                     store_started: format!("t{}", self.calls.lock().unwrap().len()),
+                    // the double's cluster has no other roll: every hold takes the lease
+                    lease_held: r.action == RollAction::Hold,
+                    other_rolls: 0,
                 };
                 self.calls.lock().unwrap().push(r);
                 Ok(encode_answer(&BrokerAnswer::Roll(state)).unwrap())
@@ -775,6 +778,94 @@ fn a_third_party_runtime_start_whose_gate_fails_now_stops_nothing() {
         broker.actions()
     );
     assert!(!*broker.evicting.lock().unwrap());
+}
+
+/// A second TiKV release of the same member (another staged artifact).
+const TIKV_RT2: &[u8] =
+    br#"{"artifact_kind":"third-party-runtime","name":"tikv-next","units":[{"unit":"nv-stx-tikv.service"}]}"#;
+
+/// Plans one third-party-runtime upgrade of `rt` under `key`; its operation ID.
+fn plan_tpr(h: &Arc<ClaimHost>, admin: &str, key: &str, rt: &[u8]) -> String {
+    let digest = ArtifactDigest(sha256(rt)).to_string();
+    let (s, _, b) = plan(
+        h,
+        Some(admin),
+        key,
+        &plan_body("third-party-runtime", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    upgrade_id(&b)
+}
+
+/// Pilot review HIGH-2 (a), one metadata member roll at a time on a node. DENY: a third-party-runtime upgrade is
+/// unsettled (started, its helper never answered: `awaiting_reconciliation`), so the start of a second one is refused
+/// `ERR_FAILED_PREREQUISITE` before anything is journalled or spawned: the second stays `queued` (one rev), nothing more
+/// reaches the helper's queue and the broker sees no roll call of it.
+#[test]
+fn a_second_third_party_runtime_start_while_one_is_unsettled_is_refused_before_any_write() {
+    let d = tmp("su-tpr-one");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT2, "8.5.9"),
+        ],
+    );
+    // no helper: the first upgrade's InstallRelease is never answered
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let first = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let second = plan_tpr(&h, &admin, "ik_service_upgrade_plan_02", TIKV_RT2);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &first);
+    assert_eq!(s, 202, "{b}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while revs(&h, &first).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        revs(&h, &first).last().map(|r| r.1),
+        Some(OperationState::AwaitingReconciliation)
+    );
+    let (frames, helper_queue) = (journal_frames(&h).len(), queued(&d.0));
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_upgrade_start_2", &second);
+    assert_ne!(s, 202, "{b}");
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{s} {b}");
+    assert_eq!(revs(&h, &second), vec![(1, OperationState::Queued)]);
+    assert_eq!(journal_frames(&h).len(), frames, "nothing journalled");
+    assert_eq!(queued(&d.0), helper_queue, "nothing asked of the helper");
+    assert!(broker.actions().is_empty(), "{:?}", broker.actions());
+}
+
+/// Pilot review HIGH-2 (a). ALLOW: once the first third-party-runtime upgrade has ended (`failed`: the helper refused
+/// its install), a second one's start is accepted and runs.
+#[test]
+fn a_third_party_runtime_start_after_the_first_ended_is_accepted() {
+    let d = tmp("su-tpr-next");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8"),
+            (ArtifactKind::ThirdPartyRuntime, TIKV_RT2, "8.5.9"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, refuses_with_mismatch);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let first = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let second = plan_tpr(&h, &admin, "ik_service_upgrade_plan_02", TIKV_RT2);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &first);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(settled_upgrade(&h, &admin, &first)["state"], "failed");
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_upgrade_start_2", &second);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(revs(&h, &second)[1], (2, OperationState::Running));
+    assert_eq!(settled_upgrade(&h, &admin, &second)["state"], "failed");
 }
 
 /// Journals one development-verified native dependency at development epoch 7 (the node stays in production at its

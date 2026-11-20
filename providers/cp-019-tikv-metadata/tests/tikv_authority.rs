@@ -654,6 +654,7 @@ fn meta_health_on_pinned_tikv_pd() {
         max_replicas: view.max_replicas,
         down_peer_regions: view.down_peer_regions,
         miss_peer_regions: view.miss_peer_regions,
+        other_rolls: 0,
     };
     let pd = meta_roll_verdict(MetaRollTarget::Pd, &judged);
     let kv = meta_roll_verdict(MetaRollTarget::Tikv, &judged);

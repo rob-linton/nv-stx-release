@@ -9,7 +9,9 @@
 //!
 //! - **No meta-plane credential here** (SEAM-13 INV-ID-25; XO ruling). Every PD read and admin call goes through the
 //!   CP-019 broker in storage: the meta-health read for the gate and readiness (`super::roll_safety::read_health`)
-//!   and the member-roll call (`BrokerCall::MetaRoll`: read, drain, resume) for the drain and the resume. CP-019
+//!   and the member-roll call (`BrokerCall::MetaRoll`: read, drain, resume, and hold: the cluster's one roll lease,
+//!   held by this upgrade's operation ID, taken before the drain and renewed in the gate before every restart, so
+//!   two rolls anywhere in the cluster never both restart) for the drain and the resume. CP-019
 //!   executes them with its own credential; any error or timeout fails closed (no view is unsafe, a failed call
 //!   aborts the roll).
 //! - **The member** is named as PD names it, from PD's view: this node's one store (by store ID) or PD member (by
@@ -164,11 +166,15 @@ impl RollPorts for AgentRoll<'_> {
             RollCall::Read => RollAction::Read,
             RollCall::Drain => RollAction::Drain,
             RollCall::Resume => RollAction::Resume,
+            RollCall::Hold => RollAction::Hold,
         };
+        // the roll's lease holder is its operation: the same across the agent's restarts, so a resumed roll renews
+        // its own lease
         let req = broker::encode_meta_roll_request(&MetaRollRequest {
             trace: None,
             action,
             member: self.member.clone(),
+            holder: *self.job.upgrade_id.as_bytes(),
         })
         .map_err(|e| format!("the roll call does not encode: {}", e.why))?;
         let bytes = self.client.call_within(&req, CALL_TIMEOUT).map_err(|_| {
@@ -183,12 +189,15 @@ impl RollPorts for AgentRoll<'_> {
         };
         tracing::info!(f.upgrade_id = %self.log_id(), call = ?call, member = ?self.member,
             evicting = state.evicting, leaders = state.leader_count, pd_leader = %state.pd_leader,
-            started = %state.store_started, "service upgrade: metadata member roll call");
+            started = %state.store_started, lease_held = state.lease_held, other_rolls = state.other_rolls,
+            "service upgrade: metadata member roll call");
         Ok(MemberState {
             evicting: state.evicting,
             leaders: state.leader_count,
             pd_leader: matches!(&self.member, RollMember::Pd(n) if *n == state.pd_leader),
             start_mark: state.store_started,
+            lease_held: state.lease_held,
+            other_rolls: state.other_rolls,
         })
     }
 

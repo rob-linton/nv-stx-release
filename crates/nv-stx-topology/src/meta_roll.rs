@@ -9,16 +9,27 @@
 //!   it and the resume are idempotent, so the roll starts again from the gate.
 //! - [`RollPhase::Activating`]: the boundary is journalled (the role's `activating` record), the activation's outcome
 //!   is unknown. The activation is asked again under the same record (the helper finishes or confirms it).
-//! - [`RollPhase::Active`]: the activation is journalled `active`; the restart may or may not have run. The gate is read
-//!   again (PD's view now) and, when safe, the member is restarted (a second restart of the same release is harmless
-//!   under the gate).
+//! - [`RollPhase::Active`]: the activation is journalled `active`; the restart may or may not have run. The member is
+//!   restarted again under the pre-restart gate (a second restart of the same release is harmless under the gate).
 //! - [`RollPhase::ActivationFailed`]: the helper refused the activation; the member still runs its old release. Only
 //!   the resume is left.
 //!
-//! **Steps** from [`RollPhase::Planned`]: (2) the gate ([`meta_roll_verdict`] on PD's view now; `Unsafe` and `Unknown`
-//! abort); (3) the drain (a store: PD's evict-leader scheduler, then a bounded wait for its leader count to reach 0; a
+//! **The gate** ([`gate`]) runs immediately before the drain and again immediately before every restart, on every path
+//! (planned, and resumed from any phase): first [`RollCall::Hold`], which writes this roll's evidence (it takes or
+//! renews the cluster's one roll lease for this roll) and reads the evidence of other rolls; then
+//! [`meta_roll_verdict`] on PD's view now with that count. Not holding the lease, another roll's evidence, `Unsafe` and
+//! `Unknown` all refuse: no restart, the resume, `Failed` [`RollFailure::QuorumUnsafe`].
+//!
+//! **One roll at a time** (pilot review HIGH-2). Each roll writes its evidence before its own pre-restart check: its
+//! lease (an optimistic transaction over one key, so of two concurrent takers at most one commits, and a live lease of
+//! another holder is never overwritten) and, for a store, PD's evict-leader scheduler (written by the drain, before the
+//! pre-restart check). Both stay until that roll's resume. So of two rolls that both reach their pre-restart check,
+//! the later check sees the earlier roll's evidence (written before the earlier check, still in place until the
+//! earlier roll's resume, which comes after its restart and readiness) and refuses: two rolls never both restart.
+//!
+//! **Steps** from [`RollPhase::Planned`]: (2) the gate; (3) the drain (a store: PD's evict-leader scheduler, then a bounded wait for its leader count to reach 0; a
 //! PD member: a leadership transfer when it leads, then a bounded wait until it no longer does); (4) the boundary
-//! journalled, then the activation and the restart; (5) readiness, bounded: the member is Up or healthy in PD, every
+//! journalled, then the activation, the gate again and the restart; (5) readiness, bounded: the member is Up or healthy in PD, every
 //! other store and a majority of PD members too, and (for a store) no region has a down or missing peer and PD shows
 //! the store started again (a new start mark: PD keeps a store `Up` until it misses a heartbeat); (6) the
 //! resume (the scheduler removed). (7) Any abort or failure still runs the resume and ends `Failed` with its reason:
@@ -50,8 +61,10 @@ pub enum RollCall {
     Read,
     /// Drain it (idempotent).
     Drain,
-    /// Resume it (idempotent).
+    /// Resume it, and release this roll's lease (idempotent).
     Resume,
+    /// Take or renew the cluster's one roll lease for this roll, then read the evidence of other rolls (idempotent).
+    Hold,
 }
 
 /// The member's state after a [`RollCall`].
@@ -66,6 +79,10 @@ pub struct MemberState {
     /// A store: a mark PD changes when the store's process starts again (its start time); empty for a PD member.
     /// Readiness after a restart needs a new mark, since PD keeps a store `Up` until a heartbeat is missed.
     pub start_mark: String,
+    /// A [`RollCall::Hold`]: this roll holds the cluster roll lease after it (`false` after any other call).
+    pub lease_held: bool,
+    /// A [`RollCall::Hold`]: the evidence of other rolls in progress (0 after any other call).
+    pub other_rolls: u64,
 }
 
 /// What the activation came to.
@@ -159,11 +176,23 @@ pub trait RollPorts {
     fn wait(&mut self, ms: u64);
 }
 
-/// The gate (step 2): `Ok` only on [`Verdict::Safe`].
+/// The gate (module docs, "The gate"): this roll's lease taken or renewed first (its evidence, written before the
+/// check), then the verdict on PD's view now with the other rolls' evidence; `Ok` only on [`Verdict::Safe`] with the
+/// lease held.
 fn gate(ports: &mut impl RollPorts, target: MetaRollTarget) -> Result<(), String> {
-    let view = ports
+    let held = ports
+        .call(RollCall::Hold)
+        .map_err(|why| format!("the roll lease call failed: {why}"))?;
+    if !held.lease_held {
+        return Err(format!(
+            "another roll holds the cluster's roll lease ({} other roll(s) in progress): one member at a time",
+            held.other_rolls
+        ));
+    }
+    let mut view = ports
         .view()
         .map_err(|why| format!("no view of PD: {why}"))?;
+    view.other_rolls = held.other_rolls;
     match meta_roll_verdict(target, &view) {
         Verdict::Safe => Ok(()),
         // unknown is unsafe (SEAM-11 §3.15)
@@ -264,7 +293,8 @@ fn resume(ports: &mut impl RollPorts, limits: &RollLimits) -> Result<(), String>
     Err(last)
 }
 
-/// Step (7): the resume, then `Failed` with `failure` and `why`; the reason says when the scheduler was not removed.
+/// Step (7): the resume, then `Failed` with `failure` and `why`; the reason says whether the resume removed this
+/// roll's scheduler and released its lease (never another roll's).
 fn abort(
     ports: &mut impl RollPorts,
     limits: &RollLimits,
@@ -272,7 +302,9 @@ fn abort(
     why: String,
 ) -> RollEnd {
     let reason = match resume(ports, limits) {
-        Ok(()) => why,
+        Ok(()) => format!(
+            "{why}; resumed: this roll's evict-leader scheduler is removed and its roll lease released"
+        ),
         Err(r) => format!("{why}; the evict-leader scheduler was not removed: {r}"),
     };
     RollEnd::Failed { failure, reason }
@@ -335,7 +367,9 @@ fn restarted(ports: &mut impl RollPorts, before: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-/// The restart (step 4's second half), then readiness and the resume.
+/// The gate, then the restart (step 4's second half), then readiness and the resume. Every restart of every path
+/// (planned, resumed from `Activating` or `Active`) goes through here, so none runs without the gate immediately
+/// before it (pilot review HIGH-1).
 fn restart_then(
     ports: &mut impl RollPorts,
     target: MetaRollTarget,
@@ -357,6 +391,15 @@ fn restart_then(
         },
         MetaRollTarget::Pd => None,
     };
+    // the gate immediately before the restart: PD's view now, this roll's lease renewed, no other roll's evidence
+    if let Err(why) = gate(ports, target) {
+        return abort(
+            ports,
+            limits,
+            RollFailure::QuorumUnsafe,
+            format!("restarting the member is not quorum-safe now, so it was not restarted: {why}"),
+        );
+    }
     match ports.restart() {
         Ok(()) => ready_then_resume(ports, target, before.as_deref(), limits),
         Err(why) => abort(
@@ -417,20 +460,8 @@ pub fn run(
             activate_then(ports, target, limits)
         }
         RollPhase::Activating => activate_then(ports, target, limits),
-        RollPhase::Active => {
-            // re-derived from PD: restart only while restarting stays quorum-safe
-            if let Err(why) = gate(ports, target) {
-                return abort(
-                    ports,
-                    limits,
-                    RollFailure::QuorumUnsafe,
-                    format!(
-                        "the release is active but restarting the member is not quorum-safe now: {why}"
-                    ),
-                );
-            }
-            restart_then(ports, target, limits)
-        }
+        // re-derived from PD: the restart's own gate restarts only while restarting stays quorum-safe
+        RollPhase::Active => restart_then(ports, target, limits),
         RollPhase::ActivationFailed => abort(
             ports,
             limits,

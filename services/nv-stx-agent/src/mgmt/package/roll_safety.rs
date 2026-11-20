@@ -183,6 +183,8 @@ pub(crate) fn view_of(h: &MetaHealth, local: impl Fn(IpAddr) -> bool) -> MetaQuo
         max_replicas: h.max_replicas,
         down_peer_regions: h.down_peer_regions,
         miss_peer_regions: h.miss_peer_regions,
+        // the meta-health read carries no roll evidence; the roll's own gate adds its MetaRoll hold's count
+        other_rolls: 0,
     }
 }
 

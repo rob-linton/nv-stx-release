@@ -113,6 +113,8 @@ impl MetaHealthSource for Roller {
             leader_count: 0,
             pd_leader: "pd-1".into(),
             store_started: "t1".into(),
+            lease_held: false,
+            other_rolls: 0,
         })
     }
 }
@@ -133,6 +135,7 @@ fn only_the_agent_rolls_a_member_and_no_source_refuses() {
         trace: None,
         action: RollAction::Drain,
         member: RollMember::Store(4),
+        holder: [0x0A; 16],
     };
     let body = encode_meta_roll_request(&req).unwrap();
     let call =

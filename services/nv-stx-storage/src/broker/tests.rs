@@ -246,6 +246,7 @@ fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
             trace: None,
             action: nv_stx_metadata::broker::RollAction::Drain,
             member: nv_stx_metadata::broker::RollMember::Store(1),
+            holder: [0x0A; 16],
         },
     )
     .unwrap();

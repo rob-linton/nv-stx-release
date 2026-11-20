@@ -13,9 +13,11 @@
 //!   is marked by its exact address (the agent marks it by IP; on one host every member would match).
 //! - **Steps.** Roll TiKV store A (ALLOW), then PD's current leader (ALLOW: its drain transfers the leadership first).
 //!   Then crash mid-roll: after the drain (before the boundary) of store B, and after the restart of store C; each
-//!   resume (from the journalled phase alone, PD re-read) finishes `Activated` with the scheduler removed. Then a roll
-//!   whose restart leaves the member down: it fails cleanly (`NotReady`), the scheduler is still removed, and the
-//!   cluster keeps serving. A write+read round trip (the `bed-meta-probe` shape, a key outside nv-stx's key format)
+//!   resume (from the journalled phase alone, PD re-read) finishes `Activated` with the scheduler removed. Then (pilot
+//!   review HIGH-2) two rolls of two different members, a store and a PD member, started together: CP-019's cluster
+//!   roll lease (its TiKV record, the product's `TikvRollLease`) lets at most one restart; the other ends
+//!   `QuorumUnsafe` with its scheduler removed. Then a roll whose restart leaves the member down: it fails cleanly
+//!   (`NotReady`), the scheduler is still removed, and the cluster keeps serving. A write+read round trip (the `bed-meta-probe` shape, a key outside nv-stx's key format)
 //!   runs every 250 ms on its own client through all of it and must never fail. Last, the SEAM-03 conformance scenarios
 //!   of `tikv_authority.rs` run against the same cluster through every PD endpoint.
 //! - **Harness gate.** As `tikv_authority.rs`: pinned artifacts checked before anything runs, claimed ports, the
@@ -63,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::meta_health::{MetaHealthReader, READ_BUDGET};
+use nv_stx_cp_019_tikv_metadata::meta_roll_lease::{RollLease, TikvRollLease};
 use nv_stx_metadata::broker::{
     self, BrokerAnswer, MetaHealth, MetaRollRequest, RollAction, RollMember,
 };
@@ -140,6 +143,10 @@ struct Cluster {
     artifacts: Vec<serde_json::Value>,
     /// Every roll call's (call, restarted yet, start mark) seen through the ports, for a failed assertion's message.
     marks: Vec<String>,
+    /// CP-019's cluster roll lease over its own TiKV client (the product's `TikvRollLease`), once the cluster is whole.
+    lease: Option<Arc<dyn RollLease>>,
+    /// The runtime the lease's client runs on.
+    lease_rt: Option<tokio::runtime::Runtime>,
 }
 
 impl Drop for Cluster {
@@ -153,7 +160,11 @@ impl Drop for Cluster {
 
 impl Cluster {
     fn reader(&self) -> MetaHealthReader {
-        MetaHealthReader::new(self.pd_endpoints.clone(), MetaLink::Mtls(self.tls.clone()))
+        let r = MetaHealthReader::new(self.pd_endpoints.clone(), MetaLink::Mtls(self.tls.clone()));
+        match &self.lease {
+            Some(l) => r.with_lease(Arc::clone(l)),
+            None => r,
+        }
     }
 
     /// The first PD endpoint that answers `path` with a 200.
@@ -336,6 +347,8 @@ fn start(base: &Path) -> Cluster {
         clients,
         artifacts,
         marks: Vec::new(),
+        lease: None,
+        lease_rt: None,
     };
     for m in &mut cl.pds {
         m.spawn();
@@ -372,6 +385,20 @@ fn start(base: &Path) -> Cluster {
             log_tail(&cl.tikvs[0].log, 5)
         ));
     }
+    // the roll lease the broker's roll call holds (pilot review HIGH-2): CP-019's own TiKV client over the run's mTLS
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| no_data(format!("lease runtime: {e}")));
+    let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(&cl.tls, Duration::from_secs(10));
+    let client = rt
+        .block_on(tikv_client::TransactionClient::new_with_config(
+            cl.pd_endpoints.clone(),
+            cfg,
+        ))
+        .unwrap_or_else(|e| no_data(format!("lease client: {e}")));
+    cl.lease = Some(Arc::new(TikvRollLease::new(client, rt.handle().clone())));
+    cl.lease_rt = Some(rt);
     cl
 }
 
@@ -445,27 +472,35 @@ enum Crash {
     AfterRestart,
 }
 
-/// The roll's ports over CP-019 and the cluster (module docs).
+/// The roll's ports over CP-019 and the cluster (module docs): the member's process alone, so two rolls of two members
+/// can run at once.
 struct Ports<'a> {
-    cl: &'a mut Cluster,
+    process: &'a mut Member,
+    reader: MetaHealthReader,
+    marks: &'a mut Vec<String>,
     target: MetaRollTarget,
-    index: usize,
     member: RollMember,
+    /// The roll's lease holder (its operation ID in the agent).
+    holder: [u8; 16],
     journal: &'a mut Vec<&'static str>,
     crash: Option<Crash>,
     /// The restart leaves the member down (the failure case).
     restart_leaves_down: bool,
     restarted: bool,
+    restarts: u32,
     calls: Vec<RollCall>,
 }
 
 impl Ports<'_> {
     fn addr(&self) -> String {
-        match self.target {
-            MetaRollTarget::Tikv => self.cl.tikvs[self.index].addr.clone(),
-            MetaRollTarget::Pd => self.cl.pds[self.index].addr.clone(),
-        }
+        self.process.addr.clone()
     }
+}
+
+/// A fresh lease holder for each roll (never all zero).
+fn next_holder() -> [u8; 16] {
+    static N: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+    [N.fetch_add(1, Ordering::SeqCst); 16]
 }
 
 impl RollPorts for Ports<'_> {
@@ -476,8 +511,7 @@ impl RollPorts for Ports<'_> {
             panic!("crash after the restart, before readiness");
         }
         let h = self
-            .cl
-            .reader()
+            .reader
             .read(Instant::now() + READ_BUDGET)
             .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
         // the view crosses the broker codec, as the agent reads it
@@ -508,6 +542,7 @@ impl RollPorts for Ports<'_> {
             max_replicas: h.max_replicas,
             down_peer_regions: h.down_peer_regions,
             miss_peer_regions: h.miss_peer_regions,
+            other_rolls: 0,
         })
     }
 
@@ -517,11 +552,13 @@ impl RollPorts for Ports<'_> {
             RollCall::Read => RollAction::Read,
             RollCall::Drain => RollAction::Drain,
             RollCall::Resume => RollAction::Resume,
+            RollCall::Hold => RollAction::Hold,
         };
         let req = MetaRollRequest {
             trace: None,
             action,
             member: self.member.clone(),
+            holder: self.holder,
         };
         // the request and the answer cross the broker codec, as on the socket
         let req = match broker::decode_call(&broker::encode_meta_roll_request(&req).unwrap()) {
@@ -529,8 +566,7 @@ impl RollPorts for Ports<'_> {
             other => return Err(format!("{other:?}")),
         };
         let s = self
-            .cl
-            .reader()
+            .reader
             .roll(&req, Instant::now() + READ_BUDGET)
             .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
         let s = match broker::decode_roll_answer(
@@ -540,15 +576,17 @@ impl RollPorts for Ports<'_> {
             other => return Err(format!("{other:?}")),
         };
         let mark = format!(
-            "{call:?} restarted={} mark={}",
-            self.restarted, s.store_started
+            "{call:?} restarted={} mark={} lease_held={} other_rolls={}",
+            self.restarted, s.store_started, s.lease_held, s.other_rolls
         );
-        self.cl.marks.push(mark);
+        self.marks.push(mark);
         Ok(MemberState {
             evicting: s.evicting,
             leaders: s.leader_count,
             pd_leader: matches!(&self.member, RollMember::Pd(n) if *n == s.pd_leader),
             start_mark: s.store_started,
+            lease_held: s.lease_held,
+            other_rolls: s.other_rolls,
         })
     }
 
@@ -568,10 +606,7 @@ impl RollPorts for Ports<'_> {
     }
 
     fn restart(&mut self) -> Result<(), String> {
-        let m = match self.target {
-            MetaRollTarget::Tikv => &mut self.cl.tikvs[self.index],
-            MetaRollTarget::Pd => &mut self.cl.pds[self.index],
-        };
+        let m = &mut *self.process;
         if !m.stop() {
             return Err(format!("{} did not stop", m.name));
         }
@@ -579,6 +614,7 @@ impl RollPorts for Ports<'_> {
             m.spawn();
         }
         self.restarted = true;
+        self.restarts += 1;
         Ok(())
     }
 
@@ -597,6 +633,60 @@ fn phase(journal: &[&str]) -> RollPhase {
     }
 }
 
+/// What one roll came to: its end, the crashes it was resumed from, every roll call and how many restarts it ran.
+type Rolled = (RollEnd, u32, Vec<RollCall>, u32);
+
+/// One roll of the member `process` (named `member` in PD) as `holder`, resumed after each crash from the journal alone.
+#[allow(clippy::too_many_arguments)]
+fn roll_member(
+    process: &mut Member,
+    reader: MetaHealthReader,
+    marks: &mut Vec<String>,
+    target: MetaRollTarget,
+    member: RollMember,
+    holder: [u8; 16],
+    crash: Option<Crash>,
+    leave_down: bool,
+    limits: &RollLimits,
+) -> Rolled {
+    let mut journal = Vec::new();
+    let (mut crashes, mut calls, mut crash, mut restarts) = (0, Vec::new(), crash, 0);
+    loop {
+        let mut p = Ports {
+            process: &mut *process,
+            reader: reader.clone(),
+            marks: &mut *marks,
+            target,
+            member: member.clone(),
+            holder,
+            journal: &mut journal,
+            crash,
+            restart_leaves_down: leave_down,
+            restarted: false,
+            restarts: 0,
+            calls: Vec::new(),
+        };
+        let start = phase(p.journal);
+        let out = catch_unwind(AssertUnwindSafe(|| run(start, target, &mut p, limits)));
+        calls.extend(p.calls.iter().copied());
+        crash = p.crash;
+        restarts += p.restarts;
+        match out {
+            Ok(end) => return (end, crashes, calls, restarts),
+            Err(_) => crashes += 1,
+        }
+        assert!(crashes < 3, "the roll keeps crashing");
+    }
+}
+
+/// The PD name of `target` member `index`.
+fn member_of(cl: &Cluster, target: MetaRollTarget, index: usize) -> RollMember {
+    match target {
+        MetaRollTarget::Tikv => RollMember::Store(store_id(cl, index)),
+        MetaRollTarget::Pd => RollMember::Pd(format!("pd-m{index}")),
+    }
+}
+
 /// One roll of `target` member `index`, resumed after each crash from the journal alone: (end, crashes, calls).
 fn roll(
     cl: &mut Cluster,
@@ -607,41 +697,23 @@ fn roll(
     limits: &RollLimits,
 ) -> (RollEnd, u32, Vec<RollCall>) {
     let reader = cl.reader();
-    let h = reader.read(Instant::now() + READ_BUDGET).unwrap();
-    let member = match target {
-        MetaRollTarget::Tikv => RollMember::Store(
-            h.stores
-                .iter()
-                .find(|s| s.address == cl.tikvs[index].addr)
-                .unwrap()
-                .id,
-        ),
-        MetaRollTarget::Pd => RollMember::Pd(format!("pd-m{index}")),
+    let member = member_of(cl, target, index);
+    let process = match target {
+        MetaRollTarget::Tikv => &mut cl.tikvs[index],
+        MetaRollTarget::Pd => &mut cl.pds[index],
     };
-    let mut journal = Vec::new();
-    let (mut crashes, mut calls, mut crash) = (0, Vec::new(), crash);
-    loop {
-        let mut p = Ports {
-            cl: &mut *cl,
-            target,
-            index,
-            member: member.clone(),
-            journal: &mut journal,
-            crash,
-            restart_leaves_down: leave_down,
-            restarted: false,
-            calls: Vec::new(),
-        };
-        let start = phase(p.journal);
-        let out = catch_unwind(AssertUnwindSafe(|| run(start, target, &mut p, limits)));
-        calls.extend(p.calls.iter().copied());
-        crash = p.crash;
-        match out {
-            Ok(end) => return (end, crashes, calls),
-            Err(_) => crashes += 1,
-        }
-        assert!(crashes < 3, "the roll keeps crashing");
-    }
+    let (end, crashes, calls, _) = roll_member(
+        process,
+        reader,
+        &mut cl.marks,
+        target,
+        member,
+        next_holder(),
+        crash,
+        leave_down,
+        limits,
+    );
+    (end, crashes, calls)
 }
 
 /// The store's (evicting, leader count) and PD's leader, read through CP-019.
@@ -653,6 +725,8 @@ fn state_of(cl: &Cluster, member: RollMember) -> (bool, u64, String) {
                 trace: None,
                 action: RollAction::Read,
                 member,
+                // a read touches no lease
+                holder: [0xEE; 16],
             },
             Instant::now() + READ_BUDGET,
         )
@@ -694,7 +768,12 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         (RollEnd::Activated, 0),
         "store 0: {end:?}"
     );
-    assert_eq!(calls.first(), Some(&RollCall::Drain));
+    // the lease is held first, then the drain
+    assert_eq!(calls.first(), Some(&RollCall::Hold));
+    assert_eq!(
+        calls.iter().find(|c| **c != RollCall::Hold),
+        Some(&RollCall::Drain)
+    );
     assert!(
         !state_of(&cl, RollMember::Store(store_id(&cl, 0))).0,
         "the scheduler is removed"
@@ -766,7 +845,98 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         serde_json::json!({"end": format!("{end:?}"), "crashes": crashes}),
     );
 
-    // 5. a restart that leaves store 0 down fails cleanly: NotReady, the scheduler removed, the cluster serving
+    // 5. pilot review HIGH-2: two rolls on two different members (store 1 and a PD member) started together. At most one
+    // restarts; the other ends Failed QuorumUnsafe with its own scheduler removed, and the cluster keeps serving. It runs
+    // before step 6 so the SEAM-03 scenarios (step 8) do not start right after a PD member's restart: with this step
+    // last, two runs failed only scenarios that read PD's TSO metrics and split API through the first PD endpoint that
+    // answers (s17/s19/s27 counted 0 TSO requests there, s18's split had no 200), while the round trip never failed
+    let reader2 = cl.reader();
+    let pd_i = (li + 1) % N;
+    let (kv_member, pd_member) = (
+        member_of(&cl, MetaRollTarget::Tikv, 1),
+        member_of(&cl, MetaRollTarget::Pd, pd_i),
+    );
+    let barrier = std::sync::Barrier::new(2);
+    let (kv_proc, pd_proc) = (&mut cl.tikvs[1], &mut cl.pds[pd_i]);
+    let (mut kv_marks, mut pd_marks) = (Vec::new(), Vec::new());
+    let (kv, pd) = std::thread::scope(|s| {
+        let (b, r) = (&barrier, reader2.clone());
+        let (m, marks) = (kv_member.clone(), &mut kv_marks);
+        let a = s.spawn(move || {
+            b.wait();
+            let holder = next_holder();
+            roll_member(
+                kv_proc,
+                r,
+                marks,
+                MetaRollTarget::Tikv,
+                m,
+                holder,
+                None,
+                false,
+                &LIMITS,
+            )
+        });
+        let (b, r) = (&barrier, reader2.clone());
+        let (m, marks) = (pd_member.clone(), &mut pd_marks);
+        let c = s.spawn(move || {
+            b.wait();
+            let holder = next_holder();
+            roll_member(
+                pd_proc,
+                r,
+                marks,
+                MetaRollTarget::Pd,
+                m,
+                holder,
+                None,
+                false,
+                &LIMITS,
+            )
+        });
+        (a.join().unwrap(), c.join().unwrap())
+    });
+    let kv_evicting = state_of(&cl, kv_member).0;
+    settle("two rolls started together");
+    let refused = |r: &Rolled| {
+        matches!(
+            &r.0,
+            RollEnd::Failed {
+                failure: RollFailure::QuorumUnsafe,
+                ..
+            }
+        )
+    };
+    let together = serde_json::json!({
+        "tikv_1": {"end": format!("{:?}", kv.0), "restarts": kv.3},
+        "pd": {"member": format!("pd-m{pd_i}"), "end": format!("{:?}", pd.0), "restarts": pd.3},
+        "restarts": kv.3 + pd.3, "scheduler_removed": !kv_evicting,
+    });
+    steps.insert("two_rolls_together".into(), together.clone());
+    assert!(
+        kv.3 + pd.3 <= 1,
+        "PRODUCT FAILURE: two rolls both restarted: {together}; {kv_marks:?} {pd_marks:?}"
+    );
+    let activated = [&kv, &pd]
+        .iter()
+        .filter(|r| r.0 == RollEnd::Activated)
+        .count();
+    let unsafe_ends = [&kv, &pd].iter().filter(|r| refused(r)).count();
+    assert_eq!(
+        (activated, unsafe_ends),
+        (1, 1),
+        "one roll finishes, the other is refused QuorumUnsafe: {together}; {kv_marks:?} {pd_marks:?}"
+    );
+    for r in [&kv, &pd] {
+        assert_eq!(
+            r.3,
+            u32::from(r.0 == RollEnd::Activated),
+            "only the finishing roll restarts: {together}"
+        );
+    }
+    assert!(!kv_evicting, "the store's scheduler is removed: {together}");
+
+    // 6. a restart that leaves store 0 down fails cleanly: NotReady, the scheduler removed, the cluster serving
     let short = RollLimits {
         ready_polls: 20,
         ..LIMITS
@@ -790,11 +960,11 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     assert!(failed, "{end:?}");
     assert!(!evicting, "the scheduler is removed after a failure");
 
-    // 6. the round trip passed throughout
+    // 7. the round trip passed throughout
     stop.store(true, Ordering::SeqCst);
     let (trips, trip_failures) = probe.join().unwrap();
 
-    // 7. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
+    // 8. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
     let pd_get = |p: &str| {
         cl.pd_get(p)
             .ok_or_else(|| format!("PD GET {p}: no 200 answer"))

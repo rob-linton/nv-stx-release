@@ -680,15 +680,23 @@ fn the_meta_health_view_is_bounded_and_paired() {
 }
 
 /// OQ-D0-17 (B) slice 3: the member-roll call. The bytes are written by hand from md-broker.v1.proto (field 14,
-/// length-delimited; inside it 1 varint, 2 varint, 3 string), an oracle independent of prost.
+/// length-delimited; inside it 1 varint, 2 varint, 3 string, 4 bytes), an oracle independent of prost.
 #[test]
 fn the_meta_roll_call_carries_no_scope_and_one_member() {
+    // the holder: 0x22 0x10 = field 4 wire type 2, 16 bytes
+    let holder = [&[0x22u8, 0x10][..], &[0x5A; 16]].concat();
+    let roll = |inner: &[u8]| {
+        let inner = [inner, &holder].concat();
+        [vec![0x72, u8::try_from(inner.len()).unwrap()], inner].concat()
+    };
     // drain store 7: 0x72 = field 14 wire type 2; 0x08 0x02 action 2; 0x10 0x07 store_id 7
-    let drain = [0x72, 0x04, 0x08, 0x02, 0x10, 0x07];
+    let drain = roll(&[0x08, 0x02, 0x10, 0x07]);
+    assert_eq!(drain[1], 0x16);
     let want = MetaRollRequest {
         trace: None,
         action: RollAction::Drain,
         member: RollMember::Store(7),
+        holder: [0x5A; 16],
     };
     assert_eq!(
         decode_call(&drain).unwrap(),
@@ -696,48 +704,80 @@ fn the_meta_roll_call_carries_no_scope_and_one_member() {
     );
     assert_eq!(encode_meta_roll_request(&want).unwrap(), drain);
     // read PD member "pd-2": 0x08 0x01 action 1; 0x1a 0x04 "pd-2"
-    let read = [0x72, 0x08, 0x08, 0x01, 0x1a, 0x04, b'p', b'd', b'-', b'2'];
+    let read = roll(&[0x08, 0x01, 0x1a, 0x04, b'p', b'd', b'-', b'2']);
     let want = MetaRollRequest {
         trace: None,
         action: RollAction::Read,
         member: RollMember::Pd("pd-2".into()),
+        holder: [0x5A; 16],
     };
     assert_eq!(
         decode_call(&read).unwrap(),
         BrokerCall::MetaRoll(want.clone())
     );
     assert_eq!(encode_meta_roll_request(&want).unwrap(), read);
+    // hold (action 4) of store 7 for the holder
+    let hold = roll(&[0x08, 0x04, 0x10, 0x07]);
+    assert_eq!(
+        decode_call(&hold).unwrap(),
+        BrokerCall::MetaRoll(MetaRollRequest {
+            trace: None,
+            action: RollAction::Hold,
+            member: RollMember::Store(7),
+            holder: [0x5A; 16],
+        })
+    );
     // never a scoped request
     assert!(decode_request(&drain).is_err());
-    // refused: an unknown action, both members, neither, a scope, a second operation
+    // refused: an unknown action, both members, neither, no holder, a short or all-zero holder, a scope, a second
+    // operation
     for (why, bad) in [
-        ("action 4", vec![0x72, 0x04, 0x08, 0x04, 0x10, 0x07]),
-        ("action 0", vec![0x72, 0x02, 0x10, 0x07]),
+        ("action 5", roll(&[0x08, 0x05, 0x10, 0x07])),
+        ("action 0", roll(&[0x10, 0x07])),
         (
             "both members",
-            vec![0x72, 0x07, 0x08, 0x02, 0x10, 0x07, 0x1a, 0x01, b'p'],
+            roll(&[0x08, 0x02, 0x10, 0x07, 0x1a, 0x01, b'p']),
         ),
-        ("neither member", vec![0x72, 0x02, 0x08, 0x02]),
+        ("neither member", roll(&[0x08, 0x02])),
+        ("no holder", vec![0x72, 0x04, 0x08, 0x02, 0x10, 0x07]),
+        (
+            "a 15-byte holder",
+            [
+                vec![0x72, 0x15, 0x08, 0x02, 0x10, 0x07, 0x22, 0x0f],
+                vec![0x5A; 15],
+            ]
+            .concat(),
+        ),
+        (
+            "an all-zero holder",
+            [
+                vec![0x72, 0x16, 0x08, 0x02, 0x10, 0x07, 0x22, 0x10],
+                vec![0; 16],
+            ]
+            .concat(),
+        ),
         (
             "a principal",
-            [vec![0x0a, 0x10], vec![1u8; 16], drain.to_vec()].concat(),
+            [vec![0x0a, 0x10], vec![1u8; 16], drain.clone()].concat(),
         ),
         (
             "and meta_health",
-            [drain.to_vec(), vec![0x6a, 0x00]].concat(),
+            [drain.clone(), vec![0x6a, 0x00]].concat(),
         ),
     ] {
         assert!(decode_call(&bad).is_err(), "{why}");
     }
     // the writer refuses what the reader would
-    let bad = |member| MetaRollRequest {
+    let bad = |member, holder| MetaRollRequest {
         trace: None,
         action: RollAction::Resume,
         member,
+        holder,
     };
-    assert!(encode_meta_roll_request(&bad(RollMember::Store(0))).is_err());
-    assert!(encode_meta_roll_request(&bad(RollMember::Pd(String::new()))).is_err());
-    assert!(encode_meta_roll_request(&bad(RollMember::Pd("x".repeat(257)))).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Store(0), [1; 16])).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Pd(String::new()), [1; 16])).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Pd("x".repeat(257)), [1; 16])).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Store(7), [0; 16])).is_err());
 }
 
 #[test]
@@ -753,11 +793,42 @@ fn the_roll_state_is_bounded_and_paired() {
         leader_count: 3,
         pd_leader: "pd-1".into(),
         store_started: "t1".into(),
+        lease_held: false,
+        other_rolls: 0,
     };
     assert_eq!(
         decode_answer(&bytes).unwrap(),
         BrokerAnswer::Roll(want.clone())
     );
+    // a hold's answer: 0x28 0x01 lease_held; 0x30 0x02 other_rolls 2
+    let held = [
+        &[0x32, 0x12][..],
+        &bytes[2..],
+        &[0x28, 0x01, 0x30, 0x02][..],
+    ]
+    .concat();
+    let want_held = RollState {
+        lease_held: true,
+        other_rolls: 2,
+        ..want.clone()
+    };
+    assert_eq!(
+        decode_answer(&held).unwrap(),
+        BrokerAnswer::Roll(want_held.clone())
+    );
+    assert_eq!(
+        encode_answer(&BrokerAnswer::Roll(want_held.clone())).unwrap(),
+        held
+    );
+    // other_rolls past every store plus a lease is refused both ways
+    let over = RollState {
+        other_rolls: OTHER_ROLLS_MAX + 1,
+        ..want_held
+    };
+    assert!(encode_answer(&BrokerAnswer::Roll(over)).is_err());
+    let mut w = pb::BrokerAnswer::decode(held.as_slice()).unwrap();
+    w.roll.as_mut().unwrap().other_rolls = OTHER_ROLLS_MAX + 1;
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
     assert_eq!(
         encode_answer(&BrokerAnswer::Roll(want.clone())).unwrap(),
         bytes

@@ -29,6 +29,11 @@
 //!   a PD member by name). CP-019 executes it against PD with its own credential (drain: PD's evict-leader scheduler for
 //!   the store, or a leadership transfer away from the member; resume: the scheduler removed) and answers the member's
 //!   [`RollState`] read after the action ([`decode_roll_answer`]). Every action is idempotent, so a replay is safe.
+//!   Every call names its roll ([`MetaRollRequest::holder`], the roll's operation ID). One roll at a time in the
+//!   cluster: [`RollAction::Hold`] takes or renews the cluster's one roll lease (CP-019's MetaRollLease record) for the
+//!   holder and answers whether it holds it and how many other rolls' evidence it found ([`RollState::other_rolls`]:
+//!   other stores PD's evict-leader scheduler lists, plus a live lease of another holder); the resume releases the
+//!   holder's lease.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -186,8 +191,13 @@ pub enum RollAction {
     /// A store: add PD's `evict-leader-scheduler` for it. A PD member: when it is PD's leader, transfer leadership to
     /// another healthy member. Idempotent.
     Drain = 2,
-    /// A store: remove the store from PD's `evict-leader-scheduler` when it is there. A PD member: nothing. Idempotent.
+    /// A store: remove the store from PD's `evict-leader-scheduler` when it is there. A PD member: nothing. Then the
+    /// cluster roll lease is released when the request's holder holds it. Idempotent.
     Resume = 3,
+    /// Take or renew the cluster's one roll lease for the request's holder (refused, not taken, while another holder's
+    /// lease is live), then read the evidence of other rolls ([`RollState::lease_held`], [`RollState::other_rolls`]).
+    /// Idempotent for one holder.
+    Hold = 4,
 }
 
 impl RollAction {
@@ -196,10 +206,14 @@ impl RollAction {
             1 => Some(Self::Read),
             2 => Some(Self::Drain),
             3 => Some(Self::Resume),
+            4 => Some(Self::Hold),
             _ => None,
         }
     }
 }
+
+/// The most other rolls a [`RollState`] counts: every other store PD lists, plus another holder's lease.
+pub const OTHER_ROLLS_MAX: u64 = HEALTH_STORES_MAX as u64 + 1;
 
 /// The member-roll call: one action on one member, with the calling span's trace. CP-019 executes it against PD with
 /// its own meta-plane credential (the agent holds none, SEAM-13 INV-ID-25).
@@ -211,6 +225,8 @@ pub struct MetaRollRequest {
     pub action: RollAction,
     /// The member.
     pub member: RollMember,
+    /// The roll: its operation ID (16 bytes, never all zero), the cluster roll lease's holder.
+    pub holder: [u8; 16],
 }
 
 /// A member's roll state as PD reports it, read after the call's action.
@@ -225,6 +241,13 @@ pub struct RollState {
     /// A store: PD's record of when its process last started (`status.start_ts`, 1..=256 bytes, opaque: it changes
     /// when the store starts again). Empty for a PD member.
     pub store_started: String,
+    /// A [`RollAction::Hold`]: whether the request's holder holds the cluster roll lease after it. `false` for every
+    /// other action (not read).
+    pub lease_held: bool,
+    /// A [`RollAction::Hold`]: the evidence of other rolls in progress, the stores other than this member PD's
+    /// evict-leader scheduler lists plus 1 for another holder's live lease (at most [`OTHER_ROLLS_MAX`]). 0 for every
+    /// other action (not read).
+    pub other_rolls: u64,
 }
 
 /// The meta-health read: only the calling span's trace. CP-019 answers it from PD, never from a record.
@@ -541,6 +564,8 @@ pub mod pb {
         pub store_id: u64,
         #[prost(string, tag = "3")]
         pub pd_member: String,
+        #[prost(bytes = "vec", tag = "4")]
+        pub holder: Vec<u8>,
     }
 
     /// `RollStateAnswer`.
@@ -554,6 +579,10 @@ pub mod pb {
         pub pd_leader: String,
         #[prost(string, tag = "4")]
         pub store_started: String,
+        #[prost(bool, tag = "5")]
+        pub lease_held: bool,
+        #[prost(uint64, tag = "6")]
+        pub other_rolls: u64,
     }
 
     /// `MetaHealthAnswer`.
@@ -962,6 +991,9 @@ pub fn check_roll(s: &RollState) -> Result<(), BrokerReject> {
     if s.store_started.len() > HEALTH_TEXT_MAX {
         return Err(reject("store_started is over 256 bytes"));
     }
+    if s.other_rolls > OTHER_ROLLS_MAX {
+        return Err(reject("other_rolls is over its bound"));
+    }
     Ok(())
 }
 
@@ -1150,8 +1182,11 @@ pub fn encode_meta_health_request(r: &MetaHealthRequest) -> Vec<u8> {
 /// operation.
 ///
 /// # Errors
-/// A [`BrokerReject`] for a store ID 0 or a PD member name that is not 1..=256 bytes.
+/// A [`BrokerReject`] for a store ID 0, a PD member name that is not 1..=256 bytes or an all-zero holder.
 pub fn encode_meta_roll_request(r: &MetaRollRequest) -> Result<Vec<u8>, BrokerReject> {
+    if r.holder == [0; 16] {
+        return Err(reject("holder is all zero"));
+    }
     let (store_id, pd_member) = match &r.member {
         RollMember::Store(0) => return Err(reject("store id is 0")),
         RollMember::Store(id) => (*id, String::new()),
@@ -1166,6 +1201,7 @@ pub fn encode_meta_roll_request(r: &MetaRollRequest) -> Result<Vec<u8>, BrokerRe
             action: r.action as u32,
             store_id,
             pd_member,
+            holder: r.holder.to_vec(),
         }),
         ..pb::BrokerRequest::default()
     }
@@ -1228,10 +1264,19 @@ pub fn decode_call(bytes: &[u8]) -> Result<BrokerCall, BrokerReject> {
             (id, true) if id != 0 => RollMember::Store(id),
             _ => return Err(reject("not exactly one of store_id and pd_member")),
         };
+        let holder: [u8; 16] = r
+            .holder
+            .as_slice()
+            .try_into()
+            .map_err(|_| reject("holder is not 16 bytes"))?;
+        if holder == [0; 16] {
+            return Err(reject("holder is all zero"));
+        }
         return Ok(BrokerCall::MetaRoll(MetaRollRequest {
             trace: trace_of(&w.trace)?,
             action,
             member,
+            holder,
         }));
     }
     if w.meta_health.is_some() {
@@ -1478,6 +1523,8 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                     leader_count: r.leader_count,
                     pd_leader: r.pd_leader.clone(),
                     store_started: r.store_started.clone(),
+                    lease_held: r.lease_held,
+                    other_rolls: r.other_rolls,
                 }),
                 ..pb::BrokerAnswer::default()
             }
@@ -1515,6 +1562,8 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
             leader_count: r.leader_count,
             pd_leader: r.pd_leader,
             store_started: r.store_started,
+            lease_held: r.lease_held,
+            other_rolls: r.other_rolls,
         };
         check_roll(&roll)?;
         return Ok(BrokerAnswer::Roll(roll));

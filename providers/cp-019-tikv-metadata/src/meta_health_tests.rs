@@ -296,13 +296,149 @@ impl FakePd {
     }
 }
 
-fn roll(pd: &mut FakePd, action: RollAction, member: RollMember) -> Result<RollState, String> {
+/// A stand-in cluster roll lease: its holder, or none; every call is recorded.
+#[derive(Default)]
+struct FakeLease {
+    holder: std::sync::Mutex<Option<[u8; 16]>>,
+    calls: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl crate::meta_roll_lease::RollLease for FakeLease {
+    fn hold(&self, holder: &[u8; 16], member: &str, _: Instant) -> Result<bool, String> {
+        assert!(
+            member.starts_with("store:") || member.starts_with("pd:"),
+            "{member}"
+        );
+        self.calls.lock().unwrap().push("hold");
+        let mut h = self.holder.lock().unwrap();
+        match *h {
+            Some(other) if other != *holder => Ok(false),
+            _ => {
+                *h = Some(*holder);
+                Ok(true)
+            }
+        }
+    }
+
+    fn release(&self, holder: &[u8; 16], _: Instant) -> Result<(), String> {
+        self.calls.lock().unwrap().push("release");
+        let mut h = self.holder.lock().unwrap();
+        if *h == Some(*holder) {
+            *h = None;
+        }
+        Ok(())
+    }
+}
+
+const ME: [u8; 16] = [0x4D; 16];
+const OTHER: [u8; 16] = [0x4F; 16];
+
+fn roll_as(
+    pd: &mut FakePd,
+    lease: &FakeLease,
+    holder: [u8; 16],
+    action: RollAction,
+    member: RollMember,
+) -> Result<RollState, String> {
     let req = MetaRollRequest {
         trace: None,
         action,
         member,
+        holder,
     };
-    run_roll(|m, p, b| pd.call(m, p, b), &req)
+    run_roll(
+        |m, p, b| pd.call(m, p, b),
+        Some(lease),
+        Instant::now() + READ_BUDGET,
+        &req,
+    )
+}
+
+fn roll(pd: &mut FakePd, action: RollAction, member: RollMember) -> Result<RollState, String> {
+    roll_as(pd, &FakeLease::default(), ME, action, member)
+}
+
+/// Pilot review HIGH-2: a hold takes the lease and counts the other rolls' evidence (other stores under the evict-leader
+/// scheduler, another holder's lease); the resume removes this roll's scheduler and releases only its own lease. DENY:
+/// another holder's live lease is not taken, counts as one other roll, and survives this roll's resume. ALLOW: free
+/// again, this roll takes it.
+#[test]
+fn a_hold_takes_the_lease_and_counts_the_other_rolls_evidence() {
+    let mut pd = FakePd::new();
+    let lease = FakeLease::default();
+    // ALLOW: no other roll anywhere
+    let s = roll_as(&mut pd, &lease, ME, RollAction::Hold, RollMember::Store(7)).unwrap();
+    assert_eq!((s.lease_held, s.other_rolls), (true, 0));
+    // this roll's own scheduler is not another roll; another store's is
+    roll_as(&mut pd, &lease, ME, RollAction::Drain, RollMember::Store(7)).unwrap();
+    pd.evict.insert(9);
+    let s = roll_as(&mut pd, &lease, ME, RollAction::Hold, RollMember::Store(7)).unwrap();
+    assert_eq!((s.lease_held, s.other_rolls), (true, 1));
+    // every evict-leader store is another roll for a PD member
+    let s = roll_as(
+        &mut pd,
+        &lease,
+        ME,
+        RollAction::Hold,
+        RollMember::Pd("pd-3".into()),
+    )
+    .unwrap();
+    assert_eq!(s.other_rolls, 2);
+    // the resume removes store 7 only and releases this roll's lease
+    let s = roll_as(
+        &mut pd,
+        &lease,
+        ME,
+        RollAction::Resume,
+        RollMember::Store(7),
+    )
+    .unwrap();
+    assert!(!s.evicting && !s.lease_held && s.other_rolls == 0);
+    assert_eq!(pd.evict.iter().copied().collect::<Vec<_>>(), [9]);
+    assert_eq!(*lease.holder.lock().unwrap(), None);
+    // DENY: another roll holds the lease
+    pd.evict.clear();
+    *lease.holder.lock().unwrap() = Some(OTHER);
+    let s = roll_as(&mut pd, &lease, ME, RollAction::Hold, RollMember::Store(7)).unwrap();
+    assert_eq!((s.lease_held, s.other_rolls), (false, 1));
+    roll_as(
+        &mut pd,
+        &lease,
+        ME,
+        RollAction::Resume,
+        RollMember::Store(7),
+    )
+    .unwrap();
+    assert_eq!(
+        *lease.holder.lock().unwrap(),
+        Some(OTHER),
+        "never another holder's lease"
+    );
+    // reads and drains never touch the lease and answer no evidence
+    lease.calls.lock().unwrap().clear();
+    let s = roll_as(&mut pd, &lease, ME, RollAction::Read, RollMember::Store(7)).unwrap();
+    assert_eq!((s.lease_held, s.other_rolls), (false, 0));
+    assert!(lease.calls.lock().unwrap().is_empty());
+    // a hold with no lease wired fails closed
+    let req = MetaRollRequest {
+        trace: None,
+        action: RollAction::Hold,
+        member: RollMember::Store(7),
+        holder: ME,
+    };
+    let e = run_roll(
+        |m, p, b| pd.call(m, p, b),
+        None,
+        Instant::now() + READ_BUDGET,
+        &req,
+    )
+    .unwrap_err();
+    assert!(e.contains("no cluster roll lease"), "{e}");
+    // an evict-leader key that is not a store ID is refused
+    assert!(parse_evict_stores(r#"{"store-id-ranges":{"x":[]}}"#).is_err());
+    let mut ids = parse_evict_stores(r#"{"store-id-ranges":{"3":[],"11":[]}}"#).unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [3, 11]);
 }
 
 #[test]
@@ -412,10 +548,13 @@ fn a_roll_fails_closed_on_any_unreadable_answer() {
                 Err("status 500".to_owned())
             }
         },
+        None,
+        Instant::now() + READ_BUDGET,
         &MetaRollRequest {
             trace: None,
             action: RollAction::Drain,
             member: RollMember::Store(7),
+            holder: ME,
         },
     )
     .unwrap_err();

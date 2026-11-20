@@ -70,24 +70,32 @@ message MetaHealth {}
 // OQ-D0-17 (B) slice 3: one roll action on one member (SEAM-19 §3.19 steps (3) and (6)), executed by CP-019 against PD
 // with its own meta-plane credential. `action` is 1 read, 2 drain (a store: PD's evict-leader-scheduler for it; a PD
 // member that is PD's leader: leadership transferred to another healthy member), 3 resume (a store: removed from the
-// evict-leader-scheduler); any other code is refused. Exactly one of `store_id` (>= 1) and `pd_member` (1..=256 bytes)
-// is set. Like `meta_health`, it carries no `principal`, `tenant` or `namespace`. Every action is idempotent.
+// evict-leader-scheduler; then the holder's cluster roll lease released), 4 hold (the cluster's one roll lease, CP-019's
+// MetaRollLease record, taken or renewed for `holder`, never over another holder's live lease; then the evidence of
+// other rolls read); any other code is refused. Exactly one of `store_id` (>= 1) and `pd_member` (1..=256 bytes)
+// is set, and `holder` (the roll's 16-byte operation ID, never all zero) always. Like `meta_health`, it carries no
+// `principal`, `tenant` or `namespace`. Every action is idempotent.
 message MetaRoll {
   uint32 action = 1;
   uint64 store_id = 2;
   string pd_member = 3;
+  bytes holder = 4;
 }
 
 // The member's state read after the action: `evicting` (a store listed by the evict-leader-scheduler; false for a PD
 // member), `leader_count` (a store's; 0 for a PD member), `pd_leader` (PD's leader's name, 1..=256 bytes) and
 // `store_started` (a store's PD `status.start_ts`, opaque, at most 256 bytes, changing when the store starts again;
 // empty for a PD member). It answers only a `meta_roll` request, and a `meta_roll` request is answered only by `roll`
-// or `refused`.
+// or `refused`. A hold also answers `lease_held` (the holder holds the cluster roll lease after it) and `other_rolls`
+// (the stores other than this member PD's evict-leader-scheduler lists, plus 1 for another holder's live lease; at most
+// 1,025); every other action answers false and 0 (not read).
 message RollStateAnswer {
   bool evicting = 1;
   uint64 leader_count = 2;
   string pd_leader = 3;
   string store_started = 4;
+  bool lease_held = 5;
+  uint64 other_rolls = 6;
 }
 
 message MetaHealthAnswer {
