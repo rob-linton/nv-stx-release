@@ -195,6 +195,29 @@
 //! ([`transition`]): on before off, off before on, up before down, down before up, running before stop, stopped before
 //! start. The driver runs the controller as described in [`run`]'s module docs.
 //!
+//! A request in flight across a fault, optional and additive (S5.10, CT-TR-12's storage half; a fault step without
+//! it parses and runs as before):
+//!
+//! ```toml
+//! [[step]]
+//! id                = "stop-mid-put"
+//! op                = "fault"
+//! controller        = "os-service"
+//! target            = "nv-stx-storage.service"
+//! action            = "stop"
+//! positive_precheck = { step = "get-control", state = "running" }
+//! inflight          = { op = "put", key = "k", size = 268435456, fire_after_bytes = 33554432 }
+//! ```
+//!
+//! `inflight` is for `fault` steps only. `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
+//! names its `size` (2..=[`MAX_PUT_BYTES`]) and a `get` names none: its key must be one an earlier positive `put` step
+//! put, whose size and bytes it is checked against. `fire_after_bytes` is 1 to the size less one: the request is still
+//! inside its body when the fault fires. It runs as the single implicit actor, so it is refused with `[[actor]]`
+//! declared. A scenario with an `inflight` has an S3 step ([`Scenario::has_s3_step`]). The in-flight request's
+//! outcome is its own positive assertion `<step id>-inflight`, which passes only when the request did NOT succeed: a
+//! `put` with no 2xx answer, a `get` that is not a `200` with the whole, byte-identical body; a transport error or a
+//! non-2xx answer is the pass. Its run rules are [`run`]'s module docs.
+//!
 //! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete` or `lock`: [`Scenario::has_s3_step`]) may
 //! run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3); it then
 //! probes its management endpoints instead:
@@ -434,6 +457,38 @@ pub struct PositivePrecheck {
     pub state: String,
 }
 
+/// A `fault` step's `inflight` (S5.10): one S3 request held in flight while the fault fires (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inflight {
+    pub op: InflightOp,
+    /// The object key ([`valid_key`]); for `get`, a key an earlier positive `put` step put.
+    pub key: String,
+    /// `put` only, and required there: the body's size in bytes, 2..=[`MAX_PUT_BYTES`].
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// The body bytes sent (`put`) or read (`get`) before the request pauses and the fault fires: 1 to the size less
+    /// one.
+    pub fire_after_bytes: u64,
+}
+
+/// An `inflight` request's operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InflightOp {
+    Put,
+    Get,
+}
+
+impl InflightOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InflightOp::Put => "put",
+            InflightOp::Get => "get",
+        }
+    }
+}
+
 /// The seam codes, lower case (the registry `PLANS/architecture/seams/README.md`): a failpoint's first name segment
 /// is its owning seam's code (SEAM-17 §3.18.6).
 pub const SEAM_CODES: [&str; 26] = [
@@ -655,6 +710,9 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
+    /// `fault` only, optional: an S3 request held in flight while the fault fires ([`Inflight`]).
+    #[serde(default)]
+    pub inflight: Option<Inflight>,
     /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
     /// ([`ctl::errors`]).
     #[serde(default)]
@@ -914,7 +972,9 @@ pub fn fill_json(
 impl Scenario {
     /// Whether any step is an S3 request ([`Op::is_s3`]): only then does a run need the S3 binding.
     pub fn has_s3_step(&self) -> bool {
-        self.steps.iter().any(|s| s.op.is_s3())
+        self.steps
+            .iter()
+            .any(|s| s.op.is_s3() || s.inflight.is_some())
     }
 
     /// Parses and checks a `scenario.toml`. The `schema` is checked first: a missing or other one is refused before
@@ -1067,6 +1127,27 @@ impl Scenario {
                     s.op.as_str()
                 )),
                 Some(p) => precondition_errors(n, s, p, &mut e),
+                None => {}
+            }
+            match &s.inflight {
+                Some(_) if s.op != Op::Fault => e.push(format!(
+                    "step {n}: `inflight` is for fault steps only, not {}",
+                    s.op.as_str()
+                )),
+                Some(f) => {
+                    inflight_errors(n, f, &self.steps[..i], !self.actors.is_empty(), &mut e);
+                    // the in-flight assertion's ID must not be another step's
+                    let id = format!("{}-inflight", s.assertion_id(n));
+                    if self
+                        .steps
+                        .iter()
+                        .any(|t| t.id.as_deref() == Some(id.as_str()))
+                    {
+                        e.push(format!(
+                            "step {n}: its inflight assertion `{id}` is another step's id"
+                        ));
+                    }
+                }
                 None => {}
             }
             if s.op == Op::Ctl {
@@ -1453,6 +1534,62 @@ fn json_failpoints(v: &serde_json::Value, out: &mut Vec<String>) {
 
 /// The rules of a `fault` step (step `n`, 1-based; `earlier` the steps before it): tier-b only, its four fields, an
 /// `id` at most, and a positive precheck naming an earlier positive assertion and the state the action changes.
+/// A fault step's `inflight` rules (module docs): a valid key; `size` on a `put` (2..=[`MAX_PUT_BYTES`]) and never on
+/// a `get`, whose key an earlier positive `put` step put; `fire_after_bytes` 1 to the size less one; no `[[actor]]`.
+fn inflight_errors(n: usize, f: &Inflight, earlier: &[Step], actors: bool, e: &mut Vec<String>) {
+    if actors {
+        e.push(format!(
+            "step {n}: `inflight` runs as the single implicit actor: not with [[actor]] declared"
+        ));
+    }
+    if !valid_key(&f.key) {
+        e.push(format!(
+            "step {n}: inflight key `{}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9._~/-]",
+            f.key
+        ));
+    }
+    let size = match (f.op, f.size) {
+        (InflightOp::Put, None) => {
+            e.push(format!("step {n}: an inflight put needs `size`"));
+            return;
+        }
+        (InflightOp::Put, Some(sz)) if !(2..=MAX_PUT_BYTES).contains(&sz) => {
+            e.push(format!(
+                "step {n}: inflight size {sz} is not 2..={MAX_PUT_BYTES} (a body to pause inside)"
+            ));
+            return;
+        }
+        (InflightOp::Put, Some(sz)) => sz,
+        (InflightOp::Get, Some(_)) => {
+            e.push(format!(
+                "step {n}: an inflight get names no `size` (it is the earlier put's)"
+            ));
+            return;
+        }
+        (InflightOp::Get, None) => {
+            let put = earlier.iter().rev().find(|s| {
+                s.op == Op::Put && s.negative.is_none() && s.key.as_deref() == Some(&f.key)
+            });
+            match put.and_then(|s| s.size) {
+                Some(sz) => sz,
+                None => {
+                    e.push(format!(
+                        "step {n}: an inflight get of `{}` needs an earlier positive put of that key",
+                        f.key
+                    ));
+                    return;
+                }
+            }
+        }
+    };
+    if f.fire_after_bytes == 0 || f.fire_after_bytes >= size {
+        e.push(format!(
+            "step {n}: inflight fire_after_bytes {} is not 1..{size} (inside the {size}-byte body)",
+            f.fire_after_bytes
+        ));
+    }
+}
+
 fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &mut Vec<String>) {
     if class != Some(Class::TierB) {
         e.push(format!(

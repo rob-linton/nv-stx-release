@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_scenarios::scenario::{
-    BodyExpect, Method, Op, Probe, Scenario, fill, object_index, object_index_for,
+    BodyExpect, InflightOp, Method, Op, Probe, Scenario, fill, object_index, object_index_for,
 };
 use std::path::Path;
 
@@ -1025,5 +1025,185 @@ fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
     assert_eq!(
         denied,
         [("b", "install", "not_found"), ("b", "bind", "not_found")]
+    );
+}
+
+// A fault step's `inflight` (S5.10; `io/storage-restart-mid-io`): the shipped scenario parses; `inflight` is refused
+// off a fault step, with an unknown field or op, without a put's size or with a get's, with fire_after_bytes 0 or not
+// inside the body, for a get with no earlier put, with an invalid key or a taken assertion id, and with [[actor]].
+
+const MID_IO: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/io/storage-restart-mid-io/scenario.toml"
+);
+
+fn mid_io_edited(from: &str, to: &str) -> String {
+    let t = std::fs::read_to_string(MID_IO).unwrap();
+    assert!(
+        t.contains(from),
+        "fixture drift: `{from}` is not in {MID_IO}"
+    );
+    t.replacen(from, to, 1)
+}
+
+const MID_PUT_LINE: &str = r#"inflight          = { op = "put", key = "scenarios/io/storage-restart-mid-io/inflight", size = 268435456, fire_after_bytes = 33554432 }"#;
+const MID_GET_LINE: &str = r#"inflight          = { op = "get", key = "scenarios/io/storage-restart-mid-io/large", fire_after_bytes = 16777216 }"#;
+
+#[test]
+fn the_mid_io_scenario_parses() {
+    let sc = Scenario::load(Path::new(MID_IO)).unwrap();
+    assert_eq!(
+        (sc.code.as_str(), sc.name.as_str()),
+        ("io", "storage-restart-mid-io")
+    );
+    assert!(sc.has_s3_step());
+    let inflight: Vec<_> = sc
+        .steps
+        .iter()
+        .filter_map(|s| {
+            s.inflight
+                .as_ref()
+                .map(|f| (s.id.clone().unwrap(), f.clone()))
+        })
+        .collect();
+    assert_eq!(inflight.len(), 2);
+    let (id, put) = &inflight[0];
+    assert_eq!(id, "stop-mid-put");
+    assert_eq!(
+        (put.op, put.size, put.fire_after_bytes),
+        (InflightOp::Put, Some(256 << 20), 32 << 20)
+    );
+    let (id, get) = &inflight[1];
+    assert_eq!(id, "stop-mid-get");
+    assert_eq!(
+        (get.op, get.size, get.fire_after_bytes),
+        (InflightOp::Get, None, 16 << 20)
+    );
+    // the get's size is the earlier put's
+    let i = sc
+        .steps
+        .iter()
+        .position(|s| s.id.as_deref() == Some("stop-mid-get"))
+        .unwrap();
+    assert_eq!(sc.put_size_before(i, &get.key), Some(64 << 20));
+    // the existing tier-B example names no inflight and parses as before
+    let before = Scenario::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/io/storage-restart-read-back/scenario.toml"
+    )))
+    .unwrap();
+    assert!(before.steps.iter().all(|s| s.inflight.is_none()));
+}
+
+#[test]
+fn inflight_rules_are_enforced() {
+    // PRESERVE: the fixture the denials edit loads
+    Scenario::parse(&mid_io_edited(MID_PUT_LINE, MID_PUT_LINE)).unwrap();
+    // off a fault step
+    refused(
+        &mid_io_edited(
+            "id     = \"get-control\"\n",
+            "id     = \"get-control\"\ninflight = { op = \"put\", key = \"k\", size = 2, fire_after_bytes = 1 }\n",
+        ),
+        "`inflight` is for fault steps only, not get",
+    );
+    refused(
+        &mid_io_edited(
+            "id     = \"readiness-after\"\n",
+            "id     = \"readiness-after\"\ninflight = { op = \"put\", key = \"k\", size = 2, fire_after_bytes = 1 }\n",
+        ),
+        "`inflight` is for fault steps only, not ctl",
+    );
+    // an unknown field, an unknown op
+    refused(
+        &mid_io_edited(
+            "fire_after_bytes = 33554432 }",
+            "fire_after_bytes = 33554432, pace = 1 }",
+        ),
+        "unknown field `pace`",
+    );
+    refused(
+        &mid_io_edited(
+            MID_PUT_LINE,
+            &MID_PUT_LINE.replace("op = \"put\"", "op = \"head\""),
+        ),
+        "unknown variant `head`",
+    );
+    // a put without size; a get with one
+    refused(
+        &mid_io_edited(
+            MID_PUT_LINE,
+            r#"inflight = { op = "put", key = "k", fire_after_bytes = 1 }"#,
+        ),
+        "an inflight put needs `size`",
+    );
+    refused(
+        &mid_io_edited(
+            MID_GET_LINE,
+            &MID_GET_LINE.replace("fire_after_bytes", "size = 67108864, fire_after_bytes"),
+        ),
+        "an inflight get names no `size`",
+    );
+    // fire_after_bytes 0, or not inside the body (a put's size; a get's earlier put's)
+    for (line, from, to) in [
+        (
+            MID_PUT_LINE,
+            "fire_after_bytes = 33554432",
+            "fire_after_bytes = 0",
+        ),
+        (
+            MID_PUT_LINE,
+            "fire_after_bytes = 33554432",
+            "fire_after_bytes = 268435456",
+        ),
+        (
+            MID_GET_LINE,
+            "fire_after_bytes = 16777216",
+            "fire_after_bytes = 0",
+        ),
+        (
+            MID_GET_LINE,
+            "fire_after_bytes = 16777216",
+            "fire_after_bytes = 67108864",
+        ),
+    ] {
+        refused(&mid_io_edited(line, &line.replace(from, to)), "is not 1..");
+    }
+    // a size outside 2..=5 GiB
+    refused(
+        &mid_io_edited(
+            MID_PUT_LINE,
+            &MID_PUT_LINE.replace("size = 268435456", "size = 1"),
+        ),
+        "inflight size 1 is not 2..=",
+    );
+    // a get of a key no earlier positive put put
+    refused(
+        &mid_io_edited(
+            MID_GET_LINE,
+            &MID_GET_LINE.replace("/large\"", "/never-put\""),
+        ),
+        "needs an earlier positive put of that key",
+    );
+    // an invalid key
+    refused(
+        &mid_io_edited(
+            MID_PUT_LINE,
+            &MID_PUT_LINE.replace("key = \"scenarios/", "key = \"/scenarios/"),
+        ),
+        "inflight key `/scenarios/",
+    );
+    // the in-flight assertion's id taken by another step
+    refused(
+        &mid_io_edited(
+            "id     = \"get-control-after\"",
+            "id     = \"stop-mid-put-inflight\"",
+        ),
+        "its inflight assertion `stop-mid-put-inflight` is another step's id",
+    );
+    // with [[actor]] declared (the in-flight request runs as the implicit actor)
+    refused(
+        &mid_io_edited("[health]", "[[actor]]\nname = \"a\"\n\n[health]"),
+        "not with [[actor]] declared",
     );
 }

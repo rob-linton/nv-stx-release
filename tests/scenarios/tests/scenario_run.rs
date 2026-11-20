@@ -119,6 +119,11 @@ struct Faults {
     /// A required put gate (S3.3): a PUT without the user metadata `x-amz-meta-<this>` is refused `403 AccessDenied`
     /// with `x-nv-stx-error-code: EXT_HOOK_DENIED` and stores nothing, as the required CP-007 `put.admit` binding does.
     require_meta: Option<&'static str>,
+    /// The in-flight double (S5.10): a fake fault controller's directory. Its `state` file reading `stopped` means
+    /// the service behind the double is down: a PUT body that crossed the stop is dropped with no answer (its bytes
+    /// read while up are recorded in `put_progress`), and a GET of an object while `stall-get` exists (removed on
+    /// use) sends half the body, waits for the stop, then drops the connection.
+    ctl_dir: Option<&'static str>,
 }
 
 struct Double {
@@ -129,6 +134,8 @@ struct Double {
     log: Mutex<Vec<String>>,
     /// Every request head served, in order, its headers as received.
     heads: Mutex<Vec<http1::RequestHead>>,
+    /// The in-flight double's PUTs: (key, body bytes read while the service was up, body bytes read in all).
+    put_progress: Mutex<Vec<(String, u64, u64)>>,
     /// Two-host double: host (the namespace's endpoint name) -> the access key bound to its namespace. Empty: the
     /// single-namespace double. Non-empty: each host is its own namespace, its objects keyed `<host>/<key>`.
     tenants: BTreeMap<String, String>,
@@ -155,6 +162,13 @@ fn s3_error(code: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The in-flight double's service is down: its fake controller's state reads `stopped`.
+fn service_down(d: &Double) -> bool {
+    d.faults.ctl_dir.is_some_and(|dir| {
+        std::fs::read_to_string(Path::new(dir).join("state")).is_ok_and(|s| s.trim() == "stopped")
+    })
+}
+
 async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
     mut c: BufStream<S>,
     d: &Double,
@@ -169,7 +183,29 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
         d.heads.lock().unwrap().push(req.clone());
         let mut body = Vec::new();
         let fr = http1::framing(&req.headers, false)?;
-        http1::read_body(&mut c, fr, 8 << 20, |b| body.extend_from_slice(b)).await?;
+        // the in-flight double: the body bytes read while the service was up, and whether the stop crossed the body
+        let (mut up_bytes, mut crossed) = (0u64, false);
+        http1::read_body(&mut c, fr, 8 << 20, |b| {
+            body.extend_from_slice(b);
+            if d.faults.ctl_dir.is_some() && !crossed {
+                if service_down(d) {
+                    crossed = true;
+                } else {
+                    up_bytes += b.len() as u64;
+                }
+            }
+        })
+        .await?;
+        if req.method == "PUT" && d.faults.ctl_dir.is_some() {
+            d.put_progress
+                .lock()
+                .unwrap()
+                .push((req.target.clone(), up_bytes, body.len() as u64));
+            if crossed {
+                // the service died under the body: the connection goes with it, unanswered
+                return Ok(());
+            }
+        }
         let access_key = http1::header(&req.headers, "authorization")
             .and_then(|a| a.strip_prefix("AWS4-HMAC-SHA256 Credential="))
             .and_then(|a| a.split_once('/'))
@@ -273,6 +309,29 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                     let mid = obj.len() / 2;
                     obj[mid] ^= 0xff;
                 }
+                if let Some(dir) = d.faults.ctl_dir
+                    && std::fs::remove_file(Path::new(dir).join("stall-get")).is_ok()
+                {
+                    // half the body, then the service dies under it
+                    let half = obj.len() / 2;
+                    http1::write_head(
+                        &mut c,
+                        "HTTP/1.1 200 OK",
+                        &[("content-length".into(), obj.len().to_string())],
+                    )
+                    .await?;
+                    c.write_all(&obj[..half]).await?;
+                    c.flush().await?;
+                    for _ in 0..1000 {
+                        if service_down(d) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    c.write_all(&obj[half..]).await?;
+                    c.flush().await?;
+                    continue;
+                }
                 respond(&mut c, "200 OK", obj.len(), &obj).await?;
             }
             ("HEAD", Some(_), Some(obj)) => respond(&mut c, "200 OK", obj.len(), b"").await?,
@@ -342,6 +401,7 @@ fn serve(
         tls: tls::server(chain, key).unwrap(),
         log: Mutex::new(Vec::new()),
         heads: Mutex::new(Vec::new()),
+        put_progress: Mutex::new(Vec::new()),
         tenants,
     });
     let l = rt
@@ -2077,12 +2137,14 @@ const TIER_B_EXAMPLE: &str = concat!(
 const SERVICE: &str = "nv-stx-storage.service";
 
 /// The fake controller: `status` prints the state file; `stop`/`start` rewrite it unless `lie` exists; `hang` makes
-/// every run sleep; `probe` (the test's own readiness check) exits 0 unlogged.
+/// every run sleep; `slow-stop` makes `stop` wait 0.3 s before it acts; `probe` (the test's own readiness check) exits
+/// 0 unlogged.
 const FAKE_CONTROLLER: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 [ "$1" = probe ] && exit 0
 printf '%s\n' "$*" >> "$d/log"
 [ -e "$d/hang" ] && exec sleep 30
+[ "$1" = stop ] && [ -e "$d/slow-stop" ] && sleep 0.3
 case "$1" in
   status) cat "$d/state" ;;
   stop) [ -e "$d/lie" ] || echo stopped > "$d/state" ;;
@@ -3841,4 +3903,257 @@ fn an_absent_effective_state_stops_the_gate_scenario_with_the_absent_reason() {
         "{why}"
     );
     assert!(!why.contains("binding not active"), "{why}");
+}
+
+// A fault step's in-flight request (S5.10; `io/storage-restart-mid-io`): the driver holds an S3 request in flight
+// across the fault. DENY: a put or get the double completes across the stop fails its `-inflight` assertion and the run
+// is ProductFailure (the run still goes on and restores the target). PRESERVE: a put or get the double's stop breaks
+// passes. The fault fires only at `fire_after_bytes`, with the body paused there until it fired; a dry run never
+// starts the request; a request that ends before its mark fires nothing.
+
+const MID_IO_TEMPLATE: &str = r#"schema = "nv-stx.scenario.v1"
+class = "tier-b"
+code = "io"
+name = "t"
+seed = 7
+purpose = "p"
+[health]
+probes = ["s3-endpoint-reachable"]
+[[step]]
+id = "put-large"
+op = "put"
+key = "large"
+size = 262144
+[[step]]
+id = "head-large"
+op = "head"
+key = "large"
+[[step]]
+id = "stop-mid"
+op = "fault"
+controller = "os-service"
+target = "nv-stx-storage.service"
+action = "stop"
+positive_precheck = { step = "head-large", state = "running" }
+inflight = INFLIGHT
+[[step]]
+id = "start"
+op = "fault"
+controller = "os-service"
+target = "nv-stx-storage.service"
+action = "start"
+positive_precheck = { step = "head-large", state = "stopped" }
+[[step]]
+id = "get-large-after"
+op = "get"
+key = "large"
+expect = { status = 200, body = "same-as-put" }
+[[step]]
+op = "delete"
+key = "large"
+expect = { status = 204 }
+"#;
+const MID_PUT: &str = r#"{ op = "put", key = "mid", size = 262144, fire_after_bytes = 65536 }"#;
+const MID_GET: &str = r#"{ op = "get", key = "large", fire_after_bytes = 65536 }"#;
+
+fn mid_io(inflight: &str) -> Scenario {
+    Scenario::parse(&MID_IO_TEMPLATE.replace("INFLIGHT", inflight)).unwrap()
+}
+
+fn mid_io_opts(ctl: &Ctl, dry_run: bool) -> Options {
+    Options {
+        fault_controller: Some(ctl.path.clone()),
+        dry_run_faults: dry_run,
+        ..opts()
+    }
+}
+
+/// The in-flight double bound to `ctl`'s state.
+fn mid_io_bed(ctl: &Ctl) -> Bed {
+    let dir: &'static str = Box::leak(ctl.dir.to_str().unwrap().to_owned().into_boxed_str());
+    bed(Faults {
+        ctl_dir: Some(dir),
+        ..Faults::default()
+    })
+}
+
+fn inflight_assertion(o: &RunOutput) -> Option<bool> {
+    o.record
+        .assertions
+        .iter()
+        .find(|a| a.id == "stop-mid-inflight")
+        .map(|a| a.passed)
+}
+
+#[test]
+fn an_inflight_put_the_double_completes_fails_its_assertion() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-put-done", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.observed_status, f.result),
+        (true, Some(65536), Some(200), StepResult::Mismatch)
+    );
+    // the run went on after the failed in-flight assertion and restored the target
+    assert_eq!(ctl.state(), "running");
+    assert!(results(&o).iter().all(|r| *r == StepResult::AsExpected));
+    // the acknowledged in-flight put is this run's: cleanup deletes it
+    assert!(
+        o.cleanup.iter().any(|c| c.key == "mid" && c.deleted),
+        "{:?}",
+        o.cleanup
+    );
+    let (_, verdict) = validated(&o, "inflight-put-done");
+    assert!(verdict.no_data_reasons.is_empty());
+}
+
+#[test]
+fn an_inflight_put_broken_by_the_stop_passes_and_fires_only_at_its_mark() {
+    let ctl = Ctl::new("inflight-put-cut", "running");
+    ctl.flag("slow-stop");
+    let b = mid_io_bed(&ctl);
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(true));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.observed_status, f.result),
+        (true, Some(65536), None, StepResult::AsExpected),
+        "{:?}",
+        f.detail
+    );
+    // the double's side: exactly the mark's bytes arrived while the service was up (the body waited for the fault
+    // past the controller's 0.3 s stop), the rest only after it, and nothing was stored
+    let progress = b.double.put_progress.lock().unwrap().clone();
+    let mid: Vec<_> = progress.iter().filter(|p| p.0 == "/scen/mid").collect();
+    assert_eq!(
+        mid,
+        [&("/scen/mid".to_owned(), 65536, 262144)],
+        "{progress:?}"
+    );
+    assert!(!b.double.objects.lock().unwrap().contains_key("mid"));
+    assert_eq!(
+        ctl.log(),
+        [
+            line("status"),
+            line("stop"),
+            line("status"),
+            line("status"),
+            line("start"),
+            line("status")
+        ]
+    );
+    // an unanswered put may have written something: recorded as left, unverified, never deleted
+    assert!(
+        o.cleanup
+            .iter()
+            .any(|c| c.key == "mid" && c.unverified && !c.deleted),
+        "{:?}",
+        o.cleanup
+    );
+    let raw = raw_steps(&o);
+    assert_eq!(raw["steps"][2]["inflight"]["bytes_at_fire"], 65536);
+    assert!(raw["steps"][0].get("inflight").is_none(), "additive only");
+    validated(&o, "inflight-put-cut");
+}
+
+#[test]
+fn an_inflight_get_the_double_completes_fails_its_assertion() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-get-done", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.bytes_at_fire, f.observed_status, f.observed_body_bytes),
+        (Some(65536), Some(200), Some(262144))
+    );
+    validated(&o, "inflight-get-done");
+}
+
+#[test]
+fn an_inflight_get_broken_by_the_stop_passes() {
+    let ctl = Ctl::new("inflight-get-cut", "running");
+    ctl.flag("stall-get");
+    let b = mid_io_bed(&ctl);
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(true));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.bytes_at_fire, f.result),
+        (Some(65536), StepResult::AsExpected)
+    );
+    assert!(
+        f.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("transport error"),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "inflight-get-cut");
+}
+
+#[test]
+fn a_dry_run_never_starts_the_inflight_request() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-dry", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, true)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:?}", o.steps);
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.result),
+        (false, None, StepResult::NotRun)
+    );
+    assert!(
+        !b.double
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("/mid")),
+        "the in-flight put was sent in a dry run"
+    );
+    assert_eq!(inflight_assertion(&o), None);
+    assert!(
+        ctl.log().iter().all(|l| l.starts_with("status")),
+        "a dry run fired an action"
+    );
+    validated(&o, "inflight-dry");
+}
+
+#[test]
+fn an_inflight_request_that_ends_before_its_mark_fires_nothing() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-early", "running");
+    let mut sc = mid_io(MID_GET);
+    // a key the double does not hold: answered 404 before any body byte
+    sc.steps[2].inflight.as_mut().unwrap().key = "absent".to_owned();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:?}", o.steps);
+    assert_eq!(o.steps[2].result, StepResult::InflightEnded);
+    assert!(ctl.log().is_empty(), "the controller ran: {:?}", ctl.log());
+    assert_eq!(ctl.state(), "running");
+    assert_eq!(inflight_assertion(&o), None);
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("never in flight"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    validated(&o, "inflight-early");
 }
