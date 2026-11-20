@@ -1964,7 +1964,7 @@ Broker protocol v1 and the first search slice [PROPOSED] (#1389, #1390, S4.2 sli
     `SO_PEERCRED`, and only `ServiceRole::Agent` passes (`lb_adapter_search.rs:268`, `AUZ_SERVICE_NOT_ASSIGNED`;
     storage's `admit`, `services/nv-stx-storage/src/broker.rs:113`). The read is answered at decode, before trusted
     time, namespace views or a snapshot, and it never waits on the storage search barrier
-    (`services/nv-stx-storage/src/meta_serve.rs:485`).
+    (`services/nv-stx-storage/src/meta_serve.rs:583`).
   - **Why it exists.** The agent holds no meta-plane credential and never dials PD or TiKV (SEAM-13 INV-ID-25: only
     the CP-019 broker in nv-stx-storage, TiKV and PD hold `meta` identities). This read lets the agent judge a TiKV or
     PD member roll.

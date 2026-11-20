@@ -760,6 +760,197 @@ fn put_target_lock_token_both_halves() {
     );
 }
 
+/// S5.12 step 2b (SEAM-08 co-owner ruling, 20 November 2026): `PartTarget.lock_token` (8), `CompleteTarget.lock_token`
+/// (10) and `UploadTarget.lock_token` (7, Create only), `PutTarget.lock_token`'s rule. ALLOW: absent and exactly 210
+/// bytes dispatch as the step, and an absent token adds no wire byte. DENY: 1, 209 and 211 bytes are `Length`
+/// (`target.lock_token`, PROTOCOL_VIOLATION), the PUT's refusal; a token on an Abort is `Inconsistent`. `Debug` shows the
+/// length only. OLD PEER: a decoder that predates the field (the targets as they were) skips it as an unknown field, so
+/// an older storage sees the step token-less (which its admission and a held lock refuse; storage's tests).
+#[test]
+fn multipart_target_lock_token_both_halves() {
+    use prost::Message as _;
+    let part = |token: Vec<u8>| PartTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        part_number: 1,
+        declared_len: Some(5),
+        generation: vec![0x5A; 16],
+        checksum_alg: 0,
+        lock_token: token,
+    };
+    let complete = |token: Vec<u8>| CompleteTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        generation: vec![0x5B; 16],
+        parts: vec![CompletedPart {
+            part_number: 1,
+            etag: b"\"a\"".to_vec(),
+            ..Default::default()
+        }],
+        lock_token: token,
+        ..Default::default()
+    };
+    let upload = |op: u32, token: Vec<u8>| UploadTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        op,
+        generation: vec![0x5C; 16],
+        checksum_alg: 0,
+        lock_token: token,
+    };
+    let kinds = |token: Vec<u8>| {
+        [
+            (
+                target_identity::Kind::Part(part(token.clone())),
+                TargetKind::Part,
+            ),
+            (
+                target_identity::Kind::Complete(complete(token.clone())),
+                TargetKind::Complete,
+            ),
+            (
+                target_identity::Kind::Upload(upload(UPLOAD_OP_CREATE, token)),
+                TargetKind::Upload,
+            ),
+        ]
+    };
+    for len in [0, LOCK_TOKEN_LEN] {
+        for (k, want) in kinds(vec![0x3C; len]) {
+            assert_eq!(dispatched(&with_target(k)), Ok(want), "{len} bytes");
+        }
+    }
+    for len in [1, LOCK_TOKEN_LEN - 1, LOCK_TOKEN_LEN + 1] {
+        for (k, want) in kinds(vec![0x3C; len]) {
+            let r = validate_envelope(&with_target(k), negotiated()).expect_err("length");
+            assert_eq!(
+                r,
+                ExecError::Length {
+                    field: "target.lock_token"
+                },
+                "{want:?}, {len} bytes"
+            );
+            assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+        }
+    }
+    // an Abort names no token (CP-021 refuses one); PRESERVE: the Abort without one
+    assert_eq!(
+        dispatched(&with_target(target_identity::Kind::Upload(upload(
+            UPLOAD_OP_ABORT,
+            vec![0x3C; LOCK_TOKEN_LEN]
+        )))),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        dispatched(&with_target(target_identity::Kind::Upload(upload(
+            UPLOAD_OP_ABORT,
+            Vec::new()
+        )))),
+        Ok(TargetKind::Upload)
+    );
+    // the wire: an absent token adds nothing; a present one is its tag (8, 10 and 7), a 2-byte length and the bytes
+    let token = vec![0x3C; LOCK_TOKEN_LEN];
+    let grows = |bare: usize, with: usize, tag: u8, what: &str| {
+        assert_eq!(with, bare + 1 + 2 + LOCK_TOKEN_LEN, "{what}: tag {tag}");
+    };
+    grows(
+        part(Vec::new()).encode_to_vec().len(),
+        part(token.clone()).encode_to_vec().len(),
+        8,
+        "part",
+    );
+    grows(
+        complete(Vec::new()).encode_to_vec().len(),
+        complete(token.clone()).encode_to_vec().len(),
+        10,
+        "complete",
+    );
+    grows(
+        upload(UPLOAD_OP_CREATE, Vec::new()).encode_to_vec().len(),
+        upload(UPLOAD_OP_CREATE, token.clone())
+            .encode_to_vec()
+            .len(),
+        7,
+        "upload",
+    );
+    // the field's key byte, by hand: (field << 3) | 2 (length-delimited)
+    let key_at =
+        |bytes: &[u8], key: u8| bytes.windows(3).any(|w| w == [key, 0xD2, 0x01].as_slice());
+    assert!(key_at(&part(token.clone()).encode_to_vec(), (8 << 3) | 2));
+    assert!(key_at(
+        &complete(token.clone()).encode_to_vec(),
+        (10 << 3) | 2
+    ));
+    assert!(key_at(
+        &upload(UPLOAD_OP_CREATE, token.clone()).encode_to_vec(),
+        (7 << 3) | 2
+    ));
+    for d in [
+        format!("{:?}", part(token.clone())),
+        format!("{:?}", complete(token.clone())),
+        format!("{:?}", upload(UPLOAD_OP_CREATE, token.clone())),
+    ] {
+        assert!(
+            d.contains("lock_token_len: 210") && !d.contains("60, 60"),
+            "{d}"
+        );
+    }
+    // OLD PEER: the three targets as a storage before this field decodes them (fields 1..=7, 1..=9, 1..=6)
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OldPart {
+        #[prost(bytes = "vec", tag = "1")]
+        bucket: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        upload_id: Vec<u8>,
+        #[prost(uint32, tag = "4")]
+        part_number: u32,
+        #[prost(bytes = "vec", tag = "6")]
+        generation: Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OldComplete {
+        #[prost(bytes = "vec", tag = "3")]
+        upload_id: Vec<u8>,
+        #[prost(bool, tag = "9")]
+        if_none_match_any: bool,
+    }
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OldUpload {
+        #[prost(uint32, tag = "4")]
+        op: u32,
+        #[prost(uint32, tag = "6")]
+        checksum_alg: u32,
+    }
+    let old = OldPart::decode(part(token.clone()).encode_to_vec().as_slice()).unwrap();
+    assert_eq!(
+        (old.upload_id, old.part_number),
+        (vec![0xAB; 16], 1),
+        "an old peer decodes the part and skips field 8"
+    );
+    assert!(OldComplete::decode(complete(token.clone()).encode_to_vec().as_slice()).is_ok());
+    assert_eq!(
+        OldUpload::decode(upload(UPLOAD_OP_CREATE, token).encode_to_vec().as_slice())
+            .unwrap()
+            .op,
+        UPLOAD_OP_CREATE
+    );
+    // and the new decoder of an old peer's bytes reads no token
+    let from_old = PartTarget::decode(
+        OldPart {
+            bucket: vec![0x66; 16],
+            upload_id: vec![0xAB; 16],
+            part_number: 1,
+            generation: vec![0x5A; 16],
+        }
+        .encode_to_vec()
+        .as_slice(),
+    )
+    .unwrap();
+    assert!(from_old.lock_token.is_empty());
+}
+
 /// S4.7 folder ACL slice B: `PutTarget` oneof `expected_head` (fields 9 `expected_generation`, 10 `expected_none`).
 /// ALLOW: no pin, a 16-byte non-zero generation and `expected_none = true` validate as a PUT; no pin adds no wire byte
 /// (a bucket with no folder sends exactly the bytes it sent before the fields), and each member is its own tag. DENY:
@@ -878,6 +1069,7 @@ fn s47_folder_put_complete_pin_fields_both_halves() {
         continued: false,
         expected_head: None,
         if_none_match_any: false,
+        lock_token: Vec::new(),
     };
     let with = |pin: Option<ExpectedHead>| {
         with_target(target_identity::Kind::Complete(CompleteTarget {
@@ -1485,6 +1677,7 @@ fn part_target_both_halves() {
             declared_len: Some(5),
             generation,
             checksum_alg,
+            lock_token: Vec::new(),
         }))
     };
     let part = |n: u32, upload: Vec<u8>, generation: Vec<u8>| part_alg(n, upload, generation, 0);
@@ -1606,6 +1799,7 @@ fn complete_target_both_halves() {
             continued: false,
             expected_head: None,
             if_none_match_any: false,
+            lock_token: Vec::new(),
         }))
     };
     let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
@@ -1726,6 +1920,7 @@ fn a_continued_complete_needs_bit_17_and_an_ordered_list() {
         continued: true,
         expected_head: None,
         if_none_match_any: false,
+        lock_token: Vec::new(),
     }));
     let with_17 = negotiated().with(Feature::EXEC_COMPLETE_CONTINUATION);
     let mut e = continued.clone();
@@ -1813,6 +2008,7 @@ fn upload_target_both_halves() {
             op,
             generation,
             checksum_alg,
+            lock_token: Vec::new(),
         }))
     };
     let upload_at = |op: u32, id: Vec<u8>, generation: Vec<u8>| upload_alg(op, id, generation, 0);
@@ -3838,6 +4034,7 @@ fn early_windows_need_bit_20_a_local_ipc_put_and_k_within_the_credits() {
         declared_len: Some(5),
         generation: vec![0x77; 16],
         checksum_alg: 0,
+        lock_token: Vec::new(),
     }));
     assert_eq!(
         name(&part, negotiated()),
