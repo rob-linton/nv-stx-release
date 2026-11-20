@@ -1309,7 +1309,7 @@
       "NodeInventory": {
         "type": "object",
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
-        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "content_digest"],
+        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "debug_qualification", "content_digest"],
         "properties": {
           "schema": { "type": "string", "enum": ["nv-stx.top.node-inventory-report/1"] },
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -1359,6 +1359,18 @@
                 "kind": { "type": "string", "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"] },
                 "claim": { "$ref": "#/components/schemas/InventoryClaim" }
               }
+            }
+          },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "type": ["object", "null"],
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "properties": {
+              "lockdown": { "type": ["string", "null"], "enum": ["none", "integrity", "confidentiality", null] },
+              "ptrace_scope": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "core_pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": "^[ -~]+$" },
+              "perf_event_paranoid": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "memlock": { "type": ["string", "null"], "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$" }
             }
           },
           "content_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
