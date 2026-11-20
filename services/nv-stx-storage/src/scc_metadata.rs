@@ -204,6 +204,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             ingress_groups::OP_INGRESS_GROUP_GET,
         ),
+        // q143 PR 3: one bucket's "requires whole SHA-256" read and change (the SEAM-03 owners' conditions, purpose 36;
+        // owner-only, decided by CP-019's owner check)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE,
+        ),
         // S5.8 slice 2 part E: one ingress group's write (nv-stx5's SEAM-03 rulings (A)-(D); the kernel mints its
         // evaluate read grant and its write grant for CP-023 only)
         (
@@ -1847,6 +1859,11 @@ impl MetadataHandler for ProductHandler {
             }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            // q143 PR 3: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            bucket_integrity::OP_BUCKET_INTEGRITY_GET => self.bucket_integrity_get(&id, request),
+            bucket_integrity::OP_BUCKET_INTEGRITY_UPDATE => {
+                self.bucket_integrity_update(&id, request)
+            }
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
@@ -2084,6 +2101,8 @@ mod limits;
 pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
+// q143 PR 3: one bucket's integrity setting, read and changed
+mod bucket_integrity;
 // S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
 // `scc_session::evaluate_system_tests::tenant_user`)
 pub(crate) mod tenant_user;

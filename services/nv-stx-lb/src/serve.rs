@@ -478,17 +478,70 @@ pub(crate) type FrontEnd = Arc<crate::pipeline::Pipeline>;
 #[cfg(not(feature = "provider-cp-021"))]
 pub(crate) type FrontEnd = Infallible;
 
+/// S5.8 slice 8: the `lb.s3` connections open now, which a stop's drain window waits on (SEAM-12 §3.11.3): [`run`]
+/// counts each admitted connection from its spawn until its task ends or is aborted.
+#[derive(Debug, Default)]
+pub(crate) struct OpenConnections {
+    open: std::sync::atomic::AtomicUsize,
+    closed: tokio::sync::Notify,
+}
+
+/// One open connection's place in [`OpenConnections`]; dropped with the connection's task.
+#[derive(Debug)]
+pub(crate) struct OpenGuard(Arc<OpenConnections>);
+
+impl OpenConnections {
+    /// Counts one more open connection until the guard drops.
+    pub(crate) fn open(self: &Arc<Self>) -> OpenGuard {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        OpenGuard(Arc::clone(self))
+    }
+
+    /// The connections open now.
+    pub(crate) fn count(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Resolves once no connection is open (at once if none is).
+    pub(crate) async fn idle(&self) {
+        loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            // registered before the count is read, so a close between the two is not missed
+            closed.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            closed.await;
+        }
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .open
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.closed.notify_waiters();
+        }
+    }
+}
+
 /// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener, so nothing more is
 /// accepted) when the session ends or a stop signal arrives, then ends the connections, whose tasks are in `tasks`
 /// (the caller's set, so they outlive the loop): with CP-021 through [`close`], otherwise by dropping the set. With
 /// `front`, each connection is the S3 front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503
-/// ([`respond::connection`]).
+/// ([`respond::connection`]). Each connection is counted in `open` while its task lives (S5.8 slice 8).
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
     front: Option<FrontEnd>,
     tasks: &mut JoinSet<()>,
+    open: &Arc<OpenConnections>,
 ) -> Infallible {
     let gate = gate::Gate::new(limits);
     loop {
@@ -508,7 +561,9 @@ pub(crate) async fn run(
                             )
                         )]
                         let front = front.clone();
+                        let counted = open.open();
                         tasks.spawn(async move {
+                            let _counted = counted;
                             nodelay(&tcp);
                             let entropy = respond::Entropy::new();
                             match front {

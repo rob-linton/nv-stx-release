@@ -881,6 +881,16 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// Runs `f` with `sub` as this thread's subscriber, after pinning a second dispatcher for the whole process. While
+    /// only one dispatcher was ever registered, tracing-core sets a callsite's interest from the default of whichever
+    /// thread first hits it: a parallel test with no subscriber that trips first would cache `Interest::never` for
+    /// the audit line and `sub` would count 0. With two registered, every live dispatcher is asked.
+    fn with_errors<T>(sub: ErrorLines, f: impl FnOnce() -> T) -> T {
+        static PIN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        PIN.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        tracing::subscriber::with_default(sub, f)
+    }
+
     /// A context over the mock's engine half, with `policy`.
     fn context(policy: FailStopPolicy) -> NativeContext {
         let lib = ShimLibrary::from_handle(
@@ -943,7 +953,7 @@ mod tests {
                 errors,
                 stderr: true,
             };
-            tracing::subscriber::with_default(sub, || {
+            with_errors(sub, || {
                 let ctx = context(FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS));
                 assert!(ctx.ready());
                 let dev = ctx.open_device("mock0").expect("device");
@@ -1014,6 +1024,42 @@ mod tests {
         assert!(ctx.ready());
     }
 
+    fn trip_latch() -> NativeContext {
+        let ctx = context(FailStopPolicy::Latch);
+        let dev = ctx.open_device("mock0").expect("device");
+        let mut e = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+        let (a, b) = regions(&dev);
+        e.submit(OwnerTag(9), 1, copy(&a, &b)).expect("submit");
+        let mut done = Vec::new();
+        assert_eq!(e.poll(&mut done, 4).expect("poll"), 1);
+        assert_eq!(
+            e.fence(FenceMode::Stop).expect("fence"),
+            FenceOutcome::Unproven
+        );
+        assert!(!ctx.ready());
+        drop((e, a, b));
+        ctx
+    }
+
+    /// The harness race behind the arm64 red of 20 November: another thread, with no subscriber, is the first to hit the
+    /// audit callsite while this thread's subscriber is in place. Without [`with_errors`]'s pinned dispatcher the
+    /// callsite caches `Interest::never` and this thread counts 0 lines.
+    #[test]
+    fn ct_ffi_10_audit_line_reaches_the_test_subscriber_when_another_thread_trips_first() {
+        let errors = Arc::new(AtomicUsize::new(0));
+        let sub = ErrorLines {
+            errors: errors.clone(),
+            stderr: false,
+        };
+        with_errors(sub, || {
+            std::thread::spawn(|| drop(trip_latch()))
+                .join()
+                .expect("other thread");
+            let _ctx = trip_latch();
+            assert_eq!(errors.load(Ordering::SeqCst), 1, "one audit line");
+        });
+    }
+
     /// S0.9 task 5: the Latch policy never exits. A successful call through the engine first (ALLOW), then an unproven
     /// STOP trips the latch: the process carries on, exactly one audit line is written, readiness is closed and every
     /// submit is refused with `FailStopped` (DENY); a second unproven fence writes no second line.
@@ -1024,7 +1070,7 @@ mod tests {
             errors: errors.clone(),
             stderr: false,
         };
-        tracing::subscriber::with_default(sub, || {
+        with_errors(sub, || {
             let ctx = context(FailStopPolicy::Latch);
             let dev = ctx.open_device("mock0").expect("device");
             let mut e =

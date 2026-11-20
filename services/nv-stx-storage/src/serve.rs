@@ -1066,6 +1066,9 @@ pub(crate) async fn product_prestart(
                 // engine default), through the one helper the bed start calls too; one INFO line names the effective
                 // limits
                 .with_config_limits(cfg)
+                // S6.29 P5 (q150): the writer-lock acquire switch, as on the bed (`namespace_profiles.writer_lock_acquire`,
+                // off by default); an acquire also needs the trusted time given below (`with_trusted_time`)
+                .with_writer_lock_acquire(cfg.writer_lock_acquire)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1095,8 +1098,9 @@ pub(crate) async fn product_prestart(
                 // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
                 // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
                 // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
-                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
-                // writer-lock acquire (`bench_ack::catalog_fallback`)
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: S6.29 P5's acquire (switch on,
+                // trusted time) changes a lock only while this node's membership gate is Clear
+                // (`exec::serve::writer_lock_peer_gate`), so it never overtakes another member's windowless acks
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
@@ -1219,6 +1223,9 @@ pub(crate) async fn product_prestart(
                     };
                 let resolver = Arc::new(resolver);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S6.29 P5 (q150): the exec host's writer-lock ops read this node's SEAM-06 trusted time, the same
+                // handle the SCC endpoints read (never the host's clock: INV-LK-31)
+                let e = e.with_trusted_time(time.clone());
                 // S4.14: internal.auz.evaluate mints the cluster key routes' KmsAdminAssertion with storage's own svc
                 // leaf, its audience learned from this data-KMS client (none without `[kms]`: no assertion, 503)
                 let kms_minter = start
