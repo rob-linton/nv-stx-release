@@ -771,6 +771,82 @@ fn s54_p3_one_member_ceremony_then_v2_admission_and_new_members_cannot_admit_eac
     j.close().unwrap();
 }
 
+/// Copies every file of the closed journal directory `from` to a new private directory `to` (0700; `fs::copy` keeps
+/// the 0600 modes), as an operator restoring a host backup onto another card would.
+fn copy_journal(from: &std::path::Path, to: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        assert!(
+            f.file_type().unwrap().is_file(),
+            "harness: a flat journal directory"
+        );
+        std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+    }
+}
+
+/// S5.4 P4 (WP-D4-04 task 6; SEAM-13 INV-ID-13, CT-ID-29's "a copied journal inherits no trust", unit half). The
+/// founder's journal (ceremony recorded, one entry) is closed and its directory copied. The copy is a well-formed
+/// journal, so it opens, but no member acts on it under another identity. DENY: the copy under a new member key
+/// (`NotAMember`, `ID_ADMISSION_MISSING`); the copy under the founder's member key on another card (the ceremony binds
+/// the founder to its card: `CeremonyForAnotherMember`, `ID_DEVICE_ASSOCIATION_MISMATCH`). ALLOW: the original member
+/// reopens its own journal on its own card, with its entry; PRESERVE: a member the ceremony does not name is not
+/// card-bound by it.
+#[test]
+fn s54_p4_a_copied_journal_inherits_no_trust() {
+    let s = Scratch::new("p4-copy");
+    let (d, copy) = (s.member(1), s.0.join("copied"));
+    let (root, admin) = (BedRoot::new().unwrap(), Admin::new());
+    let art = ceremony(&root, &admin);
+    let (card, other_card) = ([0x11; 16], [0x12; 16]);
+    let (j, _) = ReplicatedJournal::open(&d, TD, CL).unwrap();
+    let c = j.members().unwrap();
+    assert_eq!(
+        c.record_ceremony(mid(1), key(1), &art),
+        Ok(CeremonyRecorded::New)
+    );
+    c.found(mid(1), key(1)).unwrap();
+    c.check_card(mid(1), card).unwrap();
+    j.append(&entry(1)).unwrap();
+    drop(c);
+    j.close().unwrap();
+    copy_journal(&d, &copy);
+
+    let (j, got) = ReplicatedJournal::open(&copy, TD, CL).unwrap();
+    assert_eq!(got, vec![entry(1)], "the copy is a well-formed journal");
+    let c = j.members().unwrap();
+    // DENY: a new member key over the copied journal
+    let r = c.found(mid(9), key(9));
+    assert_eq!(r, Err(MemberError::Refused(Refusal::NotAMember)));
+    assert_eq!(Refusal::NotAMember.code(), IdCode::AdmissionMissing);
+    // DENY: the founder's member key copied too, on another card
+    c.found(mid(1), key(1)).unwrap();
+    let r = c.check_card(mid(1), other_card);
+    assert_eq!(
+        r,
+        Err(MemberError::Refused(Refusal::CeremonyForAnotherMember))
+    );
+    assert_eq!(
+        Refusal::CeremonyForAnotherMember.code(),
+        IdCode::DeviceAssociationMismatch
+    );
+    drop(c);
+    j.close().unwrap();
+
+    // ALLOW: the original member on its own card reopens its journal, entry and ceremony intact
+    let (j, got) = ReplicatedJournal::open(&d, TD, CL).unwrap();
+    assert_eq!(got, vec![entry(1)]);
+    let c = j.members().unwrap();
+    c.found(mid(1), key(1)).unwrap();
+    c.check_card(mid(1), card).unwrap();
+    assert_eq!(c.ceremony().map(|x| x.founder_node_id), Some(card));
+    // PRESERVE: the ceremony binds only its own member to a card
+    c.check_card(mid(2), other_card).unwrap();
+    drop(c);
+    j.close().unwrap();
+}
+
 /// S5.4 P3, before the ceremony on one member. DENY: with member 2 in the registry (P1's pending admission), the next
 /// admission (sponsored by the founder, a voter, so every journal rule holds) is refused with `NoCeremony`
 /// (`ID_POLICY_UNAUTHORIZED`) and nothing is committed; and such a journal can never take a ceremony (its registry is
