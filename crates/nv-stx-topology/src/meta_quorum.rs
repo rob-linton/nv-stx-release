@@ -9,8 +9,10 @@
 //! - **PD member.** Safe only when the healthy members other than the local one are a strict majority of all members
 //!   (`n / 2 + 1`), so PD keeps its quorum while this one is away.
 //! - **TiKV store.** Safe only when PD has a healthy majority now, no region already has a down peer or misses a
-//!   peer, and the Up stores other than the local one are a strict majority of `max_replicas` (`max_replicas / 2 + 1`),
-//!   so every region keeps a quorum of Up replicas elsewhere.
+//!   peer, `max_replicas` is at least 3, and every store other than the local one is `Up`. Then a region with a
+//!   replica here keeps `max_replicas - 1` Up replicas, a majority of `max_replicas`. A count of Up stores alone is not
+//!   enough: it does not say where a region's replicas are (a store just lost shows as a down peer only after PD's
+//!   `max-peer-down-duration`), so anything less is unsafe.
 //! - **Unknown.** No member at all, `max_replicas` 0, or not exactly one local member (for a PD target) or local store
 //!   (for a TiKV target): the member to restart cannot be named, so nothing can be judged.
 
@@ -130,12 +132,20 @@ pub fn meta_roll_verdict(target: MetaRollTarget, view: &MetaQuorumView) -> Verdi
                     view.down_peer_regions, view.miss_peer_regions
                 ));
             }
-            let up = count(view.stores.iter().map(|s| !s.local && s.up));
-            let need = majority(view.max_replicas);
-            if up < need {
+            // a count of Up stores elsewhere says nothing about where each region's replicas are: a region with a
+            // replica here keeps r - 1 of its r replicas only if every other replica's store is Up, and r - 1 is a
+            // majority of r only for r >= 3, so anything less is unsafe (fail closed)
+            let r = view.max_replicas;
+            if r < 3 {
                 return Verdict::Unsafe(format!(
-                    "{up} Up TiKV stores besides this one, {need} needed for a quorum of max-replicas {}",
-                    view.max_replicas
+                    "max-replicas {r}: a region with a replica on this store keeps {} of {r} while it is down, no quorum",
+                    r - 1
+                ));
+            }
+            let not_up = count(view.stores.iter().map(|s| !s.local && !s.up));
+            if not_up > 0 {
+                return Verdict::Unsafe(format!(
+                    "{not_up} other TiKV store(s) not Up: a region with replicas there and here could lose its quorum"
                 ));
             }
             Verdict::Safe

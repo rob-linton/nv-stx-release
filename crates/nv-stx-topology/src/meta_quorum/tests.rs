@@ -130,3 +130,31 @@ fn no_single_local_member_or_no_member_is_unknown() {
     zero.max_replicas = 0;
     assert!(is_unknown(&meta_roll_verdict(MetaRollTarget::Tikv, &zero)));
 }
+
+/// DENY (pilot review HIGH-1): three Up stores but `max-replicas` 1 or 2. A region with a replica on this store keeps 0
+/// of 1 or 1 of 2 while it restarts, so no quorum, however many other stores are Up. ALLOW beside it: the same three
+/// stores at `max-replicas` 3 are safe (each region keeps 2 of 3).
+#[test]
+fn fewer_than_three_replicas_is_unsafe_for_tikv_whatever_the_store_count() {
+    for r in [1, 2] {
+        let verdict = meta_roll_verdict(MetaRollTarget::Tikv, &cluster(3, r));
+        assert!(
+            is_unsafe(&verdict) && !verdict.is_safe(),
+            "r={r}: {verdict:?}"
+        );
+    }
+    assert!(meta_roll_verdict(MetaRollTarget::Tikv, &cluster(3, 3)).is_safe());
+}
+
+/// DENY (pilot review HIGH-1): four stores at `max-replicas` 3, one other store not `Up` and no down peer reported yet
+/// (PD reports one only after `max-peer-down-duration`). A region on {this store, that store, a third} would keep 1 of
+/// 3, so the roll is unsafe even though two Up stores remain elsewhere. ALLOW: all four Up is safe.
+#[test]
+fn any_other_store_not_up_is_unsafe_for_tikv_before_pd_reports_a_down_peer() {
+    let mut v = cluster(4, 3);
+    v.stores[3].up = false;
+    assert_eq!((v.down_peer_regions, v.miss_peer_regions), (0, 0));
+    let verdict = meta_roll_verdict(MetaRollTarget::Tikv, &v);
+    assert!(is_unsafe(&verdict) && !verdict.is_safe(), "{verdict:?}");
+    assert!(meta_roll_verdict(MetaRollTarget::Tikv, &cluster(4, 3)).is_safe());
+}
