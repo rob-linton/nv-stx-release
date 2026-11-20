@@ -148,45 +148,10 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     // the route registry: 28
     allow(
         Registry,
-        "system.plugin_packages.staged.delete",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins staged delete` comes with slice 9",
-    ),
-    allow(
-        Registry,
         "system.plugin_installations.list",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.update",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations set-state` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.get",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations show` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.delete",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations remove` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.revoke",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations revoke` comes with slice 9",
     ),
     allow(
         Registry,
@@ -300,6 +265,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.keys.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.14 added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.14 added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.observability.racks.sessions.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -383,6 +364,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.time_policy.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "system.time_policy.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
         "namespaces.backup_policies.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -404,6 +401,21 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
+         An older release cannot read a bucket with this flag set; clear it before a rollback",
     ),
     allow(
         Registry,
@@ -461,7 +473,10 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 11
+    // /dev/v1: 13
+    // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
+    dev("dev.sessions.cards.test_clock.get", "a later slice"),
+    dev("dev.sessions.cards.test_clock.set", "a later slice"),
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),

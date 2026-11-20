@@ -117,9 +117,9 @@ pub struct IngressGroupWritten {
     pub audit_event_id: [u8; 16],
 }
 
-/// Whether `p` is still the principal the grant was decided on: the system home's row of that principal, `Active`, at
-/// the grant's state generation (the 0x04 guard).
-fn principal_stands(p: Option<&PrincipalRecord>, f: &IngressWriteFacts) -> bool {
+/// Whether `p` is still the principal the grant `f` was decided on: the system home's row of that principal, `Active`,
+/// at the grant's state generation (the 0x04 guard). Shared with the TimePolicy change (`time_state`, XO ruling M1).
+pub(crate) fn principal_stands(p: Option<&PrincipalRecord>, f: &IngressWriteFacts) -> bool {
     p.is_some_and(|p| {
         p.principal_id.as_slice() == f.principal.as_bytes().as_slice()
             && p.home_tenant_id.is_empty()
@@ -128,9 +128,10 @@ fn principal_stands(p: Option<&PrincipalRecord>, f: &IngressWriteFacts) -> bool 
     })
 }
 
-/// Whether `b` (at record revision `revision`) is still the binding the grant was decided on: that binding, `Active`,
-/// the principal's own, System-scoped, at the revision read (nv-stx7's binding lock).
-fn binding_stands(b: Option<(&RoleBinding, u64)>, f: &IngressWriteFacts) -> bool {
+/// Whether `b` (at record revision `revision`) is still the binding the grant `f` was decided on: that binding,
+/// `Active`, the principal's own, System-scoped, at the revision read (nv-stx7's binding lock). Shared with the
+/// TimePolicy change (`time_state`, XO ruling M1).
+pub(crate) fn binding_stands(b: Option<(&RoleBinding, u64)>, f: &IngressWriteFacts) -> bool {
     b.is_some_and(|(b, revision)| {
         revision == f.binding_revision
             && b.binding_id.as_slice() == f.binding.as_bytes().as_slice()

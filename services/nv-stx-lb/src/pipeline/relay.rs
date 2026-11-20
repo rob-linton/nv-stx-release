@@ -335,13 +335,15 @@ pub(super) fn evidence(
 }
 
 /// The generations the dispatch pins (SEAM-08 §3.8): the decision's view and the bucket's pipeline; the bed has no
-/// placement, topology or binding counters (generation 1, as the session's HELLO).
+/// placement or topology counters (generation 1, as the session's HELLO). The binding pin is the bucket's binding-set
+/// generation from the decision's own read (S3.3 task 6), or 1, the HELLO's, for a bucket with no head row.
 pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: d.bucket.pipeline_generation.get(),
         provider_profile: d.view.storage_provider_profile_generation.get(),
         policy: d.view.policy_generation.get(),
-        binding: 1,
+        // SEAM-08 INV-RPC-03: storage compares it with its own read and refuses a stale pin (SEAM-16's INV-EXT-22)
+        binding: d.binding_set_generation.max(1),
         placement: 1,
         topology: 1,
         configuration: config,
@@ -1705,9 +1707,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the
                 // dispatch's alg. CRC-32C only on a session that negotiated bit 18 and for evidence the worker will
                 // accept (unsigned payload, no SHA-256 checksum); every other PUT keeps the SHA-256 the client's
-                // signature binds
-                let crc32c = exec.permit_crc32c()
-                    && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
+                // signature binds. (q143 PR 3) A bucket that requires the whole SHA-256 always gets SHA-256
+                let crc32c = super::whole_sha::put_permit_digest(
+                    exec.permit_crc32c(),
+                    nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence),
+                    r.decided.bucket_requires_whole_sha256,
+                ) == nv_stx_rpc::exec::DIGEST_CRC32C;
                 let validator = if crc32c {
                     parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
                     self.adapter
@@ -1748,6 +1753,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             .decided
             .evaluated_selection
             .filter(|_| normalized.op == S3OperationId::PutObject);
+        // q143 PR 3 (nv-stx5's condition 5): a bucket that requires the whole SHA-256 never gets a CRC-32C permit; a PUT
+        // that would leave with one is refused here, before anything is sent
+        super::whole_sha::whole_sha256_held(
+            r.decided.bucket_requires_whole_sha256,
+            parts.digest_alg,
+        )
+        .map_err(code)?;
         let begun = exec
             .begin_put(
                 &eh,

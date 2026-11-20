@@ -10,8 +10,13 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// q143 PR 3: one bucket's integrity setting (`get`, `update`)
+pub mod bucket_integrity;
+// S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
+pub mod kms_admin;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+// (SEAM-06 §3.15.5) the cluster trusted-time policy read and change
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;
@@ -24,5 +29,6 @@ pub mod system_role_bindings;
 pub mod tenant_installation;
 /// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
 pub mod tenant_users;
+pub mod time_policy;
 
 pub use provider::serve_listener;

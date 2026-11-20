@@ -217,6 +217,10 @@ use nv_stx_mgmt_api::discovery::{
 use nv_stx_mgmt_api::events::{HEARTBEAT_SECONDS, MAX_STREAM_SECONDS, SseParser, events_request};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::installation::{
+    DESIRED_DISABLED, DESIRED_ENABLED, INSTALLATIONS_PATH, InstallationPatch, REVOKE_SUFFIX,
+    RevokeRequest, TEARDOWN_DRAIN, TEARDOWN_PARAM,
+};
 use nv_stx_mgmt_api::logs::{LOGS_PATH, LogListView, MinLevel, PARAM_MIN_LEVEL};
 use nv_stx_mgmt_api::metrics::METRICS_PATH;
 use nv_stx_mgmt_api::node::{NODES_PATH, capabilities_path, roles_path, services_path};
@@ -232,8 +236,8 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BucketId, ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId,
-    TenantId,
+    BucketId, ConsoleBindingId, InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId,
+    PrincipalId, TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -307,6 +311,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads delete <upload_id>\n          \
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
+     plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
+     plugins installations show <installation_id>\n          \
+     plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> [--idempotency-key <key>]   (the revision show reports; key generated when absent)\n          \
+     plugins installations remove <installation_id> [--teardown drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
+     plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>]   (default drain; key generated when absent)\n          \
      service-upgrades plan <sha256:…> [--kind native-dependency|data-service] [--idempotency-key <key>]   (an artifact staged by plugins upload; default kind native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
@@ -476,6 +485,26 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("plugins install", "system.plugin_installations.create"),
+    (
+        "plugins staged delete",
+        "system.plugin_packages.staged.delete",
+    ),
+    (
+        "plugins installations show",
+        "system.plugin_installations.get",
+    ),
+    (
+        "plugins installations set-state",
+        "system.plugin_installations.update",
+    ),
+    (
+        "plugins installations remove",
+        "system.plugin_installations.delete",
+    ),
+    (
+        "plugins installations revoke",
+        "system.plugin_installations.revoke",
+    ),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
     ("service-upgrades start", "system.service_upgrades.get"),
@@ -524,6 +553,52 @@ pub(crate) enum Command {
     UploadDelete(String),
     /// `plugins staged show <sha256:…>` (EX-D0-04): a staged artifact's identity and configuration descriptor.
     StagedShow(String),
+    /// `plugins staged delete <sha256:…> [--idempotency-key <key>]` (S2.19 slice 9): `DELETE
+    /// /v1/system/plugin-packages/staged/{artifact_digest}`, no body.
+    StagedDelete {
+        /// The staged artifact, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `plugins installations show <installation_id>` (S2.19 slice 9): `GET
+    /// /v1/system/plugin-installations/{installation_id}`.
+    InstallationShow(String),
+    /// `plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision>
+    /// [--idempotency-key <key>]` (S2.19 slice 9): `PATCH …/{installation_id}` with the v1 `InstallationPatch` body
+    /// (`desired_state` only) and `If-Match: "<revision>"`.
+    InstallationSetState {
+        /// The canonical `in_…` text.
+        installation: String,
+        /// `enabled` or `disabled`.
+        desired: &'static str,
+        /// The revision the caller read (`show`'s), sent as `If-Match`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `plugins installations remove <installation_id> [--teardown drain|cancel] [--idempotency-key <key>]` (S2.19
+    /// slice 9): `DELETE …/{installation_id}?teardown=<word>`, no body.
+    InstallationRemove {
+        /// The canonical `in_…` text.
+        installation: String,
+        /// `drain` (the default) or `cancel`.
+        teardown: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `plugins installations revoke <installation_id> --reason <text> [--mode drain|cancel] [--idempotency-key <key>]`
+    /// (S2.19 slice 9): `POST …/{installation_id}/revoke` with the v1 `RevokeRequest` body.
+    InstallationRevoke {
+        /// The canonical `in_…` text.
+        installation: String,
+        /// Why: operator text the node checks (the `0x8032` key 25 rule) and stores; never a secret.
+        reason: String,
+        /// `drain` (the default) or `cancel`.
+        mode: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
     /// PR-2): `POST /v1/system/plugin-installations`.
     Install {
@@ -1761,6 +1836,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             "{}/{digest}",
             nv_stx_mgmt_api::package::STAGED_PATH
         )),
+        Command::InstallationShow(id) => Some(format!("{INSTALLATIONS_PATH}/{id}")),
         Command::IndexList {
             tenant,
             namespace,
@@ -1795,6 +1871,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::ImportDir { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
+        | Command::StagedDelete { .. }
+        | Command::InstallationSetState { .. }
+        | Command::InstallationRemove { .. }
+        | Command::InstallationRevoke { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2121,6 +2201,26 @@ fn principal_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a principal ID (pr_…)"))
 }
 
+/// An installation ID argument (S2.19 slice 9): the canonical SEAM-02 `in_…` text only, so it can never reshape the
+/// path.
+fn installation_id(s: &str) -> Result<String, String> {
+    InstallationId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an installation ID (in_…)"))
+}
+
+/// A removal's `--teardown` or a revoke's `--mode` (S2.19 slice 9): `drain` (the default when absent) or `cancel`,
+/// the node's own words ([`nv_stx_mgmt_api::installation::REVOKE_MODES`]); anything else is refused before sending.
+fn teardown_word(flag: &str, v: Option<&str>) -> Result<&'static str, String> {
+    match v {
+        None => Ok(TEARDOWN_DRAIN),
+        Some(w) => nv_stx_mgmt_api::installation::REVOKE_MODES
+            .into_iter()
+            .find(|m| *m == w)
+            .ok_or_else(|| format!("{flag} {w} is not drain or cancel")),
+    }
+}
+
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
 fn upload_id(s: &str) -> Result<String, String> {
     PackageUploadId::parse_text(s)
@@ -2208,6 +2308,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut count_value, mut duration) = (None, None);
     // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
     let (mut su_kind, mut wait_timeout_s) = (None, None);
+    // S2.19 slice 9: `plugins installations set-state|remove|revoke`'s own options
+    let (mut desired, mut teardown, mut reason, mut revoke_mode) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -2335,6 +2437,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--share-fd" => &mut share_fd_flag,
             "--kind" => &mut su_kind,
             "--wait-timeout-s" => &mut wait_timeout_s,
+            "--desired" => &mut desired,
+            "--teardown" => &mut teardown,
+            "--reason" => &mut reason,
+            "--mode" => &mut revoke_mode,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -2354,6 +2460,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--instance and --expected-generation belong to `plugins install` only".to_owned(),
         );
+    }
+    // S2.19 slice 9: each installation verb's own options belong to it only
+    let set_state = matches!(
+        words.as_slice(),
+        ["plugins", "installations", "set-state", _]
+    );
+    if !set_state && desired.is_some() {
+        return Err("--desired belongs to `plugins installations set-state` only".to_owned());
+    }
+    if teardown.is_some() && !matches!(words.as_slice(), ["plugins", "installations", "remove", _])
+    {
+        return Err("--teardown belongs to `plugins installations remove` only".to_owned());
+    }
+    if (reason, revoke_mode) != (None, None)
+        && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
+    {
+        return Err("--reason and --mode belong to `plugins installations revoke` only".to_owned());
     }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
@@ -2401,20 +2524,29 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start", _]
                 | ["upgrades", "plan" | "start", _]
+                | ["plugins", "staged", "delete", _]
+                | [
+                    "plugins",
+                    "installations",
+                    "set-state" | "remove" | "revoke",
+                    _
+                ]
         );
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
         && !calling
-        && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
+        && ((file.is_some() && !validate)
+            || (if_match.is_some() && !set_state)
+            || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
-             those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
+            "--if-match belongs to `trust update`, `system observability apply`, `config apply` and `plugins \
+             installations set-state` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
-             `console register`, `upgrades plan|start`, `accounts create` and \
-             `accounts disable`"
+             `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
+             `plugins staged delete` and `plugins installations set-state|remove|revoke`"
                 .to_owned(),
         );
     }
@@ -2773,6 +2905,67 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 })?
                 .to_string(),
         ),
+        // S2.19 slice 9: the staged delete, and the installation's show, set-state, remove and revoke
+        (["plugins", "staged", "delete", artifact], None) => Command::StagedDelete {
+            artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+            key: valid_key(key)?,
+        },
+        (["plugins", "installations", "show", id], None) => {
+            Command::InstallationShow(installation_id(id)?)
+        }
+        (["plugins", "installations", "set-state", id], None) => {
+            let desired = match desired {
+                Some(d) if d == DESIRED_ENABLED => DESIRED_ENABLED,
+                Some(d) if d == DESIRED_DISABLED => DESIRED_DISABLED,
+                Some(d) => return Err(format!("--desired {d} is not enabled or disabled")),
+                None => {
+                    return Err(
+                        "plugins installations set-state needs --desired enabled|disabled"
+                            .to_owned(),
+                    );
+                }
+            };
+            let Some(g) = if_match else {
+                return Err(
+                    "plugins installations set-state needs --if-match <revision> (the revision show reports)"
+                        .to_owned(),
+                );
+            };
+            let if_match = g
+                .parse::<u64>()
+                .ok()
+                // a revision is at least 1, in SEAM-02's text form (no leading zero); sent as its ETag `"r<n>"`
+                .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
+                .ok_or_else(|| {
+                    format!("--if-match {g} is not a revision (a decimal, at least 1)")
+                })?;
+            Command::InstallationSetState {
+                installation: installation_id(id)?,
+                desired,
+                if_match,
+                key: valid_key(key)?,
+            }
+        }
+        (["plugins", "installations", "remove", id], None) => Command::InstallationRemove {
+            installation: installation_id(id)?,
+            teardown: teardown_word("--teardown", teardown)?,
+            key: valid_key(key)?,
+        },
+        (["plugins", "installations", "revoke", id], None) => {
+            let Some(reason) = reason.filter(|r| !r.is_empty()) else {
+                return Err("plugins installations revoke needs --reason <text>".to_owned());
+            };
+            Command::InstallationRevoke {
+                installation: installation_id(id)?,
+                reason: reason.to_owned(),
+                mode: teardown_word("--mode", revoke_mode)?,
+                key: valid_key(key)?,
+            }
+        }
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -4357,6 +4550,31 @@ pub(crate) fn run_paced(
         }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
+        // S2.19 slice 9: each keyed verb under the caller's key or one from the OS CSPRNG, with its replay line
+        Command::StagedDelete { key, .. }
+        | Command::InstallationSetState { key, .. }
+        | Command::InstallationRemove { key, .. }
+        | Command::InstallationRevoke { key, .. } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            let Some((method, path, if_match, body, verb)) = installation_request(&command) else {
+                return EXIT_INTERNAL;
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... {verb} --idempotency-key {key})"
+            ));
+            let len = body.as_ref().map(Vec::len);
+            payload = body.unwrap_or_default();
+            (
+                client.route_head_tagged(method, &path, if_match.as_deref(), Some(&key), len),
+                true,
+            )
+        }
         // S1.7 PR-2: the v1 InstallationCreate body, under the caller's key or one from the OS CSPRNG
         Command::Install {
             artifact,
@@ -4692,6 +4910,90 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     written
+}
+
+/// One S2.19 slice 9 verb's request (the key aside): its method, path, If-Match value (the revision's ETag `"r<n>"`,
+/// quotes included), body and the replay command
+/// (the verb as typed, less the key). `None` for every other command, or when the body does not encode.
+pub(crate) type InstallationRequest = (
+    nv_stx_mgmt_api::route::Method,
+    String,
+    Option<String>,
+    Option<Vec<u8>>,
+    String,
+);
+
+/// The request of `plugins staged delete` and `plugins installations set-state|remove|revoke` (S2.19 slice 9). The
+/// IDs and words were checked at parse (the canonical `in_…` and `sha256:` texts, the closed word lists), so the path
+/// is built from them as they are.
+pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequest> {
+    use nv_stx_mgmt_api::route::Method;
+    Some(match command {
+        Command::StagedDelete { artifact, .. } => (
+            Method::Delete,
+            format!("{}/{artifact}", nv_stx_mgmt_api::package::STAGED_PATH),
+            None,
+            None,
+            format!("plugins staged delete {artifact}"),
+        ),
+        Command::InstallationSetState {
+            installation,
+            desired,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            format!("{INSTALLATIONS_PATH}/{installation}"),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            Some(
+                serde_json::to_vec(&InstallationPatch {
+                    desired_state: Some((*desired).to_owned()),
+                    release: None,
+                    config: None,
+                })
+                .ok()?,
+            ),
+            format!(
+                "plugins installations set-state {installation} --desired {desired} --if-match {if_match}"
+            ),
+        ),
+        Command::InstallationRemove {
+            installation,
+            teardown,
+            ..
+        } => (
+            Method::Delete,
+            format!("{INSTALLATIONS_PATH}/{installation}?{TEARDOWN_PARAM}={teardown}"),
+            None,
+            None,
+            format!("plugins installations remove {installation} --teardown {teardown}"),
+        ),
+        Command::InstallationRevoke {
+            installation,
+            reason,
+            mode,
+            ..
+        } => (
+            Method::Post,
+            format!("{INSTALLATIONS_PATH}/{installation}{REVOKE_SUFFIX}"),
+            None,
+            Some(
+                serde_json::to_vec(&RevokeRequest {
+                    reason: Some(reason.clone()),
+                    mode: Some((*mode).to_owned()),
+                })
+                .ok()?,
+            ),
+            // the reason is operator text: the replay line names its flag, never repeats it
+            format!(
+                "plugins installations revoke {installation} --reason <retype the same reason> --mode {mode}"
+            ),
+        ),
+        _ => return None,
+    })
 }
 
 /// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.

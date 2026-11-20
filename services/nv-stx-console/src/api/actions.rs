@@ -269,6 +269,20 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         DEV_SESSION,
         false,
     ),
+    // Test-clock slice (c) of SEAM-06: the card's test-clock script read is a read like the card reads above; its set
+    // changes the card's development clock, so it is not
+    row(
+        "GET",
+        "/dev/v1/sessions/*/cards/*/test-clock",
+        DEV_SESSION,
+        true,
+    ),
+    row(
+        "PUT",
+        "/dev/v1/sessions/*/cards/*/test-clock",
+        DEV_SESSION,
+        false,
+    ),
     row("GET", "/dev/v1/sessions/*/readiness", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
@@ -571,6 +585,18 @@ mod tests {
             DEV_SESSION,
             false,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/test-clock",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "PUT",
+            "/dev/v1/sessions/ds_x/cards/nd_x/test-clock",
+            DEV_SESSION,
+            false,
+        ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
@@ -746,6 +772,9 @@ mod tests {
             ("POST", "/dev/v1/sessions/ds_x/cards//dumps"),
             ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/profiles"),
             ("POST", "/dev/v1/sessions/ds_x/cards//profiles"),
+            ("POST", "/dev/v1/sessions/ds_x/cards/nd_x/test-clock"),
+            ("DELETE", "/dev/v1/sessions/ds_x/cards/nd_x/test-clock"),
+            ("PUT", "/dev/v1/sessions/ds_x/cards//test-clock"),
             ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);

@@ -227,10 +227,27 @@ pub(crate) const ROUTE_DEADLINE: std::time::Duration = std::time::Duration::from
 ///
 /// # Errors
 /// [`RouteFailure`].
+#[cfg_attr(not(test), allow(dead_code))] // production callers name their method (dispatch_on_method)
 pub(crate) fn dispatch_on(
     s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
     digest: &[u8; 32],
     role: ProviderRole,
+    request: &DispatchRequest,
+    relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+) -> Result<DispatchResponse, RouteFailure> {
+    dispatch_on_method(s, digest, role, dispatch::METHOD_ROUTE, request, relay)
+}
+
+/// [`dispatch_on`] on `method` of the family: [`dispatch::METHOD_ROUTE`] for a routed request, or (S5.8 slice 9) the
+/// closed internal [`dispatch::METHOD_FRONTEND_CONFIG_INTERNAL`] of the agent's own frontend reconciler.
+///
+/// # Errors
+/// [`RouteFailure`].
+pub(crate) fn dispatch_on_method(
+    s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
+    digest: &[u8; 32],
+    role: ProviderRole,
+    method: u16,
     request: &DispatchRequest,
     relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
 ) -> Result<DispatchResponse, RouteFailure> {
@@ -259,7 +276,7 @@ pub(crate) fn dispatch_on(
     };
     match s.dispatch_serving(
         family,
-        dispatch::METHOD_ROUTE,
+        method,
         &request.encode_to_vec(),
         ROUTE_DEADLINE,
         &ids,
@@ -470,6 +487,8 @@ impl ClusterDispatch {
                 || f.principal_state_generation != own_generation
                 || f.request_id != own_id.as_slice()
                 || !f.authority.is_empty()
+                // S4.14 (R1b (3)): a nested request never carries the KMS hop; only the agent's key handler sets it
+                || f.kms_admin.is_some()
             {
                 tracing::warn!(
                     "cluster dispatch: the nested request does not carry the open dispatch's caller; session closed"
@@ -774,6 +793,8 @@ pub(crate) fn outer_request_acting(
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
+        // S4.14: the KMS hop rides only on the key routes' own handler (keys_dispatch), never on a generic dispatch
+        kms_admin: None,
         // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
         // [`system`])
         query: Vec::new(),
@@ -996,6 +1017,21 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
+        // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed
+        // not-found here, and a bucket of another namespace is CP-019's (concealed in its read). Placed before the
+        // generic bucket route below, which it shares its path parameters with, and told apart by the row's template
+        [("namespace_id", ns), ("bucket_id", b)]
+            if input
+                .row
+                .path_template
+                .ends_with("/buckets/{bucket_id}/integrity") =>
+        {
+            let chain = namespace_chain(ns)?;
+            let b = nv_stx_types::id::BucketId::parse_text(b)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", b.to_text())))
         }
         [("namespace_id", ns), ("bucket_id", bk)] => (bucket_chain(ns, bk)?, None),
         // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as

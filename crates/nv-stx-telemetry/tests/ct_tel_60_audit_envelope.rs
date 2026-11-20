@@ -469,6 +469,13 @@ impl Flat {
                         x.expected_fencing_counter,
                     );
                 }
+                Some(Details::LkTimePolicyUpdated(x)) => {
+                    let p = f.m("details.lk_time_policy_updated");
+                    f.u(&format!("{p}old_generation"), x.old_generation);
+                    f.u(&format!("{p}new_generation"), x.new_generation);
+                    f.u(&format!("{p}source_count"), u64::from(x.source_count));
+                    f.u(&format!("{p}operator_count"), u64::from(x.operator_count));
+                }
                 Some(Details::ConSourceChanged(x)) => {
                     let p = f.m("details.con_source_changed");
                     f.b(&format!("{p}source_id"), &x.source_id);
@@ -790,6 +797,18 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::MgtDevmodeTestClockFrontierDiscarded(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_frontier_discarded");
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}node"), &x.node);
+                }
+                Some(Details::MgtDevmodeTestClockScriptSet(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_script_set");
+                    f.b(&format!("{p}node"), &x.node);
+                    f.u(&format!("{p}epoch"), x.epoch);
+                    f.u(&format!("{p}step_count"), u64::from(x.step_count));
+                    f.i(&format!("{p}offset_ms"), x.offset_ms);
+                }
                 Some(Details::AuzPrincipalCreated(x)) => {
                     let p = f.m("details.auz_principal_created");
                     if let Some(c) = &x.common {
@@ -825,6 +844,16 @@ impl Flat {
                     f.u(&format!("{p}max_hits"), x.max_hits);
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
+                }
+                Some(Details::MgtBucketIntegrityUpdated(x)) => {
+                    let p = f.m("details.mgt_bucket_integrity_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.t(&format!("{p}require_whole_sha256"), x.require_whole_sha256);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::MgtSystemIngressGroupUpdated(x)) => {
                     let p = f.m("details.mgt_system_ingress_group_updated");

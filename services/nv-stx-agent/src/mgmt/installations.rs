@@ -122,10 +122,20 @@
 //!   A plugin installation (S2.7 3e removal; nv-stx6's SEAM-16 ruling, mirroring the provider removal) is removable
 //!   from `installed` once its create's operation has settled, or from `failed`; while [`install_pending`] it is `409`
 //!   `EXT_INSTALLATION_ACTIVE`, nothing journalled. Its batch is the version-3 record (key 2 `"plugin"`, key 24 `6` or
-//!   `3`) and `ext.installation.removed` with the same prior state, and nothing else: a plugin has no provider session,
-//!   so no drain operation and no handoff; the teardown word is recorded as given. Its `releases/<hex>/` stays (storage
-//!   workers already running from it are not broken), its record no longer counts as installed, and the same release
-//!   may be created again.
+//!   `3`) and `ext.installation.removed` with the same prior state: a plugin has no provider session, so no drain
+//!   and no handoff; the teardown word is recorded as given. Its `releases/<hex>/` stays (no release byte is deleted),
+//!   its record no longer counts as installed, and the same release may be created again. **Withdrawal** (the SEAM-19
+//!   ruling of 20 November 2026, nv-stx3, (i)-(iv) with amendments A-C; the SEAM-16 owner agrees): when the removal
+//!   ends the last live plugin installation of its release (no other installation's latest record of that digest is
+//!   a plugin record neither removed nor failed; `provider_run::plugin_live_after`, the helper's own rule), the batch
+//!   also journals the removal's `plugin_installation` operation (`running`, between the record and the audit record,
+//!   as a drain's), the answer carries it, and a worker then asks the helper's `WithdrawRelease` bound to the
+//!   `removed` record's seq ([`run_withdrawal`]); its answer settles the operation (`succeeded`, `failed` with the
+//!   helper's code, or `awaiting_reconciliation`, re-asked at the next start by [`reconcile`]). The helper writes the
+//!   marker `releases-withdrawn/<hex>`, and storage then refuses the release at tenant-installation create, binding
+//!   create and every dispatch, retiring its workers (`nv-stx-storage` `releases`, `exec::resolver`). A removal that
+//!   leaves another live installation of the release, or removes a failed one, stays journal-only (no operation, no
+//!   helper request). A reinstall's `InstallRelease` removes the marker once the tree verifies. No new record type.
 //! - **The revoke** (SEAM-16 §3.3 `RevocationFloor`, agreed by the SEAM-16 and SEAM-19 owners and the XO):
 //!   `POST …/{installation_id}/revoke` ([`revoke`]) revokes an `active` installation (desired enabled or disabled), in
 //!   group `installations` over the channel. Order: the head's `Idempotency-Key`, the JSON body
@@ -841,15 +851,37 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
 
 /// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
 /// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
-/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH and revoke
-/// are refused before anything is journalled, and its removal journals no operation: a plugin has no provider to
-/// drain), so the newest operation on its path is its create's. One rule for [`in_flight`], the view's
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation while it is
+/// `installed` (its PATCH and revoke are refused before anything is journalled; only a withdrawing removal journals
+/// one, beside its `removed` record, after which the record is no longer `installed`), so the newest operation on its
+/// path is its create's. One rule for [`in_flight`], the view's
 /// [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1) and the removal's pending refusal.
 fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
     latest.instance.is_plugin()
         && latest.state == InstallationState::Installed
         && latest_op(frames, &installation_path(&latest.installation_id))
             .is_some_and(|o| !o.state.is_terminal())
+}
+
+/// Another installation of `artifact` than `except` whose latest record is [`install_pending`] (the SEAM-19 ruling of
+/// 21 November 2026, (β): a plugin removal waits for it), if any.
+fn pending_sibling(
+    records: &[(usize, InstallationRecord)],
+    frames: &[Frame],
+    artifact: &[u8; 32],
+    except: InstallationId,
+) -> Option<InstallationId> {
+    let mut latest: Vec<&InstallationRecord> = Vec::new();
+    for (_, r) in records {
+        latest.retain(|l| l.installation_id != r.installation_id);
+        latest.push(r);
+    }
+    latest
+        .into_iter()
+        .find(|r| {
+            r.installation_id != except && r.artifact == *artifact && install_pending(frames, r)
+        })
+        .map(|r| r.installation_id)
 }
 
 /// The generation of a plugin installation's record (key 4): a plugin is never activated, so it has no generation
@@ -2020,6 +2052,18 @@ struct Removed {
     body: Vec<u8>,
     /// Journalled now, with a provider session up from the installation's release.
     handoff: Option<RemovalHandoff>,
+    /// Journalled now, the last live plugin installation of its release: the withdrawal its worker asks.
+    withdrawal: Option<Withdrawal>,
+}
+
+/// What a committed removal of the last live plugin installation of a release hands its worker (SEAM-19 ruling of
+/// 20 November 2026, nv-stx3, (i)): the helper's `WithdrawRelease` of `artifact`, bound to the `removed` record's
+/// seq, and the removal's operation, which its answer settles ([`run_withdrawal`]).
+#[derive(Clone, Copy, Debug)]
+struct Withdrawal {
+    bound: Bound,
+    operation_id: OperationId,
+    artifact: ArtifactDigest,
 }
 
 /// `DELETE …/{installation_id}` once the caller is authorized: the head's key, the body (read and ignored), the
@@ -2067,13 +2111,22 @@ async fn remove_route<S: AsyncRead + Unpin>(
         Ok(Removed {
             replay: true, body, ..
         }) => Answer::Replayed(200, body),
-        Ok(Removed { body, handoff, .. }) => {
+        Ok(Removed {
+            body,
+            handoff,
+            withdrawal,
+            ..
+        }) => {
             // S2.2 task 5d-b-3: the batch has committed; the teardown reaches the provider set in process (never the
             // record), with the drain's operation end, then the reconcile that drains and stops by it runs at the
             // ticker's next tick
             if let Some(h) = handoff {
                 let on_end = h.op.map(|op| removal_end(p, op));
                 p.note_removal(h.instance.as_str(), h.seq, h.mode, on_end);
+            }
+            // the SEAM-19 ruling of 20 November 2026: the batch has committed; the withdrawal runs on its own thread
+            if let Some(w) = withdrawal {
+                spawn_withdrawal(p, w);
             }
             reconcile_after_append(p);
             Answer::Json(200, body)
@@ -2137,6 +2190,85 @@ fn finish_removal(p: &PackageHost, op: OperationId, end: super::providers::Teard
             "installations: the removal's drain ended, but its operation's next rev was not journalled"
         ),
     }
+}
+
+/// Runs the withdrawal `w` on its own thread ([`run_withdrawal`]). A thread that cannot start leaves the operation
+/// `awaiting_reconciliation`, so the next agent start asks the withdrawal again ([`reconcile`]): never a refusal, which
+/// would leave the release served.
+fn spawn_withdrawal(p: &Arc<PackageHost>, w: Withdrawal) {
+    let host = Arc::clone(p);
+    let spawned = std::thread::Builder::new()
+        .name("nv-stx-withdraw".to_owned())
+        .spawn(move || run_withdrawal(&host, &w));
+    if let Err(e) = spawned {
+        tracing::error!(f.installation_id = %w.bound.installation_id.to_text(), error = %e,
+            "installations: no withdrawal thread; the next agent start asks the withdrawal again");
+        finish_withdrawal(p, &w, Step::Unknown);
+    }
+}
+
+/// The helper step of a removal that ended the last live plugin installation of its release (SEAM-19 ruling of
+/// 20 November 2026, nv-stx3, (i)): `WithdrawRelease` of the release, bound to the `removed` record's seq, then its
+/// outcome journalled ([`finish_withdrawal`]). Storage refuses a withdrawn release at tenant-installation create,
+/// binding create and every dispatch.
+fn run_withdrawal(p: &PackageHost, w: &Withdrawal) {
+    let step = ask(
+        p,
+        &w.bound,
+        HelperAction::WithdrawRelease {
+            artifact: w.artifact,
+        },
+    );
+    finish_withdrawal(p, w, step);
+}
+
+/// Journals the outcome of a removal's `WithdrawRelease` as its operation's next rev, alone in its batch (the
+/// removal record and its `ext.installation.removed` audit were journalled before it and are never rewritten; no new
+/// record type, ruling (iv)): executed, `succeeded`; refused, `failed` with the helper's code; unknown,
+/// `awaiting_reconciliation` (the next agent start asks again, [`reconcile`]). Returns whether it was journalled.
+fn finish_withdrawal(p: &PackageHost, w: &Withdrawal, step: Step) -> bool {
+    let (state, code) = match &step {
+        Step::Executed => (OperationState::Succeeded, None),
+        Step::Refused(code) => (OperationState::Failed, Some(code.clone())),
+        Step::Unknown => (OperationState::AwaitingReconciliation, None),
+    };
+    let done = p.install_txn(|t| {
+        let prev = t
+            .ops
+            .get(&w.operation_id)
+            .filter(|r| !r.state.is_terminal())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let next = ops::next(prev, state, code.as_deref(), t.now_unix_ms);
+        // SEAM-17 INV-MGT-07: the operation's next rev is durable before it is served
+        t.journal
+            .append_batch(&[op_entry(&next)?])
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        t.ops.apply(next);
+        Ok(())
+    });
+    match (&done, &step) {
+        (Ok(()), Step::Executed) => tracing::info!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.artifact = %w.artifact,
+            f.journal_seq = w.bound.seq,
+            "installations: the removed plugin release is withdrawn on this node"
+        ),
+        (Ok(()), _) => tracing::error!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.artifact = %w.artifact,
+            f.journal_seq = w.bound.seq,
+            outcome = ?step,
+            "installations: the removed plugin release is not known to be withdrawn; storage may still serve it"
+        ),
+        (Err(e), _) => tracing::error!(
+            f.installation_id = %w.bound.installation_id.to_text(),
+            f.journal_seq = w.bound.seq,
+            outcome = ?step,
+            error = %name(*e),
+            "installations: the withdrawal's outcome was not journalled; a restart asks again"
+        ),
+    }
+    done.is_ok()
 }
 
 /// S2.2 task 5d-b-1 plan decision 1 (the run set and the stop set are recomputed after every `0x8032` append), for the
@@ -2280,14 +2412,20 @@ fn removal_op<'o>(
 ///    A4: a provider session up from its release is drained or cancelled after the commit), or (S2.7 3e removal) a
 ///    plugin installation's `installed`, with nothing pending (for a plugin, its create's operation settled: never
 ///    [`install_pending`]); else `EXT_INSTALLATION_ACTIVE`. A plugin has no provider session: no drain operation and
-///    no handoff, its teardown recorded as given;
+///    no handoff, its teardown recorded as given. A plugin installation while another installation of its release is
+///    [`install_pending`] (running, or `awaiting_reconciliation` until the start-time reconcile) is
+///    `ERR_FAILED_PREREQUISITE`, retry once it settles, nothing journalled (the SEAM-19 ruling of 21 November 2026,
+///    (β));
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
 ///    equal to the audit details'; a revoked installation's key 7 floor kept), for a drain of a running provider its
 ///    `plugin_installation` operation (`running`, no key: the removal's key is in its record), and
-///    `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only after its `fdatasync`; SEAM-18 INV-TEL-02).
+///    `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only after its `fdatasync`; SEAM-18 INV-TEL-02);
+///    for the last live plugin installation of its release, its withdrawal's operation in the drain operation's place
+///    (the SEAM-19 ruling of 20 November 2026, module doc).
 ///
 /// No provider is stopped here, under the store's hold: with a session up, the route hands the teardown (and the
-/// drain's operation) to the provider set after the commit ([`RemovalHandoff`]).
+/// drain's operation) to the provider set after the commit ([`RemovalHandoff`]); a withdrawal is asked after the
+/// commit too ([`Withdrawal`]).
 fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Removed, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
@@ -2309,6 +2447,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
             replay: true,
             body,
             handoff: None,
+            withdrawal: None,
         });
     }
     let frames = t.journal.frames();
@@ -2370,6 +2509,22 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         a.id,
     ) == provider_run::Selection::Current;
     let drains = latest.state == InstallationState::Active && current && up.is_some();
+    // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (i)): removing the last live plugin installation of a release
+    // withdraws the release node-wide (the helper's WithdrawRelease, bound to the removed record); a removal that leaves
+    // another live installation of it, or removes one that was not live, stays journal-only
+    let withdraws = latest.instance.is_plugin()
+        && !matches!(
+            latest.state,
+            InstallationState::Removed | InstallationState::Failed
+        )
+        && !provider_run::plugin_live_after(
+            records
+                .iter()
+                .filter_map(|(i, r)| frames.get(*i).map(|f| (f.seq, r))),
+            &latest.artifact,
+            0,
+            Some(a.id),
+        );
     if pending || !removable {
         tracing::info!(
             f.installation_id = %a.id.to_text(),
@@ -2380,6 +2535,22 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
             "installations: removal refused, the installation is not removable"
         );
         return Err(ext::EXT_INSTALLATION_ACTIVE);
+    }
+    // Rule (SEAM-19 ruling of 21 Nov 2026, nv-stx3, (β)): no plugin removal while another installation of the same
+    // release is install-pending, so every installation of the digest is settled when "last live" is counted (a
+    // pending one's InstallRelease runs before the withdrawal and journals no record of its own, which the helper's
+    // check could not see). After a restart awaiting_reconciliation is pending until the reconcile settles it. Retry
+    // once it settles (ERR_FAILED_PREREQUISITE, retry after_change); nothing journalled, nothing queued
+    if latest.instance.is_plugin()
+        && let Some(sibling) = pending_sibling(&records, frames, &latest.artifact, a.id)
+    {
+        tracing::info!(
+            f.installation_id = %a.id.to_text(),
+            f.pending_installation_id = %sibling.to_text(),
+            "installations: removal refused, another installation of the same release is install-pending; retry once \
+             it settles"
+        );
+        return Err(err::ERR_FAILED_PREREQUISITE);
     }
     let node = t
         .journal
@@ -2415,22 +2586,25 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| err::ERR_INTERNAL)?;
     // S2.2 task 5d-b-3 (plan A4): a drain of a running provider is an operation, running until the drain's Stop
-    // returns ([`finish_removal`]); a cancel, or no provider running, changes no runtime state the answer waits on
-    let drain_op = (drains && a.teardown == Teardown::Drain).then(|| OperationRecord {
-        operation_id,
-        kind: OperationKind::PluginInstallation,
-        state: OperationState::Running,
-        target: target.clone(),
-        initiated_by: a.owner,
-        origin: a.origin,
-        // the removal's key is in its record (key 1 of the removal); an operation key would read as a create's
-        idempotency_key: None,
-        development_epoch: t.mode.epoch,
-        accepted_unix_ms: t.now_unix_ms,
-        finished_unix_ms: None,
-        error_detail_code: None,
-        rev: 1,
-    });
+    // returns ([`finish_removal`]); a cancel, or no provider running, changes no runtime state the answer waits on.
+    // The SEAM-19 ruling of 20 November 2026: a withdrawing plugin removal's helper step is one too, running until
+    // its WithdrawRelease answers ([`finish_withdrawal`]); a plugin never drains, so the two never meet
+    let drain_op =
+        ((drains && a.teardown == Teardown::Drain) || withdraws).then(|| OperationRecord {
+            operation_id,
+            kind: OperationKind::PluginInstallation,
+            state: OperationState::Running,
+            target: target.clone(),
+            initiated_by: a.owner,
+            origin: a.origin,
+            // the removal's key is in its record (key 1 of the removal); an operation key would read as a create's
+            idempotency_key: None,
+            development_epoch: t.mode.epoch,
+            accepted_unix_ms: t.now_unix_ms,
+            finished_unix_ms: None,
+            error_detail_code: None,
+            rev: 1,
+        });
     let audited = Started {
         installation_id: a.id,
         // the audit event carries no operation (its details are unchanged by the drain, journalled before it)
@@ -2474,6 +2648,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         f.teardown = a.teardown.name(),
         current,
         drains,
+        withdraws,
         "plugin installation removed; its release files are kept, reclaim pending"
     );
     let records = indexed_records(t.journal.frames())?;
@@ -2481,6 +2656,20 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     let body = removed_body(&records, *at, rec, a.teardown, drain_op.as_ref())?;
     // the batch's one 0x8032 frame, just committed: the removed record's seq the provider set binds the teardown to
     let seq = t.journal.frames().get(*at).map(|f| f.seq);
+    // the SEAM-19 ruling of 20 November 2026: the withdrawal is bound to that same removed record
+    let withdrawal = seq
+        .filter(|_| withdraws)
+        .zip(drain_op.as_ref())
+        .map(|(seq, op)| Withdrawal {
+            bound: Bound {
+                installation_id: a.id,
+                node,
+                epoch: t.mode.epoch,
+                seq,
+            },
+            operation_id: op.operation_id,
+            artifact: ArtifactDigest(latest.artifact),
+        });
     // S2.2 task 5d-b-3: only a running provider is handed over; otherwise the stop set alone decides (no drain)
     let handoff = seq
         .filter(|_| drains)
@@ -2495,6 +2684,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         replay: false,
         body,
         handoff,
+        withdrawal,
     })
 }
 
@@ -3084,7 +3274,8 @@ fn spawn(p: &Arc<PackageHost>, s: Started) {
 /// to its `installed` record's seq, and nothing else. SEAM-16 INV-EXT-01: a plugin is never a provider process, so it
 /// never reaches `ActivateGeneration` (which refuses a plugin release anyway) and never gets a provider unit; the run
 /// set does not read its record (`provider_run`). The release directory `releases/<hex>/` the helper writes is kept:
-/// nothing removes a release today.
+/// nothing removes a release's bytes. A removal of the last live installation withdraws it instead
+/// ([`run_withdrawal`]), and this `InstallRelease` of a withdrawn release clears the withdrawal once its tree verifies.
 fn run_plugin(p: &PackageHost, s: &Started) {
     let step = ask(
         p,

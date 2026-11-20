@@ -15,6 +15,14 @@
 //! `dev.bundles.capture` (S2.13 PR-4, WP-D1-13) is a read (XO ruling OQ2): no operation key, no audit. [`bundle`]
 //! answers the card's typed repro-bundle contribution ([`crate::mgmt::dev_bundles`]), off the channel's task.
 //!
+//! `dev.test_clock.set` (a write) and `dev.test_clock.get` (a read) (SEAM-06 test-clock slice (c)) are answered by
+//! [`test_clock`], off the channel's task: the node in `Development` at the request's epoch, a set's script within the
+//! one constructor's bounds (`MGT_FIELD_INVALID` otherwise), then storage's `system.time.test_clock_script`, which
+//! checks its own epoch again and holds the script in memory for that epoch only. An accepted set is audited
+//! (owner ruling "(C)", 19 November 2026): the card's J1 `mgt.devmode.test_clock_script_set` record is written after
+//! storage's answer and before the route's; if it cannot be written, storage's script is cleared and the set is
+//! answered `ERR_DEPENDENCY_UNAVAILABLE`. A refused set and every get write no record.
+//!
 //! `dev.faults.arm` (WP-D1-11) is a write: check 9 applies, and its handler is [`super::faults::arm`]. So is
 //! `dev.faults.disarm` (S2.13 WP-D1-13), handled by [`super::faults::disarm`].
 //!
@@ -32,18 +40,20 @@ use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelRequest, ChannelResponse, DEV_BUNDLES_CAPTURE_OP,
     DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
     DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP,
-    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
-    DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
-    MAX_DEV_PROCESSES,
+    DEV_STATE_SNAPSHOT_OP, DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DEV_WORKSPACE_RESEED_OP,
+    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot,
+    DevTestClock, DevTestClockStep, DevWorkspaceReset, DevWorkspaceResult, MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
-use nv_stx_errors::{ErrorCode, con, err};
+use nv_stx_errors::{ErrorCode, con, err, mgt};
 use nv_stx_types::ArtifactDigest;
 use tokio::time::Instant;
 
 use super::delegation::refusal;
 use super::faults;
 use crate::devmode::DevMode;
+use crate::devmode::test_clock::{self, ScriptSpec, SpecStep};
+use crate::mgmt::console_audit::TestClockScriptSet;
 use crate::mgmt::console_channel::ChannelTarget;
 use crate::mgmt::providers::{HOSTED, HOSTED_N, ProviderSet, ProviderState, ProviderStatus};
 
@@ -64,19 +74,21 @@ pub(crate) enum Handler {
     /// [`faults::disarm`] (S2.13 WP-D1-13).
     FaultsDisarm,
     /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
-    Workspace {
-        reseed: bool,
-    },
+    Workspace { reseed: bool },
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.capture`, through the helper.
     DumpsCapture,
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.list`.
+    DumpsList,
     /// [`dumps`] (S2.11 slice 3): `dev.profiles.start`, through the helper.
     ProfilesStart,
-    DumpsList,
     /// [`dumps`] (S2.11 slice 2b): `dev.dumps.fetch`.
     DumpsFetch,
     /// [`bundle`] (S2.13 PR-4): `dev.bundles.capture`, a read.
     BundleCapture,
+    /// [`test_clock`] (SEAM-06 test-clock slice (c)): `dev.test_clock.set`, through storage.
+    TestClockSet,
+    /// [`test_clock`] (SEAM-06 test-clock slice (c)): `dev.test_clock.get`, a read, through storage.
+    TestClockGet,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
@@ -157,6 +169,17 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         name: DEV_BUNDLES_CAPTURE_OP,
         read: true,
         handler: Handler::BundleCapture,
+    },
+    // Test-clock slice (c) of SEAM-06 (nv-stx3's ruling (i)): a mutation (an operation key, check 9) and its read
+    DevOp {
+        name: DEV_TEST_CLOCK_SET_OP,
+        read: false,
+        handler: Handler::TestClockSet,
+    },
+    DevOp {
+        name: DEV_TEST_CLOCK_GET_OP,
+        read: true,
+        handler: Handler::TestClockGet,
     },
     DevOp {
         name: DEV_PROFILES_START_OP,
@@ -260,12 +283,14 @@ pub(crate) fn answer(
             Ok(r) => r.encode(),
             Err(code) => return refusal(request_id, code),
         },
-        // served by [`dumps`] and [`bundle`], off the channel's task; never reaches here
+        // served by [`dumps`], [`bundle`] and [`test_clock`], off the channel's task; never reaches here
         Handler::DumpsCapture
         | Handler::DumpsList
         | Handler::DumpsFetch
         | Handler::BundleCapture
-        | Handler::ProfilesStart => {
+        | Handler::ProfilesStart
+        | Handler::TestClockSet
+        | Handler::TestClockGet => {
             return refusal(request_id, err::ERR_INTERNAL);
         }
     };
@@ -370,6 +395,170 @@ pub(crate) async fn bundle(
         Ok(Err(code)) => refusal(request_id, code),
         Err(_) => refusal(request_id, err::ERR_INTERNAL),
     }
+}
+
+/// The script of a `dev.test_clock.*` body.
+fn spec_of(b: &DevTestClock) -> ScriptSpec {
+    ScriptSpec {
+        offset_ms: b.offset_ms,
+        uncertainty_ms: b.uncertainty_ms,
+        steps: b
+            .steps
+            .iter()
+            .map(|s| SpecStep {
+                at_ms: s.at_ms,
+                jump_ms: s.jump_ms,
+            })
+            .collect(),
+    }
+}
+
+/// The `dev.test_clock.*` body of a script.
+fn body_of(s: &ScriptSpec) -> DevTestClock {
+    DevTestClock {
+        offset_ms: s.offset_ms,
+        uncertainty_ms: s.uncertainty_ms,
+        steps: s
+            .steps
+            .iter()
+            .map(|x| DevTestClockStep {
+                at_ms: x.at_ms,
+                jump_ms: x.jump_ms,
+            })
+            .collect(),
+        critical_keys: Vec::new(),
+    }
+}
+
+/// The checks of `dev.test_clock.set|get` before storage is asked (SEAM-06 test-clock slice (c)): the request's
+/// development binding; the node in `Development` at the request's epoch now (`CON_MODE_EPOCH_STALE`, as every dev op
+/// answers; a card without development-mode state answers the same); for a set, a body that decodes and a script
+/// within the one constructor's bounds (`MGT_FIELD_INVALID`). Returns the epoch and, for a set, the script.
+fn test_clock_checks(
+    op: &DevOp,
+    req: &ChannelRequest,
+    devmode: Option<&DevMode>,
+) -> Result<(NonZeroU64, Option<ScriptSpec>), ErrorCode> {
+    let dev = req.dev.as_ref().ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let dm = devmode.ok_or(con::CON_MODE_EPOCH_STALE)?;
+    {
+        let cell = dm.read();
+        // SEAM-17 INV-MGT-25: the card's own mode and epoch now, never the console's pin alone
+        if cell.mode != NodeMode::Development || cell.epoch.get() != dev.development_epoch.get() {
+            return Err(con::CON_MODE_EPOCH_STALE);
+        }
+    }
+    if op.handler != Handler::TestClockSet {
+        return Ok((dev.development_epoch, None));
+    }
+    let BodyDescriptor::Inline(body) = &req.body else {
+        return Err(mgt::MGT_FIELD_INVALID);
+    };
+    let spec = DevTestClock::decode(body)
+        .map(|b| spec_of(&b))
+        .map_err(|_| mgt::MGT_FIELD_INVALID)?;
+    // SEAM-06 INV-LK-47: the script's bounds are the one constructor's, checked before storage is asked
+    if let Err(why) = test_clock::check_script(&spec) {
+        tracing::warn!(
+            f.reason = ?why,
+            "dev.test_clock.set: the script is out of bounds; storage is not asked"
+        );
+        return Err(mgt::MGT_FIELD_INVALID);
+    }
+    Ok((dev.development_epoch, Some(spec)))
+}
+
+/// `dev.test_clock.set` and `dev.test_clock.get` of `req`, which passed the §3.12 checks (SEAM-06 test-clock slice
+/// (c); [`crate::devmode::test_clock`]): [`test_clock_checks`], then storage's `system.time.test_clock_script` on a
+/// blocking thread. The set answers the script storage holds once its audit record is written (module doc); the get
+/// answers it, or `ERR_CONCEALED_NOT_FOUND` when storage holds none. A card without storage's script operation, and a
+/// set whose audit record was not written (storage's script then cleared), answer `ERR_DEPENDENCY_UNAVAILABLE`.
+pub(crate) async fn test_clock(
+    op: &DevOp,
+    req: &ChannelRequest,
+    devmode: Option<std::sync::Arc<DevMode>>,
+) -> ChannelResponse {
+    let request_id = req.request_id;
+    let (epoch, spec) = match test_clock_checks(op, req, devmode.as_deref()) {
+        Ok(c) => c,
+        Err(code) => {
+            tracing::warn!(f.op = op.name, f.code = %code, "dev.test_clock: refused before storage was asked");
+            return refusal(request_id, code);
+        }
+    };
+    let Some(dm) = devmode else {
+        return refusal(request_id, con::CON_MODE_EPOCH_STALE);
+    };
+    let Some(dev) = req.dev.as_ref() else {
+        return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+    };
+    let (principal, dev_session, req_id) = (
+        *dev.principal.as_bytes(),
+        *dev.dev_session_id.as_bytes(),
+        *request_id.as_bytes(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        let sink = dm
+            .test_clock_scripts()
+            .ok_or(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+        match spec {
+            Some(spec) => {
+                let held = sink.set(epoch, &spec).map_err(Refused::Code)?;
+                // owner ruling "(C)": the record follows storage's acceptance and precedes the answer, and it says
+                // only what storage confirmed (the script it holds, for the epoch it accepted)
+                let audit = TestClockScriptSet {
+                    principal,
+                    dev_session,
+                    request_id: req_id,
+                    epoch,
+                    step_count: u32::try_from(held.steps.len()).unwrap_or(u32::MAX),
+                    offset_ms: held.offset_ms,
+                };
+                if let Err(why) = dm.audit_test_clock_script_set(&audit) {
+                    // no unaudited script stays installed: storage is asked to clear it at once
+                    let cleared = sink.clear();
+                    tracing::warn!(
+                        f.development_epoch = epoch.get(),
+                        f.reason = why.as_str(),
+                        f.cleared = ?cleared,
+                        "dev.test_clock.set: the audit record was not written; storage's script is cleared and the \
+                         set is answered ERR_DEPENDENCY_UNAVAILABLE"
+                    );
+                    return Err(Refused::Unaudited);
+                }
+                tracing::info!(
+                    f.development_epoch = epoch.get(),
+                    f.steps = held.steps.len(),
+                    f.offset_ms = held.offset_ms,
+                    "dev.test_clock.set: storage holds the script for this development epoch"
+                );
+                Ok(held)
+            }
+            None => sink
+                .get()
+                .map_err(Refused::Code)?
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)),
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok(held)) => ok(request_id, body_of(&held).encode()),
+        Ok(Err(Refused::Code(code))) => {
+            tracing::warn!(f.op = op.name, f.code = %code, "dev.test_clock: refused");
+            refusal(request_id, code)
+        }
+        // logged where it happened, once
+        Ok(Err(Refused::Unaudited)) => refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE),
+        Err(_) => refusal(request_id, err::ERR_OUTCOME_UNKNOWN),
+    }
+}
+
+/// Why a `dev.test_clock.*` past [`test_clock_checks`] was not answered 200.
+enum Refused {
+    /// Storage's refusal or no answer, or no script held (a get): the code answered.
+    Code(ErrorCode),
+    /// Storage accepted a set whose audit record was not written; its script was cleared (owner ruling "(C)").
+    Unaudited,
 }
 
 /// `dev.workspace.reset|reseed` of `req` after the §3.12 checks (module doc): the body decodes, else

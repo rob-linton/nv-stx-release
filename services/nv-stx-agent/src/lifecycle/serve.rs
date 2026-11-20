@@ -351,6 +351,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             identity,
             platform_baseline,
             card_facts,
+            frontend,
         },
         platform,
     ) = match preflight(&a) {
@@ -393,10 +394,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // XO MAJOR 18 Nov 2026: the leaf above came from an unqualified clock; this thread re-mints it whenever it stops
     // fitting the clock (a step, RN-7's renewal point), so a card started on a wrong clock recovers with no restart
-    if let Err(e) = mgmt::leaf_renew::spawn(mgmt::leaf_renew::Renewer::new(
-        &node,
-        mgmt::identity::sans(&all_binds),
-    )) {
+    let renewer = mgmt::leaf_renew::Renewer::new(&node, mgmt::identity::sans(&all_binds));
+    // R40 (SEAM-17, 18 Nov 2026): the renewer also feeds readiness `management.clock`, the agent's own view of its wall
+    // clock against the high-water mark it keeps in its state directory (advisory; never `ready`)
+    let clock = mgmt::clock_watch::ClockWatch::open(
+        &root,
+        now.saturating_mul(1_000),
+        renewer.not_after_s(),
+    );
+    if let Err(e) = mgmt::leaf_renew::spawn(renewer.with_clock(std::sync::Arc::clone(&clock))) {
         tracing::error!(error = %e, "agent.mgmt: the management leaf renewal thread could not start");
     }
     let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.leaf)) {
@@ -643,7 +649,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 )
             }),
         )
-        .with_mgmt_spki_sha256(node.mk_spki_sha256());
+        .with_mgmt_spki_sha256(node.mk_spki_sha256())
+        .with_clock(Some(clock));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
@@ -783,6 +790,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
         // waits, bounded, for the broker to answer (storage may still be starting)
         mgmt::package::service_upgrades::resume_meta_rolls(p);
+        // and a store a failed roll left under PD's evict-leader scheduler is resumed by itself (#3375 review M1)
+        mgmt::package::meta_roll::spawn_reconcile(p);
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
@@ -1200,6 +1209,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Err(e) => return terminal(Some(&notifier), exit::CONFIG, None, &e),
         }
     }
+    // test clock (a2): this node's storage role for the fifth re-entry requirement: the storage launcher (the storage
+    // account installed). A bed build ALWAYS counts as the role (pilot review HIGH): its storage is started by the bed
+    // launcher outside the helper, so no RoleActivation record ever proves "no launch", and the token-file argument is
+    // as editable as node.toml; the bed, the only build whose CP-019 accepts a test-clock frontier, always asks storage
+    #[cfg(feature = "bed-probe-root")]
+    let bed_storage = true;
+    #[cfg(not(feature = "bed-probe-root"))]
+    let bed_storage = false;
+    let storage_role = storage_launcher.is_some() || bed_storage;
     if kms_launcher.is_some() || storage_launcher.is_some() || lb_launcher.is_some() {
         let storage_packages = packages.clone();
         let lb_packages = packages.clone();
@@ -1290,6 +1308,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             packages: claim_host.packages.clone(),
             attester: attester.clone(),
         }));
+        // test clock (a): the fifth re-entry requirement reads and discards the test-clock frontier through storage
+        dev.set_test_clock_frontiers(std::sync::Arc::new(
+            crate::devmode::test_clock::SccFrontiers::new(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+        ));
+        // test clock (c): a development session's test-clock script, and its clear at production re-entry, through
+        // storage
+        dev.set_test_clock_scripts(std::sync::Arc::new(
+            crate::devmode::test_clock::SccScripts::new(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+        ));
+        // test clock (a2): with no storage role and no storage launch record, the requirement needs no storage call
+        dev.set_storage_role(storage_role);
     }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
@@ -1317,6 +1348,43 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )
         .map(std::sync::Arc::new)
     });
+    // S5.8 slice 9 (SEAM-12 §3.10.4 Managed; OD-NET-01 interim delivery (a)): with node.toml's [frontend], the
+    // frontend-reconcile thread keeps nv-stx-frontend on the bound group's rendering, fetched through CP-023's closed
+    // internal op on the agent's own supervised session (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+    // option b)); without it nothing runs. Off the runtime, like upgrade-reconcile
+    if let Some(f) = frontend {
+        let journal = node.journal.clone();
+        let mode = devmode.clone();
+        let stamp = devmode.clone();
+        crate::frontend::production::spawn(crate::frontend::production::Wiring {
+            frontend: f,
+            cluster: crate::attest::agent_cluster(&identity, {
+                use nv_stx_identity::floors::FloorStore as _;
+                node.floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            route: std::sync::Arc::clone(&provider_set)
+                as std::sync::Arc<dyn crate::frontend::InternalRoute>,
+            storage: std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+            services_root: root
+                .parent()
+                .map_or_else(|| root.join("services"), |p| p.join("services")),
+            runtime_dir: runtime_dir.clone(),
+            node: node.node_id,
+            inputs: std::sync::Arc::new(move || {
+                mgmt::unit_requests::inputs(&*journal, mode.as_deref())
+            }),
+            journal: node.journal.clone(),
+            // SEAM-18 INV-TEL-44: the change records carry the development epoch while the node is in Development
+            development: std::sync::Arc::new(move || {
+                let s = stamp.as_deref()?.state();
+                (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+            }),
+        });
+    }
     // S1.18 wiring: agent.mgmt.cluster's product login, attached once storage confirms the product realm from its own
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
@@ -1372,6 +1440,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
                 }))
             })))
+            // S4.14: the key routes: storage's internal.auz.evaluate with kms_op over the same SCC first (its ALLOW
+            // carries the KmsAdminAssertion), then CP-023's supervised session with the KMS hop
+            .with_keys_dispatch(Some(std::sync::Arc::new(
+                mgmt::keys_dispatch::KeysDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                ),
+            )))
             // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
             // supervised management session, only on its explicit ALLOW
             // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)
@@ -1657,6 +1735,7 @@ pub(crate) fn preflight(
             identity: loaded.config.identity,
             platform_baseline,
             card_facts,
+            frontend: loaded.config.frontend,
         },
         platform,
     ))
@@ -1721,6 +1800,9 @@ pub(crate) struct Binds {
     /// S2.13 PR-4: the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s platform facts;
     /// `None` only when the preset's `bom` is not a digest (it always is, once the preset parsed).
     pub(crate) card_facts: Option<std::sync::Arc<crate::mgmt::dev_bundles::CardFacts>>,
+    /// S5.8 slice 9 (interim (D3)): node.toml's `[frontend]` binding, checked at load; `None` runs no frontend
+    /// reconciler.
+    pub(crate) frontend: Option<nv_stx_config::bootstrap::Frontend>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

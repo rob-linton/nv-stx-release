@@ -33,6 +33,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -675,6 +676,8 @@ fn membership_with(
             protocol: u32::from(running),
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }
     };
     ClusterMembership {
