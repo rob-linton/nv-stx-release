@@ -80,6 +80,11 @@
 //! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
 //! the kernel's acceptance's alone).
 //!
+//! (q143 PR 3; SEAM-03 owners nv-stx and nv-stx5) [`ScopePurpose::BucketIntegrityAdmin`] has the same shape with other
+//! own rows: its namespace's BucketRecord `0x03` rows by point get and rewritten only by a compare-and-set at the
+//! revision read (never inserted, never a plain overwrite), and that namespace's bucket PolicyStripes `0x05` by put
+//! (never a namespace stripe); no range read, no delete.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -207,7 +212,10 @@
 //! administrative Principal `0x04` and RoleBinding `0x06` families are reached only by an exact point get of the two
 //! keys a grant-built scope's System allow names (its actor's system-home `0x04`, the deciding System `0x06`), which
 //! CP-019 re-reads in the write's transaction; no range read, write or delete of either, and the S3 CreatePrincipal
-//! context (no allow) reaches neither.
+//! context (no allow) reaches neither. (nv-stx's M1 ruling (iii)) A fourth: every other administrative family under the
+//! purpose is refused but the AdminIdempotency `0x0B` keys of a grant-built scope's own actor under its own tenant's
+//! administrative header, by point get and insert-if-absent put only (no range read, overwrite or delete, never another
+//! tenant's or actor's); the S3 CreatePrincipal context reaches no administrative `0x0B`.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -269,6 +277,7 @@ use crate::authority::PrincipalKey;
 use crate::authority::PublicationMarkerKey;
 use crate::authority::Record;
 use crate::authority::RecordKey;
+use crate::authority::STRIPE_SCOPE_BUCKET;
 use crate::authority::STRIPE_SCOPE_NAMESPACE;
 use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
@@ -293,12 +302,13 @@ use crate::records::role_binding::{
 };
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
-/// `RoleBindingAdmin`, and (S4.18 B4) `BackupPolicyAdmin`): they share the owner check's exact administrative reads,
-/// the actor's own `0x0B` rows and outbox partition 0.
+/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin` and (q143 PR 3) `BucketIntegrityAdmin`): they share the owner
+/// check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::RoleBindingAdmin
     )
@@ -334,6 +344,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::BindingAdmin
             | ScopePurpose::BindingState
+            | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::ClusterSessionIssue
@@ -750,6 +761,17 @@ pub fn family_admitted(
             (family, op),
             (FAMILY_BINDING_STATE, Get | Put) | (FAMILY_PLUGIN_BINDING, Get | Scan)
         ),
+        // SEAM-03 INV-MD-02: (q143 PR 3) the namespace's own BucketRecord 0x03 rows, point get and a compare-and-set
+        // write (narrowed by `ScopeGate::put`), its bucket PolicyStripes (`profile_key` refuses a namespace stripe), and
+        // the same idempotency record and outbox emit as NamespaceProfileAdmin; no range read, no delete
+        ScopePurpose::BucketIntegrityAdmin => matches!(
+            (family, op),
+            (FAMILY_BUCKET_RECORD, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -1032,6 +1054,24 @@ impl ScopeGate {
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
             }
+            // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (iii)) a grant-built tenant-user PrincipalAdmin scope's
+            // own actor's AdminIdempotency 0x0B rows under its own tenant's administrative header (not its namespace
+            // header), never another actor's or another tenant's; the S3 CreatePrincipal scope (no allow) gets none
+            (ScopePurpose::PrincipalAdmin, Some(actor))
+                if scope
+                    .tenant_user_allow()
+                    .is_some_and(|f| f.principal == *actor) =>
+            {
+                match t {
+                    Some(t) => {
+                        let mut p = admin_header(AdminScope::Tenant(*t.as_bytes()))?;
+                        p.push(FAMILY_ADMIN_IDEMPOTENCY);
+                        p.extend_from_slice(actor.as_bytes());
+                        Some(p)
+                    }
+                    None => None,
+                }
+            }
             // SEAM-03 INV-MD-61: (S4.20 slice 1) an LbAdapter meter scope's own producer only, the acceptance rule's
             // recorded ProducerId; a scope with no producer reaches no 0x0B row
             (ScopePurpose::LbAdapter, _) => match scope.meter_producer() {
@@ -1296,8 +1336,11 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-16: (S4.7 slice 5) the namespace's own NsPolicy stripes only, never a bucket's
             FAMILY_POLICY_STRIPE => {
-                self.purpose == ScopePurpose::RoleBindingAdmin
-                    && tail.first() == Some(&STRIPE_SCOPE_NAMESPACE)
+                (self.purpose == ScopePurpose::RoleBindingAdmin
+                    && tail.first() == Some(&STRIPE_SCOPE_NAMESPACE))
+                    // SEAM-03 INV-MD-16: (q143 PR 3) a bucket's stripes only, never the namespace's
+                    || (self.purpose == ScopePurpose::BucketIntegrityAdmin
+                        && tail.first() == Some(&STRIPE_SCOPE_BUCKET))
             }
             // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
             // refuses every write of them; a limits scope never reads them
@@ -1318,6 +1361,10 @@ impl ScopeGate {
             // pinned to the scope's namespace header by `own_key`; `family_admitted` keeps them read-only
             FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD => {
                 self.purpose == ScopePurpose::LimitsAdmin
+                    // SEAM-03 INV-MD-02: (q143 PR 3) the namespace's own bucket records, already pinned to the scope's
+                    // namespace header by `own_key`; `family_admitted` keeps the counters out
+                    || (self.purpose == ScopePurpose::BucketIntegrityAdmin
+                        && family == FAMILY_BUCKET_RECORD)
             }
             _ => false,
         };
@@ -1656,6 +1703,44 @@ impl ScopeGate {
         if exact { Ok(()) } else { Err(violation()) }
     }
 
+    /// (S3.6 slice 2; SEAM-03 owner nv-stx's M1 ruling (iii) of 20 November 2026) The fourth `PrincipalAdmin` arm: under
+    /// that purpose every administrative family but the Principal `0x04` and RoleBinding `0x06` the allow arms judge is
+    /// refused, except AdminIdempotency `0x0B` keys of the grant-built tenant-user scope's own actor under its own
+    /// tenant's administrative header (`profile_idem`: `01 20 01 ‖ tenant ‖ 0B ‖ actor`, then the key's tail), by
+    /// point get (`op` = `Get`) or insert-if-absent put (`op` = `Put`, `insert`). A range read, an overwrite, a delete,
+    /// another actor's or tenant's `0x0B`, the System header's, and any other administrative family (a TenantRecord
+    /// `0x01`, a LimitsConfig `0x09`, ...) are refused, as is every `0x0B` key under the S3 CreatePrincipal scope (no
+    /// allow, no prefix). The namespace domain is unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's M1 ruling (iii)) the grant's own tenant's 0x0B of its own actor, Get and Put only
+    fn principal_admin_idem(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        op: FamilyOp,
+        key: Option<&[u8]>,
+        insert: bool,
+    ) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::PrincipalAdmin
+            || domain != DomainClass::Administrative
+            || matches!(family, FAMILY_PRINCIPAL | FAMILY_ROLE_BINDING)
+        {
+            return Ok(());
+        }
+        let op_ok = match op {
+            FamilyOp::Get => true,
+            FamilyOp::Put => insert,
+            FamilyOp::Scan | FamilyOp::Delete => false,
+        };
+        let own = family == FAMILY_ADMIN_IDEMPOTENCY
+            && op_ok
+            && key.is_some_and(|k| {
+                self.profile_idem
+                    .as_ref()
+                    .is_some_and(|p| k.len() > p.len() && k.starts_with(p.as_slice()))
+            });
+        if own { Ok(()) } else { Err(violation()) }
+    }
+
     /// Whether this gate restricts anything (module doc).
     pub fn restricted(&self) -> bool {
         restricts(self.purpose)
@@ -1686,6 +1771,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, Some(key))?;
+        self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1860,6 +1946,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -1886,6 +1973,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -1975,6 +2063,13 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_idem(
+            R::DOMAIN,
+            R::FAMILY,
+            FamilyOp::Put,
+            Some(key),
+            expected == Some(None),
+        )?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -2135,6 +2230,20 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (q143 PR 3) a bucket record is rewritten only by a compare-and-set at the revision this
+        // transaction read, never inserted or plainly overwritten; the idempotency record and the outbox event are
+        // inserted, the partition head moves by compare-and-set, the bucket stripes are put
+        if self.purpose == ScopePurpose::BucketIntegrityAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_BUCKET_RECORD => matches!(expected, Some(Some(_))),
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                FAMILY_POLICY_STRIPE => true,
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (S3.7 task 4a) a delivery's job and audit writes (`feed_write`)
         if self.purpose == ScopePurpose::FeedDelivery {
             self.feed_write(key, v, expected)?;
@@ -2214,6 +2323,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter

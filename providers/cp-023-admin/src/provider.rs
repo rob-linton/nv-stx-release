@@ -329,6 +329,12 @@ pub fn route_full(
             &request, forward,
         )));
     }
+    // q143 PR 3: one bucket's integrity setting; the owner decision is CP-019's, behind the same pre-check
+    if crate::bucket_integrity::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::bucket_integrity::route(&request, &TenantHomePrecheck, forward),
+        ));
+    }
     // (SEAM-06 §3.15.5) the S/time-policy read and change
     if crate::time_policy::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(&crate::time_policy::route(

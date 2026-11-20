@@ -1,7 +1,9 @@
 //! `lb.readiness` (S5.8 slice 4): the authn ALLOW and DENY halves over real TLS 1.3 handshakes against the listener's
 //! own accept loop, the frontend verifier's rule one input at a time, the empty node, the drain, another pool and a
 //! bad request, and the 200 body against `schemas/config/net-readiness.v1.schema.json`. Slice 7: the source allowlist's
-//! ALLOW and DENY over the same listener, the mapped-address match and the refusal fold.
+//! ALLOW and DENY over the same listener, the mapped-address match and the refusal fold. Slice 8: the stop's drain
+//! window over the listener with its evaluation loop (404 at once, held for a prober not yet told, for an open `lb.s3`
+//! connection, never past the bound, ended by a second signal) and the probe-source table.
 //!
 //! The PKI: a signed trust bundle (the product tests' `World`: its root and admission member) whose `svc`, `kms` and
 //! `frontend` planes each hold one CA made here, so a leaf can differ from the ALLOW leaf by one input (its plane, its
@@ -221,6 +223,7 @@ async fn listening_from(p: &Pki, allowed: &[&str]) -> SocketAddr {
     signals.adopt(u64::MAX, server_leaf(p));
     let verifier = FrontendProbeVerifier::new(&p.bundle, "prod", ig()).unwrap();
     let acceptor = acceptor(Arc::clone(&signals), Arc::new(verifier)).unwrap();
+    let signals_run = Arc::clone(&signals);
     let inputs = inputs(signals, 1);
     let mut ev = evaluator();
     for _ in 0..nv_stx_net::readiness::RISE_AFTER {
@@ -232,7 +235,15 @@ async fn listening_from(p: &Pki, allowed: &[&str]) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _keep = tx;
-        run(listener, acceptor, Limits::probe(), allowed, rx).await
+        run(
+            listener,
+            acceptor,
+            Limits::probe(),
+            allowed,
+            rx,
+            signals_run,
+        )
+        .await
     });
     addr
 }
@@ -1015,4 +1026,218 @@ fn another_pool_is_503_and_a_bad_request_400() {
         assert_eq!(status, 400, "{bad}");
         assert!(bytes.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
     }
+}
+
+// ---- slice 8: the stop's drain window ----
+
+/// A risen listener on loopback with its evaluation loop (as [`Prepared::serve`] runs them): its address, its signals,
+/// the cache, and the task (aborting it closes the listener, as the lb's stop does after the window).
+async fn serving(
+    p: &Pki,
+) -> (
+    SocketAddr,
+    Arc<Signals>,
+    watch::Receiver<ReadinessReport>,
+    tokio::task::JoinHandle<()>,
+) {
+    let allowed = vec![crate::config::source_net("127.0.0.1").unwrap()];
+    let signals = Arc::new(Signals::default());
+    signals.adopt(u64::MAX, server_leaf(p));
+    let verifier = FrontendProbeVerifier::new(&p.bundle, "prod", ig()).unwrap();
+    let acceptor = acceptor(Arc::clone(&signals), Arc::new(verifier)).unwrap();
+    let inputs = inputs(Arc::clone(&signals), 1);
+    let mut ev = evaluator();
+    for _ in 0..nv_stx_net::readiness::RISE_AFTER {
+        ev.evaluate(&inputs, NOW_MS);
+    }
+    let (tx, rx) = cache(&mut ev, &inputs);
+    assert_eq!(tx.borrow().state, ReadinessState::Ready);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (s, cached) = (Arc::clone(&signals), rx.clone());
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            never = evaluate(ev, inputs, tx) => match never {},
+            never = run(listener, acceptor, Limits::probe(), allowed, cached, s) => match never {},
+        }
+    });
+    (addr, signals, rx, task)
+}
+
+/// The window in the background, with `bound` and the override `overridden`: its end and how long it ran.
+fn window(
+    signals: &Arc<Signals>,
+    open: &Arc<crate::serve::OpenConnections>,
+    bound: Duration,
+    overridden: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<(DrainEnd, Duration)> {
+    let (s, o) = (Arc::clone(signals), Arc::clone(open));
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        let end = drain_window(&s, &o, bound, overridden).await;
+        (end, t0.elapsed())
+    })
+}
+
+/// SEAM-12 INV-NET-12 (WP-D4-08 task 3): a stop re-evaluates at once (the cache says `draining` well before the 1 s
+/// tick); a frontend that probed before the stop holds the window open until it has been answered 404 `draining`;
+/// then the window ends and, the listener closed, a probe is refused at connect.
+#[tokio::test]
+async fn a_stop_answers_404_at_once_and_the_window_holds_until_the_prober_was_told() {
+    let p = pki("rdy-drain");
+    let fe = || Some(leaf(&p.frontend, &frontend()));
+    let (addr, signals, mut rx, task) = serving(&p).await;
+    assert_eq!(parse(&probe(addr, fe(), GET).await.unwrap()).0, 200);
+    let open = Arc::new(crate::serve::OpenConnections::default());
+    let t0 = Instant::now();
+    signals.drain();
+    tokio::time::timeout(
+        Duration::from_millis(EVALUATION_PERIOD_MS / 2),
+        rx.wait_for(|r| r.state == ReadinessState::Draining),
+    )
+    .await
+    .expect("the drain is evaluated at once, not on the next tick")
+    .unwrap();
+    let w = window(
+        &signals,
+        &open,
+        Duration::from_secs(10),
+        std::future::pending(),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !w.is_finished(),
+        "the prober seen before the stop has not been told yet"
+    );
+    let (status, body) = parse(&probe(addr, fe(), GET).await.unwrap());
+    assert_eq!(status, 404);
+    assert_eq!(
+        (body["state"].as_str(), body["reason"].as_str()),
+        (Some("draining"), Some("draining"))
+    );
+    schema_valid(&body).unwrap();
+    let (end, _) = tokio::time::timeout(Duration::from_secs(2), w)
+        .await
+        .expect("the window ends once the prober was told and no connection is open")
+        .unwrap();
+    assert_eq!(end, DrainEnd::Drained);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "well inside the bound"
+    );
+    // the lb drops lb.readiness after the window: nothing listens any more
+    task.abort();
+    let _ = task.await;
+    let e = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+/// An open `lb.s3` connection holds the window until it closes (inside the bound); probes meanwhile get 404.
+#[tokio::test]
+async fn an_open_s3_connection_holds_the_window_until_it_closes() {
+    let p = pki("rdy-drain-conn");
+    let (addr, signals, _rx, _task) = serving(&p).await;
+    let open = Arc::new(crate::serve::OpenConnections::default());
+    let conn = open.open();
+    signals.drain();
+    let w = window(
+        &signals,
+        &open,
+        Duration::from_secs(10),
+        std::future::pending(),
+    );
+    let resp = probe(addr, Some(leaf(&p.frontend, &frontend())), GET)
+        .await
+        .unwrap();
+    assert_eq!(parse(&resp).0, 404);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!w.is_finished(), "the open connection holds the window");
+    assert_eq!(open.count(), 1);
+    drop(conn);
+    let (end, ran) = tokio::time::timeout(Duration::from_secs(2), w)
+        .await
+        .expect("the window ends when the connection closes")
+        .unwrap();
+    assert_eq!(end, DrainEnd::Drained);
+    assert!(
+        ran >= Duration::from_millis(500) && ran < Duration::from_secs(5),
+        "{ran:?}"
+    );
+    assert_eq!(open.count(), 0);
+}
+
+/// The bound: a connection that never closes (and a prober never told) ends the window at `drain_s`, not later.
+#[tokio::test]
+async fn a_connection_that_never_closes_ends_the_window_at_the_bound() {
+    let signals = live();
+    let open = Arc::new(crate::serve::OpenConnections::default());
+    let _never = open.open();
+    signals.answered(IpAddr::from([192, 0, 2, 7]), 200);
+    signals.drain();
+    let (end, ran) = window(
+        &signals,
+        &open,
+        Duration::from_secs(1),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(end, DrainEnd::Bound);
+    assert!(
+        ran >= Duration::from_secs(1) && ran < Duration::from_millis(1500),
+        "{ran:?}"
+    );
+}
+
+/// A second stop signal ends the window at once, whatever still holds it.
+#[tokio::test]
+async fn a_second_signal_ends_the_window_at_once() {
+    let signals = live();
+    let open = Arc::new(crate::serve::OpenConnections::default());
+    let _held = open.open();
+    signals.drain();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let w = window(&signals, &open, Duration::from_secs(60), async move {
+        let _ = rx.await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!w.is_finished());
+    tx.send(()).unwrap();
+    let (end, ran) = tokio::time::timeout(Duration::from_secs(1), w)
+        .await
+        .expect("the override ends the window at once")
+        .unwrap();
+    assert_eq!(end, DrainEnd::Overridden);
+    assert!(ran < Duration::from_secs(2), "{ran:?}");
+}
+
+/// The probe-source table: only a non-200 answer after the stop tells a source (a 503 before it, or a 200 cached
+/// just after it, does not); a source silent for longer than the lookback is not waited for; a mapped IPv6 peer is
+/// its IPv4 source; the table holds at most `MAX_PROBE_SOURCES`.
+#[test]
+fn a_source_is_told_only_by_a_non_200_answer_after_the_stop() {
+    let signals = live();
+    let a = IpAddr::from([192, 0, 2, 7]);
+    let lookback = Duration::from_secs(10);
+    signals.answered(a, 503);
+    signals.drain();
+    let since = Instant::now();
+    assert_eq!(signals.untold(since, lookback), 1, "a 503 before the stop");
+    signals.answered(a, 200);
+    assert_eq!(signals.untold(since, lookback), 1, "a 200 after the stop");
+    signals.answered("::ffff:192.0.2.7".parse().unwrap(), 404);
+    assert_eq!(signals.untold(since, lookback), 0, "its mapped form, 404");
+    // a source last answered before the lookback is not waited for
+    let later = Instant::now() + Duration::from_secs(20);
+    signals.answered(IpAddr::from([192, 0, 2, 8]), 200);
+    assert_eq!(signals.untold(later, lookback), 0);
+    for i in 0..200_u8 {
+        signals.answered(IpAddr::from([10, 0, 0, i]), 200);
+    }
+    let n = signals
+        .sources
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+    assert_eq!(n, MAX_PROBE_SOURCES);
 }

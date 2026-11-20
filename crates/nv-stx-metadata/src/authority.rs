@@ -323,6 +323,14 @@ pub enum ScopePurpose {
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). An in-process tag, not a wire value.
     BindingState = 53,
     BucketAdmin = 10,
+    /// (q143 PR 3; SEAM-03 owners nv-stx and nv-stx5, one purpose per mutator; 22, 27 and 33-35 are held by open PRs,
+    /// so 36) One forwarded `metadata.bucket_integrity.get` or `.update` under a kernel-minted [`NamespaceProfileGrant`]
+    /// of [`NamespaceAdminOp::BucketIntegrity`] ([`MetadataScope::for_bucket_integrity`]): its own namespace's
+    /// BucketRecord `0x03` rows (point get, and a write only as a compare-and-set at the revision read), its own
+    /// namespace's bucket PolicyStripes (put, never a namespace stripe), its actor's Idempotency `0x0B` rows, outbox
+    /// partition 0, and the owner check's two exact administrative point gets; every delete, insert of a record, range
+    /// read and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked.
+    BucketIntegrityAdmin = 36,
     Catalog = 3,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
     /// `ClusterSessionRead`) One `internal.auz.account_lookup` dispatch's read-only lookup under a kernel-minted
@@ -1742,6 +1750,45 @@ impl MetadataScope {
         scope.purpose = ScopePurpose::RoleBindingAdmin;
         scope.binding_subject = subject;
         Ok(scope)
+    }
+
+    /// (q143 PR 3) The `BucketIntegrityAdmin` scope (purpose 36) of a kernel-minted [`NamespaceProfileGrant`] (consumed:
+    /// one grant, one scope), built as [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant,
+    /// namespace, epoch and deadline, `commit` as its reconcile identity (self-marked), `actor` the dispatch's principal,
+    /// which only narrows which `0x0B` and administrative `0x04` rows the scope reaches. What the store admits under it
+    /// is [`crate::scope_gate`]'s (purpose 36).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_bucket_integrity(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3) of 14 November 2026) a grant authorises its own operation only
+        if grant.op() != NamespaceAdminOp::BucketIntegrity {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::BucketIntegrityAdmin;
+        Ok(scope)
+    }
+
+    /// (q143 PR 3) A test `BucketIntegrityAdmin` scope that no kernel minted, as [`MetadataScope::for_bucket_integrity`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_bucket_integrity(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::BucketIntegrityAdmin;
+        s
     }
 
     /// (S4.7 slice 5) A test `RoleBindingAdmin` scope that no kernel minted, as
@@ -3920,7 +3967,9 @@ fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
     let shape = match scope.purpose {
         ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::RoleBindingAdmin
-        | ScopePurpose::BackupPolicyAdmin => {
+        | ScopePurpose::BackupPolicyAdmin
+        // (q143 PR 3) the bucket-integrity read and update make the same owner check
+        | ScopePurpose::BucketIntegrityAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
         // (S2.7 task 3 slice 1, nv-stx5's ruling) the tenant installation create's owner check reads the same two rows
@@ -4977,7 +5026,9 @@ pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
 /// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
 /// tenant; (S2.7 task 3 slice 1, nv-stx5's SEAM-03 ruling of 14 November 2026) the verified `InstallationAdmin` scope
 /// under its own tenant; and (S4.2-C) a `SystemRoleBindingAdmin` scope, for its own actor only, under the System header
-/// (`01 20 00 0B`). Any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+/// (`01 20 00 0B`); and (S3.6 slice 2, nv-stx's M1 ruling) the grant-built tenant-user `PrincipalAdmin` scope
+/// ([`MetadataScope::for_tenant_user_create`]), for its own actor only, under its own tenant. Any other scope, actor or
+/// header answers `MD_SCOPE_VIOLATION`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminIdempotencyKey {
     pub actor_id: [u8; 16],
@@ -4999,6 +5050,15 @@ impl RecordKey for AdminIdempotencyKey {
             }
             None if crate::admin_audit::is_system_role_binding_admin(scope) && own_actor => {
                 crate::key::AdminScope::System
+            }
+            // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (i)) a grant-built tenant-user PrincipalAdmin scope's
+            // own actor under its own tenant's header; the S3 CreatePrincipal scope (no allow) builds none
+            Some(t)
+                if scope.purpose == ScopePurpose::PrincipalAdmin
+                    && scope.tenant_user_allow().is_some()
+                    && own_actor =>
+            {
+                crate::key::AdminScope::Tenant(*t.as_bytes())
             }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };

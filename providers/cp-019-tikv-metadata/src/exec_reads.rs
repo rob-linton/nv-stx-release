@@ -1219,7 +1219,7 @@ async fn owner_snapshot<P: PolicySnapshot, G: GuardStandIns>(
         name: record.name.clone(),
     }
     .encode_in(scope)?;
-    let Some((bucket, policy, _versioning, folders_ever)) =
+    let Some((bucket, policy, _versioning, flags)) =
         super::read_bucket(snap, scope, &record.name, name_key)
             .await?
             .filter(|(b, ..)| b.context.bucket == id)
@@ -1262,7 +1262,7 @@ async fn owner_snapshot<P: PolicySnapshot, G: GuardStandIns>(
             namespace_member: Some(*owner),
             guards,
         },
-        folders_ever,
+        flags.folders_ever,
     )))
 }
 

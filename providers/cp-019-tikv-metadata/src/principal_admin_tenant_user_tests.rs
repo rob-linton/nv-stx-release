@@ -10,6 +10,9 @@
 //!   ring member (`AUZ_DEPENDENCY_UNAVAILABLE`, nothing begun); a scope that is not the grant's (`MD_SCOPE_VIOLATION`,
 //!   nothing begun); a refused audit event (nothing written);
 //! - PRESERVE: the S3 CreatePrincipal path (op 55) still creates under the same gate.
+//! - (Pilot review M1, nv-stx's M1 ruling) The `0x0B` record sits under the tenant's administrative header, owned
+//!   `(tenant, 0)`: DENY the same key naming another namespace of the tenant, or another operation
+//!   (`ERR_IDEMPOTENCY_KEY_REUSED`, nothing written); ALLOW the same request's replay.
 //! - (The M2 re-check, the ingress-group write's own, shared) Every create first re-reads, locked, the actor's
 //!   system-home `0x04` and the deciding System `0x06` its grant's allow names; the fixture plants both standing as
 //!   decided ([`standing`]). DENY (`AUZ_POLICY_CHANGED`, exactly what the ingress-group write answers on the same race;
@@ -27,9 +30,9 @@ use nv_stx_auth::s3cred::SECRET_LEN;
 use nv_stx_auth::s3cred::seal::RingSecretSealer;
 use nv_stx_errors::auz;
 use nv_stx_metadata::authority::{
-    IdempotencyRecordKey, IngressWriteFacts, NamespaceFenceKey, OP_CREATE_PRINCIPAL,
-    OutboxEventDraft, OutboxEventKey, PrincipalKey, PrincipalMirrorKey, RoleBindingKey,
-    S3CredentialByIdKey, S3CredentialKey,
+    AdminIdempotencyKey, AdminIdempotencyRecord, IngressWriteFacts, NamespaceFenceKey,
+    OP_CREATE_PRINCIPAL, OutboxEventDraft, OutboxEventKey, PrincipalKey, PrincipalMirrorKey,
+    RoleBindingKey, S3CredentialByIdKey, S3CredentialKey,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::cluster_session::{
@@ -365,17 +368,12 @@ fn s36u_create_tenant_user_commits_the_rows_the_audit_row_and_the_record_togethe
         .record;
     assert!(!ev.data.windows(SECRET_LEN).any(|w| w == SECRET));
     assert_eq!(out.audit_event_id, [0xAF; 16]);
-    // the outcome's record: 201, naming the credential and the commit
+    // the outcome's record: 201, naming the credential and the commit, under the tenant's administrative header
     let rec = mem
-        .get::<IdempotencyRecord>(
-            &s,
-            &IdempotencyRecordKey {
-                actor_id: ACTOR,
-                idem_key: idem_key_of(&1u64.to_be_bytes()),
-            },
-        )
+        .get::<AdminIdempotencyRecord>(&s, &admin_idem_key(1))
         .unwrap()
-        .record;
+        .record
+        .0;
     assert_eq!(
         (rec.status, rec.resource_id.clone(), rec.commit_id.clone()),
         (
@@ -556,6 +554,116 @@ fn s36u_a_replay_answers_the_first_ids_and_another_digest_is_refused() {
         err::ERR_IDEMPOTENCY_KEY_REUSED
     );
     assert_eq!(mem.snapshot(), before);
+}
+
+/// A second namespace of tenant A.
+const NS2: u8 = 0x3D;
+
+/// The actor's AdminIdempotency `0x0B` key for fingerprint `fp`.
+fn admin_idem_key(fp: u64) -> AdminIdempotencyKey {
+    AdminIdempotencyKey {
+        actor_id: ACTOR,
+        idem_key: idem_key_of(&fp.to_be_bytes()),
+    }
+}
+
+/// DENY (pilot review M1 of #3342; SEAM-03 owner nv-stx's M1 ruling; SEAM-20 INV-ERR-24, SEAM-14 INV-AUZ-42): after a
+/// create in namespace NS, the same Idempotency-Key naming NS2 of the same tenant is `ERR_IDEMPOTENCY_KEY_REUSED` with
+/// nothing written (no second principal, `0x08` or `0x45`), even under the same caller binding digest (CP-019's own
+/// fold of the namespace tells them apart) and under another one; so is the same key under another operation sharing
+/// the tenant's `0x0B` space. ALLOW beside them: the same request replays the first IDs, writing nothing; a fresh key
+/// creates in NS2.
+#[test]
+fn s36u_same_key_other_namespace_is_key_reused() {
+    let mem = standing();
+    plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+    plant_fence(&mem, T_A, NS2, &NamespaceFence::active(3));
+    let first = create(&mem, &user_scope(T_A, NS, 0x91), 0x91, &idem(10, 0xDB)).unwrap();
+    assert!(!first.replayed);
+    // one key space per (tenant, actor): the record's key is the same whichever namespace the grant names
+    assert_eq!(
+        admin_idem_key(10).encode(&user_scope(T_A, NS, 1)).unwrap(),
+        admin_idem_key(10).encode(&user_scope(T_A, NS2, 1)).unwrap()
+    );
+    let before = mem.snapshot();
+    let s2 = user_scope(T_A, NS2, 0x92);
+    for d in [0xDB, 0xDC] {
+        assert_eq!(
+            code(create(&mem, &s2, 0x92, &idem(10, d))),
+            err::ERR_IDEMPOTENCY_KEY_REUSED,
+            "caller digest {d:#x}"
+        );
+        minted_nothing(&mem, &s2, &before);
+    }
+    // DENY: another operation under the same key, namespace and caller digest
+    let mut other_op = idem(10, 0xDB);
+    other_op.operation = "tenants.limits.update".into();
+    let s = user_scope(T_A, NS, 0x93);
+    assert_eq!(
+        code(create(&mem, &s, 0x93, &other_op)),
+        err::ERR_IDEMPOTENCY_KEY_REUSED
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: the same request replays the first answer, nothing written
+    let again = create(&mem, &s, 0x93, &idem(10, 0xDB)).unwrap();
+    assert!(again.replayed);
+    assert_eq!(
+        (
+            again.principal,
+            again.credential,
+            again.access_key_id.as_str()
+        ),
+        (
+            first.principal,
+            first.credential,
+            first.access_key_id.as_str()
+        )
+    );
+    assert_eq!(mem.snapshot(), before);
+    // PRESERVE: a fresh key creates in NS2
+    assert!(!create(&mem, &s2, 0x92, &idem(11, 0xDB)).unwrap().replayed);
+}
+
+/// (nv-stx's M1 ruling (ii)) CP-019's `header_of` stamps the tenant user create's AdminIdempotency `0x0B` `(tenant, 0)`,
+/// which CP-019's reader accepts under the tenant's administrative header, while the scope's `(tenant, namespace)` the
+/// record would otherwise carry is refused there. Every other record the scope writes keeps `(tenant, namespace)`: the
+/// mirror, and the namespace Idempotency `0x0B` that shares the family tag (the arm matches the record, not the tag).
+#[test]
+fn s36u_the_admin_idempotency_record_is_owned_by_the_tenant_alone() {
+    use crate::authority::{decode_record, header_of};
+    let s = user_scope(T_A, NS, 0x91);
+    let h = header_of::<AdminIdempotencyRecord>(&s).unwrap();
+    assert_eq!((h.owner_tenant, h.owner_namespace), ([T_A; 16], [0; 16]));
+    for h in [
+        header_of::<PrincipalMirror>(&s).unwrap(),
+        header_of::<IdempotencyRecord>(&s).unwrap(),
+        header_of::<S3CredentialBody>(&s).unwrap(),
+    ] {
+        assert_eq!((h.owner_tenant, h.owner_namespace), ([T_A; 16], [NS; 16]));
+    }
+    // the stored record, re-encoded with each stamp under its key
+    let mem = standing();
+    plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+    create(&mem, &s, 0x91, &idem(12, 0xDD)).unwrap();
+    let rec = mem
+        .get::<AdminIdempotencyRecord>(&s, &admin_idem_key(12))
+        .unwrap()
+        .record;
+    let key = admin_idem_key(12).encode(&s).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    let (kh, _) = validate_key(&key).unwrap();
+    let stored = |owner_namespace: [u8; 16]| {
+        let mut h = header_of::<AdminIdempotencyRecord>(&s).unwrap();
+        h.record_revision = 1;
+        h.owner_namespace = owner_namespace;
+        encode_value(&kh, &h, &body)
+            .ok()
+            .and_then(|b| decode_record::<AdminIdempotencyRecord>(&key, &b).ok())
+    };
+    assert_eq!(stored([0; 16]).unwrap().record, rec);
+    // the codec refuses the namespace stamp under an administrative key, on write or on read
+    assert!(stored([NS; 16]).is_none());
 }
 
 #[test]
