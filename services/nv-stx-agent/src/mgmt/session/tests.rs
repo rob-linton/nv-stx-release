@@ -1139,6 +1139,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
         "GET /v1/namespaces/{namespace_id}/buckets",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
+        "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
@@ -1187,6 +1188,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
+        "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",

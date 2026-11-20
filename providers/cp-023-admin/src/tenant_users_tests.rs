@@ -285,4 +285,13 @@ fn s36u_deny_a_201_without_this_namespaces_t1_reference_or_off_shape_is_outcome_
         answer: concealed.clone(),
     };
     assert_eq!(create(&request(&[], &ok), &f), concealed);
+    // (pilot review M1) storage's 409 for the same key naming another namespace passes through as SEAM-20 renders it
+    let reused =
+        dispatch::problem_response(err::ERR_IDEMPOTENCY_KEY_REUSED, &RID).expect("renders");
+    assert_eq!(reused.status, 409);
+    let f = Fwd {
+        seen: RefCell::new(Vec::new()),
+        answer: reused.clone(),
+    };
+    assert_eq!(create(&request(&[], &ok), &f), reused);
 }

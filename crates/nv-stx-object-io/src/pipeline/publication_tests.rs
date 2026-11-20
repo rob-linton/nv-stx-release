@@ -3573,6 +3573,7 @@ fn seed_bucket_folders(md: &Mem, ctx: &RequestContext, folders_ever: bool) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever,
+        require_whole_sha256: false,
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
