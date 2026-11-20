@@ -4570,6 +4570,35 @@ async fn bundle_capture_with(
     (b, d, ds, st, body)
 }
 
+/// The session's `con.dev_session.operation` records, in C1 order: `(action, op, seq, digest as sha256:<hex> or "")`.
+fn dev_session_ops(b: &Bed, ds: &str) -> Vec<(u32, u32, Option<u64>, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                    Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                        let digest = if d.digest.is_empty() {
+                            String::new()
+                        } else {
+                            format!("sha256:{}", crate::api::rollout::hex(&d.digest))
+                        };
+                        Some((v.action, d.op, d.seq, digest))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
 /// S2.13 M1 (XO: MAJOR, secrets), DENY: the CT-TEL-04 canary scan runs at the settle, not only at the export. A card
 /// contribution carrying a secret-shaped string (an `nvx1` token in `platform.firmware`, printable ASCII the wire
 /// admits) makes the create answer the export's 422 `MGT_FIELD_INVALID` on `/document` without echoing the value; the
@@ -4649,6 +4678,15 @@ fn dev_bundles_create_refuses_a_secret_shaped_capture_with_the_export_422_and_st
             "ERR_FAILED_PREREQUISITE",
             "{st} {exported}"
         );
+        // S2.13 settle audit (XO ruling (A)): the create's op 6 (68) and the settle's op 6 (137), the failure with no
+        // digest, never one of the refused bytes
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![
+                (68, 6, Some(1), String::new()),
+                (137, 6, Some(1), String::new())
+            ]
+        );
     });
 }
 
@@ -4691,6 +4729,12 @@ fn dev_bundles_a_clean_capture_round_trips_byte_identical_through_create_get_and
         );
         assert_eq!(created["bundle_digest"], digest.as_str());
         assert_eq!(one["bundle_digest"], digest.as_str());
+        // S2.13 settle audit (XO ruling (A)): exactly one settle record, op 6 under code 137, its digest the
+        // bundle_digest
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![(68, 6, Some(1), String::new()), (137, 6, Some(1), digest)]
+        );
     });
 }
 

@@ -464,6 +464,8 @@ const OP_BUILD: (u32, u32) = (audit::ACTION_DEV_BUILDS_CREATE, 3);
 const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
 const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
 const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
+/// The bundle's settle (S2.13): the same op 6, its own audit code.
+const OP_BUNDLE_CAPTURE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CAPTURE, 6);
 const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
 const OP_RUN: (u32, u32) = (audit::ACTION_DEV_RUNS_CREATE, 8);
 const OP_RUN_CANCEL: (u32, u32) = (audit::ACTION_DEV_RUNS_CANCEL, 9);
@@ -3817,10 +3819,11 @@ fn settle_bundle(
 ///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`, a document the
 ///    CT-TEL-04 canary scan refuses ([`secret_in_document`], the export's gate) the export's 422 `MGT_FIELD_INVALID`
 ///    on `/document`, with no document stored.
-/// 5. The settle is a second transaction, written only while the record is still `requested`.
-///
-/// The settle's audit kind (`tel.capture.created`, 0x000C0004) is not on main yet: until it is, the settle writes a
-/// log line only.
+/// 5. The settle is a second transaction, written only while the record is still `requested`, with its own
+///    `con.dev_session.operation` record (op 6 bundle, audit code 137 `dev.sessions.bundles.capture`): the bundle's
+///    seq, and its `bundle_digest` when it settled `captured` (none when `failed`, never a digest of refused bytes).
+///    Not `tel.capture.created` (0x000C0004): that kind's details are a card core-dump capture's (XO ruling (A),
+///    20 November 2026).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn create_bundle(
     ds: &str,
@@ -4026,7 +4029,18 @@ pub(crate) async fn create_bundle(
             {
                 Some(cur) if cur.state == BundleState::Requested => {
                     let v = bundle_detail(&next);
-                    Ok((vec![Rec::Bundle(next)], v))
+                    // the settle's audit: op 6 with the digest of a captured document only
+                    let record = op_record(
+                        e,
+                        &c,
+                        now_ms(),
+                        who,
+                        &next.session,
+                        OP_BUNDLE_CAPTURE,
+                        Some(next.seq),
+                        next.bundle_digest.as_deref(),
+                    )?;
+                    Ok((vec![Rec::Bundle(next), record], v))
                 }
                 Some(cur) => Ok((Vec::new(), bundle_detail(cur))),
                 None => Err(err::ERR_CONCEALED_NOT_FOUND),
@@ -4034,7 +4048,6 @@ pub(crate) async fn create_bundle(
         })
     })
     .await;
-    // the settle's audit kind (tel.capture.created, 0x000C0004) is owed until its code is on main; this line stands in
     match (stored, refusal) {
         (Ok(Ok(v)), None) => {
             tracing::info!(
