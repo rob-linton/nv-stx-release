@@ -36,6 +36,9 @@ const TP: [u8; 16] = [0x7E; 16];
 const GEN: u64 = 3;
 const SUPER_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 const INFRA_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
+/// `namespace.admin` (row 11) and another system row (2): roles outside the two grantable ones.
+const NS_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
+const OTHER_SYSTEM: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x02];
 
 fn pid(b: [u8; 16]) -> PrincipalId {
     PrincipalId::from_bytes(b).unwrap()
@@ -354,7 +357,7 @@ fn s42c_the_first_grant_takes_only_its_one_shape() {
     let mem = store();
     let before = mem.snapshot();
     let mut other_role = spec(None);
-    other_role.role = RoleId::from_bytes(INFRA_ADMIN).unwrap();
+    other_role.role = RoleId::from_bytes(NS_ADMIN).unwrap();
     let mut tenant_scope = spec(None);
     tenant_scope.scope = Some(BindingScope {
         kind: BindingScopeKind::Tenant as i32,
@@ -636,4 +639,214 @@ fn s42c_only_the_grant_scope_of_the_actor_reaches_the_write() {
     assert_eq!(code(r), err::ERR_MALFORMED_MESSAGE);
     assert_eq!((mem.begins(), asked.get()), (0, 0));
     grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+}
+
+fn infra_spec(not_after_ns: Option<u64>) -> SystemGrantSpec {
+    SystemGrantSpec {
+        role: RoleId::from_bytes(INFRA_ADMIN).unwrap(),
+        ..spec(not_after_ns)
+    }
+}
+
+/// S5.8 slice 3. ALLOW: a super administrator grants another principal `system.infrastructure-admin`: the row carries
+/// that role at the System scope, granted by the actor, and the audit closure is told the role. DENY (each writes
+/// nothing, the store byte-identical): a caller with no super-admin binding (`AUZ_DENIED`), a caller naming itself
+/// and a role outside the two grantable ones (`AUZ_ESCALATION_REJECTED`, before anything is read).
+#[test]
+fn s58_a_super_admin_grants_infrastructure_admin_and_every_other_shape_is_refused() {
+    let mem = store();
+    grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+    let before = mem.snapshot();
+    // DENY: Q holds no binding
+    let key = idem(Q, 2, 0xD2);
+    assert_eq!(
+        code(grant_with(&mem, Q, P, 0xC2, &key, &infra_spec(None))),
+        auz::AUZ_DENIED
+    );
+    // DENY: P names itself
+    let key = idem(P, 3, 0xD3);
+    assert_eq!(
+        code(grant_with(&mem, P, P, 0xC2, &key, &infra_spec(None))),
+        auz::AUZ_ESCALATION_REJECTED
+    );
+    // DENY: other roles
+    for (n, role) in [NS_ADMIN, OTHER_SYSTEM].into_iter().enumerate() {
+        let mut sp = infra_spec(None);
+        sp.role = RoleId::from_bytes(role).unwrap();
+        let (reads, begins) = (mem.reads(), mem.begins());
+        let key = idem(P, 4 + n as u64, 0xD4);
+        assert_eq!(
+            code(grant_with(&mem, P, Q, 0xC2, &key, &sp)),
+            auz::AUZ_ESCALATION_REJECTED,
+            "role {n}"
+        );
+        assert_eq!((mem.reads(), mem.begins()), (reads, begins), "role {n}");
+    }
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: P grants Q infrastructure-admin
+    let seen = Cell::new(None);
+    let asked = Cell::new(0);
+    let w = block_on(create_system_role_binding(
+        &mem,
+        &grant_scope(P, Q, 0xC2),
+        &infra_spec(None),
+        &idem(P, 8, 0xD8),
+        oracle(&asked),
+        |a: &SystemGrantAudit| {
+            seen.set(Some((a.role, a.first_grant)));
+            audit(a)
+        },
+    ))
+    .unwrap();
+    assert!(!w.first_grant);
+    assert_eq!(
+        seen.get(),
+        Some((RoleId::from_bytes(INFRA_ADMIN).unwrap(), false))
+    );
+    let b = binding_row(&mem, 0xC2).unwrap();
+    assert_eq!(b.role_id, INFRA_ADMIN.to_vec());
+    assert_eq!(b.subject, Some(Subject::PrincipalId(Q.to_vec())));
+    assert_eq!(b.granted_by, P.to_vec());
+    assert_eq!(b.state, RoleBindingState::Active as i32);
+    assert_eq!(
+        b.scope.and_then(|s| s.scope_kind()),
+        Some(BindingScopeKind::System)
+    );
+    // Q now holds infrastructure-admin only, which is no super-admin binding: Q grants nothing
+    let key = idem(Q, 9, 0xD9);
+    assert_eq!(
+        code(grant_with(&mem, Q, ROOT, 0xC3, &key, &spec(None))),
+        auz::AUZ_DENIED
+    );
+}
+
+/// The grantable roles are the catalogue's (`system.super-admin`, `system.infrastructure-admin`).
+#[test]
+fn s58_the_grantable_roles_are_the_catalogues() {
+    assert_eq!(GRANTABLE_ROLES[0], SUPER_ADMIN);
+    assert_eq!(GRANTABLE_ROLES[1], INFRA_ADMIN);
+    assert_eq!(GRANTABLE, nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN);
+    assert_eq!(
+        INFRA_ADMIN,
+        nv_stx_auth::catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN
+    );
+}
+
+/// The keys of every SystemFirstGrant `0x2C` row in the store (the System header `01 20 00`, then the family).
+fn first_grant_rows(mem: &Mem) -> Vec<Vec<u8>> {
+    mem.snapshot()
+        .keys()
+        .filter(|k| k.starts_with(&[0x01, 0x20, 0x00, 0x2C]))
+        .cloned()
+        .collect()
+}
+
+/// Whether any point read in `log` touched a SystemFirstGrant `0x2C` key.
+fn read_a_marker(log: &[(Vec<u8>, bool)]) -> bool {
+    log.iter()
+        .any(|(k, _)| k.starts_with(&[0x01, 0x20, 0x00, 0x2C]))
+}
+
+/// SEAM-14 INV-AUZ-17 (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4: the root's first grant is system.super-admin
+/// only). DENY: the root, with no binding (the oracle gives it the first-grant ground, so this is CP-019's own refusal),
+/// asks for a first grant of `system.infrastructure-admin`: `AUZ_ESCALATION_REJECTED`; no binding and no marker is
+/// written (the store byte-identical) and no marker key is read. PRESERVE on the same store: the gate is still open,
+/// and the root's first grant of `system.super-admin` then commits.
+#[test]
+fn s58_deny_the_roots_first_grant_of_infrastructure_admin_writes_and_reads_no_marker() {
+    let mem = store();
+    let before = mem.snapshot();
+    let reads_before = mem.read_log().len();
+    let asked = Cell::new(0);
+    let r = block_on(create_system_role_binding(
+        &mem,
+        &grant_scope(ROOT, P, 0xC1),
+        &infra_spec(None),
+        &idem(ROOT, 1, 0xD1),
+        oracle(&asked),
+        audit,
+    ));
+    assert_eq!(code(r), auz::AUZ_ESCALATION_REJECTED);
+    assert_eq!(asked.get(), 1, "refused on the first-grant ground");
+    assert_eq!(mem.snapshot(), before);
+    assert!(binding_row(&mem, 0xC1).is_none() && system_bindings(&mem) == 0);
+    assert!(marker(&mem).is_none() && first_grant_rows(&mem).is_empty());
+    assert!(
+        !read_a_marker(&mem.read_log()[reads_before..]),
+        "the refusal reads no marker"
+    );
+    // PRESERVE: the gate never opened or closed; the super-admin first grant commits
+    let w = grant(&mem, ROOT, P, 0xC2, 2).unwrap();
+    assert!(w.first_grant);
+    assert_eq!(marker(&mem).unwrap().binding_id, vec![0xC2; 16]);
+}
+
+/// SEAM-14 INV-AUZ-17 (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4). DENY: once the root's super-admin first grant
+/// is spent (its marker present), a second first grant is refused and writes nothing: `system.super-admin` is the
+/// spent-marker refusal `AUZ_DENIED`; `system.infrastructure-admin` is `AUZ_ESCALATION_REJECTED`, the role refusal that
+/// comes before (and without) the marker read.
+#[test]
+fn s58_deny_a_second_first_grant_after_the_super_admin_one_is_spent() {
+    let mem = store();
+    grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+    let spent = marker(&mem).unwrap();
+    let before = mem.snapshot();
+    assert_eq!(code(grant(&mem, ROOT, Q, 0xC2, 2)), auz::AUZ_DENIED);
+    assert_eq!(mem.snapshot(), before);
+    let reads_before = mem.read_log().len();
+    let key = idem(ROOT, 3, 0xD3);
+    assert_eq!(
+        code(grant_with(&mem, ROOT, Q, 0xC3, &key, &infra_spec(None))),
+        auz::AUZ_ESCALATION_REJECTED
+    );
+    assert!(!read_a_marker(&mem.read_log()[reads_before..]));
+    assert_eq!(mem.snapshot(), before);
+    assert!(binding_row(&mem, 0xC2).is_none() && binding_row(&mem, 0xC3).is_none());
+    assert_eq!(marker(&mem).unwrap(), spent);
+    assert_eq!(system_bindings(&mem), 1);
+}
+
+/// SEAM-14 INV-AUZ-17 (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4). ALLOW: the root's single first grant, of
+/// `system.super-admin`, commits: the binding names that role, and the store holds exactly one SystemFirstGrant row, the
+/// bare marker `01 20 00 2C`, naming that binding (no per-role marker exists).
+#[test]
+fn s58_allow_the_roots_single_first_grant_of_super_admin_commits() {
+    let mem = store();
+    let w = grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+    assert!(w.first_grant && !w.replayed);
+    let b = binding_row(&mem, 0xC1).unwrap();
+    assert_eq!(b.role_id, SUPER_ADMIN.to_vec());
+    assert_eq!(b.subject, Some(Subject::PrincipalId(P.to_vec())));
+    assert!(b.delegable);
+    let bare = SystemFirstGrantKey
+        .encode(&grant_scope(ROOT, P, 0x01))
+        .unwrap();
+    assert_eq!(bare, [0x01, 0x20, 0x00, 0x2C]);
+    assert_eq!(first_grant_rows(&mem), [bare]);
+    assert_eq!(marker(&mem).unwrap().binding_id, vec![0xC1; 16]);
+}
+
+/// SEAM-14 INV-AUZ-17 (nv-stx7 SEAM-14 ruling 19 Nov: the path to `system.infrastructure-admin` is super-admin first).
+/// ALLOW: the root's first grant makes `P` a super administrator, and `P` then grants `Q` `system.infrastructure-admin`
+/// on `SuperAdmin` grounds (storage's real `may_grant` for this is
+/// `s58_a_delegable_super_admin_grants_infrastructure_admin_and_a_source_without_it_is_refused`): an Active, delegable
+/// System binding of that role granted by `P`, not a first grant, the one marker untouched.
+#[test]
+fn s58_allow_the_first_super_admin_grants_infrastructure_admin_to_another_principal() {
+    let mem = store();
+    grant(&mem, ROOT, P, 0xC1, 1).unwrap();
+    let spent = marker(&mem).unwrap();
+    let key = idem(P, 2, 0xD2);
+    let w = grant_with(&mem, P, Q, 0xC2, &key, &infra_spec(None)).unwrap();
+    assert!(!w.first_grant && !w.replayed);
+    let b = binding_row(&mem, 0xC2).unwrap();
+    assert_eq!(b.role_id, INFRA_ADMIN.to_vec());
+    assert_eq!(b.subject, Some(Subject::PrincipalId(Q.to_vec())));
+    assert_eq!(b.granted_by, P.to_vec());
+    assert!(b.delegable);
+    assert_eq!(b.state, RoleBindingState::Active as i32);
+    assert_eq!(b.scope, Some(system_scope()));
+    assert_eq!(marker(&mem).unwrap(), spent);
+    assert_eq!(first_grant_rows(&mem).len(), 1);
+    assert_eq!(system_bindings(&mem), 2);
 }

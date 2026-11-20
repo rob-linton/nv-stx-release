@@ -20,14 +20,16 @@ generic = ["provider-attest-tpm"]
 provider-attest-tpm = ["dep:nv-stx-attest-tpm", "nv-stx-attest-tpm/verify"]
 provider-attest-bf3 = ["dep:nv-stx-attest-bf3", "nv-stx-attest-bf3/verify"]
 # Operator ruling q74 (c), 9 November 2026: "The DEV identity root's private key stays on the card only; no copy is
-# ever placed on the fsp01 host or anywhere else." `serve` loads a development root from `--dir` and issues leaves
-# from it, which off its card needs a copy of that card's root, so it is compiled only with this feature. A
-# development tool: never in `default` or `generic` (CT-WS-63 checks both resolved graphs), enabled by no other
-# feature or dependency edge, and named in nv-stx-build's `forbidden_feature`, so `xtask dist` refuses it in every
-# artifact (SEAM-01 INV-WS-15). Without it `serve`
-# exits 78 with ID_DEVELOPMENT_MODE_FORBIDDEN before reading any argument. `--all-features` (ci's feature-package
-# test step) runs its tests.
-dev-host-verifier = ["dep:openraft", "dep:redb"]
+# ever placed on the fsp01 host or anywhere else." `serve`'s development half (`serve::dev`: `--dir`, the development
+# root it loads and the leaves and admission decisions it issues) needs a copy of that card's root off its card, so it
+# is compiled only with this feature. A development tool: never in `default` or `generic` (CT-WS-63 checks both
+# resolved graphs), enabled by no other feature or dependency edge, and named in nv-stx-build's `forbidden_feature`, so
+# `xtask dist` refuses it in every artifact (SEAM-01 INV-WS-15). Without it a development-only argument (`--dir`,
+# `--time-source`, `--device-ttl-ms`, `--service-ttl-ms`) makes `serve` exit 78 with ID_DEVELOPMENT_MODE_FORBIDDEN
+# before any file is read. (S5.4 slice 3) The production `serve` (operator-provisioned leaf files, `--member-key`, a
+# required journal, the revocation feed; every admission request refused) is in every build. `--all-features` (ci's
+# feature-package test step) runs the development half's tests.
+dev-host-verifier = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -58,15 +60,24 @@ tracing = { workspace = true }
 # S5.4 slice 2 (WP-D4-04 task 0, SEAM-13 OD-ID-03 (a); nv-stx's SEAM-01 ruling): the replicated verifier journal
 # (`journal::raft`), openraft over a redb log and state machine, the workspace pins only. The adapter is the verifier's
 # own module (a trimmed copy of the KMS harness's pattern, never an edge to nv-stx-kms-core, CP-022 or
-# nv-stx-kms-proto: layers.toml INV-WS-19 and the [artifacts] allowlist). Optional: only the feature-gated `serve`
-# uses the journal, so the product verifier's graph does not change; the dev-dependencies below build it for the
-# journal's unit tests in every test build.
-openraft = { workspace = true, optional = true, features = ["storage-v2"] }   # the v2 storage traits are sealed without it
-redb     = { workspace = true, optional = true }
+# nv-stx-kms-proto: layers.toml INV-WS-19 and the [artifacts] allowlist). (S5.4 slice 3) Non-optional: the production
+# `serve` requires the journal, so both are in the default (bluefield) and generic (tpm) artifacts. Features, minimal:
+# openraft 0.9.25 has no default feature (`default-features = false` would change nothing) and only `storage-v2` is
+# named, because the v2 log and state-machine traits are sealed without it; redb 4.4.0's only default feature is `std`,
+# which its source never reads (no `cfg(feature = "std")`), so it is left as the workspace pin has it. The transitive
+# set is classified under the verifier artifact's own entries (dependency-policy.toml [library]) and confined to
+# nv-stx-kms-core and nv-stx-verifier in every resolved artifact graph ([first-party.resolved-parents], check-deps).
+openraft = { workspace = true, features = ["storage-v2"] }   # the v2 storage traits are sealed without it
+redb     = { workspace = true }
 
 [dev-dependencies]
-openraft = { workspace = true, features = ["storage-v2"] }
-redb     = { workspace = true }
+# S5.4 slice 3 tests only (tests/verifier_prod_serve_e2e.rs): `cert::bed_pki`, the scratch CA that issues the
+# production serve's operator-provisioned leaf in the test. Test tooling sealed by layers.toml [mint.dev-only]; never a
+# normal edge, so no artifact holds it (`xtask dist` refuses `bed-test-pki`, INV-WS-15).
+nv-stx-identity = { workspace = true, features = ["verifier", "bed-test-pki"] }
+# tests/dev_verifier_provision_e2e.rs only (card row 47 harness): reads cargo's `compiler-artifact` messages of the nested
+# example build and the tool's one-line JSON reports; a test-only edge (library class in dependency-policy.toml)
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

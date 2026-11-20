@@ -883,7 +883,8 @@ fn c8d_the_cross_node_reclaim_barrier_waits_on_any_other_nodes_unsettled_listing
 }
 
 /// q79 C8d (condition 3), pinned in the source (the start has no in-process harness): the start installs the barrier
-/// on every bed start, unconditionally (never behind the holder count), and before the reclaimer thread spawns.
+/// on every bed start, unconditionally (never behind the holder count, and S6.29-P4c: behind no feature, so a product
+/// start installs it too), and before the reclaimer thread spawns.
 #[test]
 fn c8d_every_bed_start_installs_the_barrier_before_the_reclaimer() {
     let src = include_str!("serve.rs");
@@ -898,8 +899,12 @@ fn c8d_every_bed_start_installs_the_barrier_before_the_reclaimer() {
     );
     let before = &src[install.saturating_sub(400)..install];
     assert!(
-        before.contains("#[cfg(feature = \"bed-config-source\")]\n        {\n            let own"),
-        "installed unconditionally in a bed build"
+        before.contains("\n        {\n            let own"),
+        "installed in a plain block of the start"
+    );
+    assert!(
+        !before.contains("#[cfg(") && !before.contains(" if "),
+        "installed unconditionally, in every build"
     );
     assert!(
         !before.contains("window_source") && !before.contains("holder"),

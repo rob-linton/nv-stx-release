@@ -84,9 +84,59 @@ impl core::fmt::Display for StartError {
 }
 
 /// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
-/// (the node does not start) past this long.
-#[cfg(feature = "bed-config-source")]
+/// (the node does not start) past this long; so is the metering consumer's registration (every `data-path` build).
+#[cfg(feature = "data-path")]
 const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// WP-D3-02 task 2 (the bed's start; S4.19: a product start with metering on too): CP-023's mandatory `cp023.metering`
+/// consumer (metering.evidence only) in every partition of `namespaces`, before anything is served, so their evidence
+/// is retained for CP-023; a stored registration is kept. A failure or a timeout refuses the start (fail closed).
+#[cfg(feature = "data-path")]
+pub(crate) async fn register_metering_consumer_at_start<
+    S: crate::exec::metering_consumer::StartRegister,
+>(
+    store: &S,
+    namespaces: &[nv_stx_types::NamespaceScope],
+) -> Result<(), StartError> {
+    let updated_ns = nv_stx_kernel_clock::read()
+        .ok()
+        .and_then(|r| i64::try_from(r.realtime_ns).ok())
+        .unwrap_or(0);
+    let pass = crate::exec::metering_consumer::register_at_start(store, namespaces, updated_ns);
+    match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+        Ok(Ok(registered)) => {
+            tracing::info!(
+                registered,
+                namespaces = namespaces.len(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer is registered"
+            );
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            tracing::error!(
+                code = %e.code(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer could not be registered; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered ({})",
+                e.code()
+            )))
+        }
+        Err(_) => {
+            tracing::error!(
+                timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer was not registered in time; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered within {} s",
+                INDEX_START_TIMEOUT.as_secs()
+            )))
+        }
+    }
+}
 
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
@@ -557,6 +607,11 @@ pub(crate) struct ProductExec {
     meta: crate::meta_serve::SharedAuthority,
     /// This storage's instance from the catalog's `holders[]` row for its node (ResolveRead's candidate).
     instance: nv_stx_types::topology::InstanceRef,
+    /// S3.4: the binding resolver the exec server consults, kept so step 9 stops its supervisors before the final seal.
+    resolver: Arc<crate::exec::resolver::Resolver>,
+    /// S3.4 (A): the resolver's plugin-work producer (`None`: nothing is counted), drained at step 9 after the resolver
+    /// stops.
+    plugin_meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
 }
 
 /// The product acceptor's context: storage's product `identity` on `path` with `topology`, the META host `meta`,
@@ -630,6 +685,20 @@ impl ProductReady {
                 Arc::clone(&e.host) as Arc<dyn crate::exec::serve::DataSink>,
             )
         })
+    }
+
+    /// S3.4: the binding resolver and its plugin-work producer, for step 9's stop and final seal; `None` without an
+    /// exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn plugin_work(
+        &self,
+    ) -> Option<(
+        Arc<crate::exec::resolver::Resolver>,
+        Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+    )> {
+        self.exec
+            .as_ref()
+            .map(|e| (Arc::clone(&e.resolver), e.plugin_meters.clone()))
     }
 
     /// The nvrpc/1 acceptor on `listener` (bound at `path`) over the product identity, admitting only the lb account.
@@ -814,7 +883,11 @@ pub(crate) async fn product_prestart(
     lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
     time_status: &Arc<crate::time_status::TimeStatus>,
     agent: Option<&Path>,
+    plugin_meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
 ) -> Result<ProductReady, StartError> {
+    // S3.4: only the binding resolver counts on it, and only a data-path build has one
+    #[cfg(not(feature = "data-path"))]
+    let _ = plugin_meters;
     // WP-D3-17 L2 (step 0): storage's decision from the agent, or the provisioned file in a dev-* domain only
     let served = product_served(store, agent)?;
     let start = match crate::product_start::check_with(
@@ -951,6 +1024,20 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
+                // S4.19: with `[billing] metering_enabled` on (absent: off until CP-023's intake), CP-023's mandatory
+                // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
+                // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
+                if cfg.metering_enabled {
+                    let namespaces = match &start.catalog {
+                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                            c.namespaces()
+                        }
+                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                    };
+                    // SEAM-03 INV-MD-05: (owner ruling, S4.19) a start-time registration for the signed catalog's
+                    // namespaces only, each row owner-stamped to its scope by the broker
+                    register_metering_consumer_at_start(authority.authority(), &namespaces).await?;
+                }
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
@@ -980,8 +1067,14 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`; 0: off)
+                .with_rebalance(cfg.rebalance_bytes_per_pass)
                 // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
                 .with_release_after(cfg.membership_release_after_ms)
+                // S4.19: `[billing] metering_enabled` (absent: on), one WARN when on, as on the bed
+                .with_metering(crate::exec::route_put::metering_at_start(
+                    cfg.metering_enabled,
+                ))
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -990,9 +1083,11 @@ pub(crate) async fn product_prestart(
                 );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
-                // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
-                // to two-sync, and each versioned bucket's PUTs take two-sync (never a refused start). No writer-lock
-                // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
+                // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
+                // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
+                // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
+                // writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
@@ -1004,6 +1099,11 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                }
+                // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
+                // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
+                // window (`BenchAck::require_window`), so a multi-holder node's reads wait on the other nodes' rows too
+                if let Some(ack) = &bench {
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -1058,10 +1158,97 @@ pub(crate) async fn product_prestart(
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
                 let releases: Arc<dyn crate::releases::ReleaseStore> =
                     Arc::new(crate::releases::ReleaseTree::system());
-                let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
+                // S4.23 task 5 slice 1c: the workers' webhook reach (`[webhook_egress]`, its key and anchor files read
+                // now: one that cannot be read stops the start), the slots' units of an earlier run stopped before any
+                // launch, and the committed feed delivering each `object.committed` event to its own binding's worker
+                let reach = match &cfg.webhook_egress {
+                    None => None,
+                    Some(h) => Some(
+                        crate::exec::resolver::webhook_reach(crate::config::WEBHOOK_EGRESS_KEY, h)
+                            .map_err(|e| product_refused(e.to_string()))?,
+                    ),
+                };
+                crate::exec::resolver::stop_slots(crate::exec::resolver::product_slots());
+                // S3.4 (XO MAJOR (A); SEAM-25 owner ruling B2 as amended, 19 November 2026): the ONE plugin-work
+                // producer of this process counts every binding supervisor's calls: the bed's when it built one,
+                // otherwise this node's ExtensionHost producer from the cluster's TelemetryAssignment records, for the
+                // verified product identity's node (fail closed: none, nothing counted). Its supervisors are stopped
+                // and joined before its final seal (step 9)
+                let plugin_meters = match plugin_meters {
+                    Some(m) => Some(m),
+                    None => match nv_stx_types::id::NodeId::from_bytes(start.identity.node_id()) {
+                        Ok(node) => {
+                            crate::plugin_metering::product(
+                                authority.authority(),
+                                &node,
+                                Path::new(crate::plugin_metering::PRODUCT_STATE_DIR),
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                scope = "node",
+                                "plugin metering: the product identity names no node; plugin calls are not counted"
+                            );
+                            None
+                        }
+                    },
+                };
+                let resolver = crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
-                )));
+                    crate::exec::resolver::SystemdSlots::new(reach),
+                )
+                .with_meters(plugin_meters.clone());
+                // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
+                let resolver =
+                    match nv_stx_types::id::NodeId::from_bytes(*service.issuer.node.as_bytes()) {
+                        Ok(node) => resolver.with_node(node),
+                        Err(_) => resolver,
+                    };
+                let resolver = Arc::new(resolver);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.23 t5 slice 2 (S3.5, S3.2 output methods): each job's worker may stage one derived output under its
+                // own binding's field 17 `output.destination_grant`, bounded by the sink's inline bound and checked on
+                // the host's grant clock; the feed publishes it through the derived sink, which keys the job principal
+                // and the grant's release on that binding (`derived::job_extension`)
+                let committed =
+                    crate::exec::committed_feed::ResolverDeliver::new(Arc::clone(&resolver))
+                        .ok_or_else(|| {
+                            product_refused("object.committed: not in the hook catalogue".into())
+                        })?
+                        .with_output(e.inline_max(), e.grant_clock());
+                let folder_time = time.clone();
+                // SEAM-14 INV-AUZ-62: the invoking principal's product decision resolves only through the admitted
+                // cp-018 release, as the bed's sink
+                #[cfg(feature = "provider-cp-018")]
+                let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                #[cfg(not(feature = "provider-cp-018"))]
+                let authz = None;
+                let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> = e
+                    .derived_sink(
+                        // a product host names no grant of its own: a job under no binding record publishes nothing
+                        None,
+                        // nor an extension of its own: uid 0 with no binding, which `derived::job_extension` refuses, so only a
+                        // bound job (its binding's own extension) ever publishes
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: [0u8; 32],
+                            provider_uid: 0,
+                            binding: [0u8; 16],
+                        },
+                        // no lineage on a product start until the S3.5 key is on
+                        None,
+                        // (S4.7) a folder bucket's output is decided at this node's qualified time; none, unqualified
+                        Arc::new(move || {
+                            let (q, _) = folder_time.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        authz,
+                    );
+                // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
+                // final seal
+                let e = e
+                    .with_resolver(Arc::clone(&resolver))
+                    .with_committed(Box::new(committed), Some(sink));
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
@@ -1102,6 +1289,9 @@ pub(crate) async fn product_prestart(
                         release: staged,
                         descriptor: staged_descriptor,
                         releases: Some(releases),
+                        // S2.8: a release's declared validate callback runs on the binding resolver's workers
+                        callback: Some(Arc::clone(&resolver)
+                            as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
@@ -1134,6 +1324,8 @@ pub(crate) async fn product_prestart(
                     host: Arc::new(e),
                     meta: authority,
                     instance,
+                    resolver,
+                    plugin_meters,
                 });
             }
             // S4.2: storage.broker.local is served by this META host (the agent's version counts, search and
@@ -1252,6 +1444,22 @@ async fn start_and_serve(
     // before anything is written ([`product_prestart`]); never on the system clock and never READY on a refusal
     // WP-D3-17 L2: the agent's service-admission socket under the node runtime directory
     let agent = crate::svcadmit_client::agent_socket(&cfg.runtime_dir);
+    // S3.4 T7 follow-up M1, and S3.4 (XO MAJOR; SEAM-25 owner YES (a)-(e), 19 November 2026): the ONE plugin-work
+    // producer of this process, built only from the bed's `[metering]` (B2) and only when a supervisor counts on it (the
+    // dev worker's, or the product binding resolver's); the same `Arc` for both, held for its final drain at step 9
+    #[cfg(feature = "dev-worker")]
+    let plugin_meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>> =
+        if cfg.dev_worker.is_some() || cfg.identity_store.is_some() {
+            cfg.metering
+                .as_ref()
+                .and_then(|m| crate::plugin_metering::start(m, &cfg.runtime_dir))
+        } else {
+            None
+        };
+    #[cfg(feature = "dev-worker")]
+    let resolver_meters = plugin_meters.clone();
+    #[cfg(not(feature = "dev-worker"))]
+    let resolver_meters = None;
     let product = match &cfg.identity_store {
         None => None,
         Some(store) => Some(
@@ -1262,6 +1470,7 @@ async fn start_and_serve(
                 nv_stx_net::proc_ids::read_account_uid,
                 &time_status,
                 Some(&agent),
+                resolver_meters,
             ))
             .await
             {
@@ -1451,45 +1660,7 @@ async fn start_and_serve(
         // WP-D3-02 task 2: CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every partition of
         // the same namespaces, before anything is served, so their evidence is retained for CP-023; a stored
         // registration is kept. A failure or a timeout refuses the start (fail closed)
-        let updated_ns = nv_stx_kernel_clock::read()
-            .ok()
-            .and_then(|r| i64::try_from(r.realtime_ns).ok())
-            .unwrap_or(0);
-        let pass = crate::exec::metering_consumer::register_at_start(
-            b.meta.authority(),
-            &namespaces,
-            updated_ns,
-        );
-        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
-            Ok(Ok(registered)) => tracing::info!(
-                registered,
-                namespaces = namespaces.len(),
-                consumer = crate::exec::metering_consumer::CONSUMER,
-                "storage: the metering outbox consumer is registered"
-            ),
-            Ok(Err(e)) => {
-                tracing::error!(
-                    code = %e.code(),
-                    consumer = crate::exec::metering_consumer::CONSUMER,
-                    "storage: the metering outbox consumer could not be registered; not starting"
-                );
-                return Err(StartError::Internal(format!(
-                    "metering consumer: not registered ({})",
-                    e.code()
-                )));
-            }
-            Err(_) => {
-                tracing::error!(
-                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
-                    consumer = crate::exec::metering_consumer::CONSUMER,
-                    "storage: the metering outbox consumer was not registered in time; not starting"
-                );
-                return Err(StartError::Internal(format!(
-                    "metering consumer: not registered within {} s",
-                    INDEX_START_TIMEOUT.as_secs()
-                )));
-            }
-        }
+        register_metering_consumer_at_start(b.meta.authority(), &namespaces).await?;
     }
     // step 5
     prepare_pools(cfg)?;
@@ -1536,6 +1707,8 @@ async fn start_and_serve(
             .with_idle_trim(cfg.idle_trim_after_s)
             // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
             .with_scrub(cfg.scrub_bytes_per_s)
+            // S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`; 0: off)
+            .with_rebalance(cfg.rebalance_bytes_per_pass)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1681,7 +1854,9 @@ async fn start_and_serve(
             // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
             #[cfg(feature = "dev-worker")]
             let host = match &cfg.dev_worker {
-                Some(w) => match crate::exec::put_admit::supervised(w) {
+                // S3.4 T7 follow-up M1: the broker's plugin-work counters on this supervisor, the one storage builds,
+                // when the bed assigned a producer; sealed and discarded, never appended (owner ruling B1)
+                Some(w) => match crate::exec::put_admit::supervised(w, plugin_meters.clone()) {
                     Ok(s) => {
                         let host = host.with_gate(s.gate.clone(), w.release_digest, None);
                         // S3.8 slice 4 (`[dev_worker] get_admit`): the same supervised worker answers get.admit on
@@ -1752,7 +1927,12 @@ async fn start_and_serve(
                         // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
                         // inline bound the sink publishes under
                         let output = w.output_grant.map(|grant| {
-                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                            crate::exec::committed_feed::OutputPort::new(
+                                grant,
+                                host.inline_max(),
+                                // a bed worker's port: the bed's clock, as its sink's
+                                crate::exec::derived::bed_now_ms,
+                            )
                         });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
@@ -1790,6 +1970,19 @@ async fn start_and_serve(
         }
         (None, _) => None,
     };
+    // S3.4 T7 follow-up M1: an assignment with no supervisor to count on (no `[dev_worker]`, no exec server, or a build
+    // without `dev-worker`) is inert, never a refusal: nothing is counted (SEAM-25 owner ruling B2)
+    #[cfg(feature = "dev-worker")]
+    let metered = plugin_meters.is_some();
+    #[cfg(all(feature = "bed-config-source", not(feature = "dev-worker")))]
+    let metered = false;
+    #[cfg(feature = "bed-config-source")]
+    if cfg.metering.is_some() && !metered {
+        tracing::warn!(
+            key = crate::config::METERING_KEY,
+            "plugin metering: [metering] is set but no plugin worker supervisor counts on it; it is inert (nothing is counted)"
+        );
+    }
     // the pools' rows and node, taken before the product identity moves into the acceptor (P7/P7b)
     #[cfg(all(
         not(feature = "bed-config-source"),
@@ -1806,6 +1999,9 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
+    // S3.4: the product binding resolver and its producer, held for step 9's stop and final seal
+    #[cfg(feature = "data-path")]
+    let product_plugin_work = product.as_ref().and_then(ProductReady::plugin_work);
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(not(feature = "bed-file-identity"))]
     let base = match &product {
@@ -2084,9 +2280,30 @@ async fn start_and_serve(
     drop(acceptors);
     // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
     // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
-    // the rows are written through it). A process that keeps no rows does nothing
-    #[cfg(feature = "bed-config-source")]
+    // the rows are written through it). A process that keeps no rows does nothing (S6.29-P4a: a multi-holder product
+    // start keeps them too; a single-holder one keeps none)
+    #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
+    // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
+    // final seal, so no binding call counts after it
+    #[cfg(feature = "data-path")]
+    let final_meters = match product_plugin_work {
+        Some((resolver, meters)) => {
+            let _ =
+                tokio::task::spawn_blocking(move || resolver.stop_all(RESOLVER_STOP_JOIN)).await;
+            meters
+        }
+        None => None,
+    };
+    // the process has ONE producer (owner condition (a)): the product resolver's, else the dev worker's
+    #[cfg(feature = "dev-worker")]
+    let final_meters = final_meters.or_else(|| plugin_meters.clone());
+    // S3.4 T7 follow-up M1: the plugin-work producer's `final` checkpoints, once the listeners are closed (SEAM-25 §3.9
+    // rule 3); sealed, logged and discarded unappended (owner ruling B1)
+    #[cfg(feature = "data-path")]
+    if let Some(m) = &final_meters {
+        crate::plugin_metering::drain(m);
+    }
     #[cfg(feature = "provider-cp-019")]
     if let Some(b) = broker {
         b.stop();
@@ -2095,6 +2312,10 @@ async fn start_and_serve(
     payload.file.unlink();
     Ok(())
 }
+
+/// S3.4: the longest step 9 waits for in-flight binding calls before the plugin-work producer's final seal.
+#[cfg(feature = "data-path")]
+const RESOLVER_STOP_JOIN: Duration = Duration::from_secs(2);
 
 /// Where step 8 hears a stop: the service's signals (a channel in tests).
 pub(crate) trait StopSource {

@@ -18,6 +18,12 @@
 //! [`NamespaceSecurityProfile::value_protection_selection`]. Every profile written since carries it explicitly (1 or
 //! 2); a body without it is a profile written before the field and reads as none; 0 and any other value are refused.
 //! Absent, it is not written, so the bytes of every earlier profile are unchanged.
+//!
+//! (S4.8 task 3 slice B; owner rulings R1-R3 of nv-stx, SEAM-02/SEAM-03, and nv-stx6, SEAM-16, 19 November 2026)
+//! `defaults.compression` (NamespaceDefaults field 2, a number the full v1 reserved for it) is the namespace's
+//! compression default for buckets created afterwards: [`NamespaceSecurityProfile::compression_default`]. A body
+//! without it is a profile written before the field and reads as `none`; a present one says exactly what its kind
+//! says. Absent, it is not written, so the bytes of every earlier profile are unchanged.
 
 use std::str::FromStr;
 
@@ -25,8 +31,8 @@ use super::publication::{Body, at_most, bad, id};
 use crate::error::MdCodecError;
 use nv_stx_types::id::{KeyAuthorityId, PackageId, ReleaseId, SecurityDomainId};
 use nv_stx_types::profile::{
-    CanonicalSettings, EncryptedProfile, EncryptionDefault, KeyAuthorityRef,
-    MetadataValueProtection,
+    CanonicalSettings, CodecSelection, EncryptedProfile, EncryptionDefault, KeyAuthorityRef,
+    MetadataValueProtection, Selection,
 };
 use nv_stx_types::repr::ENCRYPTION_AES_256_GCM;
 use nv_stx_types::{ArtifactDigest, PayloadSuite, ProfileId, ProfileRef, ProviderRef, ReprTag};
@@ -43,6 +49,10 @@ pub const ENCRYPTION_KIND_SELECTED: u32 = 2;
 pub const AES_256_GCM_SUITE_VERSION: u32 = 1;
 /// The largest provider settings value (a DM-CBE long byte string, `CanonicalSettings`).
 pub const MAX_SETTINGS_LEN: usize = 65_535;
+/// (S4.8 task 3) `CompressionDefault.kind`: explicit `none`.
+pub const COMPRESSION_KIND_NONE: u32 = 1;
+/// (S4.8 task 3) `CompressionDefault.kind`: a selected codec.
+pub const COMPRESSION_KIND_SELECTED: u32 = 2;
 
 /// NamespaceSecurityProfile body, family `0xC0`, keyed `(profile_version)`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -61,12 +71,32 @@ pub struct NamespaceSecurityProfile {
     pub metadata_value_protection: Option<u32>,
 }
 
-/// The defaults for buckets created afterwards (SEAM-02 §3.9 `defaults`); compression and dedup are reserved.
+/// The defaults for buckets created afterwards (SEAM-02 §3.9 `defaults`); dedup is reserved.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct NamespaceDefaults {
     /// Absent: explicit `none`.
     #[prost(message, optional, tag = "1")]
     pub encryption: Option<EncryptionDefaultBody>,
+    /// (S4.8 task 3) Absent: a profile written before the field, read as `none`; present: exactly as its kind says.
+    #[prost(message, optional, tag = "2")]
+    pub compression: Option<CompressionDefaultBody>,
+}
+
+/// (S4.8 task 3) SEAM-02 `defaults.compression`, a `Selection<CodecSelection>`: kind 1 `none` with nothing else, or
+/// kind 2 with the provider release and the codec it writes.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct CompressionDefaultBody {
+    /// [`COMPRESSION_KIND_NONE`] or [`COMPRESSION_KIND_SELECTED`]; nothing else.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    #[prost(message, optional, tag = "2")]
+    pub provider: Option<ProviderRefBody>,
+    /// A selectable compression `ReprTag` code (SEAM-02 §3.11).
+    #[prost(uint32, tag = "3")]
+    pub codec_code: u32,
+    /// Its version, <= 0xFFFF.
+    #[prost(uint32, tag = "4")]
+    pub codec_version: u32,
 }
 
 /// SEAM-02 `EncryptionDefault` plus the namespace's registered security domain.
@@ -149,6 +179,95 @@ impl ProfileRefBody {
     }
 }
 
+impl ProviderRefBody {
+    /// The SEAM-02 `ProviderRef`: two 16-byte non-zero IDs and a 32-byte non-zero digest.
+    fn provider_ref(&self) -> Result<ProviderRef, MdCodecError> {
+        Ok(ProviderRef {
+            package: PackageId::from_bytes(id16(
+                &self.package,
+                "provider package is not a 16-byte non-zero id",
+            )?)
+            .map_err(|_| bad("provider package is not a PackageId"))?,
+            release: ReleaseId::from_bytes(id16(
+                &self.release,
+                "provider release is not a 16-byte non-zero id",
+            )?)
+            .map_err(|_| bad("provider release is not a ReleaseId"))?,
+            release_digest: ArtifactDigest(digest32(
+                &self.release_digest,
+                "provider release_digest is not 32 non-zero bytes",
+            )?),
+        })
+    }
+
+    /// The body of `p`.
+    #[must_use]
+    pub fn of(p: &ProviderRef) -> Self {
+        Self {
+            package: p.package.as_bytes().to_vec(),
+            release: p.release.as_bytes().to_vec(),
+            release_digest: p.release_digest.to_cbe().to_vec(),
+        }
+    }
+}
+
+impl CompressionDefaultBody {
+    /// (S4.8 task 3) The SEAM-02 selection; every rule of the body, no defaults.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for kind 0 or an unknown kind, a `none` carrying selection fields, a selected default
+    /// without its provider, or a codec SEAM-02 does not admit as a selectable compression codec.
+    pub fn selection(&self) -> Result<Selection<CodecSelection>, MdCodecError> {
+        match self.kind {
+            COMPRESSION_KIND_NONE => {
+                // SEAM-03 INV-MD-38: an explicit none carries no selection, never a half-written one
+                if self.provider.is_some() || self.codec_code != 0 || self.codec_version != 0 {
+                    return Err(bad(
+                        "a compression default of kind none carries selection fields",
+                    ));
+                }
+                Ok(Selection::None)
+            }
+            COMPRESSION_KIND_SELECTED => {
+                let provider = self
+                    .provider
+                    .as_ref()
+                    .ok_or_else(|| bad("a selected compression default has no provider"))?
+                    .provider_ref()?;
+                let codec = ReprTag {
+                    code: u16_of(self.codec_code, "codec_code is above 0xFFFF")?,
+                    version: u16_of(self.codec_version, "codec_version is above 0xFFFF")?,
+                };
+                // SEAM-02 INV-DM-43: only a selectable codec at a defined version; never a guessed form
+                let sel = CodecSelection::new(provider, codec)
+                    .map_err(|_| bad("the compression default's codec is not selectable"))?;
+                Ok(Selection::Selected(sel))
+            }
+            // SEAM-03 INV-MD-38: kind 0 (unset) and unknown kinds are refused, never read as none
+            _ => Err(bad(
+                "the compression default's kind is not 1 (none) or 2 (selected)",
+            )),
+        }
+    }
+
+    /// The body of `sel`, written explicitly (kind 1 for `none`).
+    #[must_use]
+    pub fn of(sel: &Selection<CodecSelection>) -> Self {
+        match sel {
+            Selection::None => Self {
+                kind: COMPRESSION_KIND_NONE,
+                ..Self::default()
+            },
+            Selection::Selected(c) => Self {
+                kind: COMPRESSION_KIND_SELECTED,
+                provider: Some(ProviderRefBody::of(c.provider())),
+                codec_code: u32::from(c.codec().code),
+                codec_version: u32::from(c.codec().version),
+            },
+        }
+    }
+}
+
 impl EncryptionDefaultBody {
     /// The SEAM-02 default and, when selected, its security domain; every rule of the body, no defaults.
     fn decode(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
@@ -170,26 +289,11 @@ impl EncryptionDefaultBody {
                 Ok((EncryptionDefault::None, None))
             }
             ENCRYPTION_KIND_SELECTED => {
-                let p = self
+                let provider = self
                     .provider
                     .as_ref()
-                    .ok_or_else(|| bad("a selected encryption default has no provider"))?;
-                let provider = ProviderRef {
-                    package: PackageId::from_bytes(id16(
-                        &p.package,
-                        "provider package is not a 16-byte non-zero id",
-                    )?)
-                    .map_err(|_| bad("provider package is not a PackageId"))?,
-                    release: ReleaseId::from_bytes(id16(
-                        &p.release,
-                        "provider release is not a 16-byte non-zero id",
-                    )?)
-                    .map_err(|_| bad("provider release is not a ReleaseId"))?,
-                    release_digest: ArtifactDigest(digest32(
-                        &p.release_digest,
-                        "provider release_digest is not 32 non-zero bytes",
-                    )?),
-                };
+                    .ok_or_else(|| bad("a selected encryption default has no provider"))?
+                    .provider_ref()?;
                 // SEAM-02 INV-DM-43: 2e admits the first-party aes-256-gcm suite only; any other code is refused,
                 // never read as none (nv-stx5 condition 3)
                 if self.suite_code != u32::from(ENCRYPTION_AES_256_GCM) {
@@ -286,7 +390,100 @@ pub fn decode_encryption_default(bytes: &[u8]) -> Result<EncryptionDefaultBody, 
     Ok(e)
 }
 
+/// (S4.8 task 3) What one forwarded `metadata.namespace_security_profile.update` asks of the namespace's next profile
+/// version: its encryption default, and its compression default or `None` to keep the stored one (SEAM-17 INV-MGT-20:
+/// a PATCH keeps what it omits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultsUpdate {
+    /// The encryption default, always named.
+    pub encryption: EncryptionDefaultBody,
+    /// The compression default; `None` keeps the stored profile's.
+    pub compression: Option<CompressionDefaultBody>,
+}
+
+impl From<EncryptionDefaultBody> for DefaultsUpdate {
+    /// An update naming the encryption default only (the form every update had before S4.8 task 3).
+    fn from(encryption: EncryptionDefaultBody) -> Self {
+        Self {
+            encryption,
+            compression: None,
+        }
+    }
+}
+
+impl DefaultsUpdate {
+    /// The forwarded body: an update naming no compression is exactly the encryption default's encoding (the form
+    /// before S4.8 task 3, byte for byte), one naming it is a [`NamespaceDefaults`] with both fields present.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match &self.compression {
+            None => prost::Message::encode_to_vec(&self.encryption),
+            Some(c) => prost::Message::encode_to_vec(&NamespaceDefaults {
+                encryption: Some(self.encryption.clone()),
+                compression: Some(c.clone()),
+            }),
+        }
+    }
+}
+
+/// (S4.8 task 3) Decodes a forwarded update body ([`DefaultsUpdate::encode`]'s two forms) under the record's own rules,
+/// as [`decode_encryption_default`] does. The forms cannot be confused: a [`NamespaceDefaults`] always opens with its
+/// field 1 as a message, which the encryption default's field 1 (a varint) refuses on the wire, so a body that decodes
+/// as an encryption default is judged as one and never as the other form.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for bytes that decode as neither form, are not canonical, carry a [`NamespaceDefaults`] without
+/// both fields, or break a rule of either default.
+pub fn decode_defaults_update(bytes: &[u8]) -> Result<DefaultsUpdate, MdCodecError> {
+    if <EncryptionDefaultBody as prost::Message>::decode(bytes).is_ok() {
+        return decode_encryption_default(bytes).map(DefaultsUpdate::from);
+    }
+    let d = <NamespaceDefaults as prost::Message>::decode(bytes)
+        .map_err(|_| bad("defaults update does not decode"))?;
+    // SEAM-03 INV-MD-38: R4, one encoding per body; an unknown field is refused, never stripped
+    if prost::Message::encode_to_vec(&d) != bytes {
+        return Err(bad("defaults update is not in canonical form"));
+    }
+    // an update without compression has one form only, the encryption default's own
+    let (Some(encryption), Some(compression)) = (d.encryption, d.compression) else {
+        return Err(bad(
+            "a defaults update does not name both its encryption and its compression",
+        ));
+    };
+    encryption.decode()?;
+    compression.selection()?;
+    Ok(DefaultsUpdate {
+        encryption,
+        compression: Some(compression),
+    })
+}
+
 impl NamespaceSecurityProfile {
+    /// (S4.8 task 3) The namespace's default bucket compression: a body written before field 2 reads as `none`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a profile without defaults or a present compression default its rules refuse.
+    pub fn compression_default(&self) -> Result<Selection<CodecSelection>, MdCodecError> {
+        let d = self
+            .defaults
+            .as_ref()
+            .ok_or_else(|| bad("namespace security profile has no defaults"))?;
+        match &d.compression {
+            // per SEAM-02 explicit-none rule (owner ruling R3, 19 Nov): absent only on profiles written before the field, none
+            None => Ok(Selection::None),
+            Some(c) => c.selection(),
+        }
+    }
+
+    /// (S4.8 task 3) This profile with `compression` as its compression default (`None`: not written, read as none).
+    #[must_use]
+    pub fn with_compression(mut self, compression: Option<CompressionDefaultBody>) -> Self {
+        if let Some(d) = self.defaults.as_mut() {
+            d.compression = compression;
+        }
+        self
+    }
+
     /// The namespace's default bucket encryption: the SEAM-02 [`EncryptionDefault`] and, for a selected default, the
     /// security domain new buckets join. An absent `defaults.encryption` is explicit `none`.
     ///
@@ -332,7 +529,10 @@ impl NamespaceSecurityProfile {
     ) -> Self {
         Self {
             profile_version,
-            defaults: Some(NamespaceDefaults { encryption }),
+            defaults: Some(NamespaceDefaults {
+                encryption,
+                compression: None,
+            }),
             metadata_value_protection: Some(u32::from(protection.code())),
         }
     }
@@ -366,6 +566,7 @@ impl Body for NamespaceSecurityProfile {
             return Err(bad("profile_version is 0"));
         }
         self.value_protection_selection()?;
+        self.compression_default()?;
         self.encryption_default().map(|_| ())
     }
 }
