@@ -148,7 +148,9 @@ mod membership_sim;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
-#[cfg(feature = "dev-gate")]
+// WP-D2-05 / S3.5 part (c): the derived-output PublicationSink, in every data-path build (a product binding's pointer is
+// its field 17 `output.destination_grant`; only the bed's `[dev_gate]`/`[dev_worker] output_grant` stays bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod derived;
 // WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
 // `[dev_gate]` table configures one; a product host binds none)
