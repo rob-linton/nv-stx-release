@@ -1234,7 +1234,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -1354,7 +1353,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -1481,7 +1479,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -1515,7 +1512,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -1735,7 +1731,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -1931,7 +1926,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -2204,7 +2198,6 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
@@ -2361,7 +2354,6 @@ impl MetadataScope {
             limits_namespace: namespace,
             meter_producer: None,
             job_mint: None,
-            ingress_write: None,
             system_allow: None,
         }
     }
