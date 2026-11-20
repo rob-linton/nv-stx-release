@@ -69,8 +69,10 @@ use crate::lb_adapter::{
 pub const SCHEMA: &str = "nv-stx.bed-metadata-source.v1";
 /// The largest file accepted (the bed's JSON file, or a signed catalog).
 pub const MAX_FILE_LEN: u64 = 64 * 1024;
-/// The most `pools[]` rows a document may list. It equals nv-stx-storage's `config::MAX_POOLS` (the storage node's pool
-/// bound); D9 E2b adds the cross-crate equality test in storage, which can see both.
+/// The most `pools[]` rows a document may list for ONE node. It equals nv-stx-storage's `config::MAX_POOLS` (the storage
+/// node's pool bound); D9 E2b adds the cross-crate equality test in storage, which can see both. S6.29 H3: the bound is
+/// per node (E4 documents list every holder's rows: 3 hosts x 8 drives is 24 rows); the whole document stays bounded by
+/// [`MAX_FILE_LEN`].
 pub const MAX_POOLS: usize = 16;
 
 /// Why a document is refused. Each refusal names a key and a rule, never a value; the caller exits 78.
@@ -787,7 +789,7 @@ fn bed_attachment(s: &str) -> Option<nv_stx_format::desc::AttachmentClass> {
     }
 }
 
-/// The `pools[]` rows, each parsed in file order, then refused as a whole for a count above [`MAX_POOLS`], a repeated
+/// The `pools[]` rows, each parsed in file order, then refused as a whole for one node's count above [`MAX_POOLS`], a repeated
 /// pool or fs UUID, an equal or nested mount on one node, or a node that is not a holder. E4: rows may name several
 /// holder nodes; each storage node opens only its own. Every refusal names the key and the rule, never a value.
 fn pools_of(
@@ -821,8 +823,12 @@ fn pools_of(
             })
         })
         .collect::<Result<Vec<_>, DocumentError>>()?;
-    if pools.len() > MAX_POOLS {
-        return Err(field("pools", "lists more than 16 rows"));
+    // S6.29 H3: storage's bound is per node, and each node opens only its own rows (E4)
+    if pools
+        .iter()
+        .any(|a| pools.iter().filter(|b| b.node == a.node).count() > MAX_POOLS)
+    {
+        return Err(field("pools", "lists more than 16 rows for one node"));
     }
     let ids: Vec<_> = pools.iter().map(|p| p.pool).collect();
     if duplicate(&ids) {
