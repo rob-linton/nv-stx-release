@@ -466,14 +466,29 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
         "fence, replay, lease in that order"
     );
     // S6.23 (XO design B): the second pass runs after the lease start and ends before the write gate opens
-    // (`replay_write_gate` refuses every local write until `replayed`), so no local writer races a held publication
-    let second = at(
-        "ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
-         self.second_pass(&drives,&pools,upto,reconcile);}\
+    // (`replay_write_gate` refuses every local write until `replayed`), so no local writer races a held publication.
+    // S6.23 MAJOR-B (XO): past the rejoin wait's cap the gate opens with the second pass still pending, and every held
+    // key stays closed to local writes (`held_keys::held_write_gate`, right after `replay_write_gate` in the dispatch)
+    // until its carrier resolves in the background pass, spawned only after `replayed` is set
+    let second = at("letmutheld_pass=None;\
+         ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
+         held_pass=Some(self.second_pass(&drives,&pools,upto,reconcile.clone()));}\
          ifletSome(b)=self.bench.as_ref(){b.mark_replayed();}\
-         self.replayed.store(true,std::sync::atomic::Ordering::Release);",
-    );
+         self.replayed.store(true,std::sync::atomic::Ordering::Release);");
     assert!(lease < second, "the second pass after the lease start");
+    let background = at(
+        "ifheld_pass==Some(SecondPass::Background){self.spawn_held(&drives,&pools,upto,reconcile.clone());}",
+    );
+    assert!(
+        second < background,
+        "the background pass only after the gate opened"
+    );
+    let gate = at("super::bench_ack::replay_write_gate(");
+    let held_gate = at("super::held_keys::held_write_gate(&b.held,target)");
+    assert!(
+        gate < held_gate && held_gate - gate < 600,
+        "the per-key gate right after the replay gate"
+    );
     let start = at("fnstart_product_lease(");
     let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
     assert!(!body.contains("start_window"), "{body}");

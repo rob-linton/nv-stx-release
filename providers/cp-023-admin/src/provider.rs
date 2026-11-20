@@ -244,6 +244,15 @@ pub fn route(
         crate::plugin_binding::DISABLE_OPERATION => {
             crate::plugin_binding::change(&request, forward, crate::plugin_binding::Verb::Disable)
         }
+        // S2.7 task 3 slice 4: the bucket owner's binding config read and change (decided by CP-019, the same docs)
+        crate::plugin_binding::CONFIG_GET_OPERATION => {
+            crate::plugin_binding::config_get(&request, forward)
+        }
+        crate::plugin_binding::CONFIG_UPDATE_OPERATION => crate::plugin_binding::change(
+            &request,
+            forward,
+            crate::plugin_binding::Verb::ConfigUpdate,
+        ),
         // the bucket owner's read of one binding (decided by CP-019, the same docs)
         crate::plugin_binding::GET_OPERATION => crate::plugin_binding::get(&request, forward),
         // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)

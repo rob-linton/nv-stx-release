@@ -163,11 +163,185 @@ impl StateStore for MemoryStateStore {
     }
 }
 
+/// The length of a correlation (a 16-byte ID).
+pub const CORRELATION_LEN: usize = 16;
+
+/// The typed request context shared by the ordered hooks of one request (SEAM-16 §3.11, "Correlation and state": keyed
+/// by the correlation, one request's lifetime, kept by the broker; S3.8 correlated state). Its one key is the
+/// correlation itself, the key a worker reads as `correlation_key()`: what `put.admit` stores there, the same
+/// request's `object.pre-publish` reads. Any other key is binding-private state, which this is not, so it answers
+/// `EXT_UNSUPPORTED` here and goes to the binding's own store when the session has one. It holds one value of at most
+/// [`MAX_STATE_VALUE`] bytes, so a request context costs at most 60 KiB, and it is dropped with the request.
+#[derive(Clone)]
+pub struct RequestState {
+    correlation: [u8; CORRELATION_LEN],
+    store: MemoryStateStore,
+}
+
+// The value is the binding's data: `Debug` shows the counts, never the correlation's value.
+impl fmt::Debug for RequestState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestState")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RequestState {
+    /// An empty context for the request `correlation` names; `None` for an all-zero ID (no request: SEAM-16 sends
+    /// none).
+    #[must_use]
+    pub fn new(correlation: [u8; CORRELATION_LEN]) -> Option<RequestState> {
+        (correlation != [0; CORRELATION_LEN]).then(|| RequestState {
+            correlation,
+            store: MemoryStateStore::new(),
+        })
+    }
+
+    /// The request's correlation, the invocation context's `correlation` and the context's one key.
+    #[must_use]
+    pub fn correlation(&self) -> [u8; CORRELATION_LEN] {
+        self.correlation
+    }
+
+    /// Whether `key` is this context's key.
+    #[must_use]
+    pub fn holds(&self, key: &[u8]) -> bool {
+        key == self.correlation
+    }
+}
+
+impl StateStore for RequestState {
+    fn get(&self, key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, ExtError> {
+        if !self.holds(key) {
+            return Err(ExtError::Unsupported);
+        }
+        self.store.get(key)
+    }
+
+    fn compare_exchange(
+        &self,
+        key: &[u8],
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> Result<CasOutcome, ExtError> {
+        if !self.holds(key) {
+            return Err(ExtError::Unsupported);
+        }
+        self.store.compare_exchange(key, expected, value)
+    }
+}
+
+/// The most request contexts a [`RequestContexts`] keeps: past it the oldest is dropped, and a later hook of that
+/// request finds an empty context (a plugin reads that as "no earlier hook recorded anything"), never another
+/// request's. At [`MAX_STATE_VALUE`] each, 256 contexts are at most 15 MiB.
+pub const MAX_LIVE_REQUESTS: usize = 256;
+
+/// The live request contexts of one gate (S3.8 correlated state): opened by a request's first hook, taken by its last
+/// (`object.pre-publish`), and bounded by [`MAX_LIVE_REQUESTS`], so a request that ends early (its body failed, its
+/// client left) costs a slot until it is the oldest, never unbounded memory.
+#[derive(Debug, Default)]
+pub struct RequestContexts {
+    live: Mutex<std::collections::VecDeque<RequestState>>,
+}
+
+impl RequestContexts {
+    /// An empty set.
+    #[must_use]
+    pub fn new() -> RequestContexts {
+        RequestContexts::default()
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RequestState>> {
+        // each update is one push or one remove, so a panic while the lock was held leaves a consistent queue
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The context of the request `correlation` names, opened when it has none (the oldest dropped past
+    /// [`MAX_LIVE_REQUESTS`]); `None` for an all-zero ID.
+    #[must_use]
+    pub fn open(&self, correlation: [u8; CORRELATION_LEN]) -> Option<RequestState> {
+        let mut live = self.live();
+        if let Some(r) = live.iter().find(|r| r.correlation == correlation) {
+            return Some(r.clone());
+        }
+        let r = RequestState::new(correlation)?;
+        if live.len() >= MAX_LIVE_REQUESTS {
+            live.pop_front();
+        }
+        live.push_back(r.clone());
+        Some(r)
+    }
+
+    /// The context of the request `correlation` names, if it has one, left in the set (a hook between the request's
+    /// first and last, such as `put.inspect`).
+    #[must_use]
+    pub fn find(&self, correlation: [u8; CORRELATION_LEN]) -> Option<RequestState> {
+        self.live()
+            .iter()
+            .find(|r| r.correlation == correlation)
+            .cloned()
+    }
+
+    /// The context of the request `correlation` names, removed from the set (the request's last hook): the one its
+    /// earlier hooks used, or an empty one when they opened none or it was dropped; `None` for an all-zero ID.
+    #[must_use]
+    pub fn take(&self, correlation: [u8; CORRELATION_LEN]) -> Option<RequestState> {
+        let mut live = self.live();
+        match live.iter().position(|r| r.correlation == correlation) {
+            Some(i) => live.remove(i),
+            None => RequestState::new(correlation),
+        }
+    }
+
+    /// How many contexts are live.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.live().len()
+    }
+
+    /// Whether none is.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const EXCEEDED: Result<CasOutcome, ExtError> = Err(ExtError::WorkerResourceExceeded);
+
+    /// S3.8 correlated state. ALLOW: what one hook stores under the request's correlation, the request's later hook
+    /// reads (open, then take). DENY: another key is not this context's (`EXT_UNSUPPORTED`); another request's context
+    /// is empty; an all-zero correlation opens none; a taken context is gone, and the set is bounded.
+    #[test]
+    fn a_request_context_holds_its_correlation_only_and_is_bounded() {
+        let set = RequestContexts::new();
+        let (a, b) = ([0xA1; 16], [0xB2; 16]);
+        let first = set.open(a).unwrap();
+        assert_eq!(
+            first.compare_exchange(&a, None, b"admitted"),
+            Ok(CasOutcome::Swapped(1))
+        );
+        assert_eq!(first.get(b"other"), Err(ExtError::Unsupported));
+        assert_eq!(
+            first.compare_exchange(b"other", None, b"x"),
+            Err(ExtError::Unsupported)
+        );
+        assert_eq!(set.open(b).unwrap().get(&b), Ok(None), "another request's");
+        let last = set.take(a).unwrap();
+        assert_eq!(last.get(&a), Ok(Some((1, b"admitted".to_vec()))));
+        assert_eq!(set.take(a).unwrap().get(&a), Ok(None), "taken once");
+        assert!(set.open([0; 16]).is_none() && set.take([0; 16]).is_none());
+        for i in 0..=MAX_LIVE_REQUESTS {
+            let mut c = [1u8; 16];
+            c[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let _ = set.open(c);
+        }
+        assert_eq!(set.len(), MAX_LIVE_REQUESTS);
+    }
 
     /// ALLOW: get on an absent key is `None`; create gives version 1; get returns (1, value); a replace at 1 gives 2.
     #[test]

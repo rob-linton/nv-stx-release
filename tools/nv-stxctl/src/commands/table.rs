@@ -2845,6 +2845,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingChanged",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config.get",
+        "PluginBindingConfig",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.config.update",
+        "PluginBindingConfig",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),

@@ -71,6 +71,11 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # and every open PR branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x24, name="DeleteMarkFloor",
                 tuple=[], alt=[], shape="plain", optional=False),
+           # S6.23 MAJOR-B (H2 ruled (A), the SEAM-03 owner nv-stx5's yes of 18 Nov 2026): one key a returning node
+           # still holds unpublished, the ObjectHead key tail under its own tag; the §3.4.4 row follows in the daily
+           # docs PR
+           dict(domain="namespace", tag=0x1D, name="HeldKeyMarker",
+                tuple=["bucket_id:id128", "key:esc"], alt=[], shape="plain", optional=False),
            # S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026, SEAM-03 approval): the System scope's one
            # single-use "first super-admin granted" marker (tuple none); tag cleared against main and every origin
            # branch (18 November 2026); the §3.4.6 row follows in the daily docs PR
@@ -229,13 +234,14 @@ def rows(exact=True):
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
-    # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 151 with the pending
-    # administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1); 153 with
-    # the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20 P2-2); 154 with the pending
+    # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
+    # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 152 with the pending
+    # administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and GapRecord 0x1A (S4.20 P1b-1); 154 with
+    # the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20 P2-2); 155 with the pending
     # administrative UsageCorrection 0x1B (S4.20 P2-5). --check-lead lets the document lead: more rows there than in
     # the code is not an error.
     if exact:
-        assert len(out) == 154, f"expected 154 families, found {len(out)}"
+        assert len(out) == 155, f"expected 155 families, found {len(out)}"
     return out
 
 
