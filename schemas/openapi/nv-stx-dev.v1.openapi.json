@@ -30,6 +30,13 @@
         "description": "SEAM-02 NodeId text form of a card the session pinned",
         "schema": {"type": "string"}
       },
+      "capture_id": {
+        "name": "capture_id",
+        "in": "path",
+        "required": true,
+        "description": "SEAM-02 CaptureId text form `cp_...` of a controlled dump on the card",
+        "schema": {"type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"}
+      },
       "seq": {
         "name": "seq",
         "in": "path",
@@ -711,6 +718,18 @@
         },
         "additionalProperties": false
       },
+      "DumpChunkView": {
+        "description": "The card's dev.dumps.fetch answer: one chunk of a capture's core file",
+        "type": "object",
+        "required": ["data_hex", "offset", "sha256", "total"],
+        "properties": {
+          "data_hex": {"description": "The chunk's bytes, lowercase hex, at most 61440 bytes (empty at or past the end)", "type": "string", "pattern": "^([0-9a-f]{2}){0,61440}$"},
+          "offset": {"description": "u64, decimal string: the request's offset", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "sha256": {"description": "At offset 0 the core's SHA-256 (64 lowercase hex digits) from the card's tel.capture.created record; null at any other offset", "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "total": {"description": "u64, decimal string: the core file's size when read", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
+      },
       "DumpView": {
         "description": "One controlled dump the card holds, from its capture label",
         "type": "object",
@@ -1020,10 +1039,42 @@
       },
       "post": {
         "operationId": "dev.sessions.cards.dumps.create",
-        "summary": "Capture a controlled core dump of one hosted provider process of an installation the card's binding created (S2.11 slice 2): relayed under the same checks as /capabilities to the card's dev.dumps.capture (a mutation with a fresh operation key, TTL 300 s), and the card decides and writes the core file while the process keeps running. Each request is a new capture; the console stores no record of it. A malformed body is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
+        "summary": "Capture a controlled core dump of one hosted provider process of an installation the card's binding created (S2.11 slice 2): relayed under the same checks as /capabilities to the card's dev.dumps.capture (a mutation with a fresh operation key, TTL 8.5 s), and the card decides and writes the core file while the process keeps running. Each request is a new capture; the console stores no record of it. A malformed body is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCaptureRequest"}}}},
         "responses": {
           "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCapturedView"}}}, "description": "The capture the card wrote"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/dumps/{capture_id}/core": {
+      "parameters": [
+        {"$ref": "#/components/parameters/session_id"},
+        {"$ref": "#/components/parameters/node_id"},
+        {"$ref": "#/components/parameters/capture_id"}
+      ],
+      "get": {
+        "operationId": "dev.sessions.cards.dumps.core.get",
+        "summary": "One chunk of a controlled dump's core file from the card's dev.dumps.fetch, under the same checks and outcomes as /capabilities (S2.11 slice 2b): the card answers only for a capture of an installation its binding created, sealed, and (at offset 0) recorded by its tel.capture.created record, whose core SHA-256 the chunk at offset 0 carries. The query is exactly offset then length (1..61440), else 400 ERR_MALFORMED_MESSAGE with nothing sent. A read: not audited by the console, nothing stored",
+        "parameters": [
+          {"name": "offset", "in": "query", "required": true, "description": "u64, decimal: the first byte", "schema": {"type": "string", "pattern": "^[0-9]{1,20}$"}},
+          {"name": "length", "in": "query", "required": true, "description": "decimal 1..61440: the most bytes answered", "schema": {"type": "string", "pattern": "^[0-9]{1,20}$"}}
+        ],
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpChunkView"}}}, "description": "One chunk of the core file"},
           "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},

@@ -637,6 +637,10 @@ pub(crate) fn parse_argv_with(
             if let Some(i) = installation.take() {
                 dev_flags.push(("--installation", i));
             }
+            // `--out` is also `audit export`'s flag and the scan above filed it there; `dumps fetch` takes it here
+            if let Some(o) = out_file.take() {
+                dev_flags.push(("--out", o));
+            }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "dev", "os-actions", rest @ ..] => {

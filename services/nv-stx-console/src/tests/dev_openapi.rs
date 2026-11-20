@@ -23,7 +23,8 @@ use super::dev::device;
 use super::{PASSWORD, ask, client, login};
 use crate::api::actions::{self, ROUTE_ACTIONS, Required};
 use crate::api::dev::{
-    CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, fault_path,
+    CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, dump_fetch_path,
+    fault_path,
 };
 use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
@@ -288,6 +289,14 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
+            if let Some((s, n, cp, q)) = dump_fetch_path(&path) {
+                // routed by the parser api.rs dispatches on (S2.11 slice 2b); 404 here because the session is not
+                // active, which is checked before the query
+                assert_eq!((s, n, cp, q), (ds.as_str(), card.as_str(), "x1", None), "{what}");
+                assert_eq!(m, "GET", "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
             if let Some(FaultPath::Item(s, n)) = fault_path(&path) {
                 // routed by the parser api.rs dispatches on; answered 404 here only because no fault exists: the
                 // created session pins no card, so the create above is CON_TARGET_MISMATCH and records nothing
@@ -323,9 +332,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
-        // the third card read, D/cards/{node_id}/processes, since S2.11, and the two D/cards/{node_id}/dumps operations
-        // (list and capture) since S2.11 slice 2
-        assert_eq!((served, held), (39, 12));
+        // the third card read, D/cards/{node_id}/processes, since S2.11, the two D/cards/{node_id}/dumps operations
+        // (list and capture) since S2.11 slice 2, and the core fetch since slice 2b
+        assert_eq!((served, held), (40, 12));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
