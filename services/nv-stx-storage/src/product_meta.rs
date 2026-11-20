@@ -385,6 +385,37 @@ pub(crate) async fn build(
     })
 }
 
+/// What the product start sets on its connected authority ([`settle`]); the test double records it.
+pub(crate) trait StartSettings: Sized {
+    /// SEAM-03 §3.14: the broker's MVCC lease.
+    fn with_gc_lease(self, lease: Arc<BrokerLease>) -> Self;
+    /// SEAM-06 §3.15: the node this authority certifies TimeFrontier and NodeTimeStatus writes as.
+    fn with_time_writer(self, node: &NodeId) -> Self;
+}
+
+impl StartSettings for TikvAuthority {
+    fn with_gc_lease(self, lease: Arc<BrokerLease>) -> Self {
+        TikvAuthority::with_gc_lease(self, lease)
+    }
+    fn with_time_writer(self, node: &NodeId) -> Self {
+        TikvAuthority::with_time_writer(self, node)
+    }
+}
+
+/// The product start's settings on `authority`, as the bed's (`meta_host`): the MVCC `lease`, and the time writer
+/// node of storage's verified identity `id`, set once here and never per call (nv-stx's SEAM-03 ruling (b)
+/// condition 3). Without the writer CP-019 refuses every frontier CAS with `MD_SCOPE_VIOLATION`, so the TimeFrontier
+/// is never persisted and nothing raises the rollback floor across restarts.
+pub(crate) fn settle<A: StartSettings>(
+    authority: A,
+    lease: Arc<BrokerLease>,
+    id: &ProductIdentity,
+) -> A {
+    authority
+        .with_gc_lease(lease)
+        .with_time_writer(&id.service.node_id())
+}
+
 /// The product META host's store alone, for identity `id`: the meta-plane credential re-checked, CP-019's PD
 /// connection, the metadata layout check and a registered MVCC broker lease, with no adapter, ring or keeper. The
 /// start builds the adapter over it ([`build`]); the one-shot `check-front` and `read-latch` (S1.23 P6) read the
@@ -466,7 +497,7 @@ pub(crate) async fn connect(
     let lease = BrokerLease::new(GcConfig::default()).map_err(|e| {
         ProductRefused::Internal(format!("MVCC lease: no instance id ({})", e.code()))
     })?;
-    let authority = authority.with_gc_lease(lease);
+    let authority = settle(authority, lease, id);
     match tokio::time::timeout(PD_CONNECT_TIMEOUT, authority.renew_gc_lease()).await {
         Ok(Some(Ok(_))) => {}
         Ok(Some(Err(e))) => tracing::error!(
