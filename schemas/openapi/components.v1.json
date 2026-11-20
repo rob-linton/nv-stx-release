@@ -874,7 +874,7 @@
       "NodeCapabilities": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the five requirements with met or pending once the node has entered development, [] for a node that never did",
         "required": ["node_id", "development", "production_reentry", "integrations"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -889,13 +889,13 @@
           },
           "production_reentry": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 5,
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": ["requirement", "state"],
               "properties": {
-                "requirement": { "type": "string", "enum": ["verified_core_restored", "unsigned_artifacts_removed", "credentials_rotated", "fresh_admission"] },
+                "requirement": { "type": "string", "enum": ["verified_core_restored", "unsigned_artifacts_removed", "credentials_rotated", "fresh_admission", "test_clock_frontiers_discarded"] },
                 "state": { "type": "string", "enum": ["met", "pending"] }
               }
             }
