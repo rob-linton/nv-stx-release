@@ -46,6 +46,11 @@ struct Fake {
     resume_fails: bool,
     /// PD never shows the restarted store's new start (a restart that did not take).
     stale_mark: bool,
+    /// After the restart, PD's view shows the store `Up` from its old registration until a read sees the new start
+    /// mark, then not `Up` for this many views (no heartbeat since the new start yet).
+    heartbeat_lag: u32,
+    /// A read has seen the restarted store's new start mark.
+    mark_seen: bool,
     crash: Option<Crash>,
     // the journal and what ran
     journal: Vec<&'static str>,
@@ -75,6 +80,8 @@ impl Fake {
             restart_refused: false,
             resume_fails: false,
             stale_mark: false,
+            heartbeat_lag: 0,
+            mark_seen: false,
             crash: None,
             journal: Vec::new(),
             calls: Vec::new(),
@@ -102,7 +109,11 @@ impl Fake {
 
 impl RollPorts for Fake {
     fn view(&mut self) -> Result<MetaQuorumView, String> {
-        let up = self.local_up && !self.never_ready;
+        let mut up = self.local_up && !self.never_ready;
+        if self.restarts > 0 && self.mark_seen && self.heartbeat_lag > 0 {
+            self.heartbeat_lag -= 1;
+            up = false;
+        }
         Ok(MetaQuorumView {
             members: vec![
                 MemberHealth {
@@ -144,7 +155,7 @@ impl RollPorts for Fake {
     fn call(&mut self, call: RollCall) -> Result<MemberState, String> {
         self.calls.push(call);
         match call {
-            RollCall::Read => {}
+            RollCall::Read => self.mark_seen |= self.restarts > 0 && !self.stale_mark,
             RollCall::Drain => {
                 if self.target == MetaRollTarget::Tikv {
                     self.evicting = true;
@@ -271,6 +282,36 @@ fn allow_a_store_roll_drains_activates_restarts_and_resumes() {
     assert_eq!(f.calls.iter().filter(|c| **c == RollCall::Hold).count(), 2);
     assert_eq!(f.calls.last(), Some(&RollCall::Resume));
     assert!(!f.lease_mine, "the lease is released");
+}
+
+/// DENY (OQ-D0-17 (B) slice 3, XO ruling (a) of 20 November 2026): readiness judges a view read after PD shows the
+/// restarted store's new start, never one read before it (where the old registration still reads `Up`): the store
+/// is not ready until it is `Up` since the new start (here 2 views later), so the roll waits and resumes only then.
+#[test]
+fn deny_readiness_from_a_view_read_before_the_new_start() {
+    let mut f = Fake::new(MetaRollTarget::Tikv);
+    f.heartbeat_lag = 2;
+    assert_eq!(roll(&mut f), RollEnd::Activated);
+    assert_eq!(
+        f.heartbeat_lag, 0,
+        "both lagging views were read and judged"
+    );
+    assert!(
+        f.waits >= 2,
+        "readiness waited for the store: {} waits",
+        f.waits
+    );
+    // ALLOW half: a store that never reads Up since the new start within the polls is NotReady, its scheduler removed
+    let mut f = Fake::new(MetaRollTarget::Tikv);
+    f.heartbeat_lag = 10;
+    assert!(matches!(
+        roll(&mut f),
+        RollEnd::Failed {
+            failure: RollFailure::NotReady,
+            ..
+        }
+    ));
+    assert!(!f.evicting, "the scheduler is removed");
 }
 
 #[test]

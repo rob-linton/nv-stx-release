@@ -2163,13 +2163,19 @@ async fn publish_tso_min(
         let k = format!("{prefix}-{i}");
         let g = generation(seed.wrapping_add(2 * i))?;
         let c = run_bytes(seed.wrapping_add(2 * i + 1))?;
+        // diagnosis only (oqd017b run 9: requests counted between publications, no client of the harness asking): the
+        // requests PD served in 150 ms with no publication running, just before this one
+        let idle0 = tso_handled(probe)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let t0 = tso_handled(probe)?;
+        let w = Instant::now();
         step_ok(
             publish_locked(auth, s, bucket, &k, &g, &c, locks).await,
             "publish",
         )?;
         let d = tso_handled(probe)? - t0;
-        tracing::info!(target: "oqd017b", publication = %k, before = t0, delta = d, want, "TSO count around one publication");
+        tracing::info!(target: "oqd017b", publication = %k, before = t0, delta = d, want, idle_150ms = t0 - idle0,
+            window = ?w.elapsed(), "TSO count around one publication");
         seen.push(d);
         done.push((k, g));
         if d == want {

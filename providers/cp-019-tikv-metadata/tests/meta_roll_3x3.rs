@@ -1552,6 +1552,15 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     // round trips end first (one in flight ends within its 2 s timeout), so PD's TSO count is the scenarios' alone
     monitor_tso_off.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(2500));
+    // diagnosis: PD's timestamp requests in 2 s with no harness client asking (run 9 counted some between publications)
+    let tso_total = || {
+        cl.pd_get_all("/metrics")
+            .map(|bs| bs.iter().map(|b| tso_sum(b)).sum::<f64>())
+    };
+    let a = tso_total();
+    std::thread::sleep(Duration::from_secs(2));
+    let b = tso_total();
+    tracing::info!(target: "oqd017b", before = ?a, after = ?b, "step 9: PD's TSO count over 2 s before the scenarios (no harness client)");
     tracing::info!(target: "oqd017b", "step 9: scenarios start");
     let pd_get = |p: &str| {
         cl.pd_get(p)

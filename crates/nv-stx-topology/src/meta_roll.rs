@@ -323,10 +323,13 @@ fn ready_then_resume(
         if i > 0 {
             ports.wait(limits.poll_ms);
         }
-        match ports
-            .view()
+        // the start mark first, then the view: a view read before PD registered the restarted store still shows its
+        // old start, and its last heartbeat (from the old process) counts as one since that start, so the store reads
+        // `Up` before the new process has been heard from (oqd017b run 9: view at 09:56:05.517 with the old start,
+        // the new start mark at 09:56:05.659, its first heartbeat about 10 s later)
+        match restarted(ports, before)
+            .and_then(|()| ports.view())
             .and_then(|v| ready(target, &v))
-            .and_then(|()| restarted(ports, before))
         {
             Ok(()) => {
                 ok = true;
