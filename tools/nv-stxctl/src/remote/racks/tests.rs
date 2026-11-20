@@ -1137,3 +1137,48 @@ unavailable\",\"status\":503,\"code\":\"dependency_unavailable\",\"detail_code\"
         assert!(err.contains(&format!("HTTP {status}")), "{err}");
     }
 }
+
+/// The agent's own reading of a cluster row's `If-Match` (`services/nv-stx-agent/src/mgmt/cluster_dispatch.rs`
+/// `revision_of`, SEAM-17 §3.3): the entity tag `"r<revision>"` through SEAM-02's `Revision::parse`, and nothing else
+/// (any other value is 412 before anything is dispatched).
+fn agent_revision_of(tag: &str) -> Option<u64> {
+    let inner = tag.strip_prefix("\"r")?.strip_suffix('"')?;
+    nv_stx_mgmt_api::meta::Revision::parse(inner)
+        .ok()
+        .map(nv_stx_mgmt_api::meta::Revision::get)
+}
+
+/// `api call` of a revision-guarded cluster row (`namespaces.security_profile.update`, `IfMatchRequired`) over the
+/// pinned TLS fixture at cluster authority. ALLOW: `--if-match 3` is sent as the agent's entity tag, so the agent's own
+/// rule reads revision 3 (a bare `"3"` reads as none: the agent answers 412 to every such call). DENY, paired: the
+/// same row at node authority is refused before any connection.
+#[test]
+fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
+    let d = tmp("api-ifm");
+    let f = d.join("p.json");
+    std::fs::write(&f, br#"{"encryption_default":{"kind":"none"}}"#).unwrap();
+    let words = [
+        "api",
+        "call",
+        "namespaces.security_profile.update",
+        NS,
+        "--file",
+        f.to_str().unwrap(),
+        "--if-match",
+        "3",
+    ];
+    let (code, _, err, head) = run_racks(&words, "json", json_response(200, "{}"));
+    assert_eq!(code, 0, "{err}");
+    let tag = head
+        .lines()
+        .find_map(|l| l.strip_prefix("If-Match: "))
+        .unwrap_or_else(|| panic!("no If-Match sent: {head}"));
+    assert_eq!(
+        agent_revision_of(tag),
+        Some(3),
+        "the agent cannot read If-Match {tag} (it answers 412)"
+    );
+    let e = profile::parse(&node_argv(&words), &no_env).err().unwrap();
+    assert!(e.contains("is a cluster-authority route"), "{e}");
+    let _ = std::fs::remove_dir_all(d);
+}
