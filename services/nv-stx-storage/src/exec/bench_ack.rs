@@ -1202,7 +1202,7 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    /// SEAM-05 INV-IO-01 (q162 C2, the SEAM-05 owner's condition 2): whether this place's one-sync ack may still be sent:
+    /// SEAM-05 INV-IO-01: (q162 C2, the SEAM-05 owner's condition 2) whether this place's one-sync ack may still be sent:
     /// on a windowless process, only while the flag period its bucket was listed in lasts (else the write takes the full
     /// two-sync path, published before its answer). Always without a windowless gate.
     pub(crate) fn listed_still(&self) -> bool {

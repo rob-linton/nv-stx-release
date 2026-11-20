@@ -417,7 +417,7 @@ impl PendingList {
         let _ = self.port.set(port);
     }
 
-    /// SEAM-05 INV-IO-01 (q162 C2 condition 2): whether an ack whose listing was made in `period` may still be sent
+    /// SEAM-05 INV-IO-01: (q162 C2 condition 2) whether an ack whose listing was made in `period` may still be sent
     /// one-sync: the period unchanged and the mirror still loaded.
     pub(crate) fn holds(&self, period: u64) -> bool {
         let m = self.lock();
@@ -503,7 +503,7 @@ impl PendingList {
         if m.period != period {
             return None;
         }
-        // SEAM-05 INV-IO-01 (q162 C2 review H1): while the shrink's CAS may still commit over the revision this
+        // SEAM-05 INV-IO-01: (q162 C2 review H1) while the shrink's CAS may still commit over the revision this
         // evidence was read at, only a committed add (which moves the revision, so that CAS loses) lists the bucket
         if added.is_none() && m.shrinking {
             tracing::debug!(

@@ -7492,7 +7492,7 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
-                // SEAM-05 INV-IO-01 (q162 C2, condition 2): the flag period this Complete's bucket was listed in ended
+                // SEAM-05 INV-IO-01: (q162 C2, condition 2) the flag period this Complete's bucket was listed in ended
                 // before its answer: the full two-sync path, published here before the answer (the session served
                 // meanwhile)
                 if !slot.listed_still() {
