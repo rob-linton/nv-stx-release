@@ -1,0 +1,28 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S6.23 MAJOR-B, H2 ruled (A); the SEAM-03 owner nv-stx5's yes of 18 November 2026): the
+// namespace HeldKeyMarker `0x1D` row (`schema_id` 0x034A, a pilot allocation in MD's 0x03xx range; `schema_version`
+// 1), tuple `bucket_id:id128, key:esc`: key `<namespace header> 1D <bucket_id> esc(<key>)`, exactly the ObjectHead
+// `0x10` key tail under this tag. One row per key a returning storage node still holds unpublished: written by that
+// node before its rejoin (separate transactions of at most 256 markers, upserts, through ScopePurpose 39
+// HeldKeyMarker: puts of this family under the scope's own namespace only; CP-019 refuses a marker whose node or
+// instance is not the caller's), deleted in the transaction that resolves the key (publication, superseded
+// withdrawal, drop). A reader that would answer the key not found point-gets it in the same snapshot: present and its
+// holder not Removed, a retryable 503; holder Removed, 404; the read failing, 503. Decode rules R1, R2 and R4
+// (§3.6.11); every refusal is MD_VALUE_MALFORMED. The key's bucket and key must equal the body's (R9, INV-MD-38).
+// Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x034A, namespace family 0x1D.
+message HeldKeyMarker {
+  bytes bucket = 1;      // the BucketId the row is stored under, 16 B, never all-zero
+  bytes key = 2;         // the SEAM-02 ObjectKey the row is stored under (1..=1024 B of UTF-8)
+  bytes node = 3;        // the holder's NodeId (SEAM-02 0x0010), 16 B, never all-zero
+  bytes instance = 4;    // the holding process's instance ID (its MemberLease `instance`), 16 B, non-zero
+  uint64 generation = 5; // the holder's MemberLease generation when it wrote the marker, >= 1
+  bytes carrier = 6;     // the holder's opaque reference to its held carrier (its commit ID), at most 64 B
+  uint64 at_tso = 7;     // the PD TSO the holder read before writing the marker, non-zero
+}
