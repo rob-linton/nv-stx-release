@@ -2104,6 +2104,10 @@ mod system_grant;
 #[path = "tests_system_root.rs"]
 mod system_root;
 
+// (S3.6 slice 2) the one PrincipalAdmin arm: the grant-built scope's exact 0x0F point get, the S3 context unchanged
+#[path = "tests_tenant_user.rs"]
+mod tenant_user;
+
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
 /// range). DENY: ParityScrub with no operation or any other operation; OP_PARITY_SCRUB or OP_SCRUB_OPEN under every
