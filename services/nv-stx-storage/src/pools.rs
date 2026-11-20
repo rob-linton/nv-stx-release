@@ -938,6 +938,8 @@ impl<
             }
         };
         let store = Arc::new(store);
+        // s627q C1: each pool's direct-write counters, logged once when the hosting ends
+        let drain_log = DataIoDrainLog(Arc::clone(&store));
         // object-io's precondition: the engine starts inside the runtime reserved for the read path
         let engine = {
             let _rt = self.read.enter();
@@ -992,18 +994,60 @@ impl<
             read: Some(engine.health()),
             write: None,
         };
+        // the drain log goes last in each tuple: it logs once the engine before it has dropped
         #[cfg(feature = "bed-config-source")]
         if let Some(ex) = exporter {
             return Hosted {
                 sources,
-                keep: Box::new((engine, ex)),
+                keep: Box::new((engine, ex, drain_log)),
             };
         }
         Hosted {
             sources,
-            keep: Box::new(engine),
+            keep: Box::new((engine, drain_log)),
         }
     }
+}
+
+/// s627q C1 (XO ruling of 20 Nov 2026: measure why large PUT records skip `O_DIRECT` before building the route): when
+/// the hosting ends (the drain: `serve::run` drops what it keeps after the stop sequence), one INFO line per pool with
+/// its direct-write counters ([`log_data_io_counters`]). It changes no I/O.
+#[cfg(any(test, feature = "data-path"))]
+struct DataIoDrainLog<P: EncodedStore + crate::drives::PoolIdOf>(Arc<crate::drives::DriveSet<P>>);
+
+#[cfg(any(test, feature = "data-path"))]
+impl<P: EncodedStore + crate::drives::PoolIdOf> Drop for DataIoDrainLog<P> {
+    fn drop(&mut self) {
+        #[cfg(feature = "provider-cp-014")]
+        for (id, pool) in self.0.each() {
+            if let Some(s) = pool.data_io_stats() {
+                log_data_io_counters(id, &s);
+            }
+        }
+    }
+}
+
+/// The drain line for one pool: whether large records went `O_DIRECT` (`direct_writes`), and if not, which of CP-014's
+/// counted reasons held (`direct_write_unaligned`, `direct_write_refused`). `direct_write_opens` 0 with written batches
+/// (`write_dontneed_batches`) says no record ever qualified: below `data_direct_min_bytes`, or the pool has no direct
+/// writer.
+#[cfg(feature = "provider-cp-014")]
+fn log_data_io_counters(pool: [u8; 16], s: &nv_stx_cp_014_xfs_store::data_io::DataIoStats) {
+    use std::fmt::Write as _;
+    let id = pool.iter().fold(String::with_capacity(32), |mut t, b| {
+        let _ = write!(t, "{b:02x}");
+        t
+    });
+    tracing::info!(
+        pool = %id,
+        direct_write_opens = s.direct_write_opens,
+        direct_writes = s.direct_writes,
+        direct_write_unaligned = s.direct_write_unaligned,
+        direct_write_refused = s.direct_write_refused,
+        direct_write_refusal_warns = s.direct_write_refusal_warns,
+        write_dontneed_batches = s.write_dontneed_batches,
+        "storage data I/O counters at drain"
+    );
 }
 
 /// The open pass and what follows it, as the step-8 loop drives them.
