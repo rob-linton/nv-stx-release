@@ -1834,6 +1834,72 @@ fn another_principals_or_a_stale_token_never_creates_stages_or_completes() {
     assert_eq!(written_rows(&md), before, "nothing written");
 }
 
+/// OLD PEER (S5.12 step 2b, the XO's required case; SEAM-08 UploadTarget 7, PartTarget 8 and CompleteTarget 10 carry the
+/// holder's token with no feature bit): a storage that ignores the new field runs each step token-less (`writer`
+/// `None`) while the holder's lock is held. DENY, nothing written or published each time:
+/// - the holder's Create is `LK_LOCK_HELD`;
+/// - on the holder's upload (created with its token, two parts staged under it), a token-less part is `LK_LOCK_HELD`
+///   and an answered one on the ordered path `Orphaned`;
+/// - the token-less Complete of that upload is `LK_LOCK_HELD`: no head, the upload still `Initiated`.
+///
+/// PRESERVE: the same steps with the token (the new storage) create, stage and complete.
+#[test]
+fn old_peer_storage_dropping_the_holders_token_never_creates_stages_or_completes() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{
+        E1, E2, complete, complete_held, create, create_held, part_at_as, part_held, part_with,
+    };
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+
+    // the holder's Create, its token dropped
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+    let held = held_by(&a.record, &ctx);
+    let before = written_rows(&md);
+    assert_eq!(create(&md, &ctx, KEY).unwrap_err().code(), lk::LK_LOCK_HELD);
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a dropped-token Create writes nothing"
+    );
+
+    // the holder's upload, created and filled with its token; then its steps arrive with the token dropped
+    create_held(&md, &ctx, KEY, &held).expect("PRESERVE: the holder's Create with its token");
+    part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("PRESERVE: part 1");
+    part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("PRESERVE: part 2");
+    let before = written_rows(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 3, (0x23, 0x33), 7, E2)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD,
+        "a dropped-token part"
+    );
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_LOCK_HELD,
+        "a dropped-token Complete"
+    );
+    assert_eq!(written_rows(&md), before, "nothing written");
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+    assert_eq!(
+        part_at_as(&md, &ctx, 4, (0x24, 0x34), 7, None).1,
+        PartFate::Orphaned,
+        "a dropped-token part on the ordered path"
+    );
+
+    // PRESERVE: the new storage's Complete, with the token, publishes the holder's upload
+    complete_held(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6, &held)
+        .expect("the holder's Complete with its token");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+}
+
 /// SEAM-06 INV-LK-05, §3.9 rows 7-9 (S5.12 step 2b): completion requires the pinned holding to be the current one.
 /// DENY (`LK_FENCED`, nothing written, nothing published, the upload still `Initiated`):
 /// - the holder's upload after a break and a re-acquire by principal 9: principal 9's Complete with its own valid token

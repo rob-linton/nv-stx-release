@@ -435,8 +435,9 @@ pub(super) fn issue_object(
 /// [`put_lock`]'s answer: the token bytes `PutTarget.lock_token` forwards (wiped on drop) and the capability's io bytes.
 pub(super) type PutLock = (Option<Zeroizing<Vec<u8>>>, Option<Vec<u8>>);
 
-/// S4.6 slice 3: a whole PutObject's presented writer-lock token `text` (`None`: none), as the lb forwards it in
-/// `PutTarget.lock_token`, and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
+/// S4.6 slice 3: a whole PutObject's (S5.12 step 2b: or a CreateMultipartUpload's, UploadPart's or
+/// CompleteMultipartUpload's) presented writer-lock token `text` (`None`: none), as the lb forwards it in
+/// `PutTarget.lock_token` (or the step's target's `lock_token`), and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
 /// `lock_token_fp` over exactly the forwarded bytes. SEAM-06 §3.8 steps 2-3 (`check_plaintext`, against `cluster` and
 /// the endpoint's namespace `scope`) run first; the lb holds no ring and never opens the token (INV-LK-15). No token:
 /// `(None, None)`, so the capability's io stays `None`.
@@ -1156,6 +1157,24 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
         };
         if multipart.is_some() {
+            // S5.12 step 2b: a step's issuance with the SEAM-05 io slot, which names a lock holder's token (put_lock)
+            let issue_io = |write: Option<nv_stx_types::id::InternalGenerationId>,
+                            read: Option<nv_stx_types::id::InternalGenerationId>,
+                            range: ByteRange,
+                            kind: CapKind,
+                            io: Option<&[u8]>| {
+                issue_object_io(
+                    &ctx,
+                    r.decided,
+                    r.authority,
+                    peer,
+                    capability_id,
+                    (write, read),
+                    range,
+                    kind,
+                    io,
+                )
+            };
             let m = super::multipart::Step {
                 exec,
                 r: &r,
@@ -1164,7 +1183,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if_none_match_any: conditions.if_none_match_any,
                 bucket: bucket.bucket,
                 key: key_bytes,
-                issue: &issue_with,
+                issue: &issue_io,
             };
             return self
                 .multipart(m, parts, &mut entropy, body)
@@ -1671,7 +1690,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             None => declared_len(r.p, r.ev)?,
         };
         // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
-        // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
+        // whole PutObject and, S5.12 step 2b, the multipart steps, which `multipart` serves) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
         // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
         // io slot (SEAM-05) then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
         // PutTarget.lock_token. A PUT with no token keeps io None
