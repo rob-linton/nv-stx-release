@@ -32,6 +32,13 @@
 //!   decision this member signed for the agent's node, a role of `DEV_SERVICE_ROLES`, and the service key's proof of
 //!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
 //!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
+//! * **Only the latest device decision admits services** (S5.4 P4, SEAM-13 INV-ID-47; [`super::DeviceFloors`]). Each
+//!   node's floor is raised, under the feed lock, to every device decision this member issues for it (whatever the
+//!   challenge's purpose) and to every `OpenChallenge` whose purpose declares a platform change (`Boot`, which the
+//!   agent sends first after every start, `FirmwareChange`, `Replacement`, `PostUpdate`). A service admission reads it
+//!   under the same lock, at the first check and again where the decision is signed: a device decision below it is
+//!   `ID_ADMISSION_EXPIRED`, so a service is admitted again only on the node's newest evidence. The floor is in memory:
+//!   a verifier restart forgets it (the decision's own `not_after` still bounds it).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -66,7 +73,10 @@ use nv_stx_types::id::NodeId;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 
-use super::{Caller, CallerKind, Identity, Mode, State, device_lineage, now_ms, random16, refusal};
+use super::{
+    Caller, CallerKind, DeviceFloors, Identity, Mode, State, device_lineage, now_ms, random16,
+    refusal,
+};
 use crate::feed::FeedLog;
 use crate::types::{DEV_CLASS, DEV_SERVICE_ROLES, Role, VerifierTypes};
 use crate::worker::{OP_EVIDENCE, OP_SERVICE_POP, WorkerRequest, call_worker};
@@ -173,6 +183,10 @@ pub(crate) struct Dev {
     /// The current service decision per `(node, role)`, for the idempotent retry (review MED-4). Locked only while the
     /// feed lock is held, so a retry and a re-admission are ordered with the feed.
     admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
+    /// (S5.4 P4, SEAM-13 INV-ID-47) Each node's device-decision floor: its latest device decision or declared platform
+    /// change. Locked only while the feed lock is held (written and read), so a service admission and a newer decision
+    /// or change are ordered with the feed.
+    floors: Mutex<DeviceFloors>,
 }
 
 impl Dev {
@@ -239,6 +253,7 @@ pub(super) fn identity(
             device_ttl_ms: d.device_ttl_ms,
             service_ttl_ms: d.service_ttl_ms,
             admitted: Mutex::new(HashMap::new()),
+            floors: Mutex::new(DeviceFloors::default()),
         })),
     })
 }
@@ -432,6 +447,23 @@ fn open_challenge(
         }
         q.push_back(now);
     }
+    // (S5.4 P4) a challenge declaring a platform change (the agent's Boot after every start, an update, a firmware
+    // change, a replacement) is recorded before it is issued: from here on only a device decision drawn after it admits
+    // a service (SEAM-13 INV-ID-47)
+    if DeviceFloors::is_change(purpose) {
+        let recorded = state.feed.lock().ok().and_then(|mut f| {
+            let g = f.draw(now);
+            dev.floors.lock().ok().map(|mut c| c.raise(caller.node, g))
+        });
+        if recorded.is_none() {
+            return refusal(IdCode::VerifierOverloaded);
+        }
+        tracing::info!(
+            node = %super::hex(&caller.node),
+            purpose = purpose.code(),
+            "verifier.api: platform change declared: the node's earlier device decisions admit no service"
+        );
+    }
     let Ok(id) = random16(&state.rng) else {
         return refusal(IdCode::VerifierOverloaded);
     };
@@ -582,9 +614,40 @@ async fn submit_evidence(
         .signer
         .sign_device(&d, &(caller.node, Role::Agent), &(state.host, Role::Worker))
     {
-        Ok(decision) => Message::Decision(SubmitEvidenceResponse { decision }),
+        Ok(decision) => {
+            // (S5.4 P4) SEAM-13 INV-ID-47: the new decision supersedes every earlier one of the node for service
+            // admission, whatever the challenge's purpose; raised under the feed lock before the decision leaves
+            let raised = state.feed.lock().ok().and_then(|_feed| {
+                dev.floors
+                    .lock()
+                    .ok()
+                    .map(|mut c| c.raise(caller.node, generation))
+            });
+            if raised.is_none() {
+                return refusal(IdCode::VerifierOverloaded);
+            }
+            Message::Decision(SubmitEvidenceResponse { decision })
+        }
         Err(e) => refusal(e.code()),
     }
+}
+
+/// (S5.4 P4) [`DeviceFloors::check`] of `node`'s device decision at `generation`, logged when refused. The caller holds
+/// the feed lock (the floors are written only under it).
+fn device_floor(dev: &Dev, node: &[u8; 16], generation: u64) -> Result<(), IdCode> {
+    let r = match dev.floors.lock() {
+        Ok(c) => c.check(node, generation),
+        Err(_) => Err(IdCode::VerifierOverloaded),
+    };
+    if let Err(code) = r {
+        tracing::warn!(
+            node = %super::hex(node),
+            code = code.as_str(),
+            "verifier.api: service admission refused: the device decision is not the node's latest (a newer decision \
+             or a declared platform change superseded it); a fresh device admission is due"
+        );
+    }
+    r
 }
 
 fn never_revoked(_: &[u8; 16], _: u64) -> bool {
@@ -655,6 +718,16 @@ async fn request_service_admission(
         Ok(d) => d,
         Err(code) => return refusal(code),
     };
+    // (S5.4 P4) SEAM-13 INV-ID-47: only the node's latest device decision admits a service, never one from before a
+    // newer decision or a declared platform change; read under the feed lock (checked again where the decision is
+    // signed), and before the retry memory, so a retry made on the old decision is refused too
+    let current = match state.feed.lock() {
+        Ok(_feed) => device_floor(dev, &caller.node, device.common.generation),
+        Err(_) => Err(IdCode::VerifierOverloaded),
+    };
+    if let Err(code) = current {
+        return refusal(code);
+    }
     // The development root's leaf carries no qualifier (OD-ID-17 Q4): a qualified service waits for the svc issuer.
     if !r.qualifier.is_empty() {
         return refusal(IdCode::RoleMismatch);
@@ -821,6 +894,10 @@ async fn request_service_admission(
         let Ok(mut admitted) = dev.admitted.lock() else {
             return refusal(IdCode::VerifierOverloaded);
         };
+        // (S5.4 P4) a newer device decision or a declared change since the check above (one lock with the decision)
+        if let Err(code) = device_floor(dev, &caller.node, device.common.generation) {
+            return refusal(code);
+        }
         // review MED-4: a racing copy of this request already made the decision
         if let Some(a) = admitted.get(&slot).filter(|a| same(a)) {
             return Message::ServiceDecision(a.reply.clone());

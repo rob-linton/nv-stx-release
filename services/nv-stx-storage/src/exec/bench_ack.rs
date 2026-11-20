@@ -149,7 +149,6 @@ struct State {
     /// heartbeat and release must never wait behind a retry that waits on that lock); every other key writer still waits.
     parked: HashMap<KeyRef, usize>,
     /// q90 Q2: each unfinished place's bucket and floor (`node_window::floor_now` when it was taken).
-    #[cfg(feature = "bed-config-source")]
     floors: HashMap<u64, (BucketId, u64)>,
     total: usize,
     next: u64,
@@ -349,9 +348,16 @@ pub(crate) struct BenchAck {
     /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
     /// runs holding it ([`Self::quota_gate`]).
     quota_pending: Mutex<HashMap<BucketId, Arc<Mutex<u64>>>>,
-    /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
-    #[cfg(feature = "bed-config-source")]
+    /// q90 Q2: this node's NodeWindow rows, set by every bed start (S6.23 M1) and (S6.29-P4a) by a product start on a
+    /// multi-holder catalog; unset (a single-holder product start): no NodeWindow call anywhere.
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// SEAM-05 S6.29-P4d: this process's cross-node read barrier needs its window ([`BenchAck::require_window`]): set
+    /// by a multi-holder product start behind [`product_read_gate`], before any read is served (S6.29-P4e: multi-holder
+    /// as the exec start counts it, membership included: `node_window::product_holders`). Set and no window (no
+    /// node identity at the window start): [`cross_node_barrier_within`] and [`BenchAck::meta_barrier`] refuse
+    /// (retryable), never pass. Unset (a bed, a lone product node, every product start while
+    /// [`product_cluster_one_sync_ready`] is false): a node with no window passes as before.
+    window_required: std::sync::atomic::AtomicBool,
     /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
@@ -746,7 +752,6 @@ impl Drop for QuotaHold {
     }
 }
 
-#[cfg(feature = "bed-config-source")]
 impl super::node_window::PendingPlaces for BenchAck {
     fn pending_in(&self, buckets: &BTreeSet<BucketId>) -> (BTreeSet<BucketId>, Option<u64>) {
         let s = self.lock();
@@ -872,15 +877,31 @@ pub(crate) fn object_meta_gate(
 /// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`) this node keeps its NodeWindow rows
 /// (`super::node_window`) and every read, DELETE, Complete and DeleteBucket also waits on the other nodes' rows
 /// ([`cross_node_barrier`]). `true` means that window is needed. Until q90 Q3 this was S6.19's automatic two-sync
-/// fallback, which still applies where no window is kept ([`OneSyncFallback::of_holders`]). The window is a bed's only
-/// (CP-019's bed-only NodeWindow calls); a product start keeps none, and since q150 P3-2 its one-sync peers are decided
-/// by the ClusterMembership record, not by its catalog's `holders[]` ([`OneSyncFallback::of_membership`]: it answers
-/// one-sync only as the record's sole ack-capable member, `super::membership::windowless_pass`). Every one-sync write
-/// is single-holder: an eligible PUT holds
+/// fallback, which still applies on a bed whose window serves no cross-node one-sync ([`OneSyncFallback::of_holders`]).
+/// A product start (S6.29-P4a) keeps its rows when its membership-aware holder count is more than one, and since q150
+/// P3-2 its one-sync peers are decided by the ClusterMembership record, not by its catalog's `holders[]`
+/// ([`OneSyncFallback::of_membership`]: it answers one-sync only as the record's sole ack-capable member,
+/// `super::membership::windowless_pass`). Every one-sync write is single-holder: an eligible PUT holds
 /// exactly one record, on this node's pool (`PutExec::early_eligible`); a replicated profile (S6.22 slices B and C) has
 /// no one-sync writer.
 pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
+}
+
+/// S6.29-P4a: the product predicate for WINDOW-backed multi-node one-sync: several ack-capable members answering
+/// one-sync at once, each listed in its NodeWindow rows. `false`: a product node's window does not serve one-sync (its
+/// reads still wait on the other nodes' rows), a product Complete's window does not count
+/// (`complete_sync::complete_window`), and the start requires neither a window for its reads ([`product_read_gate`])
+/// nor a holders floor. Since q150 P3-2 a product node's PUTs are decided by the ClusterMembership record
+/// ([`catalog_fallback`] through [`OneSyncFallback::of_membership`]): the sole ack-capable member answers one-sync
+/// under its windowless flag, and a node with another ack-capable member is demoted to two-sync
+/// (`super::membership::windowless_pass`). Window-backed multi-node one-sync needs the cross-node fences on DeleteBucket
+/// and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node reclaim barrier, C8d, in a product
+/// build (P4c: installed on every start); both are in, and this stays `false` until the flip lands on its own. Flipping
+/// it alone does not admit a second member's one-sync: the membership demotion must also learn to let a window-keeping
+/// member ack. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
+pub(crate) const fn product_cluster_one_sync_ready() -> bool {
+    false
 }
 
 /// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. S6.23 M1
@@ -916,11 +937,28 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
     Some(ack)
 }
 
+/// SEAM-05 S6.29-P4d: THE read-barrier gate of a product node, apart from the const so it is testable (`ready`:
+/// [`product_cluster_one_sync_ready`] in production; `eligible`: the exec start's multi-holder rule). S6.29-P4e (pilot
+/// review M1): its one caller is the exec start (`ExecHost::start_product_window`), which reads membership and passes
+/// `node_window::starts_product_window` over `node_window::product_holders`, so it alone decides, from the
+/// membership-aware count, whether a window is started and required ([`BenchAck::require_window`]). The product
+/// node's `BenchAck` does not depend on it: a one-sync-off node's reader-only one is unconditional on product
+/// ([`product_reader_only`], SKEW-STALE-READ, XO ruling 19 Nov). `true`: once multi-node product one-sync is on,
+/// another node may hold answered, unpublished writes, so a node the exec start counts more than one holder for
+/// refuses its cross-node barrier while it has no window. `false` (a lone product node, and every product start while
+/// the predicate is false): unchanged. A bed never calls it ([`reader_only`], [`starts_window`]).
+pub(crate) const fn product_read_gate(ready: bool, eligible: bool) -> bool {
+    ready && eligible
+}
+
 /// SKEW-STALE-READ (pilot review HIGH-2): a product start with one-sync off has no `BenchAck` ([`object_meta_gate`]
 /// answers `None`), so it would run no membership and no read gate: it would never add itself (no lone one-sync node
 /// would demote for it) and would read past such a node's unpublished acks. It gets a reader-only one instead, as the
 /// bed's [`reader_only`]: every PUT of the process takes two-sync (no place), and the start sets its gate and runs
-/// membership with the flag never set. A `BenchAck` already present is left as is.
+/// membership with the flag never set. A `BenchAck` already present is left as is. SEAM-05 S6.29-P4d (XO ruling 19
+/// Nov, reconciled with SKEW-STALE-READ): unconditional on product, the superset of P4d's gated twin; behind
+/// [`product_read_gate`] the exec start also requires a window ([`BenchAck::require_window`]), so on a multi-holder
+/// node its reads wait on the other nodes' windows as well as the membership gate.
 pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>) -> Option<Arc<BenchAck>> {
     if ack.is_some() {
         return ack;
@@ -1009,10 +1047,11 @@ pub(crate) struct OneSyncFallback {
 
 impl OneSyncFallback {
     /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
-    /// `source`'s `holders[]`, a start that keeps this node's NodeWindow rows (`window`: a bed's, whose exec host
-    /// installs them) goes on one-sync under the cross-node barrier, and one that keeps none (a product start: the
-    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start). S6.23
-    /// M1: a bed keeps its window on any number of nodes ([`starts_window`]), so a bed never takes this fallback.
+    /// `source`'s `holders[]`, a start whose window serves cross-node one-sync (`window`: a bed's, whose exec host
+    /// installs its rows and CP-017's barrier) goes on one-sync under the cross-node barrier, and any other sends every
+    /// PUT of the process to two-sync (S6.19's fallback, never a refused start). S6.23 M1: a bed keeps its window on any
+    /// number of nodes (`starts_window`), so a bed never takes this fallback. A product start does not use this rule
+    /// since q150 P3-2 ([`Self::of_membership`]).
     pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
         let multi = cluster_window(one_sync, holders);
         if one_sync && window {
@@ -1024,8 +1063,8 @@ impl OneSyncFallback {
         }
         let process = (multi && !window).then(|| {
             format!(
-                "{}: {source} names {holders} storage nodes (holders[]) and this start keeps no NodeWindow rows \
-                 (q90's cross-node window is a bed's only)",
+                "{}: {source} names {holders} storage nodes (holders[]) and this start runs no cross-node one-sync \
+                 (its NodeWindow rows, if any, serve no cross-node one-sync)",
                 crate::config::OBJECT_META_ONE_SYNC_KEY
             )
         });
@@ -1119,8 +1158,8 @@ impl OneSyncFallback {
 
 /// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): q150 P3-2's multi-node
 /// rule ([`OneSyncFallback::of_membership`]: no process fallback over the catalog's `holders[]`, since the
-/// ClusterMembership record decides who is a one-sync peer; more than one holder still keeps versioned buckets on
-/// two-sync), then the versioning rule over every namespace the
+/// ClusterMembership record decides who is a one-sync peer, whether or not the start keeps S6.29-P4a's window; more
+/// than one holder still keeps versioned buckets on two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
 /// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
@@ -1143,7 +1182,8 @@ where
             multi_holder: false,
         };
     };
-    // SEAM-05 INV-IO-01: (q150 P3-2) a product start keeps no window: the membership record, not holders[], decides
+    // SEAM-05 INV-IO-01: (q150 P3-2) the membership record, not holders[], decides; a product start's window (S6.29-P4a)
+    // adds waits only
     let mut f = OneSyncFallback::of_membership(catalog.holder_count());
     f.read_versioning(one_sync, &catalog.namespaces(), bound, read)
         .await;
@@ -1439,7 +1479,6 @@ impl BenchAck {
         s.buckets.entry(bucket).or_default().insert(seq);
         s.keys.entry(k).or_default().push_back(seq);
         // q90 Q2 (H4): the place's floor, a TSO completed before it was taken, so at most its own order TSO
-        #[cfg(feature = "bed-config-source")]
         s.floors
             .insert(seq, (bucket, super::node_window::floor_now()));
         Some(Ticket {
@@ -1513,13 +1552,11 @@ impl BenchAck {
         s.total = s.total.saturating_sub(1);
         super::reserve_prof::places(false, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         s.lwm_floors.remove(&t.seq);
-        #[cfg(feature = "bed-config-source")]
         s.floors.remove(&t.seq);
         drop(s);
         self.changed.notify_all();
         self.cleared.notify_waiters();
         // q90 Q2: the row's next rewrite reflects it (never under the state lock: the rows lock is taken first elsewhere)
-        #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.window.get() {
             w.finished();
         }
@@ -1533,22 +1570,26 @@ impl BenchAck {
 
     /// q90 Q2: this node's window rows; listing runs in [`BenchPut::start`] from now on. Set once, at the start, after
     /// the crash replay.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_window(&self, w: Arc<super::node_window::NodeWindows>) {
         let _ = self.window.set(w);
     }
 
-    /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). Always `false` in a
-    /// product build: the window is compiled out there, so multi-node product writes stay two-sync.
+    /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). S6.29-P4a: a product
+    /// start keeps one only when its membership-aware holder count is more than one (or not known yet); the window
+    /// serves no one-sync ([`product_cluster_one_sync_ready`]) and its writes follow the membership record (q150 P3-2).
     pub(crate) fn window_kept(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
-        {
-            self.window.get().is_some()
-        }
-        #[cfg(not(feature = "bed-config-source"))]
-        {
-            false
-        }
+        self.window.get().is_some()
+    }
+
+    /// SEAM-05 S6.29-P4d: from now on this process's cross-node read barrier refuses while it keeps no window (fail
+    /// closed). Set once, at a multi-holder product start behind [`product_read_gate`], before any read is served.
+    pub(crate) fn require_window(&self) {
+        self.window_required.store(true, Ordering::Release);
+    }
+
+    /// SEAM-05 S6.29-P4d: whether a read that finds no window here is refused ([`Self::require_window`]).
+    fn windowless_refuses(&self) -> bool {
+        self.window.get().is_none() && self.window_required.load(Ordering::Acquire)
     }
 
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
@@ -1947,7 +1988,6 @@ impl BenchAck {
         if let Some(g) = self.given_up.get() {
             g.note_kept(job);
         }
-        #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.window.get() {
             w.hold_refused(job.put.bucket);
         }
@@ -2072,9 +2112,12 @@ impl BenchAck {
                 if !self.wait_read_async(&r, bound).await {
                     return false;
                 }
-                // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread); a
-                // bed's only: a product start keeps no window (its multi-holder one-sync falls back to two-sync)
-                #[cfg(feature = "bed-config-source")]
+                // S6.29-P4d: a multi-holder product node that should keep a window and has none refuses
+                if self.windowless_refuses() {
+                    return false;
+                }
+                // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread); a bed's,
+                // and (S6.29-P4a) a multi-holder product start's; a single-holder product start keeps none: no call
                 if let (Some(w), Some(ns)) = (self.window.get(), meta_scope(method, body)) {
                     let b = r.bucket();
                     // q90 Q4: a bucket no other node lists, under a live cache lease: no blocking thread, no call
@@ -2585,7 +2628,6 @@ pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
 }
 
 /// q90 Q3: the namespace a bucket-scoped META read names (its verified context's scope), for the cross-node barrier.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn meta_scope(method: u16, body: &[u8]) -> Option<nv_stx_types::NamespaceScope> {
     use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
     use nv_stx_metadata::lb_adapter::wire;
@@ -2599,7 +2641,9 @@ pub(crate) fn meta_scope(method: u16, body: &[u8]) -> Option<nv_stx_types::Names
 }
 
 /// q90 Q3: the cross-node half of a barrier on this node: `true` when no other node's window holds `bucket` past the
-/// request's arrival, or when there is no window (one storage node, or a product start, which keeps none).
+/// request's arrival, or when there is no window (a single-holder product start, which keeps none: no call). SEAM-05
+/// S6.29-P4d: `false` with no window on a node that requires one ([`BenchAck::require_window`], a multi-holder product
+/// node behind [`product_read_gate`]): fail closed, refused by the caller as for a barrier that ran out.
 pub(crate) fn cross_node_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
@@ -2616,32 +2660,27 @@ pub(crate) fn cross_node_barrier_within(
     bucket: BucketId,
     bound: Duration,
 ) -> bool {
-    // SKEW-STALE-READ (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold
-    // one-sync acks no window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read,
-    // a DELETE, a Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's; q162 C:
-    // only for a bucket another member lists while the gate is Listed
-    if !ack.peers_clear_for(bucket) {
+    // S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
+    // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
+    // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
+    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's; q162 C: only for a
+    // bucket another member lists while the gate is Listed. Either alone refuses (XO ruling 19 Nov: the stricter of the
+    // two)
+    if ack.windowless_refuses() || !ack.peers_clear_for(bucket) {
         return false;
     }
-    #[cfg(feature = "bed-config-source")]
-    {
-        ack.window
-            .get()
-            .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
-    }
-    #[cfg(not(feature = "bed-config-source"))]
-    {
-        let _ = (ack, scope, bucket, bound);
-        true
-    }
+    ack.window
+        .get()
+        .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
 }
 
 /// q79 C10 (XO must-fix (1)): whether every member that can hold a one-sync ack advertises CP-017's cross-node barrier
 /// in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). S6.23 M3 (design rev 2
 /// §3 M3, M8 condition 3): the threshold is the ack-capable member count of the ClusterMembership record, from the
 /// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
-/// never `holders[]`. `false` without a window of this node's own, without a lease or a readable record (fail closed:
-/// two-sync), or on a product start, which keeps none.
+/// never `holders[]`. `false` without a window of this node's own, or without a lease or a readable record (fail
+/// closed: two-sync). S6.29-P4c: a multi-holder product start's rows advertise the barrier too (every start installs
+/// it); its Complete still takes two-sync until `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
@@ -2693,6 +2732,19 @@ pub(crate) fn fence_nodes(
 ) -> Option<Vec<nv_stx_types::id::NodeId>> {
     let me = ack.window.get()?.node();
     Some(holders.into_iter().filter(|n| *n != me).collect())
+}
+
+/// S6.29-P4b: whether this start's cross-node fences (DeleteBucket, a writer-lock change) run as a multi-holder product
+/// node's: a product start (`bed` false) on a multi-holder catalog (`multi_holder`, `node_window::product_multi_holder`:
+/// the decision `node_window::starts_product_window` makes). Those fences read the other nodes' NodeWindow rows and
+/// point-read the ClusterMembership `0x22` record inside the change's own CP-019 transaction (CP-019
+/// `delete_bucket_member_fenced`, object-io `WindowGuard::membership`). S6.29-P4c (P4b review M3): never gated on this
+/// node's own window, so a multi-holder node that keeps none (one-sync off, a failed window start, no node identity)
+/// still fences; with no node identity the change is refused retryably (fail closed). `false` for a bed (its own
+/// fences, unchanged) and for a lone product node: its DeleteBucket and lock changes take no fence and make no
+/// NodeWindow or `0x22` call.
+pub(crate) fn product_fences(multi_holder: bool, bed: bool) -> bool {
+    !bed && multi_holder
 }
 
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background
@@ -4061,14 +4113,11 @@ impl BenchPut {
             ticket,
         };
         // q90 Q2: listed before the stamp; the place (taken above) keeps the bucket in every rewrite until it finishes
-        #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.ack.window.get()
             && !w.ensure_listed(scope, bucket, &*self.ack)
         {
             return None;
         }
-        #[cfg(not(feature = "bed-config-source"))]
-        let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
         let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);

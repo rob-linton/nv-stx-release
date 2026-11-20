@@ -9196,6 +9196,7 @@ async fn s34_ask(
         BrokerAnswer::Refused(c) => Ok(Err(c)),
         BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
         BrokerAnswer::Counts(_) => Err("answer: version counts answering a search".to_owned()),
+        BrokerAnswer::Health(_) => Err("answer: a meta-health view answering a search".to_owned()),
     }
 }
 

@@ -4,9 +4,16 @@
 //!
 //! - `console dev faults create <ds> --failpoint <a.b.c> --fault-card <nd_…> --fault-service <svc> [--fault-instance
 //!   <inst>] --fault-action <ACTION> --fault-trigger <TRIGGER> --fault-max-hits <1-1000000> --fault-expires
-//!   <1-3600000> [--fault-cleanup auto|on_session_stop]`: `POST /dev/v1/sessions/{ds}/faults` `{failpoint, target:
-//!   {node_id, service, instance?}, action, trigger, lifetime: {max_hits, expires_ms}, cleanup?}`. The console relays
-//!   it to the card's `dev.faults.arm`; its 201 prints the `armed` fault, and a card refusal is the card's code.
+//!   <1-3600000> [--fault-cleanup auto|on_session_stop] [--fault-selector-namespace <ns_…> --fault-selector-bucket
+//!   <bk_…> --fault-selector-key-prefix <prefix>]`: `POST /dev/v1/sessions/{ds}/faults` `{failpoint, target: {node_id,
+//!   service, instance?}, action, trigger, lifetime: {max_hits, expires_ms}, cleanup?, selector?: {namespace_id,
+//!   bucket_id, key_prefix}}`. The console relays it to the card's `dev.faults.arm`; its 201 prints the `armed` fault,
+//!   and a card refusal is the card's code.
+//! - The selector (S2.13 PR-3, the console's `FaultSelector`): a storage failpoint fires only on writes to the selected
+//!   namespace and bucket whose object key starts with the prefix. As the console requires, the three selector options
+//!   are given all together and exactly when `--fault-service` is `nv-stx-storage`: a storage fault without them, a
+//!   partial selector, or a selector on any other service is a usage error (2) before any connection. The namespace
+//!   and bucket are SEAM-02 IDs (`ns_…`, `bk_…`), sent in canonical form; the prefix is 1-1024 bytes, sent as given.
 //! - `console dev faults list <ds>`: `GET /dev/v1/sessions/{ds}/faults`, the session's faults (`{items: […]}`).
 //! - `console dev faults show <ds> <seq>`: `GET /dev/v1/sessions/{ds}/faults/{seq}`.
 //! - `console dev faults remove <ds> <seq>`: `DELETE /dev/v1/sessions/{ds}/faults/{seq}` with no body (the console
@@ -30,7 +37,7 @@
 //! dot-separated parts of 1-64 `[a-z0-9_]` each starting with a letter, 1-128 bytes in all; the card is an `nd_…` ID,
 //! sent in its canonical form as the console compares it; the service is 1-64 of `[a-z0-9._@-]` starting with a
 //! letter; the instance 1-64 of `[a-z0-9._-]`; every integer is decimal with no sign and no leading zero, within its
-//! range. Each option takes one value that does not start with `-` and appears once; the nine options belong to
+//! range. Each option takes one value that does not start with `-` and appears once; the twelve options belong to
 //! `create` only, and `create` refuses every other verb's options.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
@@ -45,7 +52,7 @@
 use std::io::Write;
 
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::{DevSessionId, NodeId};
+use nv_stx_types::id::{BucketId, DevSessionId, NamespaceId, NodeId};
 use serde::Serialize;
 
 use super::{ConsoleRemote, USER_AGENT, answer, failed, head_for, send};
@@ -71,9 +78,13 @@ const FAULT_NTH: std::ops::RangeInclusive<u32> = 1..=1_000_000;
 const FAULT_AFTER_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
 const FAULT_MAX_HITS: std::ops::RangeInclusive<u32> = 1..=1_000_000;
 const FAULT_EXPIRES_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
+/// The console's bound on a selector's key prefix, in bytes (`nv-stx-console-proto` `MAX_FAULT_KEY_PREFIX`).
+const MAX_FAULT_KEY_PREFIX: usize = 1024;
+/// The one service whose faults take a selector, and must (the console's `STORAGE_SERVICE`).
+const STORAGE_SERVICE: &str = "nv-stx-storage";
 
 /// The options of `create`; each takes a value, as `profile::parse`'s option scan assumes.
-pub(crate) const FLAGS: [&str; 9] = [
+pub(crate) const FLAGS: [&str; 12] = [
     "--failpoint",
     "--fault-card",
     "--fault-service",
@@ -83,12 +94,21 @@ pub(crate) const FLAGS: [&str; 9] = [
     "--fault-max-hits",
     "--fault-expires",
     "--fault-cleanup",
+    "--fault-selector-namespace",
+    "--fault-selector-bucket",
+    "--fault-selector-key-prefix",
 ];
 
 pub(super) const USAGE: &str = "console dev faults serves `create <ds> --failpoint <a.b.c> --fault-card <nd_…> --fault-service \
                      <svc> [--fault-instance <inst>] --fault-action <ACTION> --fault-trigger <TRIGGER> \
                      --fault-max-hits <1-1000000> --fault-expires <1-3600000> [--fault-cleanup \
-                     auto|on_session_stop]`, `list <ds>`, `show <ds> <seq>` and `remove <ds> <seq>`";
+                     auto|on_session_stop] [--fault-selector-namespace <ns_…> --fault-selector-bucket <bk_…> \
+                     --fault-selector-key-prefix <prefix>]` (the selector exactly with --fault-service nv-stx-storage), \
+                     `list <ds>`, `show <ds> <seq>` and `remove <ds> <seq>`";
+
+const SELECTOR_USAGE: &str = "--fault-selector-namespace <ns_…>, --fault-selector-bucket <bk_…> and \
+                              --fault-selector-key-prefix <1-1024 bytes> are given all together, and exactly when \
+                              --fault-service is nv-stx-storage";
 
 const ACTION_USAGE: &str = "--fault-action is `delay:<1-60000>`, `error:<CODE>`, `exhaust_budget:<resource>`, \
                             `reorder:<1-1024>`, `kill_process`, `drop_connection`, `withhold_destination` or `crash`";
@@ -100,8 +120,8 @@ const TRIGGER_USAGE: &str = "--fault-trigger is `always`, `nth:<1-1000000>`, `pr
 /// A `console dev faults` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DevFaultsCommand {
-    /// `create <ds> …`.
-    Create(Create),
+    /// `create <ds> …` (boxed: the body is far larger than the other verbs).
+    Create(Box<Create>),
     /// `list <ds>`.
     List(String),
     /// `show <ds> <seq>`.
@@ -129,6 +149,27 @@ struct FaultBody {
     lifetime: LifetimeBody,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selector: Option<SelectorBody>,
+}
+
+/// The console's `FaultSelector`: canonical `ns_…` and `bk_…` text, the key prefix as given. `Debug` prints the
+/// prefix's length only (it is tenant object-key data, as the console's own `Debug` treats it).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct SelectorBody {
+    namespace_id: String,
+    bucket_id: String,
+    key_prefix: String,
+}
+
+impl std::fmt::Debug for SelectorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectorBody")
+            .field("namespace_id", &self.namespace_id)
+            .field("bucket_id", &self.bucket_id)
+            .field("key_prefix_len", &self.key_prefix.len())
+            .finish()
+    }
 }
 
 /// The console's `FaultTarget`: `instance` only when given.
@@ -360,7 +401,41 @@ fn seq_arg(n: &str) -> Result<u32, String> {
     fault_seq(n).ok_or_else(|| format!("{n} is not a fault's sequence number (1 to {})", u32::MAX))
 }
 
-/// The nine option slots of `create`, each given at most once.
+/// The selector of a fault on `service`, from the three selector options (`None` each when not given), to the
+/// console's rule: all three exactly when `service` is [`STORAGE_SERVICE`], none otherwise.
+fn selector(
+    service: &str,
+    namespace: Option<&str>,
+    bucket: Option<&str>,
+    prefix: Option<&str>,
+) -> Result<Option<SelectorBody>, String> {
+    match (service == STORAGE_SERVICE, namespace, bucket, prefix) {
+        (false, None, None, None) => Ok(None),
+        (true, Some(ns), Some(bk), Some(p)) => {
+            let namespace_id = NamespaceId::parse_text(ns)
+                .map_err(|_| {
+                    format!("--fault-selector-namespace {ns} is not a namespace ID (ns_…)")
+                })?
+                .to_text();
+            let bucket_id = BucketId::parse_text(bk)
+                .map_err(|_| format!("--fault-selector-bucket {bk} is not a bucket ID (bk_…)"))?
+                .to_text();
+            if !(1..=MAX_FAULT_KEY_PREFIX).contains(&p.len()) {
+                return Err(format!(
+                    "--fault-selector-key-prefix is 1-{MAX_FAULT_KEY_PREFIX} bytes"
+                ));
+            }
+            Ok(Some(SelectorBody {
+                namespace_id,
+                bucket_id,
+                key_prefix: p.to_owned(),
+            }))
+        }
+        _ => Err(SELECTOR_USAGE.to_owned()),
+    }
+}
+
+/// The twelve option slots of `create`, each given at most once.
 #[derive(Default)]
 struct Given<'a> {
     failpoint: Option<&'a str>,
@@ -372,6 +447,9 @@ struct Given<'a> {
     max_hits: Option<&'a str>,
     expires: Option<&'a str>,
     cleanup: Option<&'a str>,
+    selector_namespace: Option<&'a str>,
+    selector_bucket: Option<&'a str>,
+    selector_key_prefix: Option<&'a str>,
 }
 
 fn create(ds: &str, flags: &[(&str, &str)]) -> Result<Create, String> {
@@ -390,6 +468,9 @@ fn create(ds: &str, flags: &[(&str, &str)]) -> Result<Create, String> {
             "--fault-max-hits" => &mut g.max_hits,
             "--fault-expires" => &mut g.expires,
             "--fault-cleanup" => &mut g.cleanup,
+            "--fault-selector-namespace" => &mut g.selector_namespace,
+            "--fault-selector-bucket" => &mut g.selector_bucket,
+            "--fault-selector-key-prefix" => &mut g.selector_key_prefix,
             _ => {
                 return Err(format!("{f} does not apply to `console dev faults create`"));
             }
@@ -422,6 +503,12 @@ fn create(ds: &str, flags: &[(&str, &str)]) -> Result<Create, String> {
             "--fault-instance is 1-{MAX_FAULT_NAME_LEN} bytes of [a-z0-9._-]"
         ));
     }
+    let selector = selector(
+        service,
+        g.selector_namespace,
+        g.selector_bucket,
+        g.selector_key_prefix,
+    )?;
     let action =
         action(g.action.ok_or("create needs --fault-action <ACTION>")?).ok_or(ACTION_USAGE)?;
     let trigger =
@@ -471,6 +558,7 @@ fn create(ds: &str, flags: &[(&str, &str)]) -> Result<Create, String> {
                 expires_ms,
             },
             cleanup,
+            selector,
         },
     })
 }
@@ -484,7 +572,7 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevFaultsC
         return Err(format!("{f} belongs to `console dev faults create` only"));
     }
     Ok(match words {
-        ["create", ds] => DevFaultsCommand::Create(create(ds, flags)?),
+        ["create", ds] => DevFaultsCommand::Create(Box::new(create(ds, flags)?)),
         ["list", ds] => DevFaultsCommand::List(session_id(ds)?),
         ["show", ds, n] => DevFaultsCommand::Show(session_id(ds)?, seq_arg(n)?),
         ["remove", ds, n] => DevFaultsCommand::Remove(session_id(ds)?, seq_arg(n)?),
