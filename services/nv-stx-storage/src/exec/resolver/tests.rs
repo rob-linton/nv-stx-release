@@ -24,10 +24,14 @@ pub(crate) enum Answer {
 /// One launch: the slot, the key and the settings it was launched with.
 pub(crate) type Launches = Arc<Mutex<Vec<(u32, WorkerKey, Vec<u8>)>>>;
 
+/// (S3.8) The capabilities each launcher was made with, by slot, in order.
+pub(crate) type Grants = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
+
 /// The test slots: each launcher measures its executable and starts an in-process worker answering `answer`.
 pub(crate) struct TestSlots {
     pub(crate) launches: Launches,
     pub(crate) answer: Answer,
+    pub(crate) grants: Grants,
 }
 
 impl SlotLaunch for TestSlots {
@@ -35,8 +39,9 @@ impl SlotLaunch for TestSlots {
         &self,
         slot: u32,
         exe: PinnedExecutable,
-        _capabilities: &[String],
+        granted: &[String],
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+        self.grants.lock().unwrap().push((slot, granted.to_vec()));
         Ok(Box::new(TestLauncher {
             slot,
             exe,
@@ -126,6 +131,25 @@ impl LiveWorker for TestWorker {
             }),
         }
     }
+    // S3.8: a window naming `dataset-id` continues, any other is vetoed (CP-007's inspect-body rule, in brief)
+    fn inspect(
+        &mut self,
+        _hook: HookId,
+        input: nv_stx_extension_api::dispatch::WindowView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        match self.answer {
+            Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(GateOutcome::Continue),
+            Answer::Policy if input.bytes.windows(10).any(|w| w == b"dataset-id") => {
+                Ok(GateOutcome::Continue)
+            }
+            Answer::Policy => Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("a record has no dataset-id"),
+                code: None,
+            }),
+        }
+    }
     // (S4.23 slice 1c) an `object.committed` event: acknowledged under the same rule as the gates, a denial for good
     fn observe(
         &mut self,
@@ -153,21 +177,47 @@ impl LiveWorker for TestWorker {
             Answer::Policy => Err(ExtError::HookDenied),
         }
     }
+    // (S2.8) a `config.validate` callback: VALID when the candidate names `mode` (CP-007's rule), else one finding
+    fn config_validate(
+        &mut self,
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+        _deadline: Duration,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        use nv_stx_extension::rpc::callback::{Finding, ValidateVerdict};
+        match self.answer {
+            Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(ValidateVerdict::Valid),
+            Answer::Policy if query.fields().any(|f| f == "mode") => Ok(ValidateVerdict::Valid),
+            Answer::Policy => Ok(ValidateVerdict::Invalid(vec![Finding {
+                field_id: "mode".into(),
+                code: "REQUIRED".into(),
+                message: "a mode is required".into(),
+            }])),
+        }
+    }
     fn kill(&mut self) {}
 }
 
 /// A resolver over the trees under `root`, with `n` slots from 1_000_000, launching through [`TestSlots`].
 pub(crate) fn resolver(root: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launches) {
+    let (r, launches, _) = granting(root, n, answer);
+    (r, launches)
+}
+
+/// [`resolver`], with the grants its slots' launchers were made with.
+fn granting(root: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launches, Grants) {
     let launches = Launches::default();
+    let grants = Grants::default();
     let r = Resolver::new(
         Arc::new(ReleaseTree::at(root, me())),
         Arc::new(TestSlots {
             launches: Arc::clone(&launches),
             answer,
+            grants: Arc::clone(&grants),
         }),
         1_000_000..1_000_000 + n,
     );
-    (r, launches)
+    (r, launches, grants)
 }
 
 /// The namespace the test bindings are read under (the verified scope's, `binding_gate::resolved_plans`).
@@ -362,6 +412,7 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
     let a_slot_launcher = TestSlots {
         launches: Launches::default(),
         answer: Answer::Policy,
+        grants: Grants::default(),
     }
     .launcher(
         of(0xA).0,
@@ -412,6 +463,64 @@ fn s27_3e_slots_are_bounded_evicted_when_idle_and_reused_by_a_new_generation() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// S3.8 (SEAM-16 INV-EXT-14). ALLOW: a release requesting `state.private` and `metric.emit`, under an operator grant
+/// of `state.private` and `log.emit`, is launched with `state.private` only. DENY: with no operator grant, or a release
+/// that requests nothing, the launcher is granted nothing (every host call denied), whatever the other side names.
+#[test]
+fn s3_8_a_bound_worker_is_granted_its_requests_the_operator_grants_only() {
+    let root = scratch("grant");
+    let mut p = Plugin::new(WORKER);
+    p.manifest["extension"]["capabilities"] = serde_json::json!([
+        {"name": "state.private", "version": "1", "reason": "r"},
+        {"name": "metric.emit", "version": "1", "reason": "r"},
+    ]);
+    let requesting = p.install(&root);
+    let plain = Plugin::new(WORKER).install(&root);
+    let operator = || vec!["state.private".to_owned(), "log.emit".to_owned()];
+    // ALLOW
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    let r = r.with_operator_grant(operator());
+    r.bound(&bound(1, 1, requesting, None)).unwrap();
+    assert_eq!(
+        grants.lock().unwrap().as_slice(),
+        [(1_000_000, vec!["state.private".to_owned()])]
+    );
+    // DENY: no operator grant
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    r.bound(&bound(1, 1, requesting, None)).unwrap();
+    assert_eq!(grants.lock().unwrap().as_slice(), [(1_000_000, Vec::new())]);
+    // DENY: the release requests nothing
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    let r = r.with_operator_grant(operator());
+    r.bound(&bound(2, 1, plain, None)).unwrap();
+    assert_eq!(grants.lock().unwrap().as_slice(), [(1_000_000, Vec::new())]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.8 (review M1): the grant the product slots install. ALLOW: `state.private` granted is in every launch's host
+/// grant, with no egress. DENY: a name the worker unit does not implement is dropped (`HostGrant::of`), and nothing
+/// granted installs no grant at all.
+#[test]
+fn s3_8_the_product_slots_install_the_granted_capabilities() {
+    let key = WorkerKey {
+        binding: [1; 16],
+        generation: 1,
+        digest: [2; 32],
+        namespace: Some(NS),
+    };
+    let g = grant_of(
+        &["state.private".to_owned(), "native.map-window".to_owned()],
+        None,
+    )
+    .expect("a grant is installed");
+    let h = g(&key).expect("every launch gets it");
+    assert!(h.capabilities.contains("state.private"));
+    assert!(!h.capabilities.contains("native.map-window"));
+    assert_eq!(h.capabilities.len(), 1);
+    assert!(h.egress.is_none());
+    assert!(grant_of(&[], None).is_none());
+}
+
 /// The product resolver's slots are storage's own, at most [`MAX_WORKERS`], from the first slot uid.
 #[test]
 fn s27_3e_the_product_resolver_uses_storage_slots_only() {
@@ -419,6 +528,7 @@ fn s27_3e_the_product_resolver_uses_storage_slots_only() {
     let r = Resolver::product(
         Arc::new(ReleaseTree::at(&root, me())),
         SystemdSlots::default(),
+        Vec::new(),
     );
     let s = r.state.lock().unwrap();
     let mut free = s.free.clone();
@@ -518,4 +628,54 @@ fn s423_the_product_grant_is_the_releases_declared_capabilities_and_its_own_name
     assert!(g.egress.is_none());
     let g = super::grant_resolver(&declared, None)(&key_in(Some(NS_A))).unwrap();
     assert!(g.egress.is_none());
+}
+
+/// S2.8: the resolver runs a release's `config.validate` callback (`SettingsCallback`).
+/// - ALLOW: on a preview worker of that release (keyed to no binding, generation 0, in the create's namespace,
+///   launched with no settings), whose verdict is returned as stated; a second query reuses it.
+/// - DENY: a release not on this node launches nothing and is an error, never a verdict; the preview key names no
+///   `BindingId`, so its host grant holds no egress even for a release declaring it and a namespace with
+///   destinations (SEAM-17 §3.16.7: callbacks have no network).
+#[test]
+fn s28_a_validate_callback_runs_on_a_preview_worker_of_the_release() {
+    use crate::scc_metadata::descriptor::SettingsCallback;
+    use nv_stx_extension::rpc::callback::{ValidateQuery, ValidateVerdict};
+    let root = scratch("validate");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let with_mode = ValidateQuery::new("mode", "\"observe\"").unwrap();
+    assert_eq!(
+        r.validate(release, NS_A, &with_mode),
+        Ok(ValidateVerdict::Valid)
+    );
+    let without = ValidateQuery::new("max_id_len", "8").unwrap();
+    assert!(matches!(
+        r.validate(release, NS_A, &without),
+        Ok(ValidateVerdict::Invalid(f)) if f.len() == 1
+    ));
+    {
+        let l = launches.lock().unwrap();
+        assert_eq!(l.len(), 1, "one preview worker, reused");
+        let (_, key, settings) = &l[0];
+        assert_eq!(
+            *key,
+            WorkerKey {
+                binding: [0; 16],
+                generation: 0,
+                digest: release,
+                namespace: Some(NS_A),
+            }
+        );
+        assert_eq!(*settings, BindingConfigOffer::default().settings_json);
+        // no egress on the preview key, whatever the release declares and the namespace has
+        let g =
+            super::grant_resolver(&[super::EGRESS_CAPABILITY.to_owned()], Some(reach_of_a()))(key)
+                .unwrap();
+        assert!(g.egress.is_none());
+    }
+    // DENY: a release not on this node
+    let mut missing = release;
+    missing[0] ^= 0xFF;
+    assert!(r.validate(missing, NS_A, &with_mode).is_err());
+    assert_eq!(launches.lock().unwrap().len(), 1, "nothing launched for it");
 }

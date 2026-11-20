@@ -134,6 +134,12 @@ pub struct WindowGuard<'a> {
     /// S6.23 M3: the namespace's rows at a fresh snapshot, read after the bucket record's lock. `None`: no scan (the
     /// slice 2b check over `others` alone).
     pub fresh: Option<&'a dyn FreshWindows>,
+    /// S6.29-P4b (a multi-holder product node; `false` on a bed, whose fence counts every row): the transaction also
+    /// point-reads the ClusterMembership `0x22` record LOCKED ([`GuardedTxn::cluster_membership_for_update`]), after
+    /// the bucket record's lock and before the fresh scan, and skips the rows of members in a state that holds no ack
+    /// (`nv_stx_metadata::records::cluster_membership::window_row_counts`: Fenced, Removed, Drained, Declared-api). No
+    /// record: every row counts.
+    pub membership: bool,
 }
 
 /// S6.23 M3: every NodeWindow `0x1B` row of the lock's namespace at ONE FRESH snapshot taken by the call (never the
@@ -480,47 +486,85 @@ async fn attempt<T: GuardedTxn + Send>(
 /// [`WindowGuard`]'s check: the other holders' rows read locked in one batch (absent rows included, so a concurrent first
 /// listing conflicts), and `MD_AUTHORITY_UNAVAILABLE` (retryable, nothing written) when one lists `bucket`; with
 /// [`WindowGuard::fresh`], then the bucket record locked and every row's fresh scan, refused the same way.
+///
+/// S6.29-P4b, with [`WindowGuard::membership`]: the listing check of the locked rows waits until the bucket record is
+/// locked and the ClusterMembership `0x22` record is point-read locked right after it, in this transaction; then both
+/// checks skip the rows of members whose entry holds no ack (`window_row_counts`), and every other row counts.
 async fn windows_clear<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
     w: WindowGuard<'_>,
 ) -> Result<(), NvStxError> {
+    use nv_stx_metadata::records::cluster_membership::window_row_counts;
     let keys: Vec<NodeWindowKey> = w
         .others
         .iter()
         .filter(|n| **n != w.own)
         .map(|n| NodeWindowKey { node: *n })
         .collect();
-    if !keys.is_empty() {
-        // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock change: its listing is read
-        // here under lock, inside the lock transaction, never from the barrier's earlier read
-        let rows = txn.get_many::<NodeWindow>(&keys, true).await?;
-        let listing = rows
+    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock change: its listing is read
+    // here under lock, inside the lock transaction, never from the barrier's earlier read
+    let held = if keys.is_empty() {
+        Vec::new()
+    } else {
+        txn.get_many::<NodeWindow>(&keys, true).await?
+    };
+    let refused = |listing: usize| {
+        tracing::info!(
+            listing_nodes = listing,
+            holders = keys.len(),
+            membership = w.membership,
+            "io.writer_lock: another node's one-sync window lists the bucket; the lock change is refused (retryable)"
+        );
+        refuse(md::MD_AUTHORITY_UNAVAILABLE)
+    };
+    if !w.membership {
+        let listing = held
             .iter()
             .flatten()
             .filter(|r| r.record.lists(bucket.as_bytes()))
             .count();
         if listing > 0 {
-            tracing::info!(
-                listing_nodes = listing,
-                holders = keys.len(),
-                "io.writer_lock: another node's one-sync window lists the bucket; the lock change is refused (retryable)"
-            );
-            return Err(refuse(md::MD_AUTHORITY_UNAVAILABLE));
+            return Err(refused(listing));
+        }
+        if w.fresh.is_none() {
+            return Ok(());
+        }
+    }
+    // SEAM-06 INV-LK-04: the bucket record locked first (S6.23 M3), so every later listing of the bucket commits after
+    // this change; then every row, a joiner's included, at a snapshot taken after that lock
+    txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?;
+    // S6.29-P4b: the membership record locked in this transaction, after the bucket's lock and before the scan, so a
+    // release or rejoin committing it serialises with this change; never a cached view
+    let members = if w.membership {
+        Some(txn.cluster_membership_for_update().await?)
+    } else {
+        None
+    };
+    let counts = |node: &[u8]| {
+        members
+            .as_ref()
+            .is_none_or(|m| window_row_counts(m.as_ref(), node))
+    };
+    if members.is_some() {
+        let listing = held
+            .iter()
+            .flatten()
+            .filter(|r| r.record.lists(bucket.as_bytes()) && counts(&r.record.node))
+            .count();
+        if listing > 0 {
+            return Err(refused(listing));
         }
     }
     let Some(fresh) = w.fresh else {
         return Ok(());
     };
-    // SEAM-06 INV-LK-04: the bucket record locked first (S6.23 M3), so every later listing of the bucket commits after
-    // this change; then every row, a joiner's included, at a snapshot taken after that lock
-    txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
-        .await?;
     let rows = fresh.rows().await?;
     let own = w.own.as_bytes().as_slice();
     let listing = rows
         .iter()
-        .filter(|r| r.node.as_slice() != own && r.lists(bucket.as_bytes()))
+        .filter(|r| r.node.as_slice() != own && r.lists(bucket.as_bytes()) && counts(&r.node))
         .count();
     if listing > 0 {
         tracing::info!(

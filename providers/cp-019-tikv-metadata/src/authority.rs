@@ -1743,13 +1743,12 @@ pub const NODE_WINDOW_PAGE: u32 = 256;
 /// q90 Q3: the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
 pub const NODE_WINDOW_MAX: usize = 4096;
 
-/// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
+/// (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
 /// page (the range is exhausted), else just past its last key. A full page is never the end of the read (Q1 review L3).
 ///
 /// # Errors
 /// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`] rows or for a page longer than [`NODE_WINDOW_PAGE`]; a row that does not
 /// decode.
-#[cfg(feature = "bed-config-source")]
 fn node_window_page(
     page: Vec<(Vec<u8>, Vec<u8>)>,
     out: &mut Vec<NodeWindow>,
@@ -1774,9 +1773,8 @@ fn node_window_page(
     })
 }
 
-/// BED ONLY (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
+/// (S6.23 J1a): the buckets `row` lists that the `stored` row does not (`None`: no stored row), each a
 /// listing this write adds.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn node_window_adds<'r>(
     stored: Option<&NodeWindow>,
     row: &'r NodeWindow,
@@ -1788,14 +1786,13 @@ pub(crate) fn node_window_adds<'r>(
         .collect()
 }
 
-/// BED ONLY (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
+/// (S6.23 J1a): whether the bucket record read for update admits a new listing of its bucket: only an `Active`
 /// one (absent, `Deleting` or any other state refuses).
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
     rec.is_some_and(|r| r.state == BucketState::Active as i32)
 }
 
-/// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
+/// (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
 /// must be `expected`, and the row is put at the next revision.
 ///
 /// S6.23 J1a (DeleteBucket against a listing): each bucket the write adds to the row has its BucketRecord read for
@@ -1803,7 +1800,6 @@ pub(crate) fn listing_admitted(rec: Option<&BucketRecord>) -> bool {
 /// for update leaves a Lock write on the bucket key at this commit and the row is never put there, so a DeleteBucket
 /// that began before this commit conflicts at its prewrite of that key (`MD_CONFLICT`), and one that committed first
 /// left the bucket `Deleting` or conflicts this commit: a listing never lands beside a DeleteBucket that missed it.
-#[cfg(feature = "bed-config-source")]
 async fn node_window_put_in(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -2486,6 +2482,9 @@ pub struct TikvAuthority {
     /// S6.23 M6a: this process's membership fence on its write commits (a storage node's that is a declared member, set once before its start
     /// replay, [`TikvAuthority::install_member_fence`]); unset everywhere else.
     member_fence: OnceLock<MemberFence>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health reader over the PD endpoints and link [`TikvAuthority::connect`]
+    /// was given; `None` for an authority built from a bare client.
+    meta_health: Option<crate::meta_health::MetaHealthReader>,
 }
 
 /// (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
@@ -2518,6 +2517,9 @@ pub struct TikvAuthority {
 #[derive(Debug)]
 pub(crate) struct MemberFence {
     node: [u8; 16],
+    /// S6.23 MAJOR-B: this process's instance ID (`TikvAuthority::bind_member_instance`), the only instance a
+    /// HeldKeyMarker `0x1D` it writes may name; unset: every marker write refused.
+    instance: OnceLock<[u8; 16]>,
     fresh_ms: u64,
     renewed_ts: AtomicU64,
     logged: std::sync::atomic::AtomicBool,
@@ -2801,13 +2803,15 @@ impl TikvAuthority {
             .version())
     }
 
-    /// BED ONLY (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
+    /// (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
     /// fresh timestamp through [`decode_record`] (the §3.5 owner check, and R9: a body naming another node is refused);
     /// `None` when the node has no row.
     ///
+    /// The `bed_` name is historical: since S6.29-P4a a product start on a multi-holder catalog calls the three
+    /// NodeWindow calls ([`Self::bed_node_windows`], [`Self::bed_put_node_window`]) too.
+    ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_node_window(
         &self,
         scope: &NamespaceScope,
@@ -2825,14 +2829,14 @@ impl TikvAuthority {
         }
     }
 
-    /// BED ONLY (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
+    /// (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
     /// snapshot's timestamp (the barrier's `T_R`). The rows are read in pages of [`NODE_WINDOW_PAGE`] and each passes
     /// [`decode_record`] (owner check, R9); more than [`NODE_WINDOW_MAX`] rows is `MD_BOUND_EXCEEDED`, never a short
-    /// answer (Q1 review L3: a full page is never taken as the whole namespace).
+    /// answer (Q1 review L3: a full page is never taken as the whole namespace). A bed's, and (S6.29-P4a) a
+    /// multi-holder product start's.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_node_windows(
         &self,
         scope: &NamespaceScope,
@@ -2856,10 +2860,11 @@ impl TikvAuthority {
         Ok((ts, rows))
     }
 
-    /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
+    /// (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
     /// writer last wrote (`expected`; `None`: no row yet), in one optimistic transaction. Another revision, or another
     /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
-    /// overwrite each other's listing silently. Returns the new revision.
+    /// overwrite each other's listing silently. Returns the new revision. A bed's, and (S6.29-P4a) a multi-holder
+    /// product start's, each writing only its own node's row.
     ///
     /// S6.23 J1a: a write that adds a bucket to the row reads that bucket's record for update and refuses unless it is
     /// `Active` ([`node_window_put_in`]).
@@ -2867,7 +2872,6 @@ impl TikvAuthority {
     /// # Errors
     /// `MD_CONFLICT`; `ERR_CONCEALED_NOT_FOUND` for an added bucket that is not `Active` in the namespace;
     /// `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
     pub async fn bed_put_node_window(
         &self,
         scope: &NamespaceScope,
@@ -3699,10 +3703,22 @@ impl TikvAuthority {
     pub fn install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
         let _ = self.member_fence.set(MemberFence {
             node: *node.as_bytes(),
+            instance: OnceLock::new(),
             fresh_ms,
             renewed_ts: AtomicU64::new(0),
             logged: std::sync::atomic::AtomicBool::new(false),
         });
+    }
+
+    /// (S6.23 MAJOR-B, H2 ruled (A)): binds this process's instance ID (its MemberLease `instance`) to the installed
+    /// membership fence, once: a HeldKeyMarker `0x1D` this authority commits must name exactly the fence's node and this
+    /// instance ([`crate::held_marker::marker_only`]). Answers whether `instance` is the bound one: `false` with no fence
+    /// installed, or when another instance was bound first (nothing changes).
+    pub fn bind_member_instance(&self, instance: [u8; 16]) -> bool {
+        let Some(f) = self.member_fence.get() else {
+            return false;
+        };
+        *f.instance.get_or_init(|| instance) == instance
     }
 
     /// (S6.23, XO design B): whether [`Self::install_member_fence`] ran (this process is a member's, so its start replay
@@ -3881,6 +3897,7 @@ impl TikvAuthority {
             sealer: None,
             selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             member_fence: OnceLock::new(),
+            meta_health: None,
         }
     }
 
@@ -4290,10 +4307,40 @@ impl TikvAuthority {
             return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
         };
         let cfg = cfg.with_kv_connections_per_store(kv_connections);
+        // OQ-D0-17 (B) slice 1: the broker's meta-health read goes to the same PD endpoints over the same link
+        let reader = crate::meta_health::MetaHealthReader::new(pd_endpoints.clone(), link.clone());
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
-            .map(Self::new)
+            .map(|c| {
+                let mut a = Self::new(c);
+                a.meta_health = Some(reader);
+                a
+            })
             .map_err(|e| map_client_error(&e, None))
+    }
+
+    /// The meta-health reader over this authority's own PD endpoints and link (OQ-D0-17 (B) slice 1); `None` for an
+    /// authority not built by [`TikvAuthority::connect`].
+    #[must_use]
+    pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
+        let reader = self.meta_health.clone()?;
+        // OQ-D0-17 (B) slice 3, pilot HIGH-2: the roll call's cluster roll lease goes through this authority's own TiKV
+        // client, its transactions in this broker's active set; outside a runtime there is none, and a hold then
+        // fails closed
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => Some(
+                reader.with_lease(std::sync::Arc::new(
+                    crate::meta_roll_lease::TikvRollLease::new(self.client.clone(), rt)
+                        .with_gc(self.gc.clone()),
+                )),
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    "cp019: no runtime to drive the cluster roll lease; every roll hold is refused"
+                );
+                Some(reader)
+            }
+        }
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
@@ -4788,6 +4835,50 @@ impl TikvTxn<'_> {
                 false
             }
         }
+    }
+
+    /// (S6.23 MAJOR-B): whether this `HeldKeyMarker` transaction's write set is markers of this process only
+    /// ([`crate::held_marker::marker_only`]), decided from the buffered writes before `apply` takes them.
+    fn held_marker_set(&self) -> Result<usize, &'static str> {
+        use crate::held_marker::{MarkerWrite, marker_only};
+        if !self.absent.is_empty() || !self.lease_rows.is_empty() {
+            return Err("guard keys or lease rows in the transaction");
+        }
+        let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
+            return Err("no namespace scope");
+        };
+        let fence = self.owner.member_fence.get();
+        let writes = self.buf.muts.iter().map(|m| MarkerWrite {
+            key: &m.key,
+            put: match &m.op {
+                Op::Put { body, .. } => Some(body.as_slice()),
+                Op::Delete => None,
+            },
+        });
+        marker_only(
+            writes,
+            (*t.as_bytes(), *n.as_bytes()),
+            fence.map(|f| f.node),
+            fence.and_then(|f| f.instance.get().copied()),
+        )
+    }
+
+    /// (S6.23 MAJOR-B; nv-stx5's yes, item 2): whether a commit the membership fence refused (`e`) is a HeldKeyMarker
+    /// write of this process's own markers (`decided`, [`Self::held_marker_set`]): the narrow exemption, so a released
+    /// process writes its markers BEFORE its rejoin. Logged at INFO when admitted.
+    fn fenced_markers(e: &MdError, decided: Option<usize>) -> bool {
+        if e.code() != md::MD_INSTANCE_FENCED {
+            return false;
+        }
+        let Some(markers) = decided else {
+            return false;
+        };
+        tracing::info!(
+            markers,
+            "S6.23 MAJOR-B: this released node's commit is its own HeldKeyMarker rows; admitted through its \
+             membership fence"
+        );
+        true
     }
 
     /// (S5.8 slice 2) Whether `R` is built, gated and decoded under the joined audit scope: a T2 audit family, once a
@@ -5493,6 +5584,21 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(out)
     }
 
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<ClusterMembership>, MdError> {
+        // S6.25 (F) D3: an infrastructure key names no family of the namespace gate; refused under a grant scope
+        self.gate.unchecked()?;
+        // S6.29-P4b: the 0x22 record locked in this transaction (its key in the write set, never written), so a member
+        // release or rejoin committing the record and this fence serialise on it; the codec's checks, never a raw read
+        let key = cluster_membership_key()?;
+        let got = self.read_raw(key.clone(), true).await?;
+        Ok(got
+            .map(|v| decode_cluster_membership(&key, &v))
+            .transpose()?
+            .map(|(r, _)| r))
+    }
+
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
         // S6.25 (F) D3: untyped keys name no family the gate can check; refused under a grant scope
         self.gate.unchecked()?;
@@ -6087,6 +6193,24 @@ impl GuardedTxn for TikvTxn<'_> {
         let withdraw_only = fence_write_set(self.owner.member_fence.get().is_some(), || {
             self.withdraw_only_set()
         });
+        // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2): a HeldKeyMarker scope commits only markers naming
+        // this process's node and instance, fenced or not; that set alone passes the fence (below)
+        let held_markers =
+            if self.scope.purpose() == nv_stx_metadata::authority::ScopePurpose::HeldKeyMarker {
+                match self.held_marker_set() {
+                    Ok(n) => Some(n),
+                    Err(why) => {
+                        tracing::warn!(
+                            why,
+                            "S6.23 MAJOR-B: a HeldKeyMarker write set is refused; nothing written"
+                        );
+                        let e = NvStxError::builder(md::MD_SCOPE_VIOLATION).build();
+                        return Err(self.abort(e).await);
+                    }
+                }
+            } else {
+                None
+            };
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -6104,6 +6228,7 @@ impl GuardedTxn for TikvTxn<'_> {
                 )
                 .await
             && !Self::fenced_withdrawal(&e, withdraw_only)
+            && !Self::fenced_markers(&e, held_markers)
         {
             return Err(self.abort(e).await);
         }

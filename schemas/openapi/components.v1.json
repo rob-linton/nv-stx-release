@@ -1309,7 +1309,7 @@
       "NodeInventory": {
         "type": "object",
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
-        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "content_digest"],
+        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "debug_qualification", "content_digest"],
         "properties": {
           "schema": { "type": "string", "enum": ["nv-stx.top.node-inventory-report/1"] },
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -1359,6 +1359,18 @@
                 "kind": { "type": "string", "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"] },
                 "claim": { "$ref": "#/components/schemas/InventoryClaim" }
               }
+            }
+          },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "type": ["object", "null"],
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "properties": {
+              "lockdown": { "type": ["string", "null"], "enum": ["none", "integrity", "confidentiality", null] },
+              "ptrace_scope": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "core_pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": "^[ -~]+$" },
+              "perf_event_paranoid": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+              "memlock": { "type": ["string", "null"], "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$" }
             }
           },
           "content_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
@@ -2463,6 +2475,29 @@
           "role": { "type": "string", "enum": ["namespace.admin", "namespace.key-admin"] }
         }
       },
+      "TenantUserCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
+        "required": ["namespace_id", "initial_s3_credential"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "initial_s3_credential": { "type": "boolean", "enum": [true] }
+        }
+      },
+      "TenantUserCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The created tenant user and its first S3 credential (S3.6 slice 2, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same IDs with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "required": ["user_id", "credential_id", "access_key_id", "secret"],
+        "properties": {
+          "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },
+          "secret_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -2583,6 +2618,40 @@
         "properties": {
           "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "PluginBindingConfigPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["schema_digest", "changes"],
+        "properties": {
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "changes": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["op", "path"],
+              "properties": {
+                "op": { "type": "string", "enum": ["set", "unset"] },
+                "path": { "type": "string", "pattern": "^(/[a-z][a-z0-9_]{0,63})+$" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              }
+            }
+          }
+        }
+      },
+      "PluginBindingConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "required": ["revision", "schema_digest"],
+        "properties": {
+          "values": { "type": "object" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
         }
       },
       "PluginBindingView": {
