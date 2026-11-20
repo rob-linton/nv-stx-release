@@ -125,6 +125,43 @@ fn s14a_allow_install_unit_writes_the_rendered_preset_drop_in_and_reloads() {
     );
 }
 
+/// OQ-D0-17 (B) slice 3, review L4. ALLOW: the metadata members' units take their preset drop-in (the rows
+/// `META_ROLE_UNITS`), here with the SEAM-19 §3.8 starting budgets the agent falls back to (`meta_role_default`), each
+/// rendered whole: `CPUQuota=400%`/`100%`, `MemoryMax` 6 GiB/1 GiB, memlock 0, and TiKV's `LimitNOFILE` above the
+/// 13,288 the pinned TiKV demands at start.
+#[test]
+fn meta_allow_install_unit_writes_each_members_budget() {
+    for (unit, text) in [
+        (
+            "nv-stx-tikv.service",
+            "# nv-stx preset=seam19-dev-start@1\n[Service]\nCPUWeight=100\nCPUQuota=400%\nMemoryHigh=6442450944\n\
+             MemoryMax=6442450944\nLimitMEMLOCK=0\nTasksMax=4096\nLimitNOFILE=16384\nIOWeight=100\n",
+        ),
+        (
+            "nv-stx-pd.service",
+            "# nv-stx preset=seam19-dev-start@1\n[Service]\nCPUWeight=100\nCPUQuota=100%\nMemoryHigh=1073741824\n\
+             MemoryMax=1073741824\nLimitMEMLOCK=0\nTasksMax=1024\nLimitNOFILE=8192\nIOWeight=100\n",
+        ),
+    ] {
+        let b = bed();
+        let d = nv_stx_config::preset::meta_role_default(unit).unwrap();
+        assert!(d.nofile_max >= 13_288 || unit == "nv-stx-pd.service");
+        let v = serde_json::json!({"preset": d.preset, "cpu_weight": d.cpu_weight,
+            "cpu_quota_milli": d.cpu_quota_milli, "memory_high_bytes": d.memory_high_bytes,
+            "memory_max_bytes": d.memory_max_bytes, "memlock_bytes": d.memlock_bytes, "tasks_max": d.tasks_max,
+            "nofile_max": d.nofile_max, "io_weight": d.io_weight});
+        put(&b, &install_unit(unit, v, EPOCH));
+        let mut r = rec(&b);
+        assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{unit}");
+        assert_eq!(r.calls, [Call::DaemonReload]);
+        assert_eq!(
+            std::fs::read_to_string(preset_file(&b, unit)).unwrap(),
+            text
+        );
+    }
+    assert!(nv_stx_config::preset::meta_role_default("nv-stx-storage.service").is_none());
+}
+
 /// DENY: a unit of the grammar that is not the service of a compiled provider row (a role, the agent, a provider
 /// instance off the table) is refused by the authority.
 #[test]

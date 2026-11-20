@@ -1300,7 +1300,145 @@ fn tikv_bed() -> Bed {
         &b,
         &["nvstx-tikv:x:993:993:nv-stx metadata store:/var/lib/nv-stx/tikv:/usr/sbin/nologin"],
     );
+    // OQ-D0-17 (B) slice 3, review L4: the member's rendered budget, which a start or restart needs
+    let units = b.dir.join(TIKV_PRESET_DIR);
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::write(
+        units.join(nv_stx_config::preset::PRESET_DROPIN),
+        nv_stx_config::preset::meta_role_default("nv-stx-tikv.service")
+            .unwrap()
+            .render(),
+    )
+    .unwrap();
     b
+}
+
+/// The TiKV unit's drop-in directory beneath a bed's root.
+const TIKV_PRESET_DIR: &str = "usr/local/lib/systemd/system/nv-stx-tikv.service.d";
+
+/// OQ-D0-17 (B) slice 3, review L4. DENY: with no rendered `50-nv-stx-preset.conf`, a start and a restart of the TiKV
+/// member are refused (everything else valid: token, admitted release, epoch, current `active` record), with no
+/// systemctl call and no token left; a drop-in that is not the renderer's is refused the same way. ALLOW is
+/// `tpr_unit_control_takes_the_tikv_unit_under_its_active_record` (the bed carries the rendered drop-in).
+#[test]
+fn meta_deny_a_member_start_without_its_rendered_budget() {
+    let tok = InstanceToken::generate().unwrap().env_value();
+    let journal = || {
+        vec![(
+            ACTIVE_SEQ,
+            tikv_activation(&release(), 1, ActivationState::Active),
+        )]
+    };
+    for (n, op) in ["start", "restart"].into_iter().enumerate() {
+        let b = tikv_bed();
+        std::fs::remove_dir_all(b.dir.join(TIKV_PRESET_DIR)).unwrap();
+        let id = [OP1, OP2][n];
+        put(
+            &b,
+            &request(id, "nv-stx-tikv.service", op, &release(), EPOCH, Some(&tok)),
+        );
+        denied_over(
+            &b,
+            id,
+            journal(),
+            "has no rendered nv-stx-tikv.service.d/50-nv-stx-preset.conf",
+        );
+    }
+    let b = tikv_bed();
+    std::fs::write(
+        b.dir
+            .join(TIKV_PRESET_DIR)
+            .join(nv_stx_config::preset::PRESET_DROPIN),
+        "[Service]\nMemoryMax=infinity\n",
+    )
+    .unwrap();
+    put(
+        &b,
+        &request(
+            OP1,
+            "nv-stx-tikv.service",
+            "restart",
+            &release(),
+            EPOCH,
+            Some(&tok),
+        ),
+    );
+    denied_over(&b, OP1, journal(), "has no rendered");
+}
+
+/// OQ-D0-17 (B) slice 3, review L3: a metadata member is stopped only under the quorum-gated roll's journal state.
+/// DENY: a stop of the TiKV member with no `RoleActivation` record, or bound to its `active` record (what any agent
+/// path could name), or to an `activating` record that is no longer the latest, is refused with nothing stopped
+/// (no systemctl call); so is one at a stale epoch. ALLOW: a stop whose `journal_seq` names the member's current
+/// `activating` record (the boundary only the roll journals, after its gate and drain) stops it.
+#[test]
+fn meta_a_member_stop_needs_the_gated_rolls_activating_record() {
+    let tikv = role_unit("nv-stx-tikv.service").unwrap();
+    let stop = |id: &str, seq: u64, epoch: u64| {
+        let mut v = request(id, "nv-stx-tikv.service", "stop", &release(), epoch, None);
+        v["journal_seq"] = serde_json::json!(seq);
+        v
+    };
+    let active = |seq| (seq, tikv_activation(&release(), 1, ActivationState::Active));
+    let activating = |seq| {
+        (
+            seq,
+            tikv_activation(&release(), 2, ActivationState::Activating),
+        )
+    };
+    let failed = |seq| (seq, tikv_activation(&release(), 2, ActivationState::Failed));
+    for (why, seq, journal) in [
+        ("no record", ACTIVE_SEQ, Vec::new()),
+        ("the active record", ACTIVE_SEQ, vec![active(ACTIVE_SEQ)]),
+        (
+            "a superseded activating record",
+            ACTIVE_SEQ,
+            vec![active(5), activating(ACTIVE_SEQ), failed(9)],
+        ),
+        ("another seq", 9, vec![active(5), activating(ACTIVE_SEQ)]),
+    ] {
+        let b = tikv_bed();
+        put(&b, &stop(OP1, seq, EPOCH));
+        let mut r = rec(&b);
+        let e = drain_queue(&b.host, &mut r, &mut Journal(journal)).unwrap_err();
+        assert_eq!(e.code, "DEP_HELPER_REFUSED", "{why}");
+        assert!(
+            e.detail
+                .contains("needs journal_seq naming role metadata-tikv's current activating"),
+            "{why}: {}",
+            e.detail
+        );
+        assert!(r.calls.is_empty(), "{why}: systemctl ran: {:?}", r.calls);
+    }
+    // a stale epoch, even on the right record
+    let b = tikv_bed();
+    put(&b, &stop(OP1, ACTIVE_SEQ, EPOCH + 1));
+    let mut r = rec(&b);
+    let e = drain_queue(
+        &b.host,
+        &mut r,
+        &mut Journal(vec![active(5), activating(ACTIVE_SEQ)]),
+    )
+    .unwrap_err();
+    assert!(
+        e.detail.contains("expected_development_epoch"),
+        "{}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    // ALLOW: the roll's boundary record binds the stop
+    let b = tikv_bed();
+    put(&b, &stop(OP1, ACTIVE_SEQ, EPOCH));
+    let mut r = rec(&b);
+    assert_eq!(
+        drain_queue(
+            &b.host,
+            &mut r,
+            &mut Journal(vec![active(5), activating(ACTIVE_SEQ)])
+        ),
+        Ok(Done::Executed)
+    );
+    assert!(r.calls.contains(&Call::StopRole(tikv)), "{:?}", r.calls);
 }
 
 /// A `RoleActivation` record of the TiKV member, encoded by the one codec.

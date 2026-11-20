@@ -16,6 +16,10 @@
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
 //!    so a role unit can always be stopped (the co-owners' Stop ruling, Q-c, 13 Nov 2026); every other op is refused.
+//!    The metadata members are the exception (OQ-D0-17 (B) slice 3, review L3 and L4): their `Stop` needs the epoch
+//!    and a `journal_seq` naming the role's current `activating` record, which only the agent's quorum-gated roll
+//!    journals ([`gated_meta_stop`]), and their `Start` and `Restart` also need the rendered budget drop-in
+//!    ([`preset_rendered`]).
 //!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
@@ -1290,7 +1294,12 @@ pub(crate) fn authorize_role(
                 )));
             }
             // a role unit can always be stopped (the co-owners' ruling Q-c, 13 November 2026): Stop reads no journal
-            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule
+            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule. A metadata
+            // member is the exception (OQ-D0-17 (B) slice 3, review L3): stopping it can drop PD's or TiKV's quorum,
+            // so it is stopped only under the quorum-gated roll's own journal state
+            if is_meta_role(row) {
+                gated_meta_stop(req, row, journal)?;
+            }
             return Ok(Plan::RoleStop(row));
         }
         other => {
@@ -1330,6 +1339,10 @@ pub(crate) fn authorize_role(
     match row.activation {
         Activation::Required => current_activation(h, agent, req, row, &release, journal)?,
     }
+    // OQ-D0-17 (B) slice 3, review L4: a metadata member never starts without its rendered budget
+    if is_meta_role(row) {
+        preset_rendered(h, row.unit)?;
+    }
     tracing::info!(
         svc = "agent",
         instance = "nv-stx-helper",
@@ -1345,6 +1358,60 @@ pub(crate) fn authorize_role(
         release,
         token: token.clone(),
     })
+}
+
+/// Whether `row` is a metadata member's (the third-party-runtime TiKV store or PD member, OQ-D0-17 (B)).
+fn is_meta_role(row: &RoleUnit) -> bool {
+    matches!(
+        row.service_role,
+        ServiceRole::MetadataTikv | ServiceRole::MetadataPd
+    )
+}
+
+/// The rule of a metadata member's `Stop` (OQ-D0-17 (B) slice 3, review L3): the helper has no view of PD, so the
+/// quorum gate stays in the agent, and the helper refuses every stop the gate did not pass. The request's
+/// `journal_seq` must name the role's latest `RoleActivation` record, in state `activating`: the install/restart
+/// boundary, which only the agent's roll journals, after its quorum gate and drain. The epoch must be the persisted
+/// one. Anything else (no record, an `active` or `failed` record, a superseded one) is refused with nothing stopped.
+fn gated_meta_stop(
+    req: &HelperRequest,
+    row: &RoleUnit,
+    journal: &mut dyn JournalSource,
+) -> Result<(), Refusal> {
+    persisted_epoch(req, journal)?;
+    let folds = journal.role_activations()?;
+    let last = folds.get(&row.service_role.code()).map(|f| &f.last);
+    match last {
+        Some(l) if l.seq == req.journal_seq && l.record.state == ActivationState::Activating => {
+            Ok(())
+        }
+        _ => Err(Refusal::refused(format!(
+            "stop of metadata member {} needs journal_seq naming role {}'s current activating RoleActivation record \
+             (only the agent's quorum-gated roll journals one); journal_seq {} does not",
+            row.unit, row.role, req.journal_seq
+        ))),
+    }
+}
+
+/// The rule of a metadata member's `Start` or `Restart` (OQ-D0-17 (B) slice 3, review L4): its budget drop-in
+/// (`/usr/local/lib/systemd/system/<unit>.d/50-nv-stx-preset.conf`, which `install_unit` writes) must be rendered, so
+/// its memory, CPU, `TasksMax` and `LimitNOFILE` never come from nothing. A missing file, or one that is not the
+/// renderer's (its stamp line), is refused with nothing started.
+fn preset_rendered(h: &Host, unit: &str) -> Result<(), Refusal> {
+    let file = nv_stx_config::preset::PRESET_DROPIN;
+    let dir = format!("{unit}.d");
+    let text = match fsview::open_dir(&h.root, UNIT_DIR_REL)
+        .and_then(|units| fsview::open_dir(&units, &dir))
+    {
+        Ok(d) => read_beneath(&d, file)?,
+        Err(_) => None,
+    };
+    match text {
+        Some(t) if t.starts_with(b"# nv-stx preset=") => Ok(()),
+        _ => Err(Refusal::refused(format!(
+            "{unit} has no rendered {dir}/{file}: a metadata member is started only under its budget"
+        ))),
+    }
 }
 
 /// The request's `expected_development_epoch` must be the persisted one (§3.6 helper rules); an unreadable journal
