@@ -978,7 +978,7 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     );
     impl crate::exec::serve::DataSink for PutSide {
         fn hosted(
-            &self,
+            self: Arc<Self>,
             _: Arc<dyn std::any::Any + Send + Sync>,
             _: Arc<dyn std::any::Any + Send + Sync>,
         ) {
@@ -1549,7 +1549,7 @@ struct CountingSink(Arc<AtomicUsize>);
 #[cfg(feature = "data-path")]
 impl crate::exec::serve::DataSink for CountingSink {
     fn hosted(
-        &self,
+        self: Arc<Self>,
         _: Arc<dyn std::any::Any + Send + Sync>,
         _: Arc<dyn std::any::Any + Send + Sync>,
     ) {
