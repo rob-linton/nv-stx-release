@@ -2053,10 +2053,13 @@ pub fn release_allowed(
     !windowless_acks && (created_on_empty || lease_row || !window_rows)
 }
 
-/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+/// q162 option A as q163 narrows it (C2 implements B instead of the A default, 20 Nov 2026): whether `victim`'s entry
+/// in `rec` declares windowless acks that no pending bucket list covers (absent entry: no), the `windowless_acks` input
+/// of [`release_allowed`]. A flagged member that lists under a `protocol_floor` of at least 3 is released; its list
+/// keeps its buckets refused ([`ClusterMembership::windowless_unlisted`]). Pre-list clusters keep option A.
 #[must_use]
-pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
-    rec.member(victim).is_some_and(|m| m.windowless_acks)
+pub fn windowless_unlisted(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.windowless_unlisted(victim)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2117,7 +2120,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
-        declares_windowless_acks(&old, victim),
+        windowless_unlisted(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }

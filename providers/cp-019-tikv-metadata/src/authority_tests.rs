@@ -2152,17 +2152,19 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::node_window::NodeWindow;
     const X: [u8; 16] = [0x58; 16];
     const Y: [u8; 16] = [0x59; 16];
-    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2
+    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2,
+    // or at Y's protocol when higher (q163: floor 3 lets an entry list its pending buckets)
+    let floor = |y: &Member| if y.windowless_acks { y.protocol.max(2) } else { 1 };
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
-        protocol_floor: if y.windowless_acks { 2 } else { 1 },
+        protocol_floor: floor(&y),
         created_on_empty: empty,
         members: vec![
             Member {
                 node: X.to_vec(),
                 state: MemberState::Active as i32,
                 instance_generation: 1,
-                protocol: if y.windowless_acks { 2 } else { 1 },
+                protocol: floor(&y),
                 fenced_at_generation: 0,
                 windowless_acks: false,
                 pending_buckets: Vec::new(),
@@ -2310,6 +2312,36 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
             "a flagged member was released (created_on_empty {empty})"
         );
     }
+    // q163 (C2 implements B instead of the q162 A default, 20 Nov 2026), floor-mixed DENY: at floor 3 a flagged member
+    // that lists nothing (one flagged while the floor was 2 lists nothing for that flag period) is still NotAllowed
+    let unlisted_y = Member {
+        protocol: 3,
+        ..flagged_y.clone()
+    };
+    assert_eq!(
+        apply(false, unlisted_y.clone(), true, false),
+        (ReleaseOutcome::NotAllowed, Vec::new()),
+        "a flagged member with no list was released at floor 3"
+    );
+    // q163 ALLOW: the same member listing its bucket under floor 3 is released (its list keeps the bucket refused on the
+    // other members), and the released record keeps the list on its Fenced entry
+    let listing_y = Member {
+        pending_buckets: vec![vec![1; 16]],
+        ..unlisted_y
+    };
+    let (out, writes) = apply(false, listing_y, true, false);
+    assert!(
+        matches!(out, ReleaseOutcome::Released { .. }),
+        "a listing member was kept: {out:?}"
+    );
+    let (stored, _) = writes
+        .iter()
+        .find(|(k, _)| k.as_slice() == rkey.as_slice())
+        .map(|(_, v)| decode_cluster_membership(&rkey, v).unwrap())
+        .expect("the record is written");
+    let y = stored.member(&Y).expect("Y's entry");
+    assert_eq!(y.member_state(), MemberState::Fenced);
+    assert_eq!(y.pending_buckets, vec![vec![1; 16]], "the list survives the release");
     let cleared_y = Member {
         windowless_acks: false,
         ..flagged_y

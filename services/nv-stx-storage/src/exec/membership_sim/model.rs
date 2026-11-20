@@ -862,7 +862,7 @@ impl MembershipPort for Port {
                     old.created_on_empty,
                     now.lease.is_some(),
                     now.windows.iter().any(Option::is_some),
-                    nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                    nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(
                         &old,
                         victim.as_bytes(),
                     ),

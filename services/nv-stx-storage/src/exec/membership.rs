@@ -1721,6 +1721,9 @@ pub(crate) fn check_unblock_after(unblock_ms: u64, release_ms: u64) -> Result<()
 ///   version (the S1 window); kept, their META reads stay refused (retryable, the SKEW-STALE-READ gate) until it
 ///   returns, publishes and clears its flag. No administrator path passes it yet (a DELETE refuses an Active member);
 ///   the dead-disk step is q134's, and option C (per-bucket pending list) replaces this cluster-wide pause.
+/// - q163 (20 Nov 2026, C2 implements B instead of the A default): `windowless_acks` is the caller's
+///   `ClusterMembership::windowless_unlisted`, so a flagged member that lists under floor 3 is released (its list keeps
+///   its buckets refused); option A holds for pre-list clusters and for a flagged entry that lists nothing.
 #[must_use]
 pub(crate) fn release_allowed(
     created_on_empty: bool,
@@ -1827,9 +1830,9 @@ impl ReleaseWatch {
                 e.seen = seen;
                 e.first_ms = now_ms;
             }
-            let flagged = rec
-                .member(node.as_bytes())
-                .is_some_and(|m| m.windowless_acks);
+            // q163 (C2 implements B instead of the q162 A default): flagged with no list that covers its acks, as
+            // CP-019's release transaction judges it (`authority::windowless_unlisted`)
+            let flagged = rec.windowless_unlisted(node.as_bytes());
             if now_ms.saturating_sub(e.first_ms) < t_ms {
                 e.kept_warned = false;
             } else if admit(e.lease_seen, act, flagged) {

@@ -118,7 +118,7 @@ impl MembershipPort for Map {
             old.created_on_empty,
             now.lease.is_some(),
             false,
-            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(
                 &old,
                 victim.as_bytes(),
             ),

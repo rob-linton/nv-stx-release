@@ -239,6 +239,23 @@ impl ClusterMembership {
     pub fn member(&self, node: &[u8; 16]) -> Option<&Member> {
         self.members.iter().find(|m| m.node.as_slice() == node)
     }
+
+    /// q163 (C2 implements B instead of the q162 A default, 20 Nov 2026): whether `node`'s entry declares windowless
+    /// acks that no pending bucket list covers, so q162 option A's release refusal still holds for it: flagged, and the
+    /// record's `protocol_floor` or the entry's protocol is below [`PENDING_LIST_PROTOCOL`], or the entry lists
+    /// nothing. A flagged entry that lists (a bucket list or `pending_all`) under floor 3 may be released: its list
+    /// keeps the buckets refused on the other members. Floor-mixed: a member flagged while the floor was 2 lists
+    /// nothing for the rest of that flag period, so a later floor raise alone never makes it releasable (its list stays
+    /// empty). The same answer as the peer gate's "unprotected" member (storage `membership::peer_verdict`).
+    #[must_use]
+    pub fn windowless_unlisted(&self, node: &[u8; 16]) -> bool {
+        self.member(node).is_some_and(|m| {
+            m.windowless_acks
+                && (self.protocol_floor < PENDING_LIST_PROTOCOL
+                    || m.protocol < PENDING_LIST_PROTOCOL
+                    || !m.lists_pending())
+        })
+    }
 }
 
 fn check_member(m: &Member) -> Result<(), MdCodecError> {
