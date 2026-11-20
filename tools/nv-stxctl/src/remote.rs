@@ -312,6 +312,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
      upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      upgrades show <upgrade_id>\n          \
+     upgrades list   (a reserved row (stage M1): the node answers 501, exit 9)\n          \
+     service-upgrades list   (a reserved row (stage D1): the node answers 501, exit 9)\n          \
+     service-upgrades show <upgrade_id>\n          \
+     service-upgrades cancel <upgrade_id> [--idempotency-key <key>]   (a reserved row (stage D1): the node answers 501, exit 9; key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>] [--groups <g>[,<g>]...] [--idempotency-key <key>]   (key generated when absent)\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
@@ -482,6 +486,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("upgrades plan", "system.upgrades.create"),
     ("upgrades start", "system.upgrades.start"),
     ("upgrades show", "system.upgrades.get"),
+    ("upgrades list", "system.upgrades.list"),
+    ("service-upgrades list", "system.service_upgrades.list"),
+    ("service-upgrades show", "system.service_upgrades.get"),
+    ("service-upgrades cancel", "system.service_upgrades.cancel"),
     ("console bindings show", "system.console_bindings.get"),
     ("console register", "system.console_bindings.create"),
     ("login", "auth.sessions.create"),
@@ -579,6 +587,20 @@ pub(crate) enum Command {
     },
     /// `upgrades show <upgrade_id>` (S2.3 G9): `GET /v1/system/upgrades/{upgrade_id}`.
     CoreUpgradeShow(String),
+    /// `upgrades list` (S2.19 slice 10): `GET /v1/system/upgrades`, a reserved row (stage M1) the node answers 501.
+    CoreUpgradeList,
+    /// `service-upgrades list` (S2.19 slice 10): `GET /v1/system/service-upgrades`, a reserved row (stage D1).
+    ServiceUpgradeList,
+    /// `service-upgrades show <upgrade_id>` (S2.19 slice 10): `GET /v1/system/service-upgrades/{upgrade_id}`.
+    ServiceUpgradeShow(String),
+    /// `service-upgrades cancel <upgrade_id> [--idempotency-key <key>]` (S2.19 slice 10): `POST
+    /// /v1/system/service-upgrades/{upgrade_id}/cancel`, no body; a reserved row (stage D1) the node answers 501.
+    ServiceUpgradeCancel {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `console register --url … --ca-sha256 … [--spki-sha256 …] [--groups …] [--idempotency-key <key>]` (WP-D1-16
@@ -1700,6 +1722,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CoreUpgradeShow(id) => {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
+        Command::CoreUpgradeList => Some(nv_stx_mgmt_api::upgrade::UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeList => Some(SERVICE_UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeShow(id) => Some(service_upgrade_target(id)),
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
@@ -1798,6 +1823,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
+        | Command::ServiceUpgradeCancel { .. }
         | Command::ConsoleRegister { .. }
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
@@ -2399,7 +2425,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             words.as_slice(),
             ["accounts", "create"]
                 | ["accounts", "disable", _]
-                | ["service-upgrades", "plan" | "start", _]
+                | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
         );
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
@@ -2412,7 +2438,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
              those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
-             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
+             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create` and \
              `accounts disable`"
                 .to_owned(),
@@ -2871,6 +2897,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             key: valid_key(key)?,
         },
         (["upgrades", "show", id], None) => Command::CoreUpgradeShow(op_id(id)?),
+        // S2.19 slice 10: the core lifecycle's lists, the service upgrade's view and its cancel
+        (["upgrades", "list"], None) => Command::CoreUpgradeList,
+        (["service-upgrades", "list"], None) => Command::ServiceUpgradeList,
+        (["service-upgrades", "show", id], None) => Command::ServiceUpgradeShow(op_id(id)?),
+        (["service-upgrades", "cancel", id], None) => Command::ServiceUpgradeCancel {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // WP-D1-16 task 1: the body is checked by the node's own validator before any connection; a refusal names
         // the member, never its value (SEAM-17 §3.10.5)
@@ -4423,6 +4457,29 @@ pub(crate) fn run_paced(
             ));
             (client.service_upgrade_start(upgrade_id, &key), true)
         }
+        // S2.19 slice 10: no body, under the caller's key or one from the OS CSPRNG
+        Command::ServiceUpgradeCancel { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades cancel {upgrade_id} --idempotency-key {key})"
+            ));
+            (
+                client.route_head(
+                    nv_stx_mgmt_api::route::Method::Post,
+                    &service_upgrade_cancel_path(upgrade_id),
+                    None,
+                    Some(&key),
+                    None,
+                ),
+                true,
+            )
+        }
         // WP-D1-16 task 1: the checked RegisterConsoleRequest, under the caller's key or a generated one
         Command::ConsoleRegister { body, key } => {
             payload = match serde_json::to_vec(body) {
@@ -4717,6 +4774,12 @@ pub(crate) fn service_upgrade_plan_body(artifact: &str, kind: ArtifactKind) -> O
         "staged_artifact_digest": artifact,
     }))
     .ok()
+}
+
+/// `POST /v1/system/service-upgrades/{upgrade_id}/cancel`'s path (S2.19 slice 10; the ID already checked as `op_…`
+/// text).
+pub(crate) fn service_upgrade_cancel_path(upgrade_id: &str) -> String {
+    format!("{SERVICE_UPGRADES_PATH}/{upgrade_id}/cancel")
 }
 
 /// `GET /v1/system/service-upgrades/{upgrade_id}`'s target (the ID already checked as `op_…` text).

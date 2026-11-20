@@ -843,6 +843,25 @@ fn cli_calls_resolve_to_their_operations() {
             "upgrades show",
             get(Command::CoreUpgradeShow(OP.to_owned())),
         ),
+        // S2.19 slice 10
+        ("upgrades list", get(Command::CoreUpgradeList)),
+        ("service-upgrades list", get(Command::ServiceUpgradeList)),
+        (
+            "service-upgrades show",
+            get(Command::ServiceUpgradeShow(OP.to_owned())),
+        ),
+        (
+            "service-upgrades cancel",
+            client
+                .route_head(
+                    nv_stx_mgmt_api::route::Method::Post,
+                    &service_upgrade_cancel_path(OP),
+                    None,
+                    Some(key),
+                    None,
+                )
+                .unwrap(),
+        ),
         (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
@@ -8550,4 +8569,130 @@ fn s413_the_accelerators_verb_parses_and_renders() {
         "{t}"
     );
     assert!(accelerators_table(b"{\"state\":0}").is_none());
+}
+
+/// S2.19 slice 10 against the in-process TLS double. ALLOW: `service-upgrades show` sends `GET …/{upgrade_id}` and
+/// prints the view (exit 0); `upgrades list`, `service-upgrades list` and `service-upgrades cancel` send their rows'
+/// requests (the cancel a `POST …/cancel` with no body under a generated key) and each reserved row's honest 501
+/// `ERR_FEATURE_PLANNED` exits 9, never 0. DENY at parse, nothing sent: an ID that is not `op_…`, a list with an
+/// argument, a key that is not a valid Idempotency-Key, `--idempotency-key` on a read.
+#[test]
+fn s219_slice10_the_core_lifecycle_rows_send_their_requests_and_reserved_rows_exit_9() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["upgrades", "list"]), Ok(Command::CoreUpgradeList));
+    assert_eq!(
+        parse(&["service-upgrades", "list"]),
+        Ok(Command::ServiceUpgradeList)
+    );
+    assert_eq!(
+        parse(&["service-upgrades", "show", OP]),
+        Ok(Command::ServiceUpgradeShow(OP.to_owned()))
+    );
+    assert_eq!(
+        parse(&["service-upgrades", "cancel", OP]),
+        Ok(Command::ServiceUpgradeCancel {
+            upgrade_id: OP.to_owned(),
+            key: None
+        })
+    );
+    for bad in [
+        &["service-upgrades", "show", "op_nope"][..],
+        &["service-upgrades", "cancel", PU],
+        &[
+            "service-upgrades",
+            "cancel",
+            "op_00000000000000000000000001/x",
+        ],
+        &["upgrades", "list", OP],
+        &["service-upgrades", "list", OP],
+        &[
+            "service-upgrades",
+            "cancel",
+            OP,
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "service-upgrades",
+            "show",
+            OP,
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+        &[
+            "upgrades",
+            "list",
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("s219s10");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |command: Command, status: u16, answer: String| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer);
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the request was sent");
+        let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(req[..at + 4].to_vec()).unwrap();
+        (code, out, head, req.len() - (at + 4))
+    };
+    let planned = problem_doc(
+        501,
+        "unsupported_feature",
+        "ERR_FEATURE_PLANNED",
+        "no",
+        "none",
+        None,
+    );
+    for (command, line) in [
+        (
+            Command::CoreUpgradeList,
+            "GET /v1/system/upgrades HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            Command::ServiceUpgradeList,
+            "GET /v1/system/service-upgrades HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            Command::ServiceUpgradeCancel {
+                upgrade_id: OP.to_owned(),
+                key: None,
+            },
+            format!("POST /v1/system/service-upgrades/{OP}/cancel HTTP/1.1\r\n"),
+        ),
+    ] {
+        let cancel = matches!(command, Command::ServiceUpgradeCancel { .. });
+        let (code, _, head, body) = run_once(command, 501, planned.clone());
+        assert!(head.starts_with(&line), "{head}");
+        assert_eq!(code, 9, "{line}: the reserved row exits 9");
+        assert_eq!(body, 0, "{line}: no body");
+        assert_eq!(head.contains("Idempotency-Key: "), cancel, "{head}");
+        assert!(!head.contains("If-Match"), "{head}");
+    }
+    let view = r#"{"upgrade_id":"op_00000000000000000000000001","state":"planned"}"#;
+    let (code, out, head, _) = run_once(
+        Command::ServiceUpgradeShow(OP.to_owned()),
+        200,
+        view.to_owned(),
+    );
+    assert!(
+        head.starts_with(&format!(
+            "GET /v1/system/service-upgrades/{OP} HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert_eq!((code, out.as_slice()), (0, view.as_bytes()));
+    let _ = std::fs::remove_dir_all(d);
 }
