@@ -340,7 +340,8 @@ fn a_step_up_or_reason_action_is_never_an_allow() {
 }
 
 /// The catalogue as ruled: the action is System, system-only, at assurance 1, held by `system.infrastructure-admin`
-/// alone; the role is System, system-only, at its reserved ID, and holds exactly that action.
+/// and (nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) `system.super-admin`, by no other
+/// role; the role is System, system-only, at its reserved ID, and holds exactly that action.
 #[test]
 fn the_catalogue_rows_are_as_ruled() {
     let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_READ).unwrap();
@@ -352,7 +353,10 @@ fn the_catalogue_rows_are_as_ruled() {
         .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_READ))
         .map(|r| r.name)
         .collect();
-    assert_eq!(holders, ["system.infrastructure-admin"]);
+    assert_eq!(
+        holders,
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
     let r = crate::catalogue::builtin_role(&infra()).unwrap();
     assert_eq!(r.name, "system.infrastructure-admin");
     assert_eq!(r.scope_kind, ScopeKind::System);
@@ -561,11 +565,12 @@ fn write() -> ActionId {
 }
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 ruling (a)) `mgmt:system.ingress_groups.write`. ALLOW: an Active System-scope
-/// `system.infrastructure-admin` binding, named by its binding (the grounds the storage mint consumes). DENY on the same
-/// fixture: a tenant-home principal (flagged root too), no binding, a `system.super-admin` binding, a namespace role
-/// bound at System, a Revoked binding and a Tenant-scope one.
+/// `system.infrastructure-admin` binding, named by its binding (the grounds the storage mint consumes), and (S5.8 slice
+/// 3; SEAM-14 standing rule (a), super-admin ⊇ infra-admin, XO ruling 19 Nov) an Active System-scope
+/// `system.super-admin` binding. DENY on the same fixture: a tenant-home principal (flagged root too), no binding, a
+/// namespace role bound at System, a Revoked binding and a Tenant-scope one.
 #[test]
-fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
+fn s58w_an_infrastructure_or_super_admin_binding_writes_an_ingress_group() {
     let b = [held(ResourceScope::System)];
     assert_eq!(ask(SYS, false, &write(), &b), by_binding());
     let tenant = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
@@ -576,16 +581,17 @@ fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
         );
     }
     assert_eq!(ask(SYS, false, &write(), &[]), DENIED);
-    for role in [
-        crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN,
-        ROLE_NAMESPACE_ADMIN,
-    ] {
-        let other = HeldBinding {
-            role: RoleId::from_bytes(role).unwrap(),
-            ..held(ResourceScope::System)
-        };
-        assert_eq!(ask(SYS, false, &write(), &[other]), DENIED);
-    }
+    // ALLOW: an Active System-scope super-admin binding (standing rule (a)); DENY: a namespace role bound at System
+    let super_admin = HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &write(), &[super_admin]), by_binding());
+    let other = HeldBinding {
+        role: RoleId::from_bytes(ROLE_NAMESPACE_ADMIN).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &write(), &[other]), DENIED);
     let revoked = HeldBinding {
         active: false,
         ..held(ResourceScope::System)
@@ -599,6 +605,7 @@ fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
     // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the system-home root's closed implicit set is the first
     // grant only, so with no binding of its own it never writes an ingress group
     assert_eq!(ask(SYS, true, &write(), &[]), DENIED);
+    assert_eq!(ask(SYS, true, &write(), &b), by_binding());
 }
 
 /// (S5.8 slice 2; nv-stx7's ruling, the read-only deny) A principal bound to a System read-only role holding the
@@ -639,7 +646,8 @@ fn s58w_a_read_only_bound_principal_reads_and_never_writes() {
 }
 
 /// (S5.8 slice 2) The write row as ruled: System, system-only, no reason, assurance 1, no data access, held by
-/// `system.infrastructure-admin` alone; the slice-1 operation name stays an unknown action.
+/// `system.infrastructure-admin` and (S5.8 slice 3; SEAM-14 standing rule (a), XO ruling 19 Nov) `system.super-admin`;
+/// the slice-1 operation name stays an unknown action.
 #[test]
 fn s58w_the_write_row_is_as_ruled() {
     let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_WRITE).unwrap();
@@ -651,7 +659,10 @@ fn s58w_the_write_row_is_as_ruled() {
         .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_WRITE))
         .map(|r| r.name)
         .collect();
-    assert_eq!(holders, ["system.infrastructure-admin"]);
+    assert_eq!(
+        holders,
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
 }
 
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, items 1 and 4) `mgmt:system.role_bindings.create`.
