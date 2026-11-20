@@ -2561,6 +2561,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2628,6 +2629,7 @@ impl MetadataScope {
             budget_grant: None,
             target_user: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
