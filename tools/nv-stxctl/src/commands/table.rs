@@ -1892,6 +1892,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Captures a controlled core dump of an installation's provider process on a session card.",
     ),
     console(
+        "console.dev.sessions.profiles.start",
+        &["console", "dev", "sessions", "profiles", "start"],
+        &[D("dev.sessions.cards.profiles.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+            Arg::req("--seconds", "profile_seconds"),
+            Arg::opt("--hz", "hz"),
+        ],
+        "Takes a CPU profile (perf.data) of an installation's provider process on a session card; fetch it with dumps fetch.",
+    ),
+    console(
+        "console.dev.sessions.dumps.fetch",
+        &["console", "dev", "sessions", "dumps", "fetch"],
+        &[D("dev.sessions.cards.dumps.core.get")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::pos("capture_id"),
+            Arg::req("--out", "new_file"),
+        ],
+        "Fetches a controlled dump's core file into a new 0600 file, checked against the card's recorded SHA-256.",
+    ),
+    console(
         "console.dev.sessions.dumps.list",
         &["console", "dev", "sessions", "dumps", "list"],
         &[D("dev.sessions.cards.dumps.list")],
@@ -2007,6 +2032,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[D("dev.sessions.bundles.get")],
         &[DS, SEQ],
         "One reproduction bundle.",
+    ),
+    console(
+        "console.dev.bundles.export",
+        &["console", "dev", "bundles", "export"],
+        &[D("dev.sessions.bundles.export")],
+        &[DS, SEQ],
+        "A captured bundle's document, after the console's canary scan.",
     ),
     console(
         "console.dev.core-bootstraps.record",
@@ -2271,6 +2303,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
     v(
+        "capture_id",
+        "a development capture ID (cp_…)",
+        "cp_00000000000000000000000001",
+    ),
+    v(
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",
         "observe",
@@ -2364,6 +2401,7 @@ pub(crate) const VALUES: &[Value] = &[
         "lab-cards",
     ),
     v("heartbeat", "driver or session", "driver"),
+    v("hz", "samples per second, 1..=999 (default 99)", "99"),
     v(
         "hex64",
         "64 lowercase hex digits",
@@ -2496,6 +2534,7 @@ pub(crate) const VALUES: &[Value] = &[
         "jb_00000000000000000000000001",
     ),
     v("profile", "a profile name", "lab"),
+    v("profile_seconds", "whole seconds, 1..=5", "2"),
     v(
         "profile_install",
         "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
