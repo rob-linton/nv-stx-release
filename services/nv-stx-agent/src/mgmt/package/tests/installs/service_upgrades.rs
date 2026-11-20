@@ -14,6 +14,7 @@ use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
 
 use super::*;
 use crate::mgmt::package::service_upgrades::resume;
+use nv_stx_types::topology::ServiceRole;
 
 // `pub(super)`: the channel half (`super::channel::service_upgrades`) stages and drives the same fixtures
 pub(super) const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
@@ -468,10 +469,10 @@ fn gate_view(hosts: &[&str], max_replicas: u64) -> Vec<u8> {
 /// as a node with no storage has no socket), planning a staged third-party-runtime TiKV or PD release is 409
 /// `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe); a release naming both member units is 422 on
 /// `staged_artifact_digest`; a TiKV release planned under another kind is 422 too. With the broker attached, the 1+1
-/// view (both members on this host's loopback) is 409 `DEP_ROLL_QUORUM_UNSAFE`, and a quorum-safe 3+3 view (one
-/// member on loopback, two on TEST-NET-1) is still refused, 501 `ERR_UNSUPPORTED`, since the roll itself is slice 3.
-/// The journal (every frame, so no `0x0040`, `0x0042` or audit record) and the helper queue are unchanged. PRESERVE:
-/// a native dependency on the same host still plans (201).
+/// view (both members on this host's loopback) is 409 `DEP_ROLL_QUORUM_UNSAFE`. The journal (every frame, so no
+/// `0x0040`, `0x0042` or audit record) and the helper queue are unchanged. ALLOW (slice 3): a quorum-safe 3+3 view (one
+/// member on loopback, two on TEST-NET-1) plans (201), asking nothing of the helper. PRESERVE: a native dependency on
+/// the same host still plans (201).
 #[test]
 fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_journalled() {
     let d = tmp("su-tpr");
@@ -540,6 +541,10 @@ fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_
             "1+1 {n}: {b}"
         );
     }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert!(su_ops(&h).is_empty(), "no service-upgrade operation");
+    assert_eq!(queued(&d.0), 0, "nothing queued for the helper");
+    // OQ-D0-17 (B) slice 3: the quorum-safe 3+3 view now plans (201), and the plan asks nothing of the helper
     *gate.0.lock().unwrap() = gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3);
     for (n, m) in [TIKV_RT, PD_RT].into_iter().enumerate() {
         let (s, _, b) = plan(
@@ -548,14 +553,10 @@ fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_
             &format!("ik_tpr_threes_{n:010}"),
             &plan_body("third-party-runtime", &dg(m)),
         );
-        assert_eq!(
-            (s, detail(&b)),
-            (501, "ERR_UNSUPPORTED".to_owned()),
-            "3+3 {n}: {b}"
-        );
+        assert_eq!(s, 201, "3+3 {n}: {b}");
+        assert_eq!(json(&b)["state"], "planned", "3+3 {n}: {b}");
     }
-    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
-    assert!(su_ops(&h).is_empty(), "no service-upgrade operation");
+    assert_eq!(su_ops(&h).len(), 2, "two planned operations");
     assert_eq!(queued(&d.0), 0, "nothing queued for the helper");
     let (s, _, b) = plan(
         &h,
@@ -564,6 +565,216 @@ fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_
         &plan_body("native-dependency", &native().to_string()),
     );
     assert_eq!(s, 201, "{b}");
+}
+
+/// A CP-019 broker double for the roll (OQ-D0-17 (B) slice 3): the meta-health read answers the view set last; the
+/// member-roll call executes on a fake PD (store 1's evict-leader scheduler and leader count) and every call is recorded.
+struct RollBroker {
+    view: Mutex<Vec<u8>>,
+    evicting: Mutex<bool>,
+    calls: Mutex<Vec<nv_stx_metadata::broker::MetaRollRequest>>,
+}
+
+impl RollBroker {
+    fn new(view: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            view: Mutex::new(view),
+            evicting: Mutex::new(false),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn actions(&self) -> Vec<nv_stx_metadata::broker::RollAction> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.action)
+            .collect()
+    }
+}
+
+impl crate::mgmt::search::BrokerClient for RollBroker {
+    fn call(&self, body: &[u8]) -> Result<Vec<u8>, crate::mgmt::search::BrokerUnavailable> {
+        use nv_stx_metadata::broker::{
+            BrokerAnswer, BrokerCall, RollAction, RollMember, RollState, decode_call, encode_answer,
+        };
+        match decode_call(body).unwrap() {
+            BrokerCall::MetaHealth(_) => Ok(self.view.lock().unwrap().clone()),
+            BrokerCall::MetaRoll(r) => {
+                assert_eq!(
+                    r.member,
+                    RollMember::Store(1),
+                    "the local store, by PD's ID"
+                );
+                let mut e = self.evicting.lock().unwrap();
+                match r.action {
+                    RollAction::Drain => *e = true,
+                    RollAction::Resume => *e = false,
+                    RollAction::Read => {}
+                }
+                let state = RollState {
+                    evicting: *e,
+                    leader_count: if *e { 0 } else { 5 },
+                    pd_leader: "pd-1".into(),
+                    // a fresh start mark on every read: the double's store has always started again since
+                    store_started: format!("t{}", self.calls.lock().unwrap().len()),
+                };
+                self.calls.lock().unwrap().push(r);
+                Ok(encode_answer(&BrokerAnswer::Roll(state)).unwrap())
+            }
+            BrokerCall::Scoped(_) => panic!("the roll makes no scoped call"),
+        }
+    }
+}
+
+/// The `RoleActivation` records of the TiKV member in the journal: (generation, state).
+fn tikv_activations(
+    h: &Arc<ClaimHost>,
+) -> Vec<(u64, nv_stx_config::role_activation::ActivationState)> {
+    use nv_stx_config::role_activation as ra;
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == ra::RECORD_TYPE)
+        .map(|f| ra::decode(&f.payload, f.payload_version).unwrap())
+        .filter(|r| r.role == ServiceRole::MetadataTikv)
+        .map(|r| (r.generation.get(), r.state))
+        .collect()
+}
+
+/// OQ-D0-17 (B) slice 3, ALLOW through the route: a quorum-safe 3+3 view (this host's store on loopback) plans and
+/// starts a TiKV member roll that ends `activated`. Independent checks: the helper took exactly `InstallRelease`,
+/// `ActivateGeneration` of role metadata-tikv, the member's budget `InstallUnit` (SEAM-19 §3.8's starting values, as
+/// no preset names the unit) and a `UnitControl` restart with a fresh token, bound in that order to the `running`
+/// record, the `activating` record and (both) the `active` record; the journal holds `activating` then `active` of
+/// generation 1; the broker saw the drain before the resume, and the store's scheduler is removed at the end.
+#[test]
+fn a_third_party_runtime_roll_drains_activates_restarts_and_resumes() {
+    use nv_stx_config::role_activation::ActivationState;
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-roll");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let digest = ArtifactDigest(sha256(TIKV_RT));
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("third-party-runtime", &digest.to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "activated", "{v}");
+    let seen = helper.seen.lock().unwrap().clone();
+    let verbs: Vec<_> = seen.iter().map(|r| r.action.verb()).collect();
+    assert_eq!(
+        verbs,
+        [
+            "install_release",
+            "activate_generation",
+            "install_unit",
+            "unit_control"
+        ]
+    );
+    assert_eq!(
+        tikv_activations(&h),
+        [
+            (1, ActivationState::Activating),
+            (1, ActivationState::Active)
+        ]
+    );
+    let ra: Vec<u64> = journal_frames(&h)
+        .iter()
+        .filter(|f| f.record_type == nv_stx_config::role_activation::RECORD_TYPE)
+        .map(|f| f.seq)
+        .collect();
+    let running = su_ops(&h).iter().find(|(_, r)| r.rev == 2).unwrap().0;
+    assert_eq!(seen[0].journal_seq, running);
+    assert_eq!(
+        seen[1].journal_seq, ra[0],
+        "ActivateGeneration under the boundary"
+    );
+    assert_eq!(seen[2].journal_seq, ra[1]);
+    assert_eq!(
+        seen[3].journal_seq, ra[1],
+        "the restart under the active record"
+    );
+    assert!(matches!(
+        &seen[1].action,
+        HelperAction::ActivateGeneration { target: nv_stx_config::helper::ActivationTarget::Role(ServiceRole::MetadataTikv), artifact, generation: 0 } if *artifact == digest
+    ));
+    match &seen[2].action {
+        HelperAction::InstallUnit { unit, dropin } => {
+            assert_eq!(unit.as_str(), "nv-stx-tikv.service");
+            assert_eq!(
+                Some(dropin),
+                nv_stx_config::preset::meta_role_default("nv-stx-tikv.service").as_ref()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        &seen[3].action,
+        HelperAction::UnitControl { unit, op: nv_stx_config::helper::UnitOp::Restart, instance_token: Some(_), .. }
+            if unit.as_str() == "nv-stx-tikv.service"
+    ));
+    let actions = broker.actions();
+    let drain = actions
+        .iter()
+        .position(|a| *a == RollAction::Drain)
+        .unwrap();
+    assert_eq!(actions.last(), Some(&RollAction::Resume), "{actions:?}");
+    assert!(drain < actions.len() - 1);
+    assert!(
+        !*broker.evicting.lock().unwrap(),
+        "the scheduler is removed"
+    );
+}
+
+/// OQ-D0-17 (B) slice 3, the gate again at start (SEAM-19 §3.19 step (2)). DENY: planned on a quorum-safe view, but
+/// by the start a store is down (PD's view now a 1+1 cluster): the roll's own gate refuses immediately before the
+/// drain. Nothing is drained, journalled at the boundary, activated, stopped or restarted (the helper took only the
+/// inert `InstallRelease`; no `RoleActivation` record), and the upgrade ends `failed` `DEP_ROLL_QUORUM_UNSAFE`.
+#[test]
+fn a_third_party_runtime_start_whose_gate_fails_now_stops_nothing() {
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-deny");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    h.packages.as_ref().unwrap().set_broker(broker.clone());
+    let digest = ArtifactDigest(sha256(TIKV_RT)).to_string();
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("third-party-runtime", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    *broker.view.lock().unwrap() = gate_view(&["127.0.0.1"], 1);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_ROLL_QUORUM_UNSAFE", "{v}");
+    assert_eq!(helper.verbs(), ["install_release"]);
+    assert!(tikv_activations(&h).is_empty());
+    assert!(
+        !broker.actions().contains(&RollAction::Drain),
+        "{:?}",
+        broker.actions()
+    );
+    assert!(!*broker.evicting.lock().unwrap());
 }
 
 /// Journals one development-verified native dependency at development epoch 7 (the node stays in production at its

@@ -24,6 +24,11 @@
 //!   so the agent, which holds no meta-plane identity (SEAM-13 INV-ID-25), can judge a TiKV or PD member roll. Its
 //!   answer is a [`MetaHealth`] or a refusal ([`decode_health_answer`]); a scoped request's decoder refuses it, and the
 //!   scoped operations' pairing refuses a [`MetaHealth`] answer.
+//! - **Meta roll** (OQ-D0-17 (B) slice 3; SEAM-19 §3.19 steps (3) and (6)): [`BrokerCall::MetaRoll`], also scope-free,
+//!   names one action ([`RollAction`]: read, drain, resume) on one member ([`RollMember`]: a TiKV store by PD store ID or
+//!   a PD member by name). CP-019 executes it against PD with its own credential (drain: PD's evict-leader scheduler for
+//!   the store, or a leadership transfer away from the member; resume: the scheduler removed) and answers the member's
+//!   [`RollState`] read after the action ([`decode_roll_answer`]). Every action is idempotent, so a replay is safe.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -159,6 +164,67 @@ pub enum BrokerCall {
     Scoped(Box<BrokerRequest>),
     /// The meta-health read (OQ-D0-17 (B) slice 1): no principal, no scope, no key or namespace input.
     MetaHealth(MetaHealthRequest),
+    /// A member-roll call (OQ-D0-17 (B) slice 3): read, drain or resume one TiKV store or PD member; no principal and
+    /// no scope.
+    MetaRoll(MetaRollRequest),
+}
+
+/// The member a [`MetaRollRequest`] names, as PD's own view ([`MetaHealth`]) names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollMember {
+    /// A TiKV store, by its PD store ID (≥ 1).
+    Store(u64),
+    /// A PD member, by its name (1..=256 bytes).
+    Pd(String),
+}
+
+/// What a [`MetaRollRequest`] asks CP-019 to do; every action answers the member's [`RollState`] read after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollAction {
+    /// Read only.
+    Read = 1,
+    /// A store: add PD's `evict-leader-scheduler` for it. A PD member: when it is PD's leader, transfer leadership to
+    /// another healthy member. Idempotent.
+    Drain = 2,
+    /// A store: remove the store from PD's `evict-leader-scheduler` when it is there. A PD member: nothing. Idempotent.
+    Resume = 3,
+}
+
+impl RollAction {
+    fn from_wire(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Read),
+            2 => Some(Self::Drain),
+            3 => Some(Self::Resume),
+            _ => None,
+        }
+    }
+}
+
+/// The member-roll call: one action on one member, with the calling span's trace. CP-019 executes it against PD with
+/// its own meta-plane credential (the agent holds none, SEAM-13 INV-ID-25).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaRollRequest {
+    /// The W3C trace context bytes of the calling span, when there is one.
+    pub trace: Option<[u8; 32]>,
+    /// The action.
+    pub action: RollAction,
+    /// The member.
+    pub member: RollMember,
+}
+
+/// A member's roll state as PD reports it, read after the call's action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollState {
+    /// A store: whether PD's `evict-leader-scheduler` lists it. Always `false` for a PD member.
+    pub evicting: bool,
+    /// A store: its leader count (PD's `status.leader_count`). Always 0 for a PD member.
+    pub leader_count: u64,
+    /// PD's current leader's name (1..=256 bytes).
+    pub pd_leader: String,
+    /// A store: PD's record of when its process last started (`status.start_ts`, 1..=256 bytes, opaque: it changes
+    /// when the store starts again). Empty for a PD member.
+    pub store_started: String,
 }
 
 /// The meta-health read: only the calling span's trace. CP-019 answers it from PD, never from a record.
@@ -431,6 +497,8 @@ pub enum BrokerAnswer {
     Counts(VersionCounts),
     /// The meta-health view of a [`BrokerCall::MetaHealth`].
     Health(MetaHealth),
+    /// The roll state of a [`BrokerCall::MetaRoll`].
+    Roll(RollState),
     /// A registered refusal (SEAM-20 code).
     Refused(ErrorCode),
 }
@@ -456,11 +524,37 @@ pub mod pb {
         pub count_versions: Option<CountVersions>,
         #[prost(message, optional, tag = "13")]
         pub meta_health: Option<MetaHealth>,
+        #[prost(message, optional, tag = "14")]
+        pub meta_roll: Option<MetaRoll>,
     }
 
     /// `MetaHealth` (the request operation; no field).
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct MetaHealth {}
+
+    /// `MetaRoll` (OQ-D0-17 (B) slice 3).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct MetaRoll {
+        #[prost(uint32, tag = "1")]
+        pub action: u32,
+        #[prost(uint64, tag = "2")]
+        pub store_id: u64,
+        #[prost(string, tag = "3")]
+        pub pd_member: String,
+    }
+
+    /// `RollStateAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RollStateAnswer {
+        #[prost(bool, tag = "1")]
+        pub evicting: bool,
+        #[prost(uint64, tag = "2")]
+        pub leader_count: u64,
+        #[prost(string, tag = "3")]
+        pub pd_leader: String,
+        #[prost(string, tag = "4")]
+        pub store_started: String,
+    }
 
     /// `MetaHealthAnswer`.
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -569,6 +663,8 @@ pub mod pb {
         pub counts: Option<VersionCounts>,
         #[prost(message, optional, tag = "5")]
         pub health: Option<MetaHealthAnswer>,
+        #[prost(message, optional, tag = "6")]
+        pub roll: Option<RollStateAnswer>,
     }
 
     /// `IndexList`.
@@ -846,7 +942,40 @@ pub fn check_health(h: &MetaHealth) -> Result<(), BrokerReject> {
 pub fn decode_health_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
     match decode_answer(bytes)? {
         a @ (BrokerAnswer::Health(_) | BrokerAnswer::Refused(_)) => Ok(a),
-        BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) => Err(reject(
+        BrokerAnswer::Page(_)
+        | BrokerAnswer::Indexes(_)
+        | BrokerAnswer::Counts(_)
+        | BrokerAnswer::Roll(_) => Err(reject(
+            "the answer is not of the requested operation's kind",
+        )),
+    }
+}
+
+/// A roll state's own bounds: `pd_leader` 1..=256 bytes, `store_started` at most 256 bytes. CP-019 runs it on the
+/// state it read before answering.
+///
+/// # Errors
+/// A [`BrokerReject`] naming the bound broken.
+pub fn check_roll(s: &RollState) -> Result<(), BrokerReject> {
+    // SEAM-03 INV-MD-34: a state naming no PD leader is no state (never read as a default)
+    health_text(&s.pd_leader, "pd_leader is not 1..=256 bytes")?;
+    if s.store_started.len() > HEALTH_TEXT_MAX {
+        return Err(reject("store_started is over 256 bytes"));
+    }
+    Ok(())
+}
+
+/// [`decode_answer`] for a [`BrokerCall::MetaRoll`]: a roll state or a refusal, never another kind.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed roll answer.
+pub fn decode_roll_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
+    match decode_answer(bytes)? {
+        a @ (BrokerAnswer::Roll(_) | BrokerAnswer::Refused(_)) => Ok(a),
+        BrokerAnswer::Page(_)
+        | BrokerAnswer::Indexes(_)
+        | BrokerAnswer::Counts(_)
+        | BrokerAnswer::Health(_) => Err(reject(
             "the answer is not of the requested operation's kind",
         )),
     }
@@ -869,11 +998,17 @@ pub fn check_answer_op(op: &BrokerOp, a: &BrokerAnswer) -> Result<(), BrokerReje
         }
         (
             BrokerOp::ListIndexes(_),
-            BrokerAnswer::Page(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_),
+            BrokerAnswer::Page(_)
+            | BrokerAnswer::Counts(_)
+            | BrokerAnswer::Health(_)
+            | BrokerAnswer::Roll(_),
         )
         | (
             BrokerOp::CountVersions(_),
-            BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_) | BrokerAnswer::Health(_),
+            BrokerAnswer::Page(_)
+            | BrokerAnswer::Indexes(_)
+            | BrokerAnswer::Health(_)
+            | BrokerAnswer::Roll(_),
         ) => Err(reject(
             "the answer is not of the requested operation's kind",
         )),
@@ -905,7 +1040,10 @@ pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), Bro
     let p = match a {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(_) => return Ok(()),
-        BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_) => {
+        BrokerAnswer::Indexes(_)
+        | BrokerAnswer::Counts(_)
+        | BrokerAnswer::Health(_)
+        | BrokerAnswer::Roll(_) => {
             return Err(reject(
                 "the answer is not of the requested operation's kind",
             ));
@@ -988,6 +1126,7 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
         list_indexes,
         count_versions,
         meta_health: None,
+        meta_roll: None,
     };
     let bytes = w.encode_to_vec();
     if bytes.len() > REQUEST_MAX as usize {
@@ -1005,6 +1144,32 @@ pub fn encode_meta_health_request(r: &MetaHealthRequest) -> Vec<u8> {
         ..pb::BrokerRequest::default()
     }
     .encode_to_vec()
+}
+
+/// Encodes a member-roll call: its action, its one member and, when set, the trace; no principal, scope or other
+/// operation.
+///
+/// # Errors
+/// A [`BrokerReject`] for a store ID 0 or a PD member name that is not 1..=256 bytes.
+pub fn encode_meta_roll_request(r: &MetaRollRequest) -> Result<Vec<u8>, BrokerReject> {
+    let (store_id, pd_member) = match &r.member {
+        RollMember::Store(0) => return Err(reject("store id is 0")),
+        RollMember::Store(id) => (*id, String::new()),
+        RollMember::Pd(name) => {
+            health_text(name, "pd_member is not 1..=256 bytes")?;
+            (0, name.clone())
+        }
+    };
+    Ok(pb::BrokerRequest {
+        trace: r.trace.map(|t| t.to_vec()).unwrap_or_default(),
+        meta_roll: Some(pb::MetaRoll {
+            action: r.action as u32,
+            store_id,
+            pd_member,
+        }),
+        ..pb::BrokerRequest::default()
+    }
+    .encode_to_vec())
 }
 
 fn trace_of(t: &[u8]) -> Result<Option<[u8; 32]>, BrokerReject> {
@@ -1027,6 +1192,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
     match decode_call(bytes)? {
         BrokerCall::Scoped(r) => Ok(*r),
         BrokerCall::MetaHealth(_) => Err(reject("meta_health is not a scoped request")),
+        BrokerCall::MetaRoll(_) => Err(reject("meta_roll is not a scoped request")),
     }
 }
 
@@ -1040,6 +1206,34 @@ pub fn decode_call(bytes: &[u8]) -> Result<BrokerCall, BrokerReject> {
         return Err(reject("request over its bound"));
     }
     let w = pb::BrokerRequest::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    if let Some(r) = w.meta_roll {
+        // SEAM-03 INV-MD-34: exactly one operation; the roll call takes no scope input, so none may be sent
+        if w.search.is_some()
+            || w.list_indexes.is_some()
+            || w.count_versions.is_some()
+            || w.meta_health.is_some()
+        {
+            return Err(reject("more than one operation"));
+        }
+        if !(w.principal.is_empty() && w.tenant.is_empty() && w.namespace.is_empty()) {
+            return Err(reject("meta_roll carries a principal or a scope"));
+        }
+        let action =
+            RollAction::from_wire(r.action).ok_or_else(|| reject("unknown roll action"))?;
+        let member = match (r.store_id, r.pd_member.is_empty()) {
+            (0, false) => {
+                health_text(&r.pd_member, "pd_member is not 1..=256 bytes")?;
+                RollMember::Pd(r.pd_member)
+            }
+            (id, true) if id != 0 => RollMember::Store(id),
+            _ => return Err(reject("not exactly one of store_id and pd_member")),
+        };
+        return Ok(BrokerCall::MetaRoll(MetaRollRequest {
+            trace: trace_of(&w.trace)?,
+            action,
+            member,
+        }));
+    }
     if w.meta_health.is_some() {
         // SEAM-03 INV-MD-34: exactly one operation; the meta-health read takes no scope input, so none may be sent
         if w.search.is_some() || w.list_indexes.is_some() || w.count_versions.is_some() {
@@ -1192,6 +1386,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                 indexes: None,
                 counts: None,
                 health: None,
+                roll: None,
             }
         }
         BrokerAnswer::Counts(n) => {
@@ -1209,6 +1404,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                     delete_markers: n.delete_markers,
                 }),
                 health: None,
+                roll: None,
             }
         }
         BrokerAnswer::Health(h) => {
@@ -1263,6 +1459,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                 }),
                 counts: None,
                 health: None,
+                roll: None,
             }
         }
         BrokerAnswer::Refused(c) => pb::BrokerAnswer {
@@ -1271,7 +1468,20 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
             indexes: None,
             counts: None,
             health: None,
+            roll: None,
         },
+        BrokerAnswer::Roll(r) => {
+            check_roll(r)?;
+            pb::BrokerAnswer {
+                roll: Some(pb::RollStateAnswer {
+                    evicting: r.evicting,
+                    leader_count: r.leader_count,
+                    pd_leader: r.pd_leader.clone(),
+                    store_started: r.store_started.clone(),
+                }),
+                ..pb::BrokerAnswer::default()
+            }
+        }
     };
     let bytes = w.encode_to_vec();
     if bytes.len() > ANSWER_MAX as usize {
@@ -1289,6 +1499,26 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
         return Err(reject("answer over its bound"));
     }
     let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    if let Some(r) = w.roll {
+        if w.page.is_some()
+            || w.indexes.is_some()
+            || w.counts.is_some()
+            || w.health.is_some()
+            || w.refused != 0
+        {
+            return Err(reject(
+                "not exactly one of page, indexes, counts, health, roll and refused",
+            ));
+        }
+        let roll = RollState {
+            evicting: r.evicting,
+            leader_count: r.leader_count,
+            pd_leader: r.pd_leader,
+            store_started: r.store_started,
+        };
+        check_roll(&roll)?;
+        return Ok(BrokerAnswer::Roll(roll));
+    }
     if let Some(h) = w.health {
         if w.page.is_some() || w.indexes.is_some() || w.counts.is_some() || w.refused != 0 {
             return Err(reject(

@@ -226,3 +226,198 @@ fn every_failure_is_an_error_never_a_view() {
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     drop(silent);
 }
+
+/// A stand-in PD for the roll (OQ-D0-17 (B) slice 3): its leader, the evict-leader scheduler's stores and store 7's
+/// leader count, mutated by the calls the roll sends; every call is recorded.
+struct FakePd {
+    leader: String,
+    healthy: Vec<(&'static str, bool)>,
+    evict: std::collections::BTreeSet<u64>,
+    leaders: u64,
+    calls: Vec<String>,
+}
+
+impl FakePd {
+    fn new() -> Self {
+        Self {
+            leader: "pd-1".into(),
+            healthy: vec![("pd-1", true), ("pd-2", false), ("pd-3", true)],
+            evict: std::collections::BTreeSet::new(),
+            leaders: 4,
+            calls: Vec::new(),
+        }
+    }
+
+    fn call(&mut self, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+        self.calls.push(format!("{method} {path}"));
+        let members: Vec<String> = self
+            .healthy
+            .iter()
+            .map(|(n, h)| {
+                format!(r#"{{"name":"{n}","client_urls":["http://127.0.0.1:1"],"health":{h}}}"#)
+            })
+            .collect();
+        match (method, path) {
+            ("GET", LEADER) => Ok(format!(r#"{{"name":"{}","member_id":1}}"#, self.leader)),
+            ("GET", HEALTH) => Ok(format!("[{}]", members.join(","))),
+            ("GET", SCHEDULERS) => Ok(if self.evict.is_empty() {
+                r#"["balance-leader-scheduler"]"#.into()
+            } else {
+                r#"["balance-leader-scheduler","evict-leader-scheduler"]"#.into()
+            }),
+            ("GET", EVICT_LIST) if !self.evict.is_empty() => {
+                let ids: Vec<String> = self.evict.iter().map(|i| format!(r#""{i}":[]"#)).collect();
+                Ok(format!(
+                    r#"{{"store-id-ranges":{{{}}},"batch":3}}"#,
+                    ids.join(",")
+                ))
+            }
+            ("GET", p) if p == format!("{STORE}/7") => Ok(format!(
+                r#"{{"store":{{"id":7,"state_name":"Up"}},"status":{{"leader_count":{},"start_ts":"2026-11-20T10:00:00Z"}}}}"#,
+                self.leaders
+            )),
+            ("POST", SCHEDULERS) => {
+                let v: Value = serde_json::from_str(body.unwrap_or_default()).unwrap();
+                assert_eq!(v["name"], "evict-leader-scheduler");
+                self.evict.insert(v["store_id"].as_u64().unwrap());
+                self.leaders = 0;
+                Ok("The scheduler is created.".into())
+            }
+            ("DELETE", p) if p == format!("{SCHEDULERS}/evict-leader-scheduler-7") => {
+                self.evict.remove(&7);
+                Ok("The scheduler is removed.".into())
+            }
+            ("POST", p) if p.starts_with("/pd/api/v1/leader/transfer/") => {
+                self.leader = p.rsplit('/').next().unwrap().to_owned();
+                Ok("The transfer command is submitted.".into())
+            }
+            _ => Err("status 404".into()),
+        }
+    }
+}
+
+fn roll(pd: &mut FakePd, action: RollAction, member: RollMember) -> Result<RollState, String> {
+    let req = MetaRollRequest {
+        trace: None,
+        action,
+        member,
+    };
+    run_roll(|m, p, b| pd.call(m, p, b), &req)
+}
+
+#[test]
+fn a_store_drain_and_resume_are_idempotent() {
+    let mut pd = FakePd::new();
+    let s = roll(&mut pd, RollAction::Read, RollMember::Store(7)).unwrap();
+    assert_eq!(
+        (s.evicting, s.leader_count, s.pd_leader.as_str()),
+        (false, 4, "pd-1")
+    );
+    assert!(
+        pd.calls.iter().all(|c| c.starts_with("GET ")),
+        "{:?}",
+        pd.calls
+    );
+    let s = roll(&mut pd, RollAction::Drain, RollMember::Store(7)).unwrap();
+    assert_eq!((s.evicting, s.leader_count), (true, 0));
+    // a replayed drain adds nothing
+    pd.calls.clear();
+    let s = roll(&mut pd, RollAction::Drain, RollMember::Store(7)).unwrap();
+    assert!(s.evicting);
+    assert!(
+        !pd.calls.iter().any(|c| c.starts_with("POST")),
+        "{:?}",
+        pd.calls
+    );
+    let s = roll(&mut pd, RollAction::Resume, RollMember::Store(7)).unwrap();
+    assert!(!s.evicting);
+    // a replayed resume removes nothing
+    pd.calls.clear();
+    let s = roll(&mut pd, RollAction::Resume, RollMember::Store(7)).unwrap();
+    assert!(!s.evicting);
+    assert!(
+        !pd.calls.iter().any(|c| c.starts_with("DELETE")),
+        "{:?}",
+        pd.calls
+    );
+}
+
+#[test]
+fn a_pd_drain_moves_the_leadership_only_off_the_member() {
+    let mut pd = FakePd::new();
+    // not the leader: nothing is written
+    let s = roll(&mut pd, RollAction::Drain, RollMember::Pd("pd-3".into())).unwrap();
+    assert_eq!(s.pd_leader, "pd-1");
+    assert!(
+        !pd.calls.iter().any(|c| c.starts_with("POST")),
+        "{:?}",
+        pd.calls
+    );
+    // the leader: to the first healthy other member by name (pd-2 is unhealthy)
+    let s = roll(&mut pd, RollAction::Drain, RollMember::Pd("pd-1".into())).unwrap();
+    assert_eq!(
+        (s.pd_leader.as_str(), s.evicting, s.leader_count),
+        ("pd-3", false, 0)
+    );
+    // DENY: no other healthy member is refused, never a transfer to an unhealthy one
+    let mut pd = FakePd::new();
+    pd.healthy = vec![("pd-1", true), ("pd-2", false), ("pd-3", false)];
+    let e = roll(&mut pd, RollAction::Drain, RollMember::Pd("pd-1".into())).unwrap_err();
+    assert!(e.contains("no other healthy PD member"), "{e}");
+    assert_eq!(pd.leader, "pd-1");
+}
+
+#[test]
+fn a_roll_fails_closed_on_any_unreadable_answer() {
+    // an unknown store is no state
+    let mut pd = FakePd::new();
+    assert!(roll(&mut pd, RollAction::Read, RollMember::Store(8)).is_err());
+    // another store's row, or a status with no leader_count or no start mark, is refused
+    let ts = r#""start_ts":"2026-11-20T10:00:00Z""#;
+    assert!(
+        parse_store_status(
+            &format!(r#"{{"store":{{"id":9}},"status":{{"leader_count":0,{ts}}}}}"#),
+            7
+        )
+        .is_err()
+    );
+    assert!(
+        parse_store_status(&format!(r#"{{"store":{{"id":7}},"status":{{{ts}}}}}"#), 7).is_err()
+    );
+    assert!(parse_store_status(r#"{"store":{"id":7},"status":{"leader_count":0}}"#, 7).is_err());
+    assert!(
+        parse_store_status(
+            r#"{"store":{"id":7},"status":{"leader_count":0,"start_ts":""}}"#,
+            7
+        )
+        .is_err()
+    );
+    assert_eq!(
+        parse_store_status(
+            &format!(r#"{{"store":{{"id":7}},"status":{{"leader_count":0,{ts}}}}}"#),
+            7
+        ),
+        Ok((0, "2026-11-20T10:00:00Z".to_owned()))
+    );
+    assert!(parse_has_evict_leader(r#"{"a":1}"#).is_err());
+    assert!(parse_has_evict_leader("[1]").is_err());
+    assert!(parse_evict_lists(r#"{"batch":3}"#, 7).is_err());
+    assert!(parse_leader(r#"{"member_id":1}"#).is_err());
+    // a write PD refuses is the roll's error
+    let e = run_roll(
+        |m, _p, _b| {
+            if m == "GET" {
+                Ok(r#"["balance-leader-scheduler"]"#.to_owned())
+            } else {
+                Err("status 500".to_owned())
+            }
+        },
+        &MetaRollRequest {
+            trace: None,
+            action: RollAction::Drain,
+            member: RollMember::Store(7),
+        },
+    )
+    .unwrap_err();
+    assert!(e.starts_with("POST /pd/api/v1/schedulers"), "{e}");
+}

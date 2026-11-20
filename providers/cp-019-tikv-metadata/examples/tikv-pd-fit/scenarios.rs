@@ -2624,6 +2624,17 @@ pub(crate) fn connect_and_run(
     limit: Duration,
     probe: Option<&ServerProbe<'_>>,
 ) -> Vec<Outcome> {
+    connect_and_run_endpoints(&[pd.to_owned()], tls, limit, probe)
+}
+
+/// [`connect_and_run`] against a cluster of several PD endpoints (OQ-D0-17 (B) slice 3: the 3 PD + 3 TiKV roll test
+/// reruns the SEAM-03 scenarios after its rolls): every client is given all of `pds`.
+pub(crate) fn connect_and_run_endpoints(
+    pds: &[String],
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    limit: Duration,
+    probe: Option<&ServerProbe<'_>>,
+) -> Vec<Outcome> {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2635,7 +2646,7 @@ pub(crate) fn connect_and_run(
         let connect = || {
             let cfg =
                 nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
-            TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+            TransactionClient::new_with_config(pds.to_vec(), cfg)
         };
         let all = async {
             match (connect().await, connect().await) {
@@ -2647,7 +2658,7 @@ pub(crate) fn connect_and_run(
                     if std::env::var("NV_STX_FIT_ONLY").is_err() {
                         out.push((
                             "s_mv_metadata_value_sealing",
-                            Box::pin(s_mv_metadata_value_sealing(pd, tls, &raw)).await,
+                            Box::pin(s_mv_metadata_value_sealing(pds, tls, &raw)).await,
                         ));
                     }
                     out
@@ -2713,7 +2724,7 @@ async fn namespace_pairs(
 ///   (`MD_AUTHORITY_UNAVAILABLE`), and nothing is stored; a sealed head copied raw under another key fails to open
 ///   (`MD_VALUE_MALFORMED`).
 async fn s_mv_metadata_value_sealing(
-    pd: &str,
+    pds: &[String],
     tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
     raw: &TransactionClient,
 ) -> Result<(), String> {
@@ -2727,7 +2738,7 @@ async fn s_mv_metadata_value_sealing(
 
     let connect = || async {
         let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
-        TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+        TransactionClient::new_with_config(pds.to_vec(), cfg)
             .await
             .map_err(|e| format!("connect: {e}"))
     };
@@ -5328,7 +5339,8 @@ async fn s46_declare_cluster_member(
             .ok_or("1. no record after the create")?;
         let created = ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: 1,
+            // #3047 SKEW-STALE-READ: `declared_record` creates the record at the windowless floor
+            protocol_floor: nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL,
             created_on_empty: false,
             members: vec![Member::declared_api(n[0])],
         };
@@ -9191,6 +9203,7 @@ async fn s34_ask(
         BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
         BrokerAnswer::Counts(_) => Err("answer: version counts answering a search".to_owned()),
         BrokerAnswer::Health(_) => Err("answer: a meta-health view answering a search".to_owned()),
+        BrokerAnswer::Roll(_) => Err("answer: a roll state answering a search".to_owned()),
     }
 }
 

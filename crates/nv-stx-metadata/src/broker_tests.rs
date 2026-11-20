@@ -286,6 +286,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: None,
         counts: None,
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&both.encode_to_vec()).is_err());
     // a page and an index list together, and an index list beside a refusal
@@ -295,6 +296,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: Some(pb::IndexList::default()),
         counts: None,
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&page_and_list.encode_to_vec()).is_err());
     let list_and_refusal = pb::BrokerAnswer {
@@ -303,6 +305,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: Some(pb::IndexList::default()),
         counts: None,
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&list_and_refusal.encode_to_vec()).is_err());
     let odd = pb::BrokerAnswer {
@@ -311,6 +314,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: None,
         counts: None,
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&odd.encode_to_vec()).is_err());
     // S4.2 C1: counts beside a page or a refusal, and counts read at timestamp 0
@@ -326,6 +330,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: None,
         counts: Some(counts()),
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&page_and_counts.encode_to_vec()).is_err());
     let counts_and_refusal = pb::BrokerAnswer {
@@ -334,6 +339,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: None,
         counts: Some(counts()),
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&counts_and_refusal.encode_to_vec()).is_err());
     let at_zero = pb::BrokerAnswer {
@@ -345,6 +351,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             ..counts()
         }),
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&at_zero.encode_to_vec()).is_err());
     let zero_bucket = pb::BrokerAnswer {
@@ -356,6 +363,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             ..counts()
         }),
         health: None,
+        roll: None,
     };
     assert!(decode_answer(&zero_bucket.encode_to_vec()).is_err());
     let good = pb::BrokerAnswer {
@@ -364,6 +372,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         indexes: None,
         counts: Some(counts()),
         health: None,
+        roll: None,
     };
     match decode_answer(&good.encode_to_vec()).unwrap() {
         BrokerAnswer::Counts(c) => {
@@ -668,4 +677,122 @@ fn the_meta_health_view_is_bounded_and_paired() {
     let mut w = pb::BrokerAnswer::decode(bytes.as_slice()).unwrap();
     w.page = Some(pb::SearchPage::default());
     assert!(decode_answer(&w.encode_to_vec()).is_err());
+}
+
+/// OQ-D0-17 (B) slice 3: the member-roll call. The bytes are written by hand from md-broker.v1.proto (field 14,
+/// length-delimited; inside it 1 varint, 2 varint, 3 string), an oracle independent of prost.
+#[test]
+fn the_meta_roll_call_carries_no_scope_and_one_member() {
+    // drain store 7: 0x72 = field 14 wire type 2; 0x08 0x02 action 2; 0x10 0x07 store_id 7
+    let drain = [0x72, 0x04, 0x08, 0x02, 0x10, 0x07];
+    let want = MetaRollRequest {
+        trace: None,
+        action: RollAction::Drain,
+        member: RollMember::Store(7),
+    };
+    assert_eq!(
+        decode_call(&drain).unwrap(),
+        BrokerCall::MetaRoll(want.clone())
+    );
+    assert_eq!(encode_meta_roll_request(&want).unwrap(), drain);
+    // read PD member "pd-2": 0x08 0x01 action 1; 0x1a 0x04 "pd-2"
+    let read = [0x72, 0x08, 0x08, 0x01, 0x1a, 0x04, b'p', b'd', b'-', b'2'];
+    let want = MetaRollRequest {
+        trace: None,
+        action: RollAction::Read,
+        member: RollMember::Pd("pd-2".into()),
+    };
+    assert_eq!(
+        decode_call(&read).unwrap(),
+        BrokerCall::MetaRoll(want.clone())
+    );
+    assert_eq!(encode_meta_roll_request(&want).unwrap(), read);
+    // never a scoped request
+    assert!(decode_request(&drain).is_err());
+    // refused: an unknown action, both members, neither, a scope, a second operation
+    for (why, bad) in [
+        ("action 4", vec![0x72, 0x04, 0x08, 0x04, 0x10, 0x07]),
+        ("action 0", vec![0x72, 0x02, 0x10, 0x07]),
+        (
+            "both members",
+            vec![0x72, 0x07, 0x08, 0x02, 0x10, 0x07, 0x1a, 0x01, b'p'],
+        ),
+        ("neither member", vec![0x72, 0x02, 0x08, 0x02]),
+        (
+            "a principal",
+            [vec![0x0a, 0x10], vec![1u8; 16], drain.to_vec()].concat(),
+        ),
+        (
+            "and meta_health",
+            [drain.to_vec(), vec![0x6a, 0x00]].concat(),
+        ),
+    ] {
+        assert!(decode_call(&bad).is_err(), "{why}");
+    }
+    // the writer refuses what the reader would
+    let bad = |member| MetaRollRequest {
+        trace: None,
+        action: RollAction::Resume,
+        member,
+    };
+    assert!(encode_meta_roll_request(&bad(RollMember::Store(0))).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Pd(String::new()))).is_err());
+    assert!(encode_meta_roll_request(&bad(RollMember::Pd("x".repeat(257)))).is_err());
+}
+
+#[test]
+fn the_roll_state_is_bounded_and_paired() {
+    // 0x32 = answer field 6 wire type 2; 0x08 0x01 evicting; 0x10 0x03 leader_count 3; 0x1a 0x04 "pd-1";
+    // 0x22 0x02 store_started "t1"
+    let bytes = [
+        0x32, 0x0e, 0x08, 0x01, 0x10, 0x03, 0x1a, 0x04, b'p', b'd', b'-', b'1', 0x22, 0x02, b't',
+        b'1',
+    ];
+    let want = RollState {
+        evicting: true,
+        leader_count: 3,
+        pd_leader: "pd-1".into(),
+        store_started: "t1".into(),
+    };
+    assert_eq!(
+        decode_answer(&bytes).unwrap(),
+        BrokerAnswer::Roll(want.clone())
+    );
+    assert_eq!(
+        encode_answer(&BrokerAnswer::Roll(want.clone())).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        decode_roll_answer(&bytes).unwrap(),
+        BrokerAnswer::Roll(want.clone())
+    );
+    // only a roll or a refusal answers the roll call, and a roll answers no other call
+    let refused = encode_answer(&BrokerAnswer::Refused(err::ERR_INTERNAL)).unwrap();
+    assert!(decode_roll_answer(&refused).is_ok());
+    let health = encode_answer(&BrokerAnswer::Health(health())).unwrap();
+    assert!(decode_roll_answer(&health).is_err());
+    assert!(decode_health_answer(&bytes).is_err());
+    assert!(
+        check_answer_op(
+            &BrokerOp::ListIndexes(ListIndexes {
+                bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+            }),
+            &BrokerAnswer::Roll(want.clone())
+        )
+        .is_err()
+    );
+    // no PD leader, or a roll beside another answer, is refused both ways
+    let long = RollState {
+        store_started: "s".repeat(257),
+        ..want.clone()
+    };
+    assert!(encode_answer(&BrokerAnswer::Roll(long)).is_err());
+    let empty = RollState {
+        pd_leader: String::new(),
+        ..want
+    };
+    assert!(encode_answer(&BrokerAnswer::Roll(empty)).is_err());
+    assert!(decode_answer(&[0x32, 0x02, 0x08, 0x01]).is_err());
+    let beside = [bytes.to_vec(), vec![0x10, 0x01]].concat();
+    assert!(decode_answer(&beside).is_err());
 }

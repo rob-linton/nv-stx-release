@@ -1,0 +1,853 @@
+//! OQ-D0-17 (B) slice 3, the ALLOW evidence (design note §3): the rolling upgrade of one TiKV store and one PD member
+//! on a real 3 PD + 3 TiKV cluster (`max-replicas` 3) of the pinned x86_64 v8.5.8, over run-scoped meta-plane mTLS.
+//! Real-store evidence, never a mock (INV-MD-46); level generic-host (an x86_64 builder, not a card, not the bed: the
+//! card and the bed are 1+1 and refuse every roll by design).
+//!
+//! `meta_roll_on_pinned_3pd_3tikv` is `#[ignore]` (it downloads the pinned PD/TiKV and starts six processes): run it with
+//! `cargo test -p nv-stx-cp-019-tikv-metadata --all-features --test meta_roll_3x3 -- --ignored --nocapture`.
+//! - **What drives the roll.** The member-roll state machine nv-stx-agent runs (`nv_stx_topology::meta_roll::run`),
+//!   over ports wired to CP-019 itself: PD's view from CP-019's meta-health reader and every drain, resume and state
+//!   read from CP-019's roll call (`MetaHealthReader::roll`), each answer crossing the broker codec. The helper is a
+//!   stand-in that really restarts the member's process (SIGTERM, then the same binary and configuration again), and
+//!   the journal is an in-memory list of the boundary records. All six members listen on 127.0.0.1, so the local member
+//!   is marked by its exact address (the agent marks it by IP; on one host every member would match).
+//! - **Steps.** Roll TiKV store A (ALLOW), then PD's current leader (ALLOW: its drain transfers the leadership first).
+//!   Then crash mid-roll: after the drain (before the boundary) of store B, and after the restart of store C; each
+//!   resume (from the journalled phase alone, PD re-read) finishes `Activated` with the scheduler removed. Then a roll
+//!   whose restart leaves the member down: it fails cleanly (`NotReady`), the scheduler is still removed, and the
+//!   cluster keeps serving. A write+read round trip (the `bed-meta-probe` shape, a key outside nv-stx's key format)
+//!   runs every 250 ms on its own client through all of it and must never fail. Last, the SEAM-03 conformance scenarios
+//!   of `tikv_authority.rs` run against the same cluster through every PD endpoint.
+//! - **Harness gate.** As `tikv_authority.rs`: pinned artifacts checked before anything runs, claimed ports, the
+//!   memory floor; a cluster that never becomes whole (3 healthy PD members, 3 Up stores, no region missing a peer) is
+//!   NO DATA, never a pass.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
+
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/config.rs"]
+mod config;
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/health.rs"]
+mod health;
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/pki.rs"]
+mod pki;
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/probe.rs"]
+mod probe;
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/scenarios.rs"]
+mod scenarios;
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/verify.rs"]
+mod verify;
+
+mod real_tikv;
+use real_tikv::{
+    EPHEMERAL_RANGE, MIN_MEM_AVAILABLE, REAL_BAND, RunDir, claim_dir, claim_ports, fetch_pinned,
+    log_tail, mem_floor, no_data, raise_nofile, read_ephemeral, wait_until,
+};
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
+use nv_stx_cp_019_tikv_metadata::meta_health::{MetaHealthReader, READ_BUDGET};
+use nv_stx_metadata::broker::{
+    self, BrokerAnswer, MetaHealth, MetaRollRequest, RollAction, RollMember,
+};
+use nv_stx_topology::meta_quorum::{MemberHealth, MetaQuorumView, MetaRollTarget, StoreHealth};
+use nv_stx_topology::meta_roll::{
+    Activation, MemberState, RollCall, RollEnd, RollFailure, RollLimits, RollPhase, RollPorts, run,
+};
+
+/// The members of each kind.
+const N: usize = 3;
+const SCENARIO_LIMIT: Duration = Duration::from_secs(300);
+/// The roll's bounds here: a read every 500 ms, 60 s for a drain, 120 s for readiness.
+const LIMITS: RollLimits = RollLimits {
+    poll_ms: 500,
+    drain_polls: 120,
+    ready_polls: 240,
+    resume_attempts: 5,
+};
+
+/// One member process: its binary, configuration and log, and the running child.
+struct Member {
+    name: &'static str,
+    exe: PathBuf,
+    cfg: PathBuf,
+    log: PathBuf,
+    child: Option<Child>,
+    /// Its advertised address: a PD member's client URL, a store's `host:port`.
+    addr: String,
+}
+
+impl Member {
+    fn spawn(&mut self) {
+        let c = Command::new(&self.exe)
+            .arg("--config")
+            .arg(&self.cfg)
+            .arg("--log-file")
+            .arg(&self.log)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| no_data(format!("spawn {}: {e}", self.name)));
+        self.child = Some(c);
+    }
+
+    /// SIGTERM, 30 s, then kill; true when it exited.
+    fn stop(&mut self) -> bool {
+        let Some(mut c) = self.child.take() else {
+            return true;
+        };
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(c.id().to_string())
+            .status();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(30) && matches!(c.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+        }
+        c.wait().is_ok()
+    }
+}
+
+/// The 3+3 cluster. Fields drop in order: members stop first, then the TLS files, the port claims, the run directory.
+struct Cluster {
+    pds: Vec<Member>,
+    tikvs: Vec<Member>,
+    tls_dir: Option<pki::TlsDir>,
+    _claims: Vec<real_tikv::PortClaim>,
+    run: RunDir,
+    pd_endpoints: Vec<String>,
+    tls: MetaTls,
+    clients: probe::Clients,
+    artifacts: Vec<serde_json::Value>,
+    /// Every roll call's (call, restarted yet, start mark) seen through the ports, for a failed assertion's message.
+    marks: Vec<String>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for m in self.tikvs.iter_mut().chain(self.pds.iter_mut()) {
+            let _ = m.stop();
+        }
+        drop(self.tls_dir.take());
+    }
+}
+
+impl Cluster {
+    fn reader(&self) -> MetaHealthReader {
+        MetaHealthReader::new(self.pd_endpoints.clone(), MetaLink::Mtls(self.tls.clone()))
+    }
+
+    /// The first PD endpoint that answers `path` with a 200.
+    fn pd_get(&self, path: &str) -> Option<String> {
+        self.pd_endpoints.iter().find_map(|e| {
+            probe::tls_http_get(e.parse().ok()?, path, Arc::clone(&self.clients.health))
+        })
+    }
+
+    fn pd_post(&self, path: &str, body: &str) -> Option<String> {
+        self.pd_endpoints.iter().find_map(|e| {
+            probe::tls_http_post(
+                e.parse().ok()?,
+                path,
+                body,
+                Arc::clone(&self.clients.health),
+            )
+        })
+    }
+}
+
+/// CP-019's view now, whole: 3 healthy PD members, 3 Up stores, `max-replicas` 3, no region down or missing a peer.
+fn whole(reader: &MetaHealthReader) -> Result<MetaHealth, String> {
+    let v = reader
+        .read(Instant::now() + READ_BUDGET)
+        .map_err(|e| format!("no view: {}", e.code()))?;
+    let ok = v.members.len() == N
+        && v.members.iter().all(|m| m.healthy)
+        && v.stores.len() == N
+        && v.stores.iter().all(|s| s.up)
+        && v.max_replicas == 3
+        && v.down_peer_regions == 0
+        && v.miss_peer_regions == 0;
+    if ok {
+        Ok(v)
+    } else {
+        Err(format!("not whole: {v:?}"))
+    }
+}
+
+/// Downloads the pins and starts the cluster; NO DATA on any harness failure.
+fn start(base: &Path) -> Cluster {
+    let platform = verify::host_platform()
+        .filter(|p| **p == verify::LINUX_AMD64)
+        .unwrap_or_else(|| no_data("the x86_64 pins only: not an x86_64 host"));
+    nv_stx_cp_019_tikv_metadata::client::install_crypto_provider()
+        .unwrap_or_else(|e| no_data(format!("crypto provider: {e:?}")));
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .unwrap_or_else(|e| no_data(format!("/proc/meminfo: {e}")));
+    mem_floor(&meminfo, MIN_MEM_AVAILABLE).unwrap_or_else(|e| no_data(e));
+    let mut tagb = [0u8; 4];
+    aws_lc_rs::rand::fill(&mut tagb).unwrap_or_else(|_| no_data("random source"));
+    let tag = format!(
+        "meta-roll-{}-{}",
+        std::process::id(),
+        verify::sha256_hex(&tagb).get(..8).unwrap_or("x")
+    );
+    let run = RunDir::create(base, &tag);
+    let (dl, bin, cfgd) = (run.0.join("dl"), run.0.join("bin"), run.0.join("cfg"));
+    for d in [&dl, &bin, &cfgd] {
+        std::fs::create_dir_all(d).unwrap_or_else(|e| no_data(format!("{}: {e}", d.display())));
+    }
+    let artifacts = fetch_pinned(platform, &dl, &bin);
+    let ephemeral = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap_or_else(|e| no_data(e));
+    let claim_d = claim_dir(Path::new("/tmp")).unwrap_or_else(|e| no_data(e));
+    // per member: PD client, PD peer, TiKV
+    let claims = claim_ports(3 * N, REAL_BAND, ephemeral, &claim_d).unwrap_or_else(|e| no_data(e));
+    let port = |i: usize, k: usize| claims[3 * i + k].port;
+    let pki = pki::RunPki::generate(&tag).unwrap_or_else(|e| no_data(e));
+    let tls_dir = pki::TlsDir::create(&run.0.join("tls")).unwrap_or_else(|e| no_data(e));
+    let files = tls_dir.write(&pki).unwrap_or_else(|e| no_data(e));
+    let (client_cert, client_key) = tls_dir
+        .write_client(&pki.client_meta)
+        .unwrap_or_else(|e| no_data(e));
+    let initial: Vec<String> = (0..N)
+        .map(|i| format!("pd-m{i}=https://127.0.0.1:{}", port(i, 1)))
+        .collect();
+    let endpoints: Vec<String> = (0..N)
+        .map(|i| format!("127.0.0.1:{}", port(i, 0)))
+        .collect();
+    let quoted: Vec<String> = endpoints.iter().map(|e| format!("\"{e}\"")).collect();
+    let mut pds = Vec::new();
+    let mut tikvs = Vec::new();
+    let mut nofile_need = 0;
+    for i in 0..N {
+        let data = run.0.join(format!("data-{i}"));
+        let mut c = config::FitConfig::starting(data.to_str().unwrap());
+        c.pd_client_port = port(i, 0);
+        c.pd_peer_port = port(i, 1);
+        c.tikv_port = port(i, 2);
+        // three stores on one builder: small memory and reserves
+        c.memory_usage_limit = "1536MiB".into();
+        c.block_cache = "256MiB".into();
+        c.raft_engine_memory_limit = "128MiB".into();
+        c.reserve_space = "512MiB".into();
+        c.reserve_raft_space = "256MiB".into();
+        c.tls = Some(files.clone());
+        c.cert_allowed_cn = pki::meta_cns(&tag);
+        c.tikv_status = false;
+        nofile_need = c.open_files_needed();
+        let pd_text = c
+            .render_pd()
+            .replace("name = \"pd-m0\"", &format!("name = \"pd-m{i}\""))
+            .lines()
+            .map(|l| {
+                if l.starts_with("initial-cluster = ") {
+                    format!("initial-cluster = \"{}\"", initial.join(","))
+                } else if l == "max-replicas = 1" {
+                    "max-replicas = 3".to_owned()
+                } else {
+                    l.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tikv_text = c
+            .render_tikv()
+            .lines()
+            .map(|l| {
+                if l.starts_with("endpoints = ") {
+                    format!("endpoints = [{}]", quoted.join(", "))
+                } else {
+                    l.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loopback = [&pd_text, &tikv_text].iter().all(|t| {
+            t.lines()
+                .filter(|l| {
+                    l.contains("://") || l.starts_with("addr") || l.starts_with("endpoints")
+                })
+                .all(|l| !l.contains(':') || l.contains("127.0.0.1"))
+        });
+        assert!(
+            loopback && pd_text.contains("max-replicas = 3"),
+            "REFUSED: a rendered listener is not on 127.0.0.1; nothing was run"
+        );
+        for d in [c.pd_dir(), c.tikv_dir()] {
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| no_data(e));
+        }
+        let (pc, tc) = (
+            cfgd.join(format!("pd-{i}.toml")),
+            cfgd.join(format!("tikv-{i}.toml")),
+        );
+        std::fs::write(&pc, pd_text).unwrap_or_else(|e| no_data(e));
+        std::fs::write(&tc, tikv_text).unwrap_or_else(|e| no_data(e));
+        pds.push(Member {
+            name: "pd-server",
+            exe: bin.join("pd-server"),
+            cfg: pc,
+            log: run.0.join(format!("pd-{i}.log")),
+            child: None,
+            addr: format!("https://127.0.0.1:{}", port(i, 0)),
+        });
+        tikvs.push(Member {
+            name: "tikv-server",
+            exe: bin.join("tikv-server"),
+            cfg: tc,
+            log: run.0.join(format!("tikv-{i}.log")),
+            child: None,
+            addr: format!("127.0.0.1:{}", port(i, 2)),
+        });
+    }
+    raise_nofile(nofile_need).unwrap_or_else(|e| no_data(e));
+    let tls = MetaTls {
+        ca: MetaCaBundle::from_meta_plane_pem(PathBuf::from(&files.ca)),
+        cert: PathBuf::from(client_cert),
+        key: PathBuf::from(client_key),
+    };
+    let clients = probe::Clients::new(&pki).unwrap_or_else(|e| no_data(e));
+    let mut cl = Cluster {
+        pds,
+        tikvs,
+        tls_dir: Some(tls_dir),
+        _claims: claims,
+        run,
+        pd_endpoints: endpoints,
+        tls,
+        clients,
+        artifacts,
+        marks: Vec::new(),
+    };
+    for m in &mut cl.pds {
+        m.spawn();
+    }
+    let healthy_pds = || {
+        cl.pd_get("/pd/api/v1/health")
+            .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.as_array()
+                    .map(|a| a.len() == N && a.iter().all(|m| m["health"] == true))
+            })
+            .unwrap_or(false)
+    };
+    if wait_until(Duration::from_secs(90), healthy_pds).is_none() {
+        no_data(format!(
+            "3 PD members not healthy in 90 s: {:?}",
+            log_tail(&cl.pds[0].log, 5)
+        ));
+    }
+    let mem = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| format!("/proc/meminfo: {e}"))
+        .and_then(|m| mem_floor(&m, MIN_MEM_AVAILABLE));
+    if let Err(e) = mem {
+        no_data(e);
+    }
+    for m in &mut cl.tikvs {
+        m.spawn();
+    }
+    let reader = cl.reader();
+    if wait_until(Duration::from_secs(180), || whole(&reader).is_ok()).is_none() {
+        no_data(format!(
+            "the 3+3 cluster is not whole in 180 s: {:?}; {:?}",
+            whole(&reader).err(),
+            log_tail(&cl.tikvs[0].log, 5)
+        ));
+    }
+    cl
+}
+
+/// The write+read round trip (the `bed-meta-probe` shape) on its own client and runtime, every 250 ms until stopped:
+/// (attempts, failures with their reasons).
+fn round_trips(
+    pds: Vec<String>,
+    tls: MetaTls,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<(u32, Vec<String>)> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let cfg =
+                nv_stx_cp_019_tikv_metadata::client::client_config(&tls, Duration::from_secs(10));
+            let client = match tikv_client::TransactionClient::new_with_config(pds, cfg).await {
+                Ok(c) => c,
+                Err(e) => return (0, vec![format!("connect: {e}")]),
+            };
+            let (mut n, mut failed) = (0u32, Vec::new());
+            while !stop.load(Ordering::SeqCst) {
+                n += 1;
+                // outside nv-stx's key format (0xFE, never key_format 0x01), deleted by the probe itself
+                let key = [&[0xFE_u8, b'r', b'o', b'l', b'l'][..], &n.to_be_bytes()].concat();
+                let value = n.to_le_bytes().to_vec();
+                let once = async {
+                    let mut w = client
+                        .begin_optimistic()
+                        .await
+                        .map_err(|e| format!("begin: {e}"))?;
+                    w.put(key.clone(), value.clone())
+                        .await
+                        .map_err(|e| format!("put: {e}"))?;
+                    w.commit().await.map_err(|e| format!("commit: {e}"))?;
+                    let mut r = client
+                        .begin_optimistic()
+                        .await
+                        .map_err(|e| format!("begin: {e}"))?;
+                    let got = r.get(key.clone()).await.map_err(|e| format!("get: {e}"))?;
+                    if got.as_deref() != Some(value.as_slice()) {
+                        let _ = r.rollback().await;
+                        return Err("the committed write did not read back".to_owned());
+                    }
+                    r.delete(key.clone())
+                        .await
+                        .map_err(|e| format!("delete: {e}"))?;
+                    r.commit()
+                        .await
+                        .map_err(|e| format!("delete commit: {e}"))?;
+                    Ok::<(), String>(())
+                };
+                match tokio::time::timeout(Duration::from_secs(15), once).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => failed.push(format!("#{n}: {e}")),
+                    Err(_) => failed.push(format!("#{n}: no answer in 15 s")),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            (n, failed)
+        })
+    })
+}
+
+/// Where the stand-in "crashes" (panics), once: the agent dies there and resumes from its journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crash {
+    BeforeBoundary,
+    AfterRestart,
+}
+
+/// The roll's ports over CP-019 and the cluster (module docs).
+struct Ports<'a> {
+    cl: &'a mut Cluster,
+    target: MetaRollTarget,
+    index: usize,
+    member: RollMember,
+    journal: &'a mut Vec<&'static str>,
+    crash: Option<Crash>,
+    /// The restart leaves the member down (the failure case).
+    restart_leaves_down: bool,
+    restarted: bool,
+    calls: Vec<RollCall>,
+}
+
+impl Ports<'_> {
+    fn addr(&self) -> String {
+        match self.target {
+            MetaRollTarget::Tikv => self.cl.tikvs[self.index].addr.clone(),
+            MetaRollTarget::Pd => self.cl.pds[self.index].addr.clone(),
+        }
+    }
+}
+
+impl RollPorts for Ports<'_> {
+    fn view(&mut self) -> Result<MetaQuorumView, String> {
+        // the first read after the restart is the readiness check's: the agent dies before it
+        if self.restarted && self.crash == Some(Crash::AfterRestart) {
+            self.crash = None;
+            panic!("crash after the restart, before readiness");
+        }
+        let h = self
+            .cl
+            .reader()
+            .read(Instant::now() + READ_BUDGET)
+            .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
+        // the view crosses the broker codec, as the agent reads it
+        let h = match broker::decode_health_answer(
+            &broker::encode_answer(&BrokerAnswer::Health(h)).unwrap(),
+        ) {
+            Ok(BrokerAnswer::Health(h)) => h,
+            other => return Err(format!("{other:?}")),
+        };
+        let me = self.addr();
+        Ok(MetaQuorumView {
+            members: h
+                .members
+                .iter()
+                .map(|m| MemberHealth {
+                    local: self.target == MetaRollTarget::Pd && m.client_urls.contains(&me),
+                    healthy: m.healthy,
+                })
+                .collect(),
+            stores: h
+                .stores
+                .iter()
+                .map(|s| StoreHealth {
+                    local: self.target == MetaRollTarget::Tikv && s.address == me,
+                    up: s.up,
+                })
+                .collect(),
+            max_replicas: h.max_replicas,
+            down_peer_regions: h.down_peer_regions,
+            miss_peer_regions: h.miss_peer_regions,
+        })
+    }
+
+    fn call(&mut self, call: RollCall) -> Result<MemberState, String> {
+        self.calls.push(call);
+        let action = match call {
+            RollCall::Read => RollAction::Read,
+            RollCall::Drain => RollAction::Drain,
+            RollCall::Resume => RollAction::Resume,
+        };
+        let req = MetaRollRequest {
+            trace: None,
+            action,
+            member: self.member.clone(),
+        };
+        // the request and the answer cross the broker codec, as on the socket
+        let req = match broker::decode_call(&broker::encode_meta_roll_request(&req).unwrap()) {
+            Ok(broker::BrokerCall::MetaRoll(r)) => r,
+            other => return Err(format!("{other:?}")),
+        };
+        let s = self
+            .cl
+            .reader()
+            .roll(&req, Instant::now() + READ_BUDGET)
+            .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
+        let s = match broker::decode_roll_answer(
+            &broker::encode_answer(&BrokerAnswer::Roll(s)).unwrap(),
+        ) {
+            Ok(BrokerAnswer::Roll(s)) => s,
+            other => return Err(format!("{other:?}")),
+        };
+        let mark = format!(
+            "{call:?} restarted={} mark={}",
+            self.restarted, s.store_started
+        );
+        self.cl.marks.push(mark);
+        Ok(MemberState {
+            evicting: s.evicting,
+            leaders: s.leader_count,
+            pd_leader: matches!(&self.member, RollMember::Pd(n) if *n == s.pd_leader),
+            start_mark: s.store_started,
+        })
+    }
+
+    fn journal_boundary(&mut self) -> Result<(), String> {
+        if self.crash == Some(Crash::BeforeBoundary) {
+            self.crash = None;
+            panic!("crash after the drain, before the boundary");
+        }
+        self.journal.push("activating");
+        Ok(())
+    }
+
+    fn activate(&mut self) -> Activation {
+        // the stand-in helper's ActivateGeneration: the release is the pinned binary already in place
+        self.journal.push("active");
+        Activation::Executed
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        let m = match self.target {
+            MetaRollTarget::Tikv => &mut self.cl.tikvs[self.index],
+            MetaRollTarget::Pd => &mut self.cl.pds[self.index],
+        };
+        if !m.stop() {
+            return Err(format!("{} did not stop", m.name));
+        }
+        if !self.restart_leaves_down {
+            m.spawn();
+        }
+        self.restarted = true;
+        Ok(())
+    }
+
+    fn wait(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// The phase the in-memory journal says (as the agent's `phase_of` reads the role's records).
+fn phase(journal: &[&str]) -> RollPhase {
+    match journal.last() {
+        None => RollPhase::Planned,
+        Some(&"activating") => RollPhase::Activating,
+        Some(&"active") => RollPhase::Active,
+        Some(_) => RollPhase::ActivationFailed,
+    }
+}
+
+/// One roll of `target` member `index`, resumed after each crash from the journal alone: (end, crashes, calls).
+fn roll(
+    cl: &mut Cluster,
+    target: MetaRollTarget,
+    index: usize,
+    crash: Option<Crash>,
+    leave_down: bool,
+    limits: &RollLimits,
+) -> (RollEnd, u32, Vec<RollCall>) {
+    let reader = cl.reader();
+    let h = reader.read(Instant::now() + READ_BUDGET).unwrap();
+    let member = match target {
+        MetaRollTarget::Tikv => RollMember::Store(
+            h.stores
+                .iter()
+                .find(|s| s.address == cl.tikvs[index].addr)
+                .unwrap()
+                .id,
+        ),
+        MetaRollTarget::Pd => RollMember::Pd(format!("pd-m{index}")),
+    };
+    let mut journal = Vec::new();
+    let (mut crashes, mut calls, mut crash) = (0, Vec::new(), crash);
+    loop {
+        let mut p = Ports {
+            cl: &mut *cl,
+            target,
+            index,
+            member: member.clone(),
+            journal: &mut journal,
+            crash,
+            restart_leaves_down: leave_down,
+            restarted: false,
+            calls: Vec::new(),
+        };
+        let start = phase(p.journal);
+        let out = catch_unwind(AssertUnwindSafe(|| run(start, target, &mut p, limits)));
+        calls.extend(p.calls.iter().copied());
+        crash = p.crash;
+        match out {
+            Ok(end) => return (end, crashes, calls),
+            Err(_) => crashes += 1,
+        }
+        assert!(crashes < 3, "the roll keeps crashing");
+    }
+}
+
+/// The store's (evicting, leader count) and PD's leader, read through CP-019.
+fn state_of(cl: &Cluster, member: RollMember) -> (bool, u64, String) {
+    let s = cl
+        .reader()
+        .roll(
+            &MetaRollRequest {
+                trace: None,
+                action: RollAction::Read,
+                member,
+            },
+            Instant::now() + READ_BUDGET,
+        )
+        .unwrap();
+    (s.evicting, s.leader_count, s.pd_leader)
+}
+
+fn store_id(cl: &Cluster, index: usize) -> u64 {
+    let h = cl.reader().read(Instant::now() + READ_BUDGET).unwrap();
+    h.stores
+        .iter()
+        .find(|s| s.address == cl.tikvs[index].addr)
+        .unwrap()
+        .id
+}
+
+#[test]
+#[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts 3 PD + 3 TiKV; run with --ignored"]
+fn meta_roll_on_pinned_3pd_3tikv() {
+    let mut cl = start(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let t0 = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let probe = round_trips(cl.pd_endpoints.clone(), cl.tls.clone(), Arc::clone(&stop));
+    let mut steps = serde_json::Map::new();
+    let reader = cl.reader();
+    let settle = |what: &str| {
+        if wait_until(Duration::from_secs(180), || whole(&reader).is_ok()).is_none() {
+            panic!(
+                "PRODUCT FAILURE: the cluster is not whole after {what}: {:?}",
+                whole(&reader).err()
+            );
+        }
+    };
+
+    // 1. ALLOW: roll TiKV store 0
+    let (end, crashes, calls) = roll(&mut cl, MetaRollTarget::Tikv, 0, None, false, &LIMITS);
+    assert_eq!(
+        (end.clone(), crashes),
+        (RollEnd::Activated, 0),
+        "store 0: {end:?}"
+    );
+    assert_eq!(calls.first(), Some(&RollCall::Drain));
+    assert!(
+        !state_of(&cl, RollMember::Store(store_id(&cl, 0))).0,
+        "the scheduler is removed"
+    );
+    settle("store 0's roll");
+    steps.insert(
+        "tikv_0".into(),
+        serde_json::json!({"end": format!("{end:?}"), "calls": calls.len()}),
+    );
+
+    // 2. ALLOW: roll PD's current leader (the drain transfers the leadership first)
+    let (_, _, leader) = state_of(&cl, RollMember::Pd("pd-m0".into()));
+    let li: usize = leader.trim_start_matches("pd-m").parse().unwrap();
+    let (end, _, _) = roll(&mut cl, MetaRollTarget::Pd, li, None, false, &LIMITS);
+    assert_eq!(end, RollEnd::Activated, "PD leader {leader}");
+    let (_, _, after) = state_of(&cl, RollMember::Pd(leader.clone()));
+    settle("the PD leader's roll");
+    steps.insert(
+        "pd_leader".into(),
+        serde_json::json!({"rolled": leader, "leader_after_drain": after, "end": format!("{end:?}")}),
+    );
+    assert_ne!(after, leader, "the leadership moved off the rolled member");
+
+    // 3. crash after the drain of store 1: the scheduler is in place at the crash, the resume finishes
+    let (end, crashes, calls) = roll(
+        &mut cl,
+        MetaRollTarget::Tikv,
+        1,
+        Some(Crash::BeforeBoundary),
+        false,
+        &LIMITS,
+    );
+    assert_eq!(
+        (end.clone(), crashes),
+        (RollEnd::Activated, 1),
+        "store 1: {end:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| **c == RollCall::Drain).count(),
+        2,
+        "{calls:?}"
+    );
+    assert!(!state_of(&cl, RollMember::Store(store_id(&cl, 1))).0);
+    settle("store 1's crashed roll");
+    steps.insert(
+        "tikv_1_crash_after_drain".into(),
+        serde_json::json!({"end": format!("{end:?}"), "crashes": crashes}),
+    );
+
+    // 4. crash after the restart of store 2: resumed from `active`, re-gated, restarted again, resumed
+    let (end, crashes, _) = roll(
+        &mut cl,
+        MetaRollTarget::Tikv,
+        2,
+        Some(Crash::AfterRestart),
+        false,
+        &LIMITS,
+    );
+    assert_eq!(
+        (end.clone(), crashes),
+        (RollEnd::Activated, 1),
+        "store 2: {end:?}; calls seen: {:?}",
+        cl.marks
+    );
+    assert!(!state_of(&cl, RollMember::Store(store_id(&cl, 2))).0);
+    settle("store 2's crashed roll");
+    steps.insert(
+        "tikv_2_crash_after_restart".into(),
+        serde_json::json!({"end": format!("{end:?}"), "crashes": crashes}),
+    );
+
+    // 5. a restart that leaves store 0 down fails cleanly: NotReady, the scheduler removed, the cluster serving
+    let short = RollLimits {
+        ready_polls: 20,
+        ..LIMITS
+    };
+    let (end, _, _) = roll(&mut cl, MetaRollTarget::Tikv, 0, None, true, &short);
+    let failed = matches!(
+        &end,
+        RollEnd::Failed {
+            failure: RollFailure::NotReady,
+            ..
+        }
+    );
+    let sid = store_id(&cl, 0);
+    let evicting = state_of(&cl, RollMember::Store(sid)).0;
+    cl.tikvs[0].spawn();
+    settle("store 0's failed roll and its manual restart");
+    steps.insert(
+        "tikv_0_left_down".into(),
+        serde_json::json!({"end": format!("{end:?}"), "scheduler_removed": !evicting}),
+    );
+    assert!(failed, "{end:?}");
+    assert!(!evicting, "the scheduler is removed after a failure");
+
+    // 6. the round trip passed throughout
+    stop.store(true, Ordering::SeqCst);
+    let (trips, trip_failures) = probe.join().unwrap();
+
+    // 7. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
+    let pd_get = |p: &str| {
+        cl.pd_get(p)
+            .ok_or_else(|| format!("PD GET {p}: no 200 answer"))
+    };
+    let pd_post = |p: &str, b: &str| {
+        cl.pd_post(p, b)
+            .ok_or_else(|| format!("PD POST {p}: no 200 answer"))
+    };
+    let server = scenarios::ServerProbe {
+        pd_get: &pd_get,
+        pd_post: &pd_post,
+    };
+    let results = scenarios::connect_and_run_endpoints(
+        &cl.pd_endpoints,
+        &cl.tls,
+        SCENARIO_LIMIT,
+        Some(&server),
+    );
+    let healthy = whole(&cl.reader()).is_ok();
+    let (v, reason) = scenarios::verdict(&results, healthy);
+    let cases: serde_json::Map<String, serde_json::Value> = results
+        .iter()
+        .map(|(n, r)| {
+            (
+                (*n).to_owned(),
+                serde_json::Value::String(
+                    r.as_ref()
+                        .map_or_else(|e| format!("fail: {e}"), |()| "pass".into()),
+                ),
+            )
+        })
+        .collect();
+    let evidence = serde_json::json!({
+        "tool": "tests/meta_roll_3x3.rs", "host": "generic-host (x86_64 builder; not a card, not the bed)",
+        "cluster": "3 PD + 3 TiKV, max-replicas 3, run-scoped meta-plane mTLS",
+        "artifacts": cl.artifacts, "steps": steps,
+        "round_trips": trips, "round_trip_failures": trip_failures,
+        "scenarios": cases, "scenarios_verdict": v, "scenarios_reason": reason,
+        "elapsed_s": t0.elapsed().as_secs_f64(),
+    });
+    println!("META-ROLL-3X3-EVIDENCE {evidence}");
+    assert!(trips > 0, "no round trip ran");
+    assert!(
+        trip_failures.is_empty(),
+        "PRODUCT FAILURE: round trips failed: {trip_failures:?}"
+    );
+    match v {
+        "pass" => {}
+        "no-data" => no_data(reason),
+        _ => panic!("PRODUCT FAILURE: SEAM-03 scenarios after the rolls: {reason}"),
+    }
+    for m in cl.tikvs.iter_mut().chain(cl.pds.iter_mut()) {
+        assert!(m.stop(), "{} did not stop", m.name);
+    }
+    assert!(cl.run.remove(), "the run directory was not removed");
+}
