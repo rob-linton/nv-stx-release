@@ -556,6 +556,60 @@ fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the
     )));
 }
 
+/// S2.13 PR-4, `dev.bundles.capture` through checks 6-9. ALLOW: a negotiated `pdk` binding with `dev` delegated, at
+/// the current epoch, is dispatched to the bundle handler with no operation key (a read, XO ruling OQ2). DENY, each
+/// `CON_ACTION_NOT_DELEGATED`: `dev` not delegated, `channel.dev` not negotiated, a `production` binding; and
+/// `CON_MODE_EPOCH_STALE` in `Production` or at another epoch.
+#[test]
+fn dev_bundles_capture_needs_the_dev_group_on_a_pdk_binding_at_the_current_epoch() {
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+
+    use crate::mgmt::console::dev::Handler;
+    let card = DelegationCard::new("deleg-dev-bundles");
+    let req = |id: u8| {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_BUNDLES_CAPTURE_OP.to_owned());
+        r
+    };
+    // ALLOW
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    assert!(matches!(
+        dev_check(&mut a, &req(1), DEV_NOW),
+        Ok(ConsoleOp::Dev(op)) if op.name == DEV_BUNDLES_CAPTURE_OP && op.read && op.handler == Handler::BundleCapture
+    ));
+    // DENY: checks 6 and 7
+    for (role, negotiated, effective) in [
+        (ConsoleRole::Pdk, true, vec![ActionGroup::Observe]),
+        (
+            ConsoleRole::Pdk,
+            false,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (
+            ConsoleRole::Production,
+            true,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+    ] {
+        let mut d = card.dev_auth(role, negotiated);
+        d.effective = effective.clone();
+        assert_eq!(
+            dev_check(&mut d, &req(2), DEV_NOW),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{role:?} negotiated {negotiated} {effective:?}"
+        );
+    }
+    // DENY: check 8, the mode and epoch
+    assert_eq!(
+        dev_check(&mut a, &req(3), (ModeCode::Production, 4)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &req(4), (ModeCode::Development, 5)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+}
+
 /// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes checks 6-9 in group `dev` (a write
 /// carrying its operation key) and every read is answered 200 (the one write, `dev.faults.arm`, is answered by the
 /// WP-D1-11 tests below on both builds), and `dev.capabilities.get` lists exactly the table's names, sorted; an op not
@@ -589,8 +643,16 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list is answered off the channel's task by `dev::dumps` (its tests: mgmt::dev_dumps's)
-        if op.read && op.handler != crate::mgmt::console::dev::Handler::DumpsList {
+        // dev.dumps.list, dev.dumps.fetch and dev.bundles.capture are answered off the channel's task by `dev::dumps` and
+        // `dev::bundle` (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
+        if op.read
+            && !matches!(
+                op.handler,
+                crate::mgmt::console::dev::Handler::DumpsList
+                    | crate::mgmt::console::dev::Handler::DumpsFetch
+                    | crate::mgmt::console::dev::Handler::BundleCapture
+            )
+        {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
             assert_eq!(
                 (resp.http_status, resp.error.is_none()),
@@ -726,6 +788,7 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
             ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
         ]),
     );
     let read = |providers: Option<&ProviderSet>| {
@@ -777,14 +840,22 @@ fn the_processes_list_reads_the_provider_set_at_the_request() {
                 up_for_s: Some(up_for),
             },
             none("nvi-06-dts", "not_installed"),
+            none("nvi-11-bmc", "not_installed"),
         ]
     );
     // no provider set: every hosted instance is not_installed
     assert_eq!(
         read(None).processes,
-        ["cp-005", "cp-006", "cp-020", "cp-023", "nvi-06-dts"]
-            .map(|i| none(i, "not_installed"))
-            .to_vec()
+        [
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "cp-023",
+            "nvi-06-dts",
+            "nvi-11-bmc"
+        ]
+        .map(|i| none(i, "not_installed"))
+        .to_vec()
     );
 }
 
@@ -2381,5 +2452,125 @@ mod storage_faults {
         };
         let d = DevFaultDisarmed::decode(b).unwrap();
         assert_eq!((d.state, d.hits), (FaultDisarmState::Ended, 0));
+    }
+
+    /// nv-stx-storage behind the agent's real storage SCC handle's dial: it answers the `Hello` with a `HelloAck` of
+    /// launch `token_bytes()` offering `dev.faults.v1`, and each fault message with its `FaultResult` (ARMED,
+    /// DISARMED); every fault message that reached it is recorded.
+    struct Answering {
+        reached: Arc<Mutex<Vec<ScBody>>>,
+        answers: VecDeque<Vec<u8>>,
+    }
+
+    impl SccTransport for Answering {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<()> {
+            let answer = match scc::decode_packet(packet).unwrap() {
+                ScBody::Hello(_) => ScBody::HelloAck(HelloAck {
+                    protocol_major: 1,
+                    protocol_minor: 0,
+                    role: i32::from(Role::Storage),
+                    pid: 77,
+                    instance_token: token_bytes(),
+                    loaded_artifact_digest: vec![0xd1; 32],
+                    release_version: "0.1.0".into(),
+                    capabilities: vec![CAP_DEV_FAULTS_V1.to_owned()],
+                }),
+                b @ (ScBody::FaultArm(_) | ScBody::FaultDisarm(_)) => {
+                    let (id, state) = match &b {
+                        ScBody::FaultArm(a) => (a.id.clone(), FaultState::Armed),
+                        ScBody::FaultDisarm(d) => (d.id.clone(), FaultState::Disarmed),
+                        _ => unreachable!(),
+                    };
+                    self.reached.lock().unwrap().push(b);
+                    ScBody::FaultResult(FaultResult {
+                        id,
+                        state: state as i32,
+                        ..FaultResult::default()
+                    })
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            self.answers.push_back(scc::encode_packet(answer).unwrap());
+            Ok(())
+        }
+        fn recv(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(self.answers.pop_front())
+        }
+    }
+
+    /// The agent's one storage launch-token handle (`SupervisorStorageScc`, as `lifecycle::serve` builds it), with no
+    /// launch held, attached as the card's storage-faults end; its dial count and what reached storage.
+    #[allow(clippy::type_complexity)]
+    fn card_with_launch_handle(
+        tag: &str,
+    ) -> (
+        FaultsCard,
+        Arc<crate::mgmt::cluster_session::SupervisorStorageScc>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<ScBody>>>,
+    ) {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let (d, r) = (Arc::clone(&dials), Arc::clone(&reached));
+        let scc = Arc::new(
+            crate::mgmt::cluster_session::SupervisorStorageScc::launched(
+                InstanceToken::from_wire(&token_bytes()).unwrap(),
+                move || {
+                    d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Box::new(Answering {
+                        reached: Arc::clone(&r),
+                        answers: VecDeque::new(),
+                    }) as Box<dyn SccTransport + Send>)
+                },
+            ),
+        );
+        scc.release();
+        let card = FaultsCard::new(tag);
+        card.dev
+            .dev
+            .attach_storage_faults(Arc::clone(&scc) as Arc<dyn StorageFaults>);
+        (card, scc, dials, reached)
+    }
+
+    /// B1 DENY: the storage launch-token handle with no launch held (no storage launched yet) dials nothing, sends
+    /// nothing and the storage arm answers `ERR_DEPENDENCY_UNAVAILABLE`; nothing stays armed.
+    #[test]
+    fn s213_deny_storage_arm_without_a_held_launch_is_dependency_unavailable() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-nolaunch");
+        assert!(!scc.holds_launch());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!(code_of(&resp), Some(err::ERR_DEPENDENCY_UNAVAILABLE));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(reached.lock().unwrap().is_empty());
+        assert_eq!(card.armed(at), 0);
+    }
+
+    /// B1 ALLOW: once the storage launch holds its token on that same handle (`hold`, as `storage_launch` does), the
+    /// storage arm reaches storage (its `FaultArm` with the selector), answers 200, and the disarm reaches it too.
+    #[test]
+    fn s213_allow_storage_arm_reaches_storage_once_the_launch_holds_its_token() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-launch");
+        scc.hold(InstanceToken::from_wire(&token_bytes()).unwrap());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let got = reached.lock().unwrap().clone();
+        assert!(
+            matches!(&got[..], [ScBody::FaultArm(f)] if f.failpoint == "io.w6.before_commit"
+                && f.selector.as_ref().is_some_and(|s| s.key_prefix == b"fp-")),
+            "{got:?}"
+        );
+        assert_eq!(card.armed(at), 1);
+        let resp = card.run(&mut a, &disarm_req(2, 1), at);
+        assert_eq!(resp.http_status, 200);
+        assert!(matches!(
+            reached.lock().unwrap().last(),
+            Some(ScBody::FaultDisarm(_))
+        ));
+        assert_eq!(card.armed(at), 0);
     }
 }

@@ -48,6 +48,10 @@ pub const CLUSTER_MEMBERSHIP_SCHEMA_ID: u16 = 0x033B;
 pub const CLUSTER_MEMBERSHIP_SCHEMA_VERSION: u16 = 1;
 /// The most members one record holds.
 pub const MEMBERS_MAX: usize = 256;
+/// SKEW-STALE-READ: the least `protocol_floor` under which a member entry may carry [`Member::windowless_acks`]. A
+/// binary below it does not know the field and would drop it on any re-encode, so such a binary must never write the
+/// record (its own floor check, M7, refuses a record above its protocol).
+pub const WINDOWLESS_PROTOCOL: u32 = 2;
 
 /// One member's state (design §3 M2 `InstanceMembership`). 0 is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -88,6 +92,34 @@ impl MemberState {
     pub fn declared(self) -> bool {
         matches!(self, Self::DeclaredSeeded | Self::DeclaredApi)
     }
+
+    /// S6.29-P4b: Fenced, Removed, Drained or Declared-api, the states whose member holds no answered, unpublished
+    /// one-sync write (released, a tombstone, drained to nothing, or provably never ran): exactly the set nv-stx-storage's
+    /// `exec::membership::activate` (its `active_check`) lets pass without a live lease. Any other state (Joining,
+    /// Active, Draining, Declared-seeded, an unknown value) may hold one, live or stale.
+    #[must_use]
+    pub fn holds_no_ack(self) -> bool {
+        matches!(
+            self,
+            Self::Fenced | Self::Removed | Self::Drained | Self::DeclaredApi
+        )
+    }
+}
+
+/// S6.29-P4b: whether a cross-node fence (DeleteBucket, a writer-lock change) counts `node`'s NodeWindow row, given the
+/// ClusterMembership record its transaction point-read (`None`: no record, membership off). Without a record every row
+/// counts; with one, a row is ignored only when its node's entry [`MemberState::holds_no_ack`], so the row of a node the
+/// record does not name, or of a may-hold-ack member whose lease is stale, still counts (fail closed).
+#[must_use]
+pub fn window_row_counts(record: Option<&ClusterMembership>, node: &[u8]) -> bool {
+    let Some(rec) = record else {
+        return true;
+    };
+    let Ok(node) = <&[u8; 16]>::try_from(node) else {
+        return true;
+    };
+    rec.member(node)
+        .is_none_or(|m| !m.member_state().holds_no_ack())
 }
 
 /// One member entry.
@@ -108,6 +140,13 @@ pub struct Member {
     /// The generation fenced (state Fenced only, never above `instance_generation`); 0 otherwise.
     #[prost(uint64, tag = "5")]
     pub fenced_at_generation: u64,
+    /// SKEW-STALE-READ (SEAM-03 co-owners' conditions, 18 November 2026): the member may hold answered one-sync PUTs
+    /// that no NodeWindow row lists (a lone product node's windowless one-sync). Only the member's own join writes it
+    /// true, and only as the record's sole member that may hold an ack, under a `protocol_floor` of at least
+    /// [`WINDOWLESS_PROTOCOL`]; after that only the member itself clears it, once every such ack is published. Never
+    /// on a declared entry. proto3 omits `false`, so an entry without it is byte-identical to one written before it.
+    #[prost(bool, tag = "6")]
+    pub windowless_acks: bool,
 }
 
 impl Member {
@@ -126,6 +165,7 @@ impl Member {
             instance_generation: 0,
             protocol: 0,
             fenced_at_generation: 0,
+            windowless_acks: false,
         }
     }
 }
@@ -164,6 +204,9 @@ fn check_member(m: &Member) -> Result<(), MdCodecError> {
         MemberState::DeclaredSeeded | MemberState::DeclaredApi => {
             if m.instance_generation != 0 || m.protocol != 0 {
                 return Err(bad("a declared member carries a generation or protocol"));
+            }
+            if m.windowless_acks {
+                return Err(bad("a declared member carries windowless acks"));
             }
         }
         MemberState::Joining
@@ -204,6 +247,12 @@ impl Body for ClusterMembership {
             if !seen.insert(m.node.as_slice()) {
                 return Err(bad("a node listed twice"));
             }
+        }
+        // SKEW-STALE-READ: windowless acks only under a floor every writer of the record knows the field at
+        if self.protocol_floor < WINDOWLESS_PROTOCOL
+            && self.members.iter().any(|m| m.windowless_acks)
+        {
+            return Err(bad("windowless acks under a protocol floor below 2"));
         }
         Ok(())
     }
@@ -318,6 +367,12 @@ pub fn check_own_change(
                 ) {
                     return Err(deny("the creator's own entry in a state it may not write"));
                 }
+                // SKEW-STALE-READ: windowless acks are declared by a join (the creator's Joining entry) only
+                if m.windowless_acks && m.member_state() != MemberState::Joining {
+                    return Err(deny(
+                        "the creator's own entry declares windowless acks other than as Joining",
+                    ));
+                }
             } else if m.member_state() != MemberState::DeclaredSeeded {
                 return Err(deny(
                     "a record created with another member not Declared-seeded",
@@ -375,6 +430,21 @@ pub fn check_own_change(
         }
         if now.instance_generation < was.instance_generation {
             return Err(deny("the writer lowered its own generation"));
+        }
+    }
+    // SKEW-STALE-READ (the SEAM-03 co-owners' condition 2): false -> true only by a join (Joining over no entry, a
+    // declared one, a Fenced one, or a new generation); after that the member only clears its own flag
+    if now.windowless_acks && !was.is_some_and(|w| w.windowless_acks) {
+        let join = now.member_state() == MemberState::Joining
+            && was.is_none_or(|w| {
+                w.member_state().declared()
+                    || w.member_state() == MemberState::Fenced
+                    || now.instance_generation > w.instance_generation
+            });
+        if !join {
+            return Err(deny(
+                "the writer declared windowless acks other than by a join",
+            ));
         }
     }
     // SEAM-03 INV-MD-16: (S6.23 M9-2b) a drain is the administrator's, with its epoch bump; the node only keeps it
@@ -518,7 +588,8 @@ pub fn declared_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> Admi
     let Some(old) = old else {
         return AdminStep::Write(ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: 1,
+            // SKEW-STALE-READ: a declared lone product node may still join windowless (no regression to two-sync)
+            protocol_floor: WINDOWLESS_PROTOCOL,
             created_on_empty: false,
             members: vec![Member::declared_api(*node)],
         });
@@ -671,6 +742,7 @@ mod tests {
             instance_generation: generation,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         }
     }
 
@@ -1027,7 +1099,8 @@ mod tests {
         assert!(denied(Some(&old), &ok, X));
     }
 
-    /// S6.23 M9-2 ALLOW: with no record, a declare creates one (epoch 1, floor 1, not created on empty) holding only
+    /// S6.23 M9-2 ALLOW: with no record, a declare creates one (epoch 1, floor [`WINDOWLESS_PROTOCOL`] since
+    /// SKEW-STALE-READ, so a declared lone product node may still join windowless; not created on empty) holding only
     /// the node as DeclaredApi; over a record it appends the node and nothing else moves; a node already DeclaredApi is
     /// `Unchanged`; one in any other state is `OtherState`. Every `Write` passes [`check_admin_change`] and the body
     /// rules.
@@ -1040,7 +1113,7 @@ mod tests {
             created,
             ClusterMembership {
                 cluster_epoch: 1,
-                protocol_floor: 1,
+                protocol_floor: WINDOWLESS_PROTOCOL,
                 created_on_empty: false,
                 members: vec![Member::declared_api(Z)],
             }
@@ -1138,13 +1211,16 @@ mod tests {
             members: vec![m],
         };
         for (what, new) in [
-            ("epoch 2", created(2, 1, false, Member::declared_api(Z))),
-            ("floor 2", created(1, 2, false, Member::declared_api(Z))),
+            // SKEW-STALE-READ: a declare creates at floor 2 (WINDOWLESS_PROTOCOL), so floor 1 and floor 3 are the
+            // off-by-one shapes now
+            ("epoch 2", created(2, 2, false, Member::declared_api(Z))),
+            ("floor 1", created(1, 1, false, Member::declared_api(Z))),
+            ("floor 3", created(1, 3, false, Member::declared_api(Z))),
             (
                 "created on empty",
-                created(1, 1, true, Member::declared_api(Z)),
+                created(1, 2, true, Member::declared_api(Z)),
             ),
-            ("a seeded member", created(1, 1, false, Member::seeded(Z))),
+            ("a seeded member", created(1, 2, false, Member::seeded(Z))),
         ] {
             assert!(admin_denied(None, &new), "creation with {what}");
         }
@@ -1409,5 +1485,243 @@ mod tests {
             added.members.push(in_state(joining(X, 1), s));
             assert!(denied(Some(&old), &added, X), "added {s:?}");
         }
+    }
+
+    /// S6.29-P4b: a fence counts every row without a record (DENY: membership off ignores nothing); with one, it skips
+    /// only a Fenced, Removed, Drained or Declared-api member's row (ALLOW), and counts a may-hold-ack member's
+    /// (Joining, Active, Draining, Declared-seeded, Unspecified) and a node the record does not name (DENY, fail
+    /// closed); a node that is not 16 bytes counts.
+    #[test]
+    fn p4b_a_fence_skips_only_the_rows_of_members_that_hold_no_ack() {
+        assert!(window_row_counts(None, &X));
+        let all = [
+            MemberState::Unspecified,
+            MemberState::DeclaredSeeded,
+            MemberState::DeclaredApi,
+            MemberState::Joining,
+            MemberState::Active,
+            MemberState::Draining,
+            MemberState::Drained,
+            MemberState::Fenced,
+            MemberState::Removed,
+        ];
+        for s in all {
+            let rec = record(vec![in_state(joining(X, 1), s)]);
+            let skipped = matches!(
+                s,
+                MemberState::Fenced
+                    | MemberState::Removed
+                    | MemberState::Drained
+                    | MemberState::DeclaredApi
+            );
+            assert_eq!(window_row_counts(Some(&rec), &X), !skipped, "{s:?}");
+            assert_eq!(s.holds_no_ack(), skipped, "{s:?}");
+            assert!(
+                window_row_counts(Some(&rec), &Z),
+                "{s:?}: an unnamed node counts"
+            );
+            assert!(
+                window_row_counts(Some(&rec), &X[..15]),
+                "{s:?}: a short node counts"
+            );
+        }
+    }
+
+    /// The Member entry as written before SKEW-STALE-READ (tags 1..5 only): the byte oracle for tag 6.
+    #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+    struct LegacyMember {
+        #[prost(bytes = "vec", tag = "1")]
+        node: Vec<u8>,
+        #[prost(int32, tag = "2")]
+        state: i32,
+        #[prost(uint64, tag = "3")]
+        instance_generation: u64,
+        #[prost(uint32, tag = "4")]
+        protocol: u32,
+        #[prost(uint64, tag = "5")]
+        fenced_at_generation: u64,
+    }
+
+    fn windowless(m: Member) -> Member {
+        Member {
+            windowless_acks: true,
+            ..m
+        }
+    }
+
+    fn at_floor(floor: u32, members: Vec<Member>) -> ClusterMembership {
+        ClusterMembership {
+            protocol_floor: floor,
+            ..record(members)
+        }
+    }
+
+    /// SKEW-STALE-READ (the SEAM-03 co-owners' condition 3): an entry without the flag encodes byte for byte as the
+    /// entry did before tag 6 existed (proto3 omits `false`), so every stored record and every earlier encoding is
+    /// unchanged; the flag adds exactly `30 01`. A decoder without tag 6 drops it (the fail-open hazard the floor rule
+    /// closes); this decoder round-trips it, through the value codec too, at floor 2.
+    #[test]
+    fn skew_the_windowless_flag_is_wire_additive_and_round_trips() {
+        use prost::Message as _;
+        let m = in_state(joining(X, 2), MemberState::Active);
+        let legacy = LegacyMember {
+            node: X.to_vec(),
+            state: MemberState::Active as i32,
+            instance_generation: 2,
+            protocol: 1,
+            fenced_at_generation: 0,
+        };
+        assert_eq!(
+            m.encode_to_vec(),
+            legacy.encode_to_vec(),
+            "false is byte-identical"
+        );
+        let flagged = windowless(m.clone()).encode_to_vec();
+        let mut expected = legacy.encode_to_vec();
+        expected.extend_from_slice(&[0x30, 0x01]);
+        assert_eq!(flagged, expected, "tag 6, varint, true");
+        // a decoder without tag 6 loses the flag on a re-encode (why a record carrying it needs floor 2)
+        let dropped = LegacyMember::decode(flagged.as_slice())
+            .unwrap()
+            .encode_to_vec();
+        assert_eq!(Member::decode(dropped.as_slice()).unwrap(), m);
+        assert_eq!(
+            Member::decode(flagged.as_slice()).unwrap(),
+            windowless(m.clone())
+        );
+        // the value codec, flag true at floor 2
+        let key = cluster_membership_key().unwrap();
+        let rec = at_floor(2, vec![windowless(joining(X, 2)), Member::seeded(Y)]);
+        let bytes = encode_cluster_membership(&key, &rec, 9).unwrap();
+        assert_eq!(decode_cluster_membership(&key, &bytes).unwrap(), (rec, 9));
+        // and a flag-free record's value bytes do not depend on the field's existence
+        let plain = at_floor(2, vec![joining(X, 2), Member::seeded(Y)]);
+        let a = encode_cluster_membership(&key, &plain, 9).unwrap();
+        assert!(!a.windows(2).any(|w| w == [0x30, 0x01]));
+    }
+
+    /// SKEW-STALE-READ DENY (body rules): the flag on a declared entry, and any flag under a protocol floor below
+    /// [`WINDOWLESS_PROTOCOL`], are malformed (refused by the codec in both directions). ALLOW: the flag on a running
+    /// or Fenced entry at floor 2.
+    #[test]
+    fn skew_the_windowless_flag_needs_floor_2_and_a_running_entry() {
+        let key = cluster_membership_key().unwrap();
+        for bad_rec in [
+            at_floor(2, vec![windowless(Member::seeded(X))]),
+            at_floor(2, vec![windowless(Member::declared_api(X))]),
+            at_floor(1, vec![windowless(joining(X, 2))]),
+        ] {
+            assert!(bad_rec.check().is_err(), "{bad_rec:?}");
+            assert!(encode_cluster_membership(&key, &bad_rec, 1).is_err());
+        }
+        for s in [
+            MemberState::Joining,
+            MemberState::Active,
+            MemberState::Draining,
+            MemberState::Drained,
+        ] {
+            at_floor(2, vec![windowless(in_state(joining(X, 2), s))])
+                .check()
+                .unwrap();
+        }
+        let fenced = Member {
+            state: MemberState::Fenced as i32,
+            fenced_at_generation: 2,
+            ..windowless(joining(X, 2))
+        };
+        at_floor(2, vec![fenced]).check().unwrap();
+    }
+
+    /// SKEW-STALE-READ (the SEAM-03 co-owners' condition 2) DENY: a writer setting another member's flag or clearing
+    /// it; setting its own flag other than by a join (over its own Joining entry at the same generation, over Active,
+    /// as Active on creation or when adding itself as Active). ALLOW: the creator's Joining entry with the flag; a join
+    /// with it over no entry, a declared entry, a Fenced entry, or at a new generation; Joining -> Active keeping it;
+    /// the member clearing its own flag.
+    #[test]
+    fn skew_only_a_join_sets_the_windowless_flag_and_only_its_member_clears_it() {
+        let x = |s: MemberState| in_state(joining(X, 2), s);
+        // DENY: another member's flag, either way
+        let old = at_floor(2, vec![x(MemberState::Active), joining(Y, 4)]);
+        let mut set_other = old.clone();
+        set_other.members[1].windowless_acks = true;
+        assert!(denied(Some(&old), &set_other, X), "set another's flag");
+        let old_flagged = at_floor(2, vec![x(MemberState::Active), windowless(joining(Y, 4))]);
+        let mut clear_other = old_flagged.clone();
+        clear_other.members[1].windowless_acks = false;
+        assert!(
+            denied(Some(&old_flagged), &clear_other, X),
+            "clear another's flag"
+        );
+        // DENY: false -> true outside a join
+        for (from, to) in [
+            (MemberState::Joining, MemberState::Joining),
+            (MemberState::Joining, MemberState::Active),
+            (MemberState::Active, MemberState::Active),
+        ] {
+            let old = at_floor(2, vec![x(from), Member::seeded(Y)]);
+            let mut new = old.clone();
+            new.members[0] = windowless(x(to));
+            assert!(
+                denied(Some(&old), &new, X),
+                "{from:?} -> {to:?} with the flag"
+            );
+        }
+        assert!(
+            denied(
+                None,
+                &at_floor(2, vec![windowless(x(MemberState::Active))]),
+                X
+            ),
+            "created Active with the flag"
+        );
+        let base = at_floor(2, vec![Member::seeded(Y)]);
+        let mut added_active = base.clone();
+        added_active
+            .members
+            .push(windowless(x(MemberState::Active)));
+        assert!(
+            denied(Some(&base), &added_active, X),
+            "added Active with the flag"
+        );
+        // ALLOW: the joins
+        check_own_change(
+            None,
+            &at_floor(2, vec![windowless(joining(X, 1)), Member::seeded(Y)]),
+            &X,
+        )
+        .unwrap();
+        let mut added = base.clone();
+        added.members.push(windowless(joining(X, 1)));
+        check_own_change(Some(&base), &added, &X).unwrap();
+        for was in [
+            Member::seeded(X),
+            Member::declared_api(X),
+            Member {
+                state: MemberState::Fenced as i32,
+                fenced_at_generation: 2,
+                ..joining(X, 2)
+            },
+            x(MemberState::Active),
+        ] {
+            let old = at_floor(2, vec![was.clone(), Member::seeded(Y)]);
+            let mut new = old.clone();
+            new.members[0] = windowless(joining(X, 3));
+            check_own_change(Some(&old), &new, &X).unwrap_or_else(|e| panic!("{was:?}: {e:?}"));
+        }
+        // ALLOW: kept across Joining -> Active, and cleared by the member itself
+        let old = at_floor(
+            2,
+            vec![windowless(x(MemberState::Joining)), Member::seeded(Y)],
+        );
+        let mut active = old.clone();
+        active.members[0] = windowless(x(MemberState::Active));
+        check_own_change(Some(&old), &active, &X).unwrap();
+        let mut cleared = active.clone();
+        cleared.members[0].windowless_acks = false;
+        check_own_change(Some(&active), &cleared, &X).unwrap();
+        // the release keeps the bit (it is not the releaser's to clear)
+        let rel = released_record(&old_flagged, &Y, 4).unwrap();
+        assert!(rel.member(&Y).unwrap().windowless_acks);
+        check_release(&old_flagged, &rel, &X, &Y).unwrap();
     }
 }

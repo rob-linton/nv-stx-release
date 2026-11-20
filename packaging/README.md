@@ -70,6 +70,26 @@ base release declares none of them.
   path. Readiness, unsealed or not, is reported over the supervisor channel.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
+## verifier/: the verifier release's unit, accounts and directories (SEAM-19 §3.2, §3.4, §3.5, §3.9; S5.4 P2, WP-D4-04 task 1)
+
+What the verifier release (`artifact_kind` `management-service`, `cargo xtask package-service --nvx --role verifier`)
+carries for a separate deployment on an admitted BlueField card that is never the card it decides for (INV-DEP-45).
+No helper row installs it yet; the unit is the one the release's `units` names.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `systemd/nv-stx-verifier.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`) | §3.5 role unit: `Type=simple` as `nvstx-verifier` in `nvstx-mgmt.slice`, the kms unit's hardening, empty `CapabilityBoundingSet=` (the production serve starts no worker yet, so §3.2's `CAP_SETUID CAP_SETGID` waits for the code that starts one), `LimitCORE=0`, write access only to `verifier/journal` and `verifier/signer`; `ExecStart` is the production serve's flag form (no `--config` exists), `--node` and `--listen` from `/etc/nv-stx/verifier/verifier.env`; `ExecReload` sends SIGHUP (the `--associations` reload) |
+| `sysusers.d/nv-stx-verifier.conf` | the release's sysusers fragment | §3.4: `nvstx-verifier` (the signer) and `nvstx-verifier-worker` (no home, no writable state), two system-allocated uids, no group lines |
+| `tmpfiles.d/nv-stx-verifier.conf` | the release's tmpfiles fragment | §3.9: `/var/lib/nv-stx/verifier` (`root:root 0755`), `journal/` and `signer/` (`nvstx-verifier 0700`); nothing owned by the worker |
+
+The operator provisions, before the first start: `/etc/nv-stx/verifier/verifier.env` (root 0644, `NVSTX_VERIFIER_NODE`
+and `NVSTX_VERIFIER_LISTEN`), `/etc/nv-stx/verifier/associations` (root 0644, the administrator-approved cards) and the
+verifier leaf `signer/verifier.pem` with its key `signer/verifier.key` (`nvstx-verifier` 0600, SEAM-13 INV-ID-58); the
+first start creates `signer/member.key`. Without the environment file the unit does not start. The binary refuses an
+admission request for its own `--node` (`ID_SELF_APPROVAL_FORBIDDEN`) and, in a `generic-host` build, the production
+serve (exit 78, §3.28.1), so the unit carries no profile condition. `crates/nv-stx-config/tests/ct_dep_verifier_role_unit.rs`
+holds the three files to these rules, and `tools/xtask/src/service_nvx.rs`'s verifier row packs the unit byte for byte.
+
 ## providers/: a provider release's own account (SEAM-19 §3.2 account rule, §3.4; F1 of the EX-D0-04 generic-host run)
 
 | File | Packed as | SEAM-19 |
@@ -167,6 +187,7 @@ as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m
 | `systemd/nvstx-worker@.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`) | §3.5: the worker template (SEAM-16 §12.2). `User=`/`Group=` are the slot, `ExecStart` is the trusted launcher `nv-stx-worker-launch --slot-uid %i` (a second bin of nv-stx-storage, installed beside it under `roles/storage/active/bin/`), an empty root with the runtime libraries, the launcher and the slot's own socket `/run/nv-stx/workers/<uid>.sock` bound in. The per-worker limits are the §3.8 defaults until the agent renders the preset drop-in. `/run/nv-stx/workers` (`nvstx-storage:nvstx-storage 0711`, R-21) is created by `tmpfiles.d/nv-stx-storage.conf` below |
 | `systemd/nv-stx-storage.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`; started where the role is assigned) | §3.5: the storage role unit, the §3.5 sketch (q115, WP-D0-04 task 6 slice 1): `Type=notify`, `nvstx-storage`, `nvstx-data.slice`, empty `CapabilityBoundingSet=` (INV-DEP-55), `Requires=`/`After=` this release's `nv-stx-worker-slots.service`, no budget (the preset drop-in, §3.8), no `[Install]`. It is the supervision profile's `nv-stx-storage.service` role unit, the one the agent's data-stack readiness reads. `crates/nv-stx-config/tests/ct_dep_storage_role_unit.rs` holds it to the §3.5 sketch read from the seam document |
 | `sysusers.d/nv-stx-storage.conf` | the release's sysusers fragment | §3.4: the `nvstx-storage` account, with a system-allocated id, and nothing else |
+| bin `nv-stx-worker-launch` (a second bin of nv-stx-storage, `xtask dist -p nv-stx-storage --bin nv-stx-worker-launch`) | `roles/storage/active/bin/`, beside `nv-stx-storage` | the trusted launcher the worker template execs (R-20): storage slots only (`SlotUid`). S2.7 3e: a shipped storage's binding resolver starts every bound plugin worker through it, so a storage release without it runs no plugin (every bound request refuses, fail closed) |
 | `tmpfiles.d/nv-stx-storage.conf` | the release's tmpfiles fragment | §3.9: every `ReadWritePaths=` entry of the unit, in order: the pool parent, state, keys and producer directories (0700/0750, `nvstx-storage`), `/run/nv-stx/storage` (group `nvstx-lb`), `/run/nv-stx/mdbroker` (group `nvstx-mdadmin`), `/run/nv-stx/supervisor/storage` (group `nvstx-agent`) and `/run/nv-stx/workers` (0711) |
 
 The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
@@ -196,4 +217,4 @@ oneshot, below), at most 4 workers of 64 MiB in a 256 MiB nested slice.
 fragment to its one directory. Not yet: the lb's launcher cap (at most 4 workers; one worker key exists today) and
 storage's 7-worker ceiling with lb gates on (no storage pool ceiling exists in code yet).
 
-Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `verifier/` added by WP-D4-04; `console/` added by WP-D3-29; `storage/` added for OD-DEP-06; `lb/` added for S2.7.

@@ -842,6 +842,29 @@ mod bench {
         ack.finish(&t);
     }
 
+    /// S6.29-P4d DENY: a multi-holder product node that requires its window (`BenchAck::require_window`, behind
+    /// `bench_ack::product_read_gate`) and has none refuses a META listing (retryable), never passes it. ALLOW: without
+    /// the gate (a bed's barrier, a lone product node, every product start today) the same listing passes as before.
+    #[test]
+    fn p4d_a_windowless_multi_holder_node_refuses_a_meta_read() {
+        let rt = runtime();
+        let gated = BenchAck::default();
+        gated.require_window();
+        assert!(!rt.block_on(gated.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(None),
+            Duration::ZERO
+        )));
+        // a method that reads no object of a bucket does not wait, gated or not
+        assert!(rt.block_on(gated.meta_barrier(method::LIST_BUCKETS, b"", Duration::ZERO)));
+        let plain = BenchAck::default();
+        assert!(rt.block_on(plain.meta_barrier(
+            method::LIST_OBJECTS,
+            &list_logs(None),
+            Duration::ZERO
+        )));
+    }
+
     /// DENY: a ResolveRead (a GET or HEAD) of a key with a background publication is not served until it finishes,
     /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
     /// that reads no object of the bucket (LookupCredential) is served at once meanwhile; S6.25 (q77): so is the
@@ -1065,7 +1088,8 @@ mod bench {
     }
 }
 
-/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`, bed only).
+/// S6.23 M5a, nv-stx's SEAM-08 conditions on C2 method 14 (`ReadClusterMembership`; the product host's are in
+/// `product_meta::tests::cluster_membership`).
 mod cluster_membership {
     use super::*;
 
@@ -1123,8 +1147,8 @@ mod cluster_membership {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
-    /// PRESERVE: a META host the bed did not give the membership authority (`set_membership` never called, as every
-    /// product start) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
+    /// PRESERVE: a META host the start did not give the membership read (`set_membership` never called, as an older
+    /// storage) answers method 14 `METHOD_UNSUPPORTED`, even for the exact key.
     #[test]
     fn s623_m5a_a_host_without_the_membership_authority_answers_method_unsupported() {
         let rt = runtime();

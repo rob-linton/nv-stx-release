@@ -63,6 +63,14 @@ mod meta;
 // every build (S1.23)
 mod serve;
 
+// S5.8 slice 4 (WP-D4-08 task 2): `lb.readiness`, the per-pool readiness endpoint (SEAM-12 §3.11.1); a product start
+// binds it with `[readiness]`, a bed build refuses the table
+#[cfg_attr(
+    feature = "bed-file-identity",
+    allow(dead_code, reason = "a bed build never binds lb.readiness")
+)]
+mod readiness;
+
 // WP-D0-16 P5-3d-2: the S3 front end (SEAM-07 §3.2-§3.6; SEAM-14 §3.11.1): CP-021 builds (S1.23: bed or product;
 // without CP-021 the listener keeps the 503)
 #[cfg(feature = "provider-cp-021")]
@@ -77,15 +85,8 @@ mod scc;
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
 
-// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; only a bed start reads the record)
+// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; S6.23 L1: every start reads the record)
 #[cfg(feature = "provider-cp-021")]
-#[cfg_attr(
-    not(feature = "bed-file-identity"),
-    allow(
-        dead_code,
-        reason = "only a bed start reads the record; a product start routes as before"
-    )
-)]
 mod membership;
 
 /// SEAM-19 L553 exit codes. A clean stop.
@@ -387,6 +388,8 @@ struct Loaded {
     /// WP-D3-17 L2b, the SEAM-19 key owner's condition (b): no `[identity.feed]` in a `dev-*` trust domain, the advisory
     /// `revocation_feed_unconfigured`.
     feed_unconfigured: bool,
+    /// S5.8 slice 4: `lb.readiness`, when `[readiness]` is configured (product builds).
+    readiness: Option<readiness::Prepared>,
 }
 
 /// [`session::configure_feed`]'s outcome as [`Loaded`]'s two feed fields.
@@ -448,6 +451,8 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         front,
         feed,
         feed_unconfigured,
+        // the configuration refused `[readiness]` (no frontend plane in a bed build)
+        readiness: None,
     })
 }
 
@@ -544,6 +549,17 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         id.admission_ref.service.node,
         resolver,
     ))?;
+    // S5.8 slice 4: lb.readiness under the verified bundle's frontend plane; without CP-021 the node has no S3
+    #[cfg(feature = "provider-cp-021")]
+    let s3 = (true, front.endpoints.len());
+    #[cfg(not(feature = "provider-cp-021"))]
+    let s3 = (false, 0);
+    let readiness = cfg
+        .readiness
+        .as_ref()
+        .map(|r| readiness::Prepared::load(r, cfg.generation, &id, &bundle, s3))
+        .transpose()
+        .map_err(|e| config_refused(&e))?;
     Ok(Loaded {
         id,
         targets,
@@ -552,6 +568,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         front,
         feed,
         feed_unconfigured,
+        readiness,
     })
 }
 
@@ -742,6 +759,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         front,
         feed,
         feed_unconfigured,
+        readiness,
     } = match load(cfg, start) {
         Ok(l) => l,
         Err(code) => return code,
@@ -904,10 +922,22 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // the first apply says so at once
         let status = StatusLine::new(&notifier);
         let feed_watch = watch_feed(&status, feed.clone(), feed_unconfigured);
+        // S5.8 slice 4: lb.readiness from READY on, beside lb.s3; its live inputs are written below
+        let probe = readiness.as_ref().map(readiness::Prepared::signals);
+        let probes = async move {
+            match readiness {
+                Some(r) => r.serve(serve::Limits::probe()).await,
+                None => std::future::pending().await,
+            }
+        };
         // The accept loop never ends by itself: when the session ends (a stop or a loss), the select drops it, which
         // closes lb.s3 and every connection
         let stop = async {
             stopped(&mut signals).await;
+            // SEAM-12 INV-NET-12: readiness answers draining (404) before anything closes
+            if let Some(p) = &probe {
+                p.drain();
+            }
             // plan §0: STOPPING=1 first, then GOAWAY (the session task's stop path), then the listener
             notify_stopping(&notifier);
         };
@@ -938,12 +968,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop_one(stop_rx.clone()),
                 own_stop(&mut stoppers),
             );
-            // S6.23 M5a: a bed lb routes by the ClusterMembership record (read below); a product start has no view and
-            // routes every configured target as before
+            // S6.23 M5a: the lb routes by the ClusterMembership record (read below); S6.23 L1: a product lb too, by the
+            // product rule (only Fenced and Removed barred, the XO's ruling Q1)
             #[cfg(feature = "bed-file-identity")]
             let membership = Some(std::sync::Arc::new(membership::MembershipView::default()));
             #[cfg(not(feature = "bed-file-identity"))]
-            let membership: Option<std::sync::Arc<membership::MembershipView>> = None;
+            let membership = Some(std::sync::Arc::new(membership::MembershipView::product()));
             let exec_client = |c, e| {
                 pipeline::exec::ExecClient::new(c, e).with_membership(membership.clone())
             };
@@ -1000,9 +1030,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
-            // S6.23 M5a: the bed's membership poller, beside the agent poll below (never inside the META client): every
-            // 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
-            #[cfg(feature = "bed-file-identity")]
+            // S6.23 M5a: the membership poller (S6.23 L1: bed and product), beside the agent poll below (never inside the
+            // META client): every 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
             if let (Some(view), Some(generation)) = (
                 membership.clone(),
                 core::num::NonZeroU64::new(cfg.generation),
@@ -1048,12 +1077,20 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // WP-D3-17 L2b (the SEAM-19 key owner's condition 3): each refreshed decision's lifetime against the feed's
             // threshold, as it arrives
+            // S5.8 slice 4: and lb.readiness's decision bound and server leaf follow each refreshed decision
+            let probe_refresh = probe.clone();
             let refreshed = refreshed.map(|rx| {
                 on_each_refresh(
                     rx,
-                    feed.clone().map(|f| {
+                    (feed.is_some() || probe_refresh.is_some()).then(|| {
+                        let feed = feed.clone();
                         move |id: &std::sync::Arc<admission::Identity>| {
-                            f.check_lifetime(id.issued_at_ms, id.not_after_ms);
+                            if let Some(f) = &feed {
+                                f.check_lifetime(id.issued_at_ms, id.not_after_ms);
+                            }
+                            if let (Some(p), Some(leaf)) = (&probe_refresh, readiness::leaf_of(id)) {
+                                p.adopt(id.not_after_ms, leaf);
+                            }
                         }
                     }),
                 )
@@ -1075,6 +1112,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // turn, make-before-break; the install below drains the session each replaces.
             // WP-D3-17 L2b: the STATUS= line carries the feed's advisories beside degraded or serving
             let note = &status;
+            let probe_degraded = probe.clone();
             let lb_places = LbPlaces {
                 pool: pool_places.clone(),
                 meta: meta_places.clone(),
@@ -1155,8 +1193,14 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         }
                         tokio::spawn(t)
                     },
-                    // q81: degraded or serving again, with the feed's advisories (WP-D3-17 L2b)
-                    |on| note.set_degraded(on),
+                    // q81: degraded or serving again, with the feed's advisories (WP-D3-17 L2b); S5.8 slice 4: a session
+                    // down is lb.readiness's transient metadata_unreachable
+                    |on| {
+                        note.set_degraded(on);
+                        if let Some(p) = &probe_degraded {
+                            p.set_degraded(on);
+                        }
+                    },
                     &stop_watch,
                     supervise::Timing {
                         retry: SESSION_RETRY,
@@ -1174,13 +1218,14 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             tokio::pin!(supervise);
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
             let ended = {
-                tokio::pin!(serving, stop, feed_watch);
+                tokio::pin!(serving, stop, feed_watch, probes);
                 let mut stopping = false;
                 loop {
                     tokio::select! {
                         h = &mut supervise => break Some(h),
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
+                        never = &mut probes => match never {},
                         () = &mut stop, if !stopping => {
                             if appends {
                                 break None;
@@ -1218,6 +1263,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 h = session::hold(ready, stop) => h,
                 never = serving => match never {},
                 never = feed_watch => match never {},
+                never = probes => match never {},
             }
         };
         match held {

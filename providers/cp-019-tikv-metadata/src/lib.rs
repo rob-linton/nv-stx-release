@@ -33,7 +33,7 @@ pub mod bed_audit;
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
 /// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
-/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+/// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
@@ -72,20 +72,33 @@ pub mod membership_audit;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
+/// S4.21 5a: `RecordAcceptance`, the meter acceptance facts and service assignments read from those records (a
+/// bounded, age-limited snapshot that fails closed).
+pub mod assign_cache;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
+/// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
+/// (revision and generation compare-and-set, one transaction each) and the store port they run over.
+pub mod infra_assign;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// OQ-D0-17 (B) slice 1: the broker's meta-health read, PD's view of the metadata cluster over CP-019's own link.
+pub mod meta_health;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
+/// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
+/// TelemetryAssignment `0x11` family (IDs minted by the caller's issuer port).
+pub mod own_producer;
+/// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
+pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
 /// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.
@@ -102,6 +115,12 @@ pub mod scope_limits;
 pub mod scope_usage;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
+/// S4.2-C: one System-scope `system.super-admin` binding, by a super administrator or the system root's single-use first
+/// grant, with its T2 audit event.
+pub mod system_role_binding;
+/// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
+/// InstallationAdmin grant scope.
+pub mod tenant_installation;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

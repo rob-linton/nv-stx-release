@@ -303,6 +303,8 @@ pub(crate) async fn build(
         })?;
         store.with_read_leases(Arc::new(leases))
     };
+    // OQ-D0-17 (B) slice 1: the broker's meta-health read, over CP-019's own PD endpoints and link
+    let meta_health = store.meta_health_reader();
     // one PD client: the adapter and the GET engine share it
     let meta = SharedAuthority(Arc::new(store));
     tracing::info!(
@@ -311,7 +313,7 @@ pub(crate) async fn build(
     );
     // S4.20 slice 1 (SEAM-03 owner's ruling Q3): the bed host serves AppendMeterCheckpoint, accepting by the bed
     // source's assignment and producer rows and appending through the one TikvAuthority; the product host
-    // (`product_meta`) wires no meter ports, so it answers method 7 ERR_FEATURE_DISABLED and never offers bit 14
+    // (`product_meta::meter_ports`, S4.21 5a) accepts by the ServiceAssignment and TelemetryAssignment records instead
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: shared.clone(),
         assignments: shared.clone(),
@@ -326,14 +328,20 @@ pub(crate) async fn build(
     .with_meter(MeterPorts {
         log: Arc::new(StorageMeterLog::new(meta.0.clone())),
         accept: Arc::new(shared.clone()),
+        // S4.21 5b-2: the bed keeps its seeded producers, so it serves no OwnMeterProducer (ERR_FEATURE_DISABLED)
+        producers: None,
     });
+    let adapter = match meta_health {
+        Some(r) => adapter.with_meta_health(Arc::new(r)),
+        None => adapter,
+    };
     let host = MetaHost::from_adapter(adapter, tokio::runtime::Handle::current());
     // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
     // (S1.17: the product start's step is the same, `product_meta::serve`)
     #[cfg(feature = "provider-cp-018")]
     let host = host.with_configured_cp018(cfg);
     // S6.23 M5a: the lb routes by the ClusterMembership record it reads through this host (C2 method 14)
-    host.set_membership(Arc::clone(&meta.0));
+    host.set_membership(crate::meta_serve::membership_read(Arc::clone(&meta.0)));
     let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,

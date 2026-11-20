@@ -283,6 +283,18 @@ fn s58_f_allow_frontend_config_answers_lint_clean_text_and_its_digest() {
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
+    // S5.8 slice 5: the readiness check completes against lb.readiness: ALPN, the group's client certificate and
+    // verification against the service-plane CA
+    let pem =
+        nv_stx_net::haproxy::readiness_client_pem(&IngressGroupId::from_bytes(GROUP).unwrap());
+    for needle in [
+        "check-ssl check-alpn http/1.1 ".to_owned(),
+        format!("crt {pem} "),
+        "ca-file /var/lib/nv-stx/keys/frontend/trust/service-ca.pem verify required ".to_owned(),
+    ] {
+        assert!(text.contains(&needle), "{needle}: {text}");
+    }
+    assert!(!text.contains("verify none"), "{text}");
     assert_eq!(fwd.sent(), 1);
 }
 
@@ -543,12 +555,20 @@ fn s58_f_a_bad_stored_answer_is_internal_and_store_refusals_pass_through() {
 }
 
 /// The dispatcher routes both operations here and nothing else; the provider's `route` reaches this module for both.
+/// (S5.8 slice 2) The PUT's operation is served too; nothing else is.
 #[test]
 fn s58_f_both_operations_are_served() {
     assert!(serves(OP_GET) && serves(OP_FRONTEND_CONFIG));
-    assert!(!serves("system.ingress_groups.update") && !serves("system.ingress_groups"));
+    assert!(serves(OP_UPDATE) && OP_UPDATE == "system.ingress_groups.update");
+    assert!(!serves("system.ingress_groups.delete") && !serves("system.ingress_groups"));
     let fwd = Fwd::answering(ok(&stored(GROUP)));
     let body = prost::Message::encode_to_vec(&request(OP_GET));
     let out = crate::provider::route(1, dispatch::METHOD_ROUTE, &body, &fwd).unwrap();
     assert_eq!(dispatch::decode_response(&out).unwrap().status, 200);
 }
+
+/// S5.8 slice 2 part E: the PUT body parser, over this module's slice-1 groups.
+mod put_tests;
+
+/// S5.8 slice 2 part E: the PUT route, over the parser and a stand-in CP-019.
+mod put_route_tests;

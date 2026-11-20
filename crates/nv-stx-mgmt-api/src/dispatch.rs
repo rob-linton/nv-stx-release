@@ -17,6 +17,17 @@
 //!   and 14 and leaves 3 unset; the agent forwards the body byte for byte only after checking that 4 and 9 are present,
 //!   non-empty and byte-equal to its own record of the open dispatch, and 14 equal to it (0 = 0 included); anything else
 //!   is a protocol violation and nothing is forwarded ([`inner_hop_fields`]).
+//! - **Target chain and path parameters.** `target_chain` is the authorization resource chain (SEAM-14 INV-AUZ-15):
+//!   `[tenant]`, `[tenant, namespace]` or `[tenant, namespace, bucket]`, never deeper. A sub-resource of the bucket (a
+//!   plugin binding) is not a scope: its ID travels in `path_params` as the path's canonical text, which the handler
+//!   re-parses to its typed ID, and neither `path_params` nor `query` ever reaches an authorization evaluate.
+//! - **Parameter bounds.** `path_params`: at most [`MAX_PATH_PARAMS`], each name once, a name matching
+//!   `[a-z][a-z0-9_]{0,63}`, a value of 1..=[`MAX_PATH_PARAM_VALUE_BYTES`] visible ASCII bytes (0x21..=0x7E: no space)
+//!   without `/`. `query`: at most [`MAX_PARAMS`], a name of 1..=[`MAX_PARAM_NAME_BYTES`] bytes, a value of at most
+//!   [`MAX_PARAM_VALUE_BYTES`]. Any violation, in either field, is the one [`DispatchRefusal::PathParams`]
+//!   ([`params_breach`] names the field and the bound). At an inner hop it is an agent defect, refused as
+//!   `ERR_MALFORMED_MESSAGE` with a warn naming the field and the bound, never a value; only the agent's pre-send check
+//!   answers `MGT_FIELD_INVALID` naming the field, never the value (nv-stx3's SEAM-17 rulings).
 //! - **Checks.** [`decode_request`] and [`decode_response`] refuse an oversize encoding before decoding, then every
 //!   field rule of the schema header. A refusal fails that one dispatch.
 //!
@@ -110,7 +121,7 @@ pub struct DispatchRequest {
     /// route's dispatch and copies it onto an inner hop it forwards for that dispatch; a handler never sets it.
     #[prost(message, optional, tag = "4")]
     pub principal: Option<PrincipalContext>,
-    /// The parsed path scopes, outermost first.
+    /// The parsed path scopes, outermost first: the authorization resource chain (module docs).
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
     /// (S4.18 B3a, the first slice to fill field 6) The route's path parameters that `target_chain` does not carry, in
@@ -417,7 +428,9 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
-    // 3 is `Bucket` (#2394), not declared on this branch: a 3 decodes as unknown and is refused. None is ever reused.
+    /// A bucket (`bk_`), only as the last entry of `[tenant, namespace, bucket]` (S2.7 task 3). A sub-resource of the
+    /// bucket is no scope kind: its ID is a `path_params` entry (nv-stx3's SEAM-17 ruling of 16 November 2026).
+    Bucket = 3,
     /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
     /// #2394): the cluster's system scope; its id is the cluster ID.
     System = 4,
@@ -662,10 +675,28 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::System | ScopeKind::Cluster)
+            Ok(ScopeKind::Tenant
+                | ScopeKind::Namespace
+                | ScopeKind::Bucket
+                | ScopeKind::System
+                | ScopeKind::Cluster)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
+        return Err(DispatchRefusal::TargetChain);
+    }
+    // (S2.7 task 3; SEAM-17 owners' ruling of 14 November 2026) a chain that names a bucket is exactly
+    // [tenant, namespace, bucket], once each: a bucket is only ever looked up under its namespace
+    let bucket_chain = [
+        ScopeKind::Tenant as i32,
+        ScopeKind::Namespace as i32,
+        ScopeKind::Bucket as i32,
+    ];
+    if r.target_chain
+        .iter()
+        .any(|s| s.kind == ScopeKind::Bucket as i32)
+        && !r.target_chain.iter().map(|s| s.kind).eq(bucket_chain)
+    {
         return Err(DispatchRefusal::TargetChain);
     }
     // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched; S5.8 slice 1: the
@@ -1027,7 +1058,8 @@ pub fn check_route_audit(
 }
 
 /// (S4.2-B, WP-D3-02 task 5) The INV-MGT-12 check of a TENANT administrative route's committed 2xx (`PATCH
-/// /v1/tenants/{tenant_id}/limits`): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq ≥ 1),
+/// /v1/tenants/{tenant_id}/limits`; S2.7 task 3 slice 1's tenant installation create, nv-stx3's T2 ruling of 14
+/// November 2026): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq ≥ 1),
 /// partition 0, whose stream scope is `Tenant` with exactly `tenant` (no namespace). CP-019 appends that event in the
 /// mutation's own transaction, so a 2xx without one, or with another tier's, position's or scope's, is the caller's
 /// `ERR_OUTCOME_UNKNOWN`, never the 2xx. A non-2xx answer is not checked.

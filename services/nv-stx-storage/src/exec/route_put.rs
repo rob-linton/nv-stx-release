@@ -248,13 +248,12 @@ pub(crate) struct MdPublisher<'a, Md>(
 );
 
 /// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
-/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only. The mandatory
-/// `cp023.metering` consumer is registered at start ([`super::metering_consumer`]) and holds the retention trim at its
-/// first unread evidence, but its reader, CP-023's intake, does not run yet, so the evidence accumulates in the outbox
-/// (and the trim of each partition stops there); DELETE, multipart and the other transitions are not metered yet, so
-/// levels drift. The key is bed-only (`bed-config-source`), so is this; a product build's host keeps
-/// `Metering::Disabled`.
-#[cfg(feature = "bed-config-source")]
+/// key `[billing] metering_enabled`, read by every `data-path` build since S4.19 (absent: off in every build until
+/// CP-023's intake lands). On, one WARN: the evidence is development-only. The mandatory `cp023.metering` consumer is
+/// registered at start ([`super::metering_consumer`]; both starts) and holds the retention trim at its first unread
+/// evidence, so the evidence is retained until its reader, CP-023's intake, reads it; that intake does not run yet, so
+/// the evidence accumulates in the outbox (and the trim of each partition stops there). Only a PUT writes evidence, so
+/// levels drift.
 pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     if !enabled {
         return Metering::Disabled;
@@ -263,9 +262,9 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
         key = crate::config::METERING_ENABLED_KEY,
         consumer = super::metering_consumer::CONSUMER,
         reader = "none",
-        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (the \
-         cp023.metering consumer is registered but nothing reads it, so it is retained; PUT only: levels drift), \
-         never billing input"
+        "METERING: each PUT publication writes a metering.evidence outbox event, retained for the registered \
+         cp023.metering consumer until CP-023's intake reads it; that intake does not run yet, so it is \
+         DEVELOPMENT-ONLY evidence (PUT only: levels drift), never billing input"
     );
     Metering::Enabled
 }
@@ -338,7 +337,22 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             }
         }
         .map(|(outcome, _evidence)| outcome);
-        t.end("cp019.publish", out.is_ok());
+        // S3.7: the committed version, the join to its object.committed deliveries, and (WP-D2-07 task 1) the outbox
+        // events its commit emitted; a failed publication names the version only
+        let version = *req.put.generation.as_bytes();
+        t.end_with(
+            "cp019.publish",
+            out.is_ok(),
+            Some(
+                out.as_ref()
+                    .map_or(SpanAttr::VersionGeneration(version), |o| {
+                        SpanAttr::Published {
+                            version,
+                            outbox_events: o.outbox_events,
+                        }
+                    }),
+            ),
+        );
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
         }
@@ -895,6 +909,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
     /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
     pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S3.7 task 4b: where a whole PUT's `object.pre-publish` refusal goes as `ext.hook.denied` (the S1 writer); `None`
+    /// hands none over. The refusal is the same either way.
+    pub(crate) hook_audit: Option<std::sync::Arc<dyn super::hook_denied::DenialSink>>,
     /// S6.27 (`put_zero_copy`, off by default): the body's windows are received as `Bytes` slices of their frames and
     /// handed to the record write as they are ([`ingest_body`]); off, each window is copied into its records as before.
     pub(crate) put_zero_copy: bool,
@@ -902,6 +919,34 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
 
 fn event(e: Event) -> px::StreamEvent {
     px::StreamEvent { event: Some(e) }
+}
+
+/// S4.8 task 3 (SEAM-05 INV-IO-09; SEAM-16 owner condition (b)): the record codec of a PUT into `ctx`'s bucket. `None`
+/// for a bucket that selects no compression (the raw path, default off). With CP-010 linked (an rlib until OD-EXT-03),
+/// the codec of a whole PUT into a bucket selecting the built-in release and codec, every other case (another codec or
+/// release, with encryption, a `part`, an `ec_layout`) refused `ERR_UNSUPPORTED`; without it every compressed bucket's
+/// PUT is refused `ERR_FEATURE_NOT_INSTALLED`. Either refusal comes before any key call or byte: never written raw.
+///
+/// # Errors
+/// The refusal's code.
+fn compression_codec(
+    ctx: &RequestContext,
+    part: bool,
+    ec_layout: bool,
+) -> Result<Option<Arc<dyn nv_stx_object_io::pipeline::codec::RecordCodec>>, ErrorCode> {
+    let compressed = ctx
+        .bucket()
+        .is_some_and(|b| !matches!(b.compression, nv_stx_types::profile::Selection::None));
+    if !compressed {
+        return Ok(None);
+    }
+    #[cfg(feature = "provider-cp-010")]
+    return crate::cp010::codec_for(ctx, part, ec_layout).map_err(|e| e.code());
+    #[cfg(not(feature = "provider-cp-010"))]
+    {
+        let _ = (part, ec_layout);
+        Err(err::ERR_FEATURE_NOT_INSTALLED)
+    }
 }
 
 /// Serves one admitted PUT to its end (module doc).
@@ -936,6 +981,14 @@ where
     // the ingest thread draws record IDs (D9-4h)
     E: IdEntropy + Send,
 {
+    // S4.8 task 3 (SEAM-05 INV-IO-09): a compressed bucket's PUT compresses its records with the linked CP-010 codec;
+    // every case it does not serve is refused here, before any key call or byte ([`compression_codec`])
+    let codec = compression_codec(
+        &a.admitted.ctx,
+        matches!(&a.admitted.target, super::AdmittedTarget::Part { .. }),
+        a.ec.is_some(),
+    )
+    .map_err(|c| failure(RpcStatus::Failed, c))?;
     // SEAM-15 INV-KEY-01: a raw bucket makes no key call; a bucket whose profile selects encryption is refused here,
     // before any byte, when no key provider is present: an explicit failure, never a raw write
     let selected = a
@@ -996,6 +1049,7 @@ where
         sealer.map(|s| Box::new(s) as Box<dyn nv_stx_object_io::pipeline::seal::RecordSealer + '_>),
         #[cfg(not(feature = "provider-cp-011"))]
         None,
+        codec,
     )?;
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
@@ -1097,6 +1151,7 @@ where
     put.set_pre_publish(a.pre_publish);
     put.set_put_inspect(a.put_inspect);
     put.set_part_ready(a.part_ready);
+    put.set_hook_audit(a.hook_audit);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
@@ -2363,5 +2418,73 @@ mod depth_tests {
             ingest_depth(nv_stx_object_io::pipeline::put::BATCH_RECORDS),
             4 * INGEST_DEPTH
         );
+    }
+}
+
+#[cfg(test)]
+mod compression_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::compression_codec;
+    use crate::exec::audit_sealer::run_tests::{ctx, ctx_for_transforms, tid};
+    use nv_stx_errors::err;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    use nv_stx_types::profile::{
+        BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, Selection,
+    };
+    use nv_stx_types::scope::NamespaceScope;
+
+    fn compressed() -> std::sync::Arc<nv_stx_types::context::RequestContext> {
+        ctx_for_transforms(
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: tid(0x02),
+            },
+            BucketEncryptionSummary {
+                id: tid(0x0E),
+                mode: EncryptionSummary::None,
+                security_domain: tid(0x0F),
+            },
+            1,
+            Selection::Selected(
+                CodecSelection::new(BUILTIN_CP010_PROVIDER, BUILTIN_CP010_CODEC).unwrap(),
+            ),
+        )
+    }
+
+    /// PRESERVE (default off, every build): a bucket that selects no compression gets no codec, whatever the PUT.
+    #[test]
+    fn s48_an_uncompressed_bucket_gets_no_codec() {
+        for (part, ec) in [(false, false), (true, false), (false, true)] {
+            assert!(compression_codec(&ctx(), part, ec).unwrap().is_none());
+        }
+    }
+
+    /// ALLOW (SEAM-16 owner condition (b), a `provider-cp-010` build): a whole PUT into a bucket selecting the built-in
+    /// CP-010 gets its codec; DENY: a part and an EC layout are refused `ERR_UNSUPPORTED`.
+    #[cfg(feature = "provider-cp-010")]
+    #[test]
+    fn s48_a_cp010_build_compresses_a_whole_put_only() {
+        let codec = compression_codec(&compressed(), false, false).unwrap();
+        assert_eq!(codec.unwrap().tag(), BUILTIN_CP010_CODEC);
+        for (part, ec) in [(true, false), (false, true)] {
+            assert_eq!(
+                compression_codec(&compressed(), part, ec).err(),
+                Some(err::ERR_UNSUPPORTED)
+            );
+        }
+    }
+
+    /// DENY (SEAM-16 owner condition (b), a build without `provider-cp-010`): a compressed bucket's PUT is refused
+    /// `ERR_FEATURE_NOT_INSTALLED` before any byte, never written raw.
+    #[cfg(not(feature = "provider-cp-010"))]
+    #[test]
+    fn s48_a_build_without_cp010_refuses_a_compressed_put() {
+        for (part, ec) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                compression_codec(&compressed(), part, ec).err(),
+                Some(err::ERR_FEATURE_NOT_INSTALLED)
+            );
+        }
     }
 }

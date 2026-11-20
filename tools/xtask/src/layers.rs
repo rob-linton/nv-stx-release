@@ -613,6 +613,10 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_mgmt_report_confined(ws));
     // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
     f.extend(check_local_launch_confined(ws));
+    // 4d'''. S4.23 task 5 L2/L3: the unit launcher and the webhook egress broker have named holders, and a shipped
+    // extension host launches only through units (nv-stx's SEAM-01 ruling of 19 November 2026)
+    f.extend(check_ext_feature_holders(ws, layers));
+    f.extend(check_shipped_ext_hosts_launch_through_units(ws, layers));
     f.extend(check_dev_gate_confined(ws));
     // 4e. the attestation boundary: edges, features, identifiers and literals (INV-WS-62, CT-WS-63; SEAM-16 CT-EXT-92)
     f.extend(check_attestation_boundary(ws, layers));
@@ -2154,6 +2158,208 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
                 f.err(format!(
                     "SEAM-16 §3.21: {holder}'s `{root}` feature set enables nv-stx-extension/{LOCAL_LAUNCH}; the \
                      local-development launch stays out of every release graph"
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// The feature of `nv-stx-extension` that compiles the unit launcher (`sandbox::unit_launch::systemd`).
+const SYSTEMD_UNITS: &str = "systemd-units";
+/// The feature of `nv-stx-extension` that compiles the E-12 webhook egress broker (`broker::webhook_egress`).
+const WEBHOOK_EGRESS: &str = "webhook-egress";
+
+/// How a package may enable one of [`EXT_FEATURE_HOLDERS`]' features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtHold {
+    /// On its normal edge or from any of its features.
+    Any,
+    /// Only from a feature other than `default` and `generic` whose closure reaches this bed feature, and never from a
+    /// release set.
+    Bed(&'static str),
+}
+
+/// S4.23 task 5 L2 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 3): the packages that may enable
+/// nv-stx-extension's `systemd-units` and `webhook-egress`. The lb holds the unit launcher only from its bed
+/// `dev-worker` until an lb product slice; nv-stx-plugin holds the egress broker for `dev --invoke`.
+const EXT_FEATURE_HOLDERS: &[(&str, &str, ExtHold)] = &[
+    (SYSTEMD_UNITS, "nv-stx-storage", ExtHold::Any),
+    (
+        SYSTEMD_UNITS,
+        "nv-stx-lb",
+        ExtHold::Bed("bed-file-identity"),
+    ),
+    (WEBHOOK_EGRESS, "nv-stx-storage", ExtHold::Any),
+    (WEBHOOK_EGRESS, "nv-stx-plugin", ExtHold::Any),
+];
+
+/// How `pkg` may enable nv-stx-extension's `feature`; `None`: never.
+fn ext_hold(feature: &str, pkg: &str) -> Option<ExtHold> {
+    EXT_FEATURE_HOLDERS
+        .iter()
+        .find(|(f, p, _)| *f == feature && *p == pkg)
+        .map(|(_, _, h)| *h)
+}
+
+/// Whether the feature value `v` forwards `feature` to a dependency (`<key>/<feature>` or `<key>?/<feature>`, under any
+/// dependency key).
+fn forwards_feature(v: &str, feature: &str) -> bool {
+    v.strip_suffix(feature)
+        .is_some_and(|head| head.ends_with('/'))
+}
+
+/// S4.23 task 5 L2: only the holders in [`EXT_FEATURE_HOLDERS`] enable nv-stx-extension's `systemd-units` or
+/// `webhook-egress`, on a normal or build edge or through a feature forward (any dependency key), and no other feature
+/// of nv-stx-extension chains to either. A bed holder forwards it only from a feature whose closure reaches its bed
+/// feature, never from `default` or `generic`, and neither release set reaches that forward. Dev-dependency edges and
+/// the test layer (layer T, such as nv-stx-scenarios) are exempt: they never enter a release graph.
+fn check_ext_feature_holders(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    let gated = [SYSTEMD_UNITS, WEBHOOK_EGRESS];
+    if let Some(ext) = ws.pkgs.get("nv-stx-extension") {
+        for feature in gated {
+            for (feat, vals) in ext.features.iter().filter(|(k, _)| *k != feature) {
+                if vals.iter().any(|v| v == feature) {
+                    f.err(format!(
+                        "S4.23 L2: nv-stx-extension feature `{feat}` enables {feature}; it stays a feature of its own \
+                         that only its holders enable"
+                    ));
+                }
+            }
+        }
+    }
+    let checked = ws
+        .pkgs
+        .values()
+        .filter(|p| p.name != "nv-stx-extension" && layers.layer_of(&p.name) != Some("T"));
+    for p in checked {
+        for feature in gated {
+            let hold = ext_hold(feature, &p.name);
+            if hold != Some(ExtHold::Any)
+                && p.deps.iter().any(|d| {
+                    d.name == "nv-stx-extension"
+                        && d.kind != DepKind::Dev
+                        && d.features.iter().any(|x| x == feature)
+                })
+            {
+                f.err(format!(
+                    "S4.23 L2: {} enables nv-stx-extension/{feature} on its dependency edge; only its holders may \
+                     ({})",
+                    p.name,
+                    ext_holders_of(feature)
+                ));
+            }
+            for (feat, vals) in &p.features {
+                if !vals.iter().any(|v| forwards_feature(v, feature)) {
+                    continue;
+                }
+                let allowed = match hold {
+                    Some(ExtHold::Any) => true,
+                    Some(ExtHold::Bed(bed)) => {
+                        feat != "default"
+                            && feat != "generic"
+                            && feature_closure(p, feat).contains(bed)
+                    }
+                    None => false,
+                };
+                if !allowed {
+                    f.err(format!(
+                        "S4.23 L2: {} feature `{feat}` enables nv-stx-extension/{feature}; only its holders may ({})",
+                        p.name,
+                        ext_holders_of(feature)
+                    ));
+                }
+            }
+            if let Some(ExtHold::Bed(_)) = hold {
+                for root in ["default", "generic"] {
+                    if p.features.contains_key(root)
+                        && feature_closure(p, root)
+                            .iter()
+                            .any(|v| forwards_feature(v, feature))
+                    {
+                        f.err(format!(
+                            "S4.23 L2: {}'s `{root}` feature set enables nv-stx-extension/{feature}; its holder may \
+                             enable it from its bed feature only",
+                            p.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    f
+}
+
+/// The holders of `feature`, for a finding.
+fn ext_holders_of(feature: &str) -> String {
+    EXT_FEATURE_HOLDERS
+        .iter()
+        .filter(|(f, _, _)| *f == feature)
+        .map(|(_, p, h)| match h {
+            ExtHold::Any => (*p).to_owned(),
+            ExtHold::Bed(bed) => format!("{p} from a feature reaching {bed}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// S4.23 task 5 L3 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 4): a shipped extension host launches its
+/// workers only through units. For each package outside the test layer whose `default` or `generic` set links
+/// nv-stx-extension with `full` (on its normal edge, or through a forward in the set's closure), that set also holds
+/// `systemd-units` and never reaches `local-launch`.
+fn check_shipped_ext_hosts_launch_through_units(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    let checked = ws
+        .pkgs
+        .values()
+        .filter(|p| p.name != "nv-stx-extension" && layers.layer_of(&p.name) != Some("T"));
+    for p in checked {
+        for root in ["default", "generic"] {
+            if !p.features.contains_key(root) {
+                continue;
+            }
+            let closure = feature_closure(p, root);
+            // the edge's own features count when the edge is in the set: not optional, or activated by it
+            let activated = closure.iter().any(|v| {
+                v == "nv-stx-extension"
+                    || v == "dep:nv-stx-extension"
+                    || v.starts_with("nv-stx-extension/")
+            });
+            let edge: Vec<&String> = p
+                .deps
+                .iter()
+                .filter(|d| {
+                    d.name == "nv-stx-extension"
+                        && d.kind == DepKind::Normal
+                        && (!d.optional || activated)
+                })
+                .flat_map(|d| d.features.iter())
+                .collect();
+            let holds = |feature: &str| {
+                edge.iter().any(|x| *x == feature)
+                    || closure.iter().any(|v| {
+                        (v.starts_with("nv-stx-extension/") || v.starts_with("nv-stx-extension?/"))
+                            && forwards_feature(v, feature)
+                    })
+            };
+            if !holds("full") {
+                continue;
+            }
+            if !holds(SYSTEMD_UNITS) {
+                f.err(format!(
+                    "S4.23 L3: {}'s `{root}` feature set links nv-stx-extension/full without {SYSTEMD_UNITS}; a shipped \
+                     extension host launches its workers only through units",
+                    p.name
+                ));
+            }
+            if edge.iter().any(|x| *x == LOCAL_LAUNCH)
+                || closure.iter().any(|v| forwards_feature(v, LOCAL_LAUNCH))
+            {
+                f.err(format!(
+                    "S4.23 L3: {}'s `{root}` feature set reaches nv-stx-extension/{LOCAL_LAUNCH}; a shipped extension \
+                     host never launches a worker unsandboxed",
+                    p.name
                 ));
             }
         }
@@ -5592,6 +5798,12 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S2.7 task 3 (SEAM-02 owner's ruling of 14 November 2026): the bucket-binding grant, built only by the kernel's
+    // `mint_bucket_binding_grant` (kernel feature `bucket-binding-mint`)
+    ("BucketBindingGrant", "mint"),
+    // S2.7 task 3 slice 1 (SEAM-03 owner's ruling of 14 November 2026): the tenant-installation grant, built only by the
+    // kernel's `mint_tenant_installation_grant` (kernel feature `installation-admin-mint`)
+    ("TenantInstallationGrant", "mint"),
     // S4.18 B4 (SEAM-03 owner nv-stx5): the backup-policy grant, built only by the kernel's `mint_backup_policy_grant`
     // (kernel feature `backup-policy-mint`)
     ("BackupPolicyGrant", "mint"),
@@ -7538,6 +7750,234 @@ mod tests {
         assert!(f.ok(), "{f:?}");
     }
 
+    /// A real manifest as [`service_from_manifest`] reads it, with the nv-stx-extension edge's own features.
+    fn ext_host_from_manifest(name: &str, manifest: &str) -> Pkg {
+        let mut p = service_from_manifest(name, manifest);
+        let t: toml::Table = manifest.parse().unwrap();
+        let edge = t
+            .get("dependencies")
+            .and_then(|d| d.get("nv-stx-extension"))
+            .and_then(|e| e.get("features"))
+            .and_then(|f| f.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            });
+        if let (Some(features), Some(d)) = (
+            edge,
+            p.deps.iter_mut().find(|d| d.name == "nv-stx-extension"),
+        ) {
+            d.features = features;
+        }
+        p
+    }
+
+    /// The real manifests of the extension, its hosts and the plugin tool.
+    fn real_ext_hosts() -> Vec<Pkg> {
+        vec![
+            ext_host_from_manifest(
+                "nv-stx-extension",
+                include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+            ),
+            ext_host_from_manifest(
+                "nv-stx-lb",
+                include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+            ),
+            ext_host_from_manifest(
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+            ext_host_from_manifest(
+                "nv-stx-plugin",
+                include_str!("../../../tools/nv-stx-plugin/Cargo.toml"),
+            ),
+            ext_host_from_manifest(
+                "nv-stx-scenarios",
+                include_str!("../../../tests/scenarios/Cargo.toml"),
+            ),
+        ]
+    }
+
+    /// S4.23 task 5 L2 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 3): `systemd-units` is storage's (any
+    /// edge or feature) and the lb's from its bed feature only; `webhook-egress` is storage's and nv-stx-plugin's. Any
+    /// other enabler, on an edge or through a forward, is refused; dev-dependency edges and the test layer are not.
+    #[test]
+    fn s423_l2_the_unit_launcher_and_the_egress_broker_have_named_holders() {
+        let l = layers();
+        // PRESERVE: the real manifests (storage's edge holds systemd-units; the lb's dev-worker forwards it from a
+        // feature reaching bed-file-identity; storage's data-path and nv-stx-plugin's edge hold webhook-egress;
+        // nv-stx-scenarios is layer T)
+        let real = ws(real_ext_hosts());
+        let real_storage = &real.pkgs["nv-stx-storage"];
+        assert!(
+            feature_closure(real_storage, "default").contains("nv-stx-extension/webhook-egress"),
+            "L1: storage's default set reaches the egress broker through data-path"
+        );
+        let f = check_ext_feature_holders(&real, &l);
+        assert!(f.ok(), "{f:?}");
+        // PRESERVE: a dev-dependency edge of any package
+        let mut dev = test_pkg(
+            "nv-stx-agent",
+            meta(None),
+            &["nv-stx-extension/systemd-units,webhook-egress"],
+        );
+        dev.deps[0].kind = DepKind::Dev;
+        assert!(check_ext_feature_holders(&ws(vec![dev]), &l).ok());
+        // DENY: the agent or kms enabling either on a normal or build edge, the lb on its edge
+        for (from, edge, kind) in [
+            ("nv-stx-agent", SYSTEMD_UNITS, DepKind::Normal),
+            ("nv-stx-kms", SYSTEMD_UNITS, DepKind::Build),
+            ("nv-stx-console", WEBHOOK_EGRESS, DepKind::Normal),
+            ("nv-stx-lb", SYSTEMD_UNITS, DepKind::Normal),
+            ("nv-stx-lb", WEBHOOK_EGRESS, DepKind::Normal),
+        ] {
+            let mut p = test_pkg(from, meta(None), &[&format!("nv-stx-extension/{edge}")]);
+            p.deps[0].kind = kind;
+            let f = check_ext_feature_holders(&ws(vec![p]), &l);
+            assert!(
+                f.has(&format!(
+                    "S4.23 L2: {from} enables nv-stx-extension/{edge} on its dependency edge"
+                )),
+                "{from} {edge}: {f:?}"
+            );
+        }
+        // DENY: the lb's `default` enabling webhook-egress, plainly, weakly and through a renamed key
+        for fwd in [
+            "nv-stx-extension/webhook-egress",
+            "nv-stx-extension?/webhook-egress",
+            "ext?/webhook-egress",
+        ] {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("default".into(), vec![fwd.into()]);
+            let f = check_ext_feature_holders(&ws(vec![p]), &l);
+            assert!(
+                f.has(
+                    "S4.23 L2: nv-stx-lb feature `default` enables nv-stx-extension/webhook-egress"
+                ),
+                "{fwd}: {f:?}"
+            );
+        }
+        // DENY: the lb forwarding systemd-units from a feature that is not bed only, and a release set reaching its
+        // bed forward
+        let mut lb = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+        lb.features.insert("bed-file-identity".into(), vec![]);
+        lb.features.insert(
+            "units".into(),
+            vec!["nv-stx-extension/systemd-units".into()],
+        );
+        let f = check_ext_feature_holders(&ws(vec![lb.clone()]), &l);
+        assert!(
+            f.has("S4.23 L2: nv-stx-lb feature `units` enables nv-stx-extension/systemd-units"),
+            "{f:?}"
+        );
+        lb.features.insert(
+            "units".into(),
+            vec![
+                "bed-file-identity".into(),
+                "nv-stx-extension/systemd-units".into(),
+            ],
+        );
+        assert!(check_ext_feature_holders(&ws(vec![lb.clone()]), &l).ok());
+        lb.features.insert("default".into(), vec!["units".into()]);
+        let f = check_ext_feature_holders(&ws(vec![lb]), &l);
+        assert!(
+            f.has(
+                "S4.23 L2: nv-stx-lb's `default` feature set enables nv-stx-extension/systemd-units"
+            ),
+            "{f:?}"
+        );
+        // DENY: nv-stx-extension's own `full` chaining to either
+        for feature in [SYSTEMD_UNITS, WEBHOOK_EGRESS] {
+            let mut ext = real.pkgs["nv-stx-extension"].clone();
+            assert!(ext.features.contains_key(feature), "{feature} moved");
+            ext.features
+                .insert("full".into(), vec!["gate".into(), feature.into()]);
+            let f = check_ext_feature_holders(&ws(vec![ext]), &l);
+            assert!(
+                f.has(&format!(
+                    "S4.23 L2: nv-stx-extension feature `full` enables {feature}"
+                )),
+                "{f:?}"
+            );
+        }
+    }
+
+    /// S4.23 task 5 L3 (answer 4): a `default` or `generic` set that links nv-stx-extension `full` holds
+    /// `systemd-units` and never reaches `local-launch`; the real tree passes.
+    #[test]
+    fn s423_l3_a_shipped_extension_host_launches_only_through_units() {
+        let l = layers();
+        // PRESERVE: the real manifests (storage's default and generic link full with systemd-units on the edge)
+        let f = check_shipped_ext_hosts_launch_through_units(&ws(real_ext_hosts()), &l);
+        assert!(f.ok(), "{f:?}");
+        let storage = |edge: &str, default: &[&str]| {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &[edge]);
+            p.features.insert(
+                "data-path".into(),
+                vec!["nv-stx-extension/webhook-egress".into()],
+            );
+            p.features.insert(
+                "default".into(),
+                default.iter().map(|v| (*v).to_owned()).collect(),
+            );
+            p
+        };
+        // PRESERVE: systemd-units through a forward in the closure instead of the edge
+        let fwd = storage(
+            "nv-stx-extension/full",
+            &["data-path", "nv-stx-extension/systemd-units"],
+        );
+        assert!(check_shipped_ext_hosts_launch_through_units(&ws(vec![fwd]), &l).ok());
+        // DENY: `default` links full without systemd-units, on the edge and through a forward
+        for (edge, default) in [
+            ("nv-stx-extension/full", vec!["data-path"]),
+            ("nv-stx-extension", vec!["nv-stx-extension/full"]),
+        ] {
+            let f = check_shipped_ext_hosts_launch_through_units(
+                &ws(vec![storage(edge, &default)]),
+                &l,
+            );
+            assert!(
+                f.has("S4.23 L3: nv-stx-storage's `default` feature set links nv-stx-extension/full without systemd-units"),
+                "{edge} {default:?}: {f:?}"
+            );
+        }
+        // DENY: `default` reaching local-launch: on the edge, directly, through data-path, through a renamed key
+        let mut on_edge = storage("nv-stx-extension/full,systemd-units,local-launch", &[]);
+        on_edge.features.insert("default".into(), vec![]);
+        let mut via_data_path = storage("nv-stx-extension/full,systemd-units", &["data-path"]);
+        via_data_path.features.insert(
+            "data-path".into(),
+            vec!["nv-stx-extension/local-launch".into()],
+        );
+        for p in [
+            on_edge,
+            storage(
+                "nv-stx-extension/full,systemd-units",
+                &["nv-stx-extension/local-launch"],
+            ),
+            via_data_path,
+            storage(
+                "nv-stx-extension/full,systemd-units",
+                &["ext?/local-launch"],
+            ),
+        ] {
+            let f = check_shipped_ext_hosts_launch_through_units(&ws(vec![p.clone()]), &l);
+            assert!(
+                f.has("S4.23 L3: nv-stx-storage's `default` feature set reaches nv-stx-extension/local-launch"),
+                "{:?}: {f:?}",
+                p.features
+            );
+        }
+        // PRESERVE: a package whose sets do not link full (the lb links `gate`) needs no units
+        let lb = ext_host_from_manifest(
+            "nv-stx-lb",
+            include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+        );
+        assert!(check_shipped_ext_hosts_launch_through_units(&ws(vec![lb]), &l).ok());
+    }
+
     /// WP-D1-07 slice 2: the development gate is linked only by storage's bed feature `dev-gate`, never by `default`,
     /// `generic` or another package, and never without `bed-config-source`.
     #[test]
@@ -8121,6 +8561,8 @@ mod tests {
                 "buffers",
                 "recovery-mint",
                 "outbox-scan-mint",
+                "bucket-binding-mint",
+                "installation-admin-mint",
             ] {
                 p.features.insert(feat.into(), vec![]);
             }
@@ -8132,7 +8574,14 @@ mod tests {
                 .insert("data-path".into(), vec![format!("nv-stx-kernel/{feat}")]);
             p
         };
-        for feat in ["outbox-scan-mint", "recovery-mint"] {
+        // S2.7 task 3 (nv-stx's SEAM-01 ruling of 14 November 2026): bucket-binding-mint is storage's alone too
+        // S2.7 task 3 slice 1: installation-admin-mint likewise
+        for feat in [
+            "outbox-scan-mint",
+            "recovery-mint",
+            "bucket-binding-mint",
+            "installation-admin-mint",
+        ] {
             let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
             let f = check_feature_grants(&ok, &l);
             assert!(f.ok(), "storage {feat}: {f:?}");
@@ -8156,6 +8605,16 @@ mod tests {
             feature_closure(storage, "bed-config-source")
                 .contains("nv-stx-kernel/outbox-scan-mint"),
             "storage's data path enables the grant mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/bucket-binding-mint"),
+            "storage's CP-019 build enables the bucket-binding mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/installation-admin-mint"),
+            "storage's CP-019 build enables the installation-admin mint"
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
@@ -8605,9 +9064,10 @@ mod tests {
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
     /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage, (since #584,
-    /// P5-3c-2's bed session tests) nv-stx-lb and (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
-    /// nv-stx-agent, and its constructor, which is `new`, not `for_test`, stays in nv-stx-identity and the grantees'
-    /// test code.
+    /// P5-3c-2's bed session tests) nv-stx-lb, (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
+    /// nv-stx-agent and (S5.4 slice 3, the production serve's operator-provisioned leaf in
+    /// `tests/verifier_prod_serve_e2e.rs`) nv-stx-verifier, and its constructor, which is `new`, not `for_test`, stays in
+    /// nv-stx-identity and the grantees' test code.
     #[test]
     fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
         const SEALED: &str = "nv-stx-identity/bed-test-pki";
@@ -8618,7 +9078,8 @@ mod tests {
             Some(&vec![
                 "nv-stx-storage".to_owned(),
                 "nv-stx-lb".to_owned(),
-                "nv-stx-agent".to_owned()
+                "nv-stx-agent".to_owned(),
+                "nv-stx-verifier".to_owned()
             ])
         );
         let identity = || {
@@ -9202,9 +9663,12 @@ mod tests {
         );
     }
 
-    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
-    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
-    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    /// S1.7 PR-2, as amended (nv-stx amended ruling of 14 November 2026): `InstallationId` 0x0042 for a SYSTEM
+    /// installation (host journal 0x8032) is minted by nv-stx-agent alone, through `[mint.kinds]`; for a TENANT
+    /// installation (MD 0x07) by the nv-stx-storage kernel alone, through `ids::mint` (`STORAGE_PILOT_ISSUED`); no other
+    /// crate mints it. DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and
+    /// the verifier. ALLOW: the agent's row holds it, the agent's generate call passes, and the storage kernel's pilot
+    /// list names it.
     #[test]
     fn ct_ws_23_only_the_agent_mints_installation_ids() {
         let l = layers();
@@ -9235,6 +9699,17 @@ mod tests {
             }
             assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
         }
+        // the amended ruling's storage half: the kernel's STORAGE_PILOT_ISSUED list names InstallationKind (0x0042)
+        let ids = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let pilot = ids
+            .split_once("pub const STORAGE_PILOT_ISSUED: &[u16] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .unwrap_or_default();
+        assert!(
+            pilot.contains("<nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE"),
+            "STORAGE_PILOT_ISSUED: {pilot}"
+        );
     }
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
@@ -9739,6 +10214,64 @@ mod tests {
             &["nv-stx-kms-core"],
         )]);
         assert!(only_edges(&cp22, &l).ok());
+    }
+
+    /// S5.4 slice 2 (WP-D4-04 task 0; nv-stx's SEAM-01 ruling, condition 1): the verifier's replicated journal copies
+    /// the KMS consensus adapter's pattern (openraft over redb) into its own module and never links the KMS crates.
+    /// DENY: an nv-stx-verifier edge to nv-stx-kms-core fails check-layers (INV-WS-19), directly and through another
+    /// crate, and edges to CP-022 and nv-stx-kms-proto are outside its [artifacts] row. ALLOW: the real verifier
+    /// manifest, openraft and redb included, passes the layer table, its [artifacts] row and every [[forbidden]] row.
+    #[test]
+    fn s54_the_verifier_journal_never_links_the_kms_crates() {
+        let l = layers();
+        let direct = ws(vec![test_pkg(
+            "nv-stx-verifier",
+            meta(None),
+            &["nv-stx-kms-core"],
+        )]);
+        let f = check_forbidden(&direct, &l);
+        assert!(
+            f.has("INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core"),
+            "{f:?}"
+        );
+        assert!(!only_edges(&direct, &l).ok());
+        let via = ws(vec![
+            test_pkg("nv-stx-verifier", meta(None), &["nv-stx-identity"]),
+            test_pkg("nv-stx-identity", meta(None), &["nv-stx-kms-core"]),
+        ]);
+        let f = check_forbidden(&via, &l);
+        assert!(
+            f.has(
+                "INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core (via nv-stx-identity)"
+            ),
+            "{f:?}"
+        );
+        for to in ["nv-stx-cp-022-kms-adapters", "nv-stx-kms-proto"] {
+            let w = ws(vec![test_pkg("nv-stx-verifier", meta(None), &[to])]);
+            let f = check(&w, &l);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-07: nv-stx-verifier -> {to} is not in its [artifacts] linkage list"
+                )),
+                "{to}: {f:?}"
+            );
+        }
+        // ALLOW: the real manifest
+        let real = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        for dep in ["openraft", "redb"] {
+            assert!(real.deps.iter().any(|d| d.name == dep), "{dep}");
+        }
+        let w = ws(vec![real]);
+        let f = only_edges(&w, &l);
+        assert!(f.ok(), "{f:?}");
+        let f = check(&w, &l);
+        assert!(
+            !f.has("INV-WS-19") && !f.has("[artifacts] linkage list"),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -13813,9 +14346,23 @@ mod tests {
                 "s-net-redfish",
                 &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
             ),
+            // S4.28 R2 (XO ruling: INV-WS-62 is not widened): a hosting name carrying the token, the BMC adapter's
+            // pre-rename account, is refused in the core crate that holds the hosting tables
+            src_pkg(
+                "nv-stx-config",
+                "s-config-redfish",
+                &[(
+                    "src/bootstrap.rs",
+                    "pub const A: &str = \"nvstx-nvi11redfish\";\n",
+                )],
+            ),
             verifier(product),
         ]);
         assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (d) nv-stx-config: src/bootstrap.rs"),
+            "{f:?}"
+        );
         assert!(
             f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
             "{f:?}"
