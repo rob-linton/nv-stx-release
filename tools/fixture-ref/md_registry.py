@@ -106,6 +106,9 @@ PENDING_BODIES = {
     # 0x0344, checked free against main and every open PR branch, 17 November 2026)
     ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
     ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
+    # S85 (the SEAM-03 owner nv-stx5's ruling of 19 November 2026): one plugin binding's private state key, SEAM-16
+    # §3.12.4; 0x034A is HeldKeyMarker's, the next free is 0x034C
+    ("namespace", 0x85): [(0x034B, 1, "BindingStateValue", "binding-state.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the

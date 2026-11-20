@@ -312,6 +312,15 @@ pub enum ScopePurpose {
     /// TenantCreate, RoleBindingRead, RoleBindingAdmin), SEAM-03 owner nv-stx5's allocation of 14 November 2026; no
     /// purpose code is stored.
     BindingAdmin = 27,
+    /// (S85; nv-stx5's SEAM-03 owner ruling of 19 November 2026, purpose 53) One plugin binding's private state call
+    /// (SEAM-16 §3.12.4 `state_get` / `state_compare_exchange`), built from the broker session's verified binding
+    /// ([`MetadataScope::for_binding_state`]; the worker never names a binding): self-marked, naming its bucket and
+    /// binding. It reaches, in its own namespace only, that binding's BindingState `0x85` rows by point get and by a
+    /// write that is insert-if-absent or a compare-and-set at a read revision (no range read, no delete, no plain put),
+    /// and the binding's own PluginBinding `0x80` rows of its bucket by point get and bounded range read, for the
+    /// Active check; every other family, binding, bucket or namespace, and any call past the deadline, is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). An in-process tag, not a wire value.
+    BindingState = 53,
     BucketAdmin = 10,
     Catalog = 3,
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
@@ -627,7 +636,8 @@ pub struct MetadataScope {
     /// meaning. `None` for every other scope.
     profile_actor: Option<PrincipalId>,
     /// (S2.7 task 3) A `BindingAdmin` scope's one bucket, the grant's claim: the only bucket whose `0x80` and `0x03` rows
-    /// it reaches. `None` for every other scope.
+    /// it reaches. `None` for every other scope. (S85) Also a `BindingState` scope's bucket, the one whose `0x80` rows
+    /// its Active check reads.
     binding_bucket: Option<BucketId>,
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
     /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
@@ -641,13 +651,22 @@ pub struct MetadataScope {
     /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope. Boxed, so every other
     /// scope (and every future holding one) stays its size.
     job_mint: Option<Box<JobMintPins>>,
-    /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
-    /// values its transaction re-checks. (S3.6 slice 2, the M2 re-check) Also a grant-built tenant-user
-    /// `PrincipalAdmin` scope's System allow ([`MetadataScope::for_tenant_user_create`]), with the same meaning. One
-    /// slot, read only through the purpose-checked [`MetadataScope::ingress_write`] and
-    /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
-    /// scope (the S3 CreatePrincipal's included).
-    system_allow: Option<IngressWriteFacts>,
+    /// The facts only one purpose carries: (S5.8 slice 2) an `IngressGroupsWrite` scope's evaluated facts, the two
+    /// administrative rows it reaches and the values its transaction re-checks, and (S3.6 slice 2, the M2 re-check) a
+    /// grant-built tenant-user `PrincipalAdmin` scope's System allow with the same meaning (each read only through its
+    /// purpose-checked accessor, [`MetadataScope::ingress_write`] or [`MetadataScope::tenant_user_allow`], so one scope's
+    /// facts never answer for the other's); (S85) a `BindingState` scope's binding, the broker session's verified
+    /// binding, the only binding whose `0x85` and `0x80` rows it reaches. `None` for every other scope. One field, so
+    /// the scope (held across many awaits) does not grow.
+    facts: PurposeFacts,
+}
+
+/// [`MetadataScope`]'s per-purpose facts (one at most).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PurposeFacts {
+    None,
+    IngressWrite(IngressWriteFacts),
+    BindingState(BindingId),
 }
 
 /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
@@ -903,7 +922,7 @@ impl MetadataScope {
         );
         s.self_marked = Some(commit);
         s.profile_actor = Some(allow.principal);
-        s.system_allow = Some(allow);
+        s.facts = PurposeFacts::IngressWrite(allow);
         s
     }
 
@@ -911,9 +930,12 @@ impl MetadataScope {
     /// state generation, the deciding System binding and that row's record revision. `None` for every other scope (the
     /// S3 CreatePrincipal's included).
     pub fn tenant_user_allow(&self) -> Option<&IngressWriteFacts> {
-        self.system_allow
-            .as_ref()
-            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin)
+        match &self.facts {
+            PurposeFacts::IngressWrite(f) if self.purpose == ScopePurpose::PrincipalAdmin => {
+                Some(f)
+            }
+            _ => None,
+        }
     }
 
     /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
@@ -1234,7 +1256,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1353,7 +1375,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1479,7 +1501,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1512,7 +1534,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1671,6 +1693,40 @@ impl MetadataScope {
         s
     }
 
+    /// (S85; nv-stx5's SEAM-03 owner ruling of 19 November 2026) The `BindingState` scope of one state call of the plugin
+    /// binding `binding` (SEAM-16 §3.12.4): the namespace `(tenant, namespace)` and `bucket` the binding was read under
+    /// by the request scope that resolved it, no principal, `commit` as its reconcile identity (self-marked; a fresh
+    /// CommitId per call), and `deadline`. The store admits under it only the rows [`ScopePurpose::BindingState`] lists
+    /// ([`crate::scope_gate`]). The caller is the broker session's store for that binding, which the worker never
+    /// names: the one product caller is storage's binding state store, sealed by a call-site scan (`cargo xtask ci
+    /// --only layers`).
+    // SEAM-03 INV-MD-02: built only from the verified binding the broker session serves, never from a worker's field
+    pub fn for_binding_state(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        bucket: BucketId,
+        binding: BindingId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BindingState,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.binding_bucket = Some(bucket);
+        scope.facts = PurposeFacts::BindingState(binding);
+        scope
+    }
+
     /// (S2.7 task 3 slice 1; nv-stx5's SEAM-03 ruling of 14 November 2026) The `InstallationAdmin` scope of a
     /// kernel-minted [`TenantInstallationGrant`] (consumed): Administrative, the grant's tenant, no namespace or
     /// principal, `actor` (the dispatch's verified principal, SEAM-17 §3.2.1 field 4) as the only actor whose `0x0B` and
@@ -1731,7 +1787,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1926,7 +1982,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -2037,7 +2093,7 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroupsWrite,
             binding_subject: Some(facts.principal),
             self_marked: Some(commit),
-            system_allow: Some(facts),
+            facts: PurposeFacts::IngressWrite(facts),
             ..Self::cluster_session_read(deadline)
         }
     }
@@ -2096,9 +2152,12 @@ impl MetadataScope {
 
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
     pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
-        self.system_allow
-            .as_ref()
-            .filter(|_| self.purpose == ScopePurpose::IngressGroupsWrite)
+        match &self.facts {
+            PurposeFacts::IngressWrite(f) if self.purpose == ScopePurpose::IngressGroupsWrite => {
+                Some(f)
+            }
+            _ => None,
+        }
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -2198,7 +2257,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -2225,9 +2284,17 @@ impl MetadataScope {
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
     }
-    /// (S2.7 task 3) A `BindingAdmin` scope's one bucket; `None` for every other scope.
+    /// (S2.7 task 3) A `BindingAdmin` scope's one bucket; (S85) a `BindingState` scope's bucket; `None` for every other
+    /// scope.
     pub fn binding_bucket(&self) -> Option<&BucketId> {
         self.binding_bucket.as_ref()
+    }
+    /// (S85) A `BindingState` scope's binding; `None` for every other scope.
+    pub fn state_binding(&self) -> Option<&BindingId> {
+        match &self.facts {
+            PurposeFacts::BindingState(b) => Some(b),
+            _ => None,
+        }
     }
 
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
@@ -2354,7 +2421,7 @@ impl MetadataScope {
             limits_namespace: namespace,
             meter_producer: None,
             job_mint: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -6149,6 +6216,62 @@ job_record!(
     JobIdempotencyKey,
     FAMILY_JOB_IDEMPOTENCY_INDEX
 );
+
+/// (S85) The BindingState family tag (§3.4.4 `0x85`).
+pub const FAMILY_BINDING_STATE: u8 = crate::records::binding_state::FAMILY_BINDING_STATE;
+
+/// (S85; nv-stx5's SEAM-03 ruling of 19 November 2026) BindingState `0x85` key (§3.4.4): `(binding_id, binding_key)`,
+/// one key of one plugin binding's private state under the binding's namespace. `binding_key` is the worker's key,
+/// 1..=256 bytes ([`crate::records::binding_state::MAX_BINDING_STATE_KEY`]), stored byte for byte (`esc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingStateKey {
+    pub binding: BindingId,
+    pub binding_key: Vec<u8>,
+}
+
+impl ReadSetKey for BindingStateKey {
+    const FAMILY: u8 = FAMILY_BINDING_STATE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-08: a binding key is 1..=256 bytes (SEAM-16 §3.12.4); any other length never forms a key
+        if !(1..=crate::records::binding_state::MAX_BINDING_STATE_KEY)
+            .contains(&self.binding_key.len())
+        {
+            return Err(
+                MdCodecError::KeyMalformed("binding state key is not 1..=256 bytes").into(),
+            );
+        }
+        k.id(self.binding.as_bytes())?.esc(&self.binding_key);
+        Ok(())
+    }
+}
+
+read_set_key!(BindingStateKey);
+
+impl Record for crate::records::binding_state::BindingStateValue {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BINDING_STATE;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::binding_state::BINDING_STATE_SCHEMA_VERSION;
+    type Key = BindingStateKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::binding_state::BINDING_STATE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-02: ownership in both key and value: the body names the binding its key is stored under, so
+        // one binding's value never answers for another's key
+        let binding = *self.binding()?.as_bytes();
+        let (h, mut r) = crate::key::read_header(key)?;
+        Ok(h.record_family == FAMILY_BINDING_STATE && r.id()? == binding)
+    }
+}
 
 /// The outbox family tags (§3.4.4; §3.6.6).
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;

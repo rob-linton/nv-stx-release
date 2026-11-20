@@ -916,6 +916,13 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::job::JOB_QUEUE_ENTRY_SCHEMA_ID,
             "JobQueueEntry",
         ),
+        // S85 (nv-stx5's ruling of 19 November 2026): the BindingState value body (binding-state.v1.proto), from its
+        // code constant
+        ns(
+            0x85,
+            nv_stx_metadata::records::binding_state::BINDING_STATE_SCHEMA_ID,
+            "BindingStateValue",
+        ),
         // #1655 slice 5, 0x0323 since #1766: the JobIdempotencyIndex entry body (job.v1.proto)
         ns(
             0x86,
