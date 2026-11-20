@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 148);
+    assert_eq!(toml.len(), 149);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
