@@ -1383,3 +1383,581 @@ fn an_acquire_denial_writes_one_denied_record_only() {
         other => panic!("actor {other:?}"),
     }
 }
+
+/// SEAM-06 INV-LK-05, §3.9 "Multipart on a held object": the stale-writer publish of 20 November (an upload created and
+/// filled with no token while another session held the key's lock completed once that lock was broken). No multipart
+/// step carries a token yet, so while principal 8 holds the lock:
+/// - DENY: a Create is `LK_LOCK_HELD` with nothing written; a part (plain path) is `LK_LOCK_HELD` with nothing written;
+///   an order-ruled part, answered before its publication, is `Orphaned`, never stored; Complete stays `LK_LOCK_HELD`.
+/// - ALLOW: Create with no lock; once principal 9's break releases the lock, Create and the parts go through.
+/// - S5.12 step 2a: the Complete of the upload created before that lock is `LK_FENCED` (its pinned writer fence is the
+///   absent record, the record is now released at the break's counter), as
+///   [`a_lock_held_since_create_fences_a_tokenless_complete_after_its_break`] proves for the race itself.
+#[test]
+fn a_held_lock_refuses_tokenless_multipart_create_and_parts_and_a_released_one_admits_them() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, part_at, part_with};
+    fn written(md: &Mem) -> (usize, usize) {
+        let s = md.0.lock().unwrap();
+        (s.rows.len(), s.commits)
+    }
+    let code = |r: Result<(), NvStxError>| r.unwrap_err().code();
+
+    // Create under a held lock
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(code(create(&md, &ctx, KEY)), lk::LK_LOCK_HELD);
+    assert_eq!(written(&md), before, "a refused Create writes nothing");
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    create(&md, &ctx, KEY).expect("a released lock admits Create");
+
+    // parts and Complete of an upload created with no lock, under a lock acquired after it
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = written(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md), before, "a refused part writes nothing");
+    assert_eq!(part_at(&md, &ctx, 3, 0x23, 0x33, 7).1, PartFate::Orphaned);
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1 after the release");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2 after the release");
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_FENCED,
+        "S5.12 step 2a: a lock was held on the key since Create"
+    );
+}
+
+use crate::pipeline::multipart::CompleteOutcome;
+use nv_stx_metadata::authority::MultipartUploadKey;
+use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
+
+/// S5.12 step 2a: the upload row of [`crate::pipeline::multipart::tests::create`]'s upload.
+fn upload_row(md: &Mem, ctx: &RequestContext) -> MultipartUpload {
+    read::<MultipartUpload>(
+        md,
+        ctx,
+        &MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: crate::pipeline::multipart::tests::upload_id(),
+        },
+    )
+    .unwrap()
+    .record
+}
+
+/// S5.12 step 2a: KEY's object head, if any.
+fn head_row(md: &Mem, ctx: &RequestContext) -> Option<ObjectHead> {
+    read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: bucket_ctx().bucket,
+            key: key(),
+        },
+    )
+    .map(|v| v.record)
+}
+
+/// The rows and commits of `md`, unchanged by a refusal that writes nothing.
+fn written_rows(md: &Mem) -> (usize, usize) {
+    let s = md.0.lock().unwrap();
+    (s.rows.len(), s.commits)
+}
+
+/// SEAM-06 INV-LK-05, §3.9 "the upload record pins WriterFenceRef; completion requires the pinned fence to equal the
+/// current record" (S5.12 step 2a): the residual race of #3474. A part's snapshot read sees no lock, a lock is then
+/// acquired and the part commits under it; after a break releases that lock, a token-less Complete passed
+/// `Guard::NoWriterLock` (released admits) and published bytes staged under the lock. The double runs one transaction at
+/// a time, so the parts commit before the acquire here: at the record level the same history (Create, parts with no
+/// lock seen, acquire, break), which is all the pin and Complete see.
+/// - DENY: Create pins the absent record; both parts commit; principal 8 acquires; principal 9 breaks (released,
+///   counter + 1); the token-less Complete is `LK_FENCED` with nothing written, no head, the upload still `Initiated`;
+///   an ordered (acked) Complete of the same parts is `LK_FENCED` too.
+/// - DENY: the same after the lock was broken, re-acquired by principal 9 and released by it (counter + 2).
+#[test]
+fn a_lock_held_since_create_fences_a_tokenless_complete_after_its_break() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, ordered, part_with, plan};
+    use nv_stx_metadata::records::writer_lock::WriterFencePin;
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    assert_eq!(
+        upload_row(&md, &ctx).writer_fence,
+        WriterFencePin::Absent.to_bytes(),
+        "Create pins the absent record"
+    );
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1, no lock seen");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2, no lock seen");
+    let acked = plan(&md, &ctx, &[(1, E1), (2, E2)]).expect("the acked Complete's plan");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    let before = written_rows(&md);
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        ordered(&md, &ctx, &acked, 0xC7, 1).unwrap_err().code(),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a fenced Complete writes nothing"
+    );
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+
+    // broken, then re-acquired and released by principal 9: the record is released again, at another counter
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    let r = acquire_by(&md, &ctx, 9, 2).unwrap();
+    let p = payload(&r.record);
+    let released = run(&md, &ctx, 9, &LockOp::Release { presented: &p }).unwrap();
+    assert_eq!(released.record.state, WriterLockState::Released);
+    let before = written_rows(&md);
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a fenced Complete writes nothing"
+    );
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+}
+
+/// SEAM-06 INV-LK-05, S5.12 step 2a, the legitimate cases the pin keeps:
+/// - ALLOW: Create with no lock ever taken on the key, the parts, then Complete (and, on a second upload, an ordered
+///   Complete) publish.
+/// - ALLOW: Create after a lock was acquired and broken pins the record released at the break's counter; with the
+///   record unchanged since, the parts and Complete publish.
+#[test]
+fn an_unchanged_writer_lock_record_since_create_admits_complete() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, ordered, part_with, plan};
+    use nv_stx_metadata::records::writer_lock::WriterFencePin;
+
+    // no lock ever: two-sync Complete
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).expect("Complete with no lock ever");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+
+    // no lock ever: the ordered (acked) Complete
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let acked = plan(&md, &ctx, &[(1, E1), (2, E2)]).expect("plan");
+    ordered(&md, &ctx, &acked, 0xC7, 1).expect("ordered Complete with no lock ever");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+
+    // Create after a broken lock: the pin is the released record, unchanged at Complete
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert_eq!(b.record.state, WriterLockState::Released);
+    create(&md, &ctx, KEY).expect("a released lock admits Create");
+    assert_eq!(
+        upload_row(&md, &ctx).writer_fence,
+        WriterFencePin::Released {
+            fencing_counter: b.record.fencing_counter.get()
+        }
+        .to_bytes(),
+        "Create pins the released record at its counter"
+    );
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).expect("Complete, record unchanged");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+}
+
+/// S5.12 step 2a: an upload created before the pin (an empty `writer_fence`, as every upload before this change) is
+/// not pinned: its Complete keeps only `Guard::NoWriterLock`, today's behaviour (released admits).
+#[test]
+fn an_upload_created_before_the_pin_keeps_the_guard_only() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, create, part_with};
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("Create");
+    // rewrite the row as a pre-pin binary wrote it
+    {
+        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+        let k = MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: crate::pipeline::multipart::tests::upload_id(),
+        }
+        .encode(&scope)
+        .unwrap();
+        let mut u = upload_row(&md, &ctx);
+        u.writer_fence = Vec::new();
+        let mut body = Vec::new();
+        u.encode_body(&mut body).unwrap();
+        let mut s = md.0.lock().unwrap();
+        let rev = s.rows.get(&k).map_or(1, |r| r.1);
+        s.rows.insert(k, (body, rev));
+    }
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).expect("part 1");
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).expect("part 2");
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)
+        .expect("not pinned: the released lock admits, as before step 2a");
+}
+
+/// S5.12 step 2b: the holding an opened token of `r`'s lock names, presented by `ctx`'s principal (as storage's
+/// `open_put_lock` builds it: the token's fence, the request's principal).
+fn held_by(r: &WriterLockRecord, ctx: &RequestContext) -> crate::pipeline::publication::HeldWriter {
+    crate::pipeline::publication::HeldWriter {
+        fence: nv_stx_types::generation::WriterFenceRef {
+            identity_digest: [0x1D; 32],
+            fencing_counter: r.fencing_counter,
+            session: r.owner_session,
+            namespace_epoch: r.acquired_epoch,
+        },
+        owner: ctx.principal().principal,
+    }
+}
+
+/// The principal byte of `context()` (`publication::tests::context_principal`'s default), the lock owner of these
+/// tests' holder.
+const OWNER_BYTE: u8 = 6;
+
+/// SEAM-06 INV-LK-05, §3.9 "Multipart on a held object" (S5.12 step 2b), the holder's own multipart upload:
+/// - ALLOW: principal 6 acquires; presenting its token it creates (the upload pins the held form: its counter and
+///   session), uploads two parts and completes under its own lock: the object publishes, the upload is `Completed`, and
+///   the lock is still the holder's, active and unchanged.
+/// - ALLOW: an answered (order-ruled) part of the holder is `Stored`, never orphaned.
+/// - PRESERVE: a token-less Create on the same held key stays `LK_LOCK_HELD` (#3474).
+#[test]
+fn the_holder_creates_uploads_parts_and_completes_under_its_own_lock() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{
+        E1, E2, complete_held, create, create_held, part_at_as, part_held,
+    };
+    use nv_stx_metadata::records::writer_lock::WriterFencePin;
+
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+    let held = held_by(&a.record, &ctx);
+    assert_eq!(
+        create(&md, &ctx, KEY).unwrap_err().code(),
+        lk::LK_LOCK_HELD,
+        "PRESERVE: a token-less Create on the held key"
+    );
+    create_held(&md, &ctx, KEY, &held).expect("the holder's Create");
+    assert_eq!(
+        upload_row(&md, &ctx).writer_fence,
+        WriterFencePin::Held {
+            fencing_counter: a.record.fencing_counter.get(),
+            session: *a.record.owner_session.as_bytes(),
+        }
+        .to_bytes(),
+        "Create pins the holder's holding"
+    );
+    part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("the holder's part 1");
+    part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("the holder's part 2");
+    assert_eq!(
+        part_at_as(&md, &ctx, 3, (0x23, 0x33), 7, Some(held)).1,
+        PartFate::Stored,
+        "the holder's answered part"
+    );
+    complete_held(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6, &held)
+        .expect("the holder's Complete under its own lock");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Completed
+    );
+    let still = stored(&md, &ctx).unwrap();
+    assert_eq!(still.state, 1, "the lock is still active");
+    assert_eq!(still.fencing_counter, a.record.fencing_counter.get());
+}
+
+/// SEAM-06 INV-LK-05, S5.12 step 2b DENY, nothing written each time:
+/// - another principal presenting the holder's token (principal 8, the lock principal 6's): Create, a part and Complete
+///   are each `LK_LOCK_HELD` (§3.9 row 6), an answered part `Orphaned`;
+/// - a stale token after a break (principal 9 breaks principal 6's lock): Create, a part and the holder's Complete are
+///   `LK_FENCED` (row 4), an answered part `Orphaned`; a token presented for a key with no lock record is `LK_FENCED`;
+/// - a token-less Complete of the holder's upload: `LK_LOCK_HELD` while the lock is held, `LK_FENCED` once it is broken
+///   (the held pin is not the released record).
+#[test]
+fn another_principals_or_a_stale_token_never_creates_stages_or_completes() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{
+        E1, E2, complete, complete_held, create_held, part_at_as, part_held,
+    };
+    use crate::pipeline::publication::tests::context_as;
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+    let part_code = |r: Result<crate::pipeline::multipart::PartOutcome, NvStxError>| {
+        r.map(|_| ()).unwrap_err().code()
+    };
+
+    // the holder's upload with two parts, under principal 6's lock
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+    let held = held_by(&a.record, &ctx);
+    create_held(&md, &ctx, KEY, &held).expect("the holder's Create");
+    part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("part 1");
+    part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("part 2");
+
+    // another principal presenting it
+    let other = context_as(8);
+    let stolen = held_by(&a.record, &other);
+    let before = written_rows(&md);
+    assert_eq!(
+        create_held(&md, &other, KEY, &stolen).unwrap_err().code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(
+        part_code(part_held(&md, &other, 3, (0x23, 0x33), 7, E2, &stolen)),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(
+        code(complete_held(
+            &md,
+            &other,
+            KEY,
+            &[(1, E1), (2, E2)],
+            0xC6,
+            &stolen
+        )),
+        lk::LK_LOCK_HELD
+    );
+    // the token-less Complete of the holder's upload while the lock is held
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written_rows(&md), before, "nothing written");
+    assert_eq!(
+        part_at_as(&md, &other, 4, (0x24, 0x34), 7, Some(stolen)).1,
+        PartFate::Orphaned
+    );
+
+    // principal 9 breaks the lock: the holder's token is stale
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    let before = written_rows(&md);
+    assert_eq!(
+        create_held(&md, &ctx, KEY, &held).unwrap_err().code(),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        part_code(part_held(&md, &ctx, 5, (0x25, 0x35), 7, E2, &held)),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        code(complete_held(
+            &md,
+            &ctx,
+            KEY,
+            &[(1, E1), (2, E2)],
+            0xC6,
+            &held
+        )),
+        lk::LK_FENCED
+    );
+    // the token-less Complete of the holder's upload once the lock is broken
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_FENCED
+    );
+    assert_eq!(written_rows(&md), before, "nothing written");
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+    assert_eq!(
+        part_at_as(&md, &ctx, 6, (0x26, 0x36), 7, Some(held)).1,
+        PartFate::Orphaned
+    );
+
+    // a token presented for a key with no lock record
+    let (md, ctx) = setup(0);
+    let before = written_rows(&md);
+    assert_eq!(
+        create_held(&md, &ctx, KEY, &held).unwrap_err().code(),
+        lk::LK_FENCED
+    );
+    assert_eq!(written_rows(&md), before, "nothing written");
+}
+
+/// OLD PEER (S5.12 step 2b, the XO's required case; SEAM-08 UploadTarget 7, PartTarget 8 and CompleteTarget 10 carry the
+/// holder's token with no feature bit): a storage that ignores the new field runs each step token-less (`writer`
+/// `None`) while the holder's lock is held. DENY, nothing written or published each time:
+/// - the holder's Create is `LK_LOCK_HELD`;
+/// - on the holder's upload (created with its token, two parts staged under it), a token-less part is `LK_LOCK_HELD`
+///   and an answered one on the ordered path `Orphaned`;
+/// - the token-less Complete of that upload is `LK_LOCK_HELD`: no head, the upload still `Initiated`.
+///
+/// PRESERVE: the same steps with the token (the new storage) create, stage and complete.
+#[test]
+fn old_peer_storage_dropping_the_holders_token_never_creates_stages_or_completes() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::{
+        E1, E2, complete, complete_held, create, create_held, part_at_as, part_held, part_with,
+    };
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+
+    // the holder's Create, its token dropped
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+    let held = held_by(&a.record, &ctx);
+    let before = written_rows(&md);
+    assert_eq!(create(&md, &ctx, KEY).unwrap_err().code(), lk::LK_LOCK_HELD);
+    assert_eq!(
+        written_rows(&md),
+        before,
+        "a dropped-token Create writes nothing"
+    );
+
+    // the holder's upload, created and filled with its token; then its steps arrive with the token dropped
+    create_held(&md, &ctx, KEY, &held).expect("PRESERVE: the holder's Create with its token");
+    part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("PRESERVE: part 1");
+    part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("PRESERVE: part 2");
+    let before = written_rows(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 3, (0x23, 0x33), 7, E2)
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD,
+        "a dropped-token part"
+    );
+    assert_eq!(
+        code(complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6)),
+        lk::LK_LOCK_HELD,
+        "a dropped-token Complete"
+    );
+    assert_eq!(written_rows(&md), before, "nothing written");
+    assert!(head_row(&md, &ctx).is_none(), "nothing published");
+    assert_eq!(
+        upload_row(&md, &ctx).upload_state().unwrap(),
+        UploadState::Initiated
+    );
+    assert_eq!(
+        part_at_as(&md, &ctx, 4, (0x24, 0x34), 7, None).1,
+        PartFate::Orphaned,
+        "a dropped-token part on the ordered path"
+    );
+
+    // PRESERVE: the new storage's Complete, with the token, publishes the holder's upload
+    complete_held(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6, &held)
+        .expect("the holder's Complete with its token");
+    assert!(head_row(&md, &ctx).is_some_and(|h| !h.current.is_empty()));
+}
+
+/// SEAM-06 INV-LK-05, §3.9 rows 7-9 (S5.12 step 2b): completion requires the pinned holding to be the current one.
+/// DENY (`LK_FENCED`, nothing written, nothing published, the upload still `Initiated`):
+/// - the holder's upload after a break and a re-acquire by principal 9: principal 9's Complete with its own valid token
+///   (another holding than the Create's), and the old holder's with its stale token;
+/// - the same after the old holder itself re-acquired: its new token is another holding than the Create's;
+/// - an upload created with no token before principal 6 locked the key, then filled and completed by the holder.
+#[test]
+fn a_holders_upload_completes_only_under_the_holding_it_was_created_under() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{
+        E1, E2, complete_held, create, create_held, part_held,
+    };
+    use crate::pipeline::publication::tests::context_as;
+    let code = |r: Result<CompleteOutcome, NvStxError>| r.map(|_| ()).unwrap_err().code();
+    let fenced = |md: &Mem, ctx: &RequestContext, w: &crate::pipeline::publication::HeldWriter| {
+        let before = written_rows(md);
+        assert_eq!(
+            code(complete_held(md, ctx, KEY, &[(1, E1), (2, E2)], 0xC6, w)),
+            lk::LK_FENCED
+        );
+        assert_eq!(written_rows(md), before, "nothing written");
+        assert!(head_row(md, ctx).is_none(), "nothing published");
+        assert_eq!(
+            upload_row(md, ctx).upload_state().unwrap(),
+            UploadState::Initiated
+        );
+    };
+    let holders_upload = || {
+        let (md, ctx) = setup(0);
+        let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+        let held = held_by(&a.record, &ctx);
+        create_held(&md, &ctx, KEY, &held).expect("the holder's Create");
+        part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("part 1");
+        part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("part 2");
+        let c = a.record.fencing_counter.get();
+        run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+        (md, ctx, held)
+    };
+
+    // broken, then re-acquired by principal 9
+    let (md, ctx, held) = holders_upload();
+    let nine = context_as(9);
+    let r = acquire_by(&md, &ctx, 9, 2).unwrap();
+    fenced(&md, &nine, &held_by(&r.record, &nine));
+    fenced(&md, &ctx, &held);
+
+    // broken, then re-acquired by the old holder itself
+    let (md, ctx, _) = holders_upload();
+    let r = acquire_by(&md, &ctx, OWNER_BYTE, 3).unwrap();
+    fenced(&md, &ctx, &held_by(&r.record, &ctx));
+
+    // created with no token before the lock, then filled and completed by the holder
+    let (md, ctx) = setup(0);
+    create(&md, &ctx, KEY).expect("no lock admits Create");
+    let a = acquire_by(&md, &ctx, OWNER_BYTE, 1).unwrap();
+    let held = held_by(&a.record, &ctx);
+    part_held(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &held).expect("part 1");
+    part_held(&md, &ctx, 2, (0x22, 0x32), 7, E2, &held).expect("part 2");
+    fenced(&md, &ctx, &held);
+}

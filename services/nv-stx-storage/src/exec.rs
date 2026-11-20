@@ -851,11 +851,12 @@ pub(crate) struct Admitted {
     /// The `Dispatch`'s `TransportPlan.digest_alg` (validate_dispatch held CRC-32C to a Put target with eligible
     /// evidence, and validate_envelope to bit 18 negotiated): the permit's algorithm must be it.
     pub(crate) digest_alg: u32,
-    /// S4.6 slice 3: a PUT's presented lock token, matched by fingerprint with the token's io before anything opened
-    /// it; `None` for an unlocked PUT and every other target.
+    /// S4.6 slice 3: a PUT's (S5.12 step 2b: or a multipart Create's, part's or Complete's) presented lock token,
+    /// matched by fingerprint with the token's io before anything opened it; `None` for a step without one and every
+    /// other target.
     pub(crate) lock: Option<lock_fp::LockFpMatched>,
-    /// S4.6 slice 3: the writer lock the PUT publishes under, set by the handler once it opened `lock` (SEAM-06 §3.9);
-    /// `None` until then and for an unlocked PUT.
+    /// S4.6 slice 3: the writer lock the PUT (S5.12 step 2b: or the multipart step) runs under, set by the handler once
+    /// it opened `lock` (SEAM-06 §3.9); `None` until then and for a step without a token.
     pub(crate) writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
 }
 
@@ -1566,10 +1567,15 @@ pub(crate) fn admit(
                 .map_err(|_| capability_invalid(AdmitCheck::IoFields))?,
         ),
     };
-    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token is compared in
-    // constant time with the io fingerprint before anything opens it; any other target presents none
+    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token (S5.12 step 2b:
+    // and a multipart Create's, part's or Complete's, SEAM-08 UploadTarget 7, PartTarget 8, CompleteTarget 10) is
+    // compared in constant time with the io fingerprint before anything opens it; any other target presents none, so
+    // an io fingerprint there is refused (unexpected_fp)
     let presented_token: &[u8] = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
         Some(px::target_identity::Kind::Put(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Part(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Complete(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Upload(t)) => &t.lock_token,
         _ => &[],
     };
     let lock = lock_fp::match_put_lock(
@@ -1578,7 +1584,10 @@ pub(crate) fn admit(
     )
     .map_err(|case| {
         // SEAM-18 INV-TEL-10: only the case, never the token, a fingerprint or a hash
-        tracing::debug!(case = case.case(), "exec: PUT lock token refused");
+        tracing::debug!(
+            case = case.case(),
+            "exec: PUT or multipart lock token refused"
+        );
         refused(
             AdmitCheck::LockToken,
             RpcStatus::Failed,

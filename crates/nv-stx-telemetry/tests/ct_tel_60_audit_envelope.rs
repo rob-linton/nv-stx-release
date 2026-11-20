@@ -393,6 +393,27 @@ impl Flat {
                     f.e(&format!("{p}transport"), x.transport);
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
                 }
+                Some(Details::AuzSystemReadAllowed(x)) => {
+                    let p = f.m("details.auz_system_read_allowed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(n) = x.returned {
+                        f.0.push(format!("{p}returned={n}"));
+                    }
+                    // (S4.19 T1 slice 6) the namespace get's namespace; empty bytes are not written
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
+                Some(Details::AuzSystemReadDenied(x)) => {
+                    let p = f.m("details.auz_system_read_denied");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.e(&format!("{p}reason"), x.reason);
+                }
                 Some(Details::MgtSessionLoginFailed(x) | Details::MgtSessionLoginThrottled(x)) => {
                     let member = if matches!(d.details, Some(Details::MgtSessionLoginFailed(_))) {
                         "details.mgt_session_login_failed"
@@ -917,6 +938,14 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                }
+                Some(Details::AdmBudgetGrantIssued(x)) => {
+                    let p = f.m("details.adm_budget_grant_issued");
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}grant_id"), &x.grant_id);
+                    f.u(&format!("{p}grant_generation"), x.grant_generation);
+                    f.b(&format!("{p}actor"), &x.actor);
                 }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");

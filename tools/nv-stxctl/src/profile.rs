@@ -519,7 +519,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
-    // reprocess`, `api call` of a
+    // reprocess`, the S4.19 inventory verbs (tenant, namespace, bucket and user show and list), `api call` of a
     // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
@@ -535,6 +535,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["index", "list"]
                 | ["bucket", "versions"]
                 | ["job", "reprocess"]
+                | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
         )
@@ -555,7 +556,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
-            | remote::Command::JobReprocess { .. },
+            | remote::Command::JobReprocess { .. }
+            | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
             "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
@@ -570,6 +572,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
             | remote::Command::JobReprocess { .. }
+            | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
             true,
@@ -582,7 +585,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
-                                   `racks watch`, `metrics`, `search`, `index list`, `bucket versions`, `job reprocess` and `api call` of a \
+                                   `racks watch`, `metrics`, `search`, `index list`, `bucket versions`, `job reprocess`, the \
+                                   `tenant`, `namespace`, `bucket` and `user` show and list verbs and `api call` of a \
                                    cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).

@@ -372,20 +372,20 @@ fn s85_an_undetermined_commit_is_settled_by_the_rows_commit_id() {
     );
     // landed: the row is at 2 and names this call's CommitId
     let landed = sscope(A, B1, 0x81);
-    mem.fail_next_commit(md::MD_AMBIGUOUS_COMMIT, true);
+    mem.fail_next_write_commit(md::MD_AMBIGUOUS_COMMIT, true);
     assert_eq!(
         cas(&mem, &landed, b"k", Some(1), b"b").unwrap(),
         StateCas::Swapped(2)
     );
     // not landed: the row stays at 2, written by another CommitId
     let lost = sscope(A, B1, 0x82);
-    mem.fail_next_commit(md::MD_AMBIGUOUS_COMMIT, false);
+    mem.fail_next_write_commit(md::MD_AMBIGUOUS_COMMIT, false);
     assert_eq!(
         cas(&mem, &lost, b"k", Some(2), b"c").unwrap(),
         StateCas::Mismatch(2)
     );
     // a conflict: another writer won; the current version is answered
-    mem.fail_next_commit(md::MD_CONFLICT, false);
+    mem.fail_next_write_commit(md::MD_CONFLICT, false);
     assert_eq!(
         cas(&mem, &sscope(A, B1, 0x83), b"k", Some(2), b"d").unwrap(),
         StateCas::Mismatch(2)
