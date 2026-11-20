@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -409,6 +409,10 @@ pub mod envelope {
         /// cluster_membership::cluster_membership_key`), its bytes.
         #[prost(bytes = "vec", tag = "29")]
         ReadClusterMembership(Vec<u8>),
+        /// META 15 (S4.21 5b-2; feature bit 14 `meta.meter-checkpoint`): `nvstx.md.lb.v1.OwnMeterProducerRequest`,
+        /// encoded (the empty message, zero bytes); its envelope carries no `EnvelopeScope`.
+        #[prost(bytes = "vec", tag = "30")]
+        OwnMeterProducer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -433,6 +437,7 @@ pub mod envelope {
                 Body::ReadClusterMembership(b) => {
                     write!(f, "ReadClusterMembership({} bytes)", b.len())
                 }
+                Body::OwnMeterProducer(b) => write!(f, "OwnMeterProducer({} bytes)", b.len()),
             }
         }
     }
@@ -453,7 +458,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -502,6 +507,9 @@ pub mod response_envelope {
         /// `encode_cluster_membership`); empty when no record exists.
         #[prost(bytes = "vec", tag = "27")]
         ClusterMembership(Vec<u8>),
+        /// META 15 (S4.21 5b-2; feature bit 14): `nvstx.md.lb.v1.OwnMeterProducerAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "28")]
+        OwnMeterProducerAnswer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -522,6 +530,9 @@ pub mod response_envelope {
                     write!(f, "AppendMeterCheckpointAnswer({} bytes)", b.len())
                 }
                 Body::ClusterMembership(b) => write!(f, "ClusterMembership({} bytes)", b.len()),
+                Body::OwnMeterProducerAnswer(b) => {
+                    write!(f, "OwnMeterProducerAnswer({} bytes)", b.len())
+                }
             }
         }
     }

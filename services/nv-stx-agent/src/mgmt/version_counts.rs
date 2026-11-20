@@ -79,7 +79,7 @@ pub(crate) async fn get(
         ),
         // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
         Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
-        Ok(BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_)) | Err(_) => {
+        Ok(BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_) | BrokerAnswer::Health(_)) | Err(_) => {
             tracing::warn!(
                 listener = "storage.broker.local",
                 "the broker's version count answer did not decode"

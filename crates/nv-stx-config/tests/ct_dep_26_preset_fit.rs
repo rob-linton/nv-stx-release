@@ -4,7 +4,9 @@
 //!   rule; several broken rules are all reported.
 //! - ALLOW: the shipped `empty-core` presets and the generic-host stub are unbudgeted (not evaluated, never a fit);
 //!   `fit-bf3-8c@1` fits fsp01's 8 online CPUs with the expected sums; lb and storage may share CPUs; the §3.8
-//!   starting table fits its 16-CPU card and is refused on 8 online CPUs, naming the offline ones.
+//!   starting table fits its 16-CPU card and is refused on 8 online CPUs, naming the offline ones; the generic-host
+//!   `dev-generic-c7i-16xlarge@3` fits the c7i.16xlarge (facts from storage's own log on that host) and is refused on
+//!   8 CPUs / 16 GiB.
 //! - Independent oracle: the fixtures' card totals equal the values the committed r3 BOM records, read here as plain
 //!   JSON (never through `nv-stx-config`).
 //! - Schema/parser agreement: `schemas/config/resource-preset.v1.schema.json` and `ResourcePreset::from_json` accept
@@ -268,6 +270,99 @@ fn ct_dep_26_the_shipped_8_core_preset_fits_fsp01() {
             assert!(c.cpus().iter().all(|x| (2..8).contains(x)), "{}", u.unit);
         }
     }
+}
+
+const GENERIC_AT3: &str =
+    "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@3.json.raw";
+
+/// The c7i.16xlarge bench host as nv-stx-storage read it (the independent oracle, never the preset): its q114 startup
+/// line on nvstx-bench-x86 (S1.18 B2 rerun, 15 November 2026) gives the usable CPUs and `/proc/meminfo` MemTotal.
+fn c7i_16xlarge() -> Observed {
+    let log = repo("evidence/runs/s118-b2-x86-20261115-rerun/host/out/ready-storage.log");
+    let line = log
+        .lines()
+        .find(|l| l.contains("q114: GET pool and sessions by host size class"))
+        .expect("harness: no q114 line in the storage log (NO DATA)");
+    let v: Value = serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
+    let cpus = usize::try_from(v["f"]["cpus"].as_u64().unwrap()).unwrap();
+    Observed {
+        ram_bytes: v["f"]["mem_kib"].as_u64().unwrap() * 1024,
+        online_cpus: (0..cpus).collect(),
+    }
+}
+
+/// ALLOW (S1.20 task 6, XO ruling of 18 November 2026): `dev-generic-c7i-16xlarge@3`, bound to BOM r2, carries the
+/// SEAM-19 §3.8 per-unit budgets and fits the c7i.16xlarge host (64 CPUs, MemTotal 129,784,912 KiB) as the agent
+/// sees it, with node-generic.toml's empty `[providers] hosted`. The sums are by hand: units 16 GiB + workers 2 GiB
+/// + baseline 4 GiB + reserves 6.5 GiB = 28.5 GiB; CPU quota 4 + 1 + 4 + 2 + 1 cores on CPUs 2-63.
+#[test]
+fn ct_dep_26_the_generic_c7i_preset_at3_fits_the_c7i_16xlarge() {
+    let v: Value = serde_json::from_str(&repo(GENERIC_AT3)).unwrap();
+    let bom: Value = serde_json::from_str(&repo(
+        "evidence/bom/generic-x86_64-c7i.16xlarge-dev/bom-r2.json.raw",
+    ))
+    .unwrap();
+    let host = c7i_16xlarge();
+    assert_eq!(host.online_cpus.len(), 64, "harness: not the c7i.16xlarge");
+    assert_eq!(v["id"], "dev-generic-c7i-16xlarge@3");
+    assert_eq!(v["bom"], bom["bom_digest"]);
+    assert_eq!(v["status"], "proposed", "never presented as measured");
+    assert_eq!(v["card"]["cpus"], "0-63");
+    assert_eq!(v["card"]["ram_bytes"].as_u64(), Some(host.ram_bytes));
+    let p = parse(&v).unwrap();
+    assert!(p.is_budgeted());
+    assert_eq!(p.profile, PlacementProfile::DevCombined);
+    // the kit's five units carry the shipped dev-combined-bf3-b3220@2 memory budgets (SEAM-19 §3.8)
+    let shipped = parse(&shipped_at2()).unwrap();
+    for name in [
+        "nv-stx-agent.service",
+        "nv-stx-tikv.service",
+        "nv-stx-pd.service",
+        "nv-stx-storage.service",
+        "nv-stx-lb.service",
+    ] {
+        let (a, b) = (
+            p.budget.as_ref().unwrap().unit(name).unwrap(),
+            shipped.budget.as_ref().unwrap().unit(name).unwrap(),
+        );
+        assert_eq!(
+            (a.memory_high_bytes, a.memory_max_bytes),
+            (b.memory_high_bytes, b.memory_max_bytes),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        check_fit(&p, Some(&host), &[]).unwrap(),
+        FitOutcome::Fits(FitSummary {
+            memory_need_bytes: 28 * GIB + 512 * MIB,
+            memory_have_bytes: 129_784_912 * 1024,
+            memlock_bytes: 0,
+            registered_pool_bytes: 0,
+            cpu_quota_milli: 12_000,
+            cpu_capacity_milli: 62_000,
+            hugepages_2m: 0,
+            nic_queues: 0,
+        })
+    );
+}
+
+/// DENY: the same preset on a smaller host (8 CPUs, 16 GiB, a c7i.2xlarge's shape) is `DEP_PRESET_UNFIT`, naming
+/// memory (28.5 GiB > 16 GiB) and CPU (12 cores of quota > the 6 CPUs outside the reserved 0-1).
+#[test]
+fn ct_dep_26_the_generic_c7i_preset_at3_is_unfit_on_a_smaller_host() {
+    let p = ResourcePreset::from_json(&repo(GENERIC_AT3)).unwrap();
+    let small = Observed {
+        ram_bytes: 16 * GIB,
+        online_cpus: (0..8).collect(),
+    };
+    let e = check_fit(&p, Some(&small), &[]).expect_err("the preset was admitted");
+    assert_eq!(e.code(), nv_stx_errors::dep::DEP_PRESET_UNFIT);
+    assert_eq!(rules(&e), [FitRule::R1Memory, FitRule::R3Cpu], "{e}");
+    let r1 = &e.failures[0];
+    assert_eq!(
+        (r1.need, r1.have),
+        (Some(28 * GIB + 512 * MIB), Some(16 * GIB))
+    );
 }
 
 /// DENY: the same shipped preset is refused with `DEP_PRESET_UNFIT` on a node that cannot hold it: 6 online CPUs
@@ -731,6 +826,7 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
         "packaging/core/share/presets/empty-core@2.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
+        GENERIC_AT3,
         "schemas/config/fixtures/resource-preset/fit-bf3-8c@1.json",
         "schemas/config/fixtures/resource-preset/starting-table-16c@1.json",
     ] {

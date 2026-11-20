@@ -572,7 +572,8 @@ pub(crate) struct DevRun {
 /// A fault's states (S2.13 WP-D1-13). The console only relays: `requested` is written before `dev.faults.arm` goes
 /// out, then the card's answer decides `armed` (its 200), `refused` (its refusal, or nothing sent) or `unknown` (the
 /// request went out and no answer came back). `removed` follows the card's `dev.faults.disarm` 200, or a remove of a
-/// fault the card never armed (`refused`).
+/// fault the card never armed (`refused`). A session stop disarms every fault not yet terminal: the card's 200 makes
+/// it `removed`, and no disarm (the card unreachable, its refusal) makes it `unknown` with that code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FaultState {
@@ -753,8 +754,8 @@ pub(crate) struct DevArtifact {
     pub(crate) created_unix_ms: u64,
 }
 
-/// A bundle's states. Slice T1 writes `requested`; the capture (`dev.bundles.capture` over the channel) moves the
-/// others.
+/// A bundle's states. The create writes `requested`; in an active session the capture (`dev.bundles.capture` over the
+/// channel, S2.13 PR-4) settles it `captured` or `failed`. `capturing` is not written yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BundleState {
@@ -780,12 +781,22 @@ pub(crate) struct DevBundle {
     /// `sha256:…`, a subset of the session's artifacts.
     pub(crate) artifact_digests: Vec<String>,
     pub(crate) state: BundleState,
-    /// The captured bundle's SHA-256, lowercase hex.
+    /// The captured document's digest, `sha256:` and the lowercase hex SHA-256 of its RFC 8785 JCS text.
     pub(crate) bundle_digest: Option<String>,
     /// The administrator who requested it, `pr_…`.
     pub(crate) requested_by: String,
     /// Unix milliseconds (the console's system clock).
     pub(crate) created_unix_ms: u64,
+    /// The captured `nv-stx.repro-bundle.v1` document, its RFC 8785 JCS text (at most 48 KiB, inside the journal's
+    /// 64 KiB frame). Left out of the JSON when absent, so a record written before the capture decodes with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) document: Option<String>,
+    /// A `failed` bundle's code name (the card's refusal, or the console's reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_code: Option<String>,
+    /// When the bundle was settled `captured` (Unix milliseconds, the console's system clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) captured_unix_ms: Option<u64>,
 }
 
 /// How the bootstrapped core package was verified before it was installed (SEAM-23 §3.20 "Bootstrap record"

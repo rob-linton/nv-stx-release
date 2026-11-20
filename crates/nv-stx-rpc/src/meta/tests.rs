@@ -394,6 +394,114 @@ fn s420_append_meter_checkpoint_needs_bit_14_and_one_frame() {
     );
 }
 
+/// S4.21 5b-2: META 15 `OwnMeterProducer` is gated like method 7 and carries no `EnvelopeScope`.
+/// - ALLOW: bit 14 negotiated and required, no scope, an empty body (the empty message) and a body at the bound.
+/// - DENY: no bit 14 negotiated, or not declared required (`RequiredFeatureUnknown`); a scope present (`Unexpected`,
+///   an infrastructure read binds no namespace); a body one byte over the bound (`Length`); another method's body
+///   (`BodyMismatch`); the shared header checks still run (a zero budget). Method 7 still needs its scope.
+/// - The answer: taken at its bound, refused empty and one over it, and never read from another member.
+#[test]
+fn s421_own_meter_producer_needs_bit_14_and_no_scope() {
+    let with14 = negotiated().with(Feature::META_METER_CHECKPOINT);
+    let own = |len: usize, required: FeatureSet| {
+        let mut e = envelope(
+            method::OWN_METER_PRODUCER,
+            Req::OwnMeterProducer(vec![0; len]),
+        );
+        e.required = Some(required.into());
+        e.scope = None;
+        e
+    };
+    // ALLOW: the empty request and one at the bound
+    for len in [0, MAX_OWN_METER_PRODUCER] {
+        assert!(
+            matches!(
+                validate_meta_envelope(&own(len, with14), with14),
+                Ok(MetaRequest::OwnMeterProducer(b)) if b.len() == len
+            ),
+            "{len}"
+        );
+    }
+    // DENY: no bit 14 negotiated; negotiated but not required
+    assert_eq!(
+        validate_meta_envelope(&own(0, with14), negotiated()).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    assert_eq!(
+        validate_meta_envelope(&own(0, negotiated()), with14).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: a scope is malformed here
+    let mut scoped = own(0, with14);
+    scoped.scope = envelope(method::OWN_METER_PRODUCER, Req::OwnMeterProducer(vec![])).scope;
+    assert_eq!(
+        validate_meta_envelope(&scoped, with14).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    // DENY: over the bound
+    assert_eq!(
+        validate_meta_envelope(&own(MAX_OWN_METER_PRODUCER + 1, with14), with14)
+            .map_err(ExecError::name),
+        Err("Length")
+    );
+    // DENY: an AppendMeterCheckpoint body under method 15
+    let mut e = own(0, with14);
+    e.body = Some(Req::AppendMeterCheckpoint(vec![1; 8]));
+    assert_eq!(
+        validate_meta_envelope(&e, with14).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    // DENY: the shared header checks still run without a scope
+    let mut e = own(0, with14);
+    e.budget_ms = 0;
+    assert_eq!(
+        validate_meta_envelope(&e, with14).map_err(ExecError::name),
+        Err("Zero")
+    );
+    // PRESERVE: method 7 without a scope is still refused (only methods 14 and 15 are unscoped)
+    let mut e = envelope(
+        method::APPEND_METER_CHECKPOINT,
+        Req::AppendMeterCheckpoint(vec![1; 8]),
+    );
+    e.required = Some(with14.into());
+    e.scope = None;
+    assert_eq!(
+        validate_meta_envelope(&e, with14).map_err(ExecError::name),
+        Err("Missing")
+    );
+    // the answer
+    let resp = |b| ResponseEnvelope {
+        status: 0,
+        error: None,
+        required: None,
+        body: Some(b),
+    };
+    let m = method::OWN_METER_PRODUCER;
+    assert!(
+        take_response_body(
+            &mut resp(Resp::OwnMeterProducerAnswer(vec![
+                1;
+                MAX_OWN_METER_PRODUCER_ANSWER
+            ])),
+            m
+        )
+        .is_ok()
+    );
+    for len in [0, MAX_OWN_METER_PRODUCER_ANSWER + 1] {
+        assert_eq!(
+            take_response_body(&mut resp(Resp::OwnMeterProducerAnswer(vec![1; len])), m)
+                .map_err(ExecError::name),
+            Err("Length"),
+            "{len}"
+        );
+    }
+    assert_eq!(
+        take_response_body(&mut resp(Resp::AppendMeterCheckpointAnswer(vec![1; 4])), m)
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
 // ---- SEAM-08 0.11 §3.28 "The status of a C2 failure" (CT-RPC-51, unit half) ----
 //
 // The oracle is this literal table, written from the seam text and SEAM-20 §3.3's kind list, never from
