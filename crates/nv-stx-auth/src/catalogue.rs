@@ -79,6 +79,17 @@ pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
 pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
     "mgmt:tenants.users.s3_credentials.create";
 
+/// (S3.6 slice 4; nv-stx7's SEAM-14 owner ruling Q2 of 20 November 2026, R3) The revoke of one S3 key of a tenant user,
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`: `mgmt:` + SEAM-17's generated
+/// `tenants.users.s3_credentials.revoke` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE`]: tenant administrator,
+/// namespace.admin of the credential's namespace and own-credential grants deferred (SEAM-14:3047); super administrator
+/// targets it today. Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a
+/// tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed
+/// implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE: &str =
+    "mgmt:tenants.users.s3_credentials.revoke";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -224,6 +235,17 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 4, nv-stx7's ruling Q2 of 20 November 2026) the create's fields: the path names its tenant, user and
+    // credential
+    ActionRow {
+        id: ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
     ActionRow {
         id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -350,6 +372,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             // (S3.6 slice 3) one more S3 key of a tenant user; the tenant administrator's, namespace.admin's and the
             // user's own grants are deferred (SEAM-14:3047)
             ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
+            // (S3.6 slice 4) the revoke of one S3 key of a tenant user; the same grants are deferred (SEAM-14:3047)
+            ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

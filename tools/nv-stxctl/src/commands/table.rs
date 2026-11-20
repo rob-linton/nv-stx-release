@@ -2860,6 +2860,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.users.s3_credentials.create",
         "TenantUserS3CredentialCreated",
     ),
+    (
+        "tenants.users.s3_credentials.revoke",
+        "TenantUserS3CredentialRevoked",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

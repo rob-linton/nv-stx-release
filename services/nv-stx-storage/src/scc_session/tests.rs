@@ -101,13 +101,18 @@ impl GuardedTxn for StoreTxn<'_> {
             return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
         }
         let body = self.store.rows.lock().unwrap().get(&key).cloned();
-        body.map(|b| {
-            Ok(Versioned {
-                record: R::decode_body(&b, R::SCHEMA_VERSION)?,
-                revision: 1,
+        let got = body
+            .map(|b| {
+                Ok::<_, MdError>(Versioned {
+                    record: R::decode_body(&b, R::SCHEMA_VERSION)?,
+                    revision: 1,
+                })
             })
-        })
-        .transpose()
+            .transpose()?;
+        // TikvTxn's order (cp-019 authority.rs, after each point read): the gate is told what was read, so a scope
+        // whose next key comes from a read (S3.6 slice 4's revoke: the 0x08 the 0x45 names) sees it
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
     }
     // (S4.21) the evaluate's one bounded range read: the gate first, then the range's bounds under this scope
     async fn scan<R: Record>(

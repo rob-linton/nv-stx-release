@@ -67,7 +67,9 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BindingId, BucketId, NamespaceId, PrincipalId, RequestId, TenantId};
+use nv_stx_types::id::{
+    BindingId, BucketId, CredentialId, NamespaceId, PrincipalId, RequestId, TenantId,
+};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -861,10 +863,12 @@ fn membership_target(
 /// (S4.2-B) The tenant limits change's chain for a system principal: `[the path's tenant]`, only on
 /// [`system::is_system_tenant_row`] and only for a system-home session (module docs). (S3.6 slice 3) A user row's
 /// `{user_id}` is no scope: it is returned as path parameter [`system::PARAM_USER_ID`] in its canonical
-/// `PrincipalId` text (field 6), and every other row carries none.
+/// `PrincipalId` text (field 6), and every other row carries none. (S3.6 slice 4) A credential row's
+/// `{credential_id}` follows it as path parameter [`system::PARAM_CREDENTIAL_ID`] in its canonical `CredentialId` text.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant or user (the same answer).
+/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant, user or credential (the same
+/// answer).
 fn system_tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
@@ -877,24 +881,39 @@ fn system_tenant_target(
         );
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
-    let (t, user) = match input.params {
-        [("tenant_id", t)] => (*t, None),
+    let (t, user, credential) = match input.params {
+        [("tenant_id", t)] => (*t, None, None),
         // SEAM-14 INV-AUZ-15: (S3.6 slice 3) the user is a sub-resource of the tenant, never a scope of the chain
-        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u)),
+        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u), None),
+        // (S3.6 slice 4) and the user's credential a sub-resource of the user, never a scope either
+        [
+            ("tenant_id", t),
+            (system::PARAM_USER_ID, u),
+            (system::PARAM_CREDENTIAL_ID, c),
+        ] => (*t, Some(*u), Some(*c)),
         _ => return Err(Refused::Code(auz::AUZ_DENIED)),
     };
     let t =
         nv_stx_types::id::TenantId::parse_text(t).map_err(|_| Refused::Code(auz::AUZ_DENIED))?;
-    let path_params = match user {
-        None => Vec::new(),
-        // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
-        Some(u) => vec![dispatch::PathParam {
+    let mut path_params = Vec::new();
+    // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
+    if let Some(u) = user {
+        path_params.push(dispatch::PathParam {
             name: system::PARAM_USER_ID.to_owned(),
             value: PrincipalId::parse_text(u)
                 .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
                 .to_text(),
-        }],
-    };
+        });
+    }
+    // (S3.6 slice 4) the canonical text of a CredentialId, the same way
+    if let Some(c) = credential {
+        path_params.push(dispatch::PathParam {
+            name: system::PARAM_CREDENTIAL_ID.to_owned(),
+            value: CredentialId::parse_text(c)
+                .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
+                .to_text(),
+        });
+    }
     Ok((
         vec![ScopeRef {
             kind: ScopeKind::Tenant as i32,

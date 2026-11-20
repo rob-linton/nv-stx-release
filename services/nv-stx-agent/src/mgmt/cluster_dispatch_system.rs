@@ -40,6 +40,11 @@
 //!   `mgmt:tenants.users.s3_credentials.create`; its `{user_id}` (a `PrincipalId` text, else `AUZ_DENIED` with nothing
 //!   sent) rides to CP-023 as path parameter [`PARAM_USER_ID`] in its canonical text, never in the target chain (it is
 //!   no scope). Storage decides before the user is looked up, so an unauthorized caller only ever gets the deny.
+//! - **(S3.6 slice 4) The tenant user's S3 key revoke.** `tenants.users.s3_credentials.revoke` (`POST
+//!   T/users/{user_id}/s3-credentials/{credential_id}/revoke`, [`is_system_tenant_row`]) takes the same path for
+//!   `mgmt:tenants.users.s3_credentials.revoke`; its `{credential_id}` (a `CredentialId` text, else `AUZ_DENIED` with
+//!   nothing sent) rides after the user as path parameter [`PARAM_CREDENTIAL_ID`], never in the chain. Storage decides
+//!   before the credential is looked up, so an unauthorized caller gets the deny whether or not it exists.
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -65,7 +70,7 @@
 use nv_stx_auth::catalogue::{
     ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
     ACTION_TENANT_LIMITS_UPDATE, ACTION_TENANTS_USERS_CREATE,
-    ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
+    ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -128,6 +133,16 @@ pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_CREATE: &str =
 /// (S3.6 slice 3) The user row's one path parameter below the tenant (CP-023's `tenant_user_credentials::PARAM_USER_ID`).
 pub(crate) const PARAM_USER_ID: &str = "user_id";
 
+/// (S3.6 slice 4) `POST T/users/{user_id}/s3-credentials/{credential_id}/revoke` (CP-023's
+/// `tenant_user_credential_revoke::OPERATION`): the revoke of one S3 key of a tenant user, whose user and credential IDs
+/// ride as path parameters [`PARAM_USER_ID`] and [`PARAM_CREDENTIAL_ID`].
+pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_REVOKE: &str =
+    "tenants.users.s3_credentials.revoke";
+
+/// (S3.6 slice 4) The credential row's path parameter below the user (CP-023's
+/// `tenant_user_credential_revoke::PARAM_CREDENTIAL_ID`).
+pub(crate) const PARAM_CREDENTIAL_ID: &str = "credential_id";
+
 /// Whether `row` is a tenant row a system principal acts on (module docs, "The tenant limits change" and "The tenant
 /// user create").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
@@ -140,6 +155,7 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
         OP_TENANT_LIMITS_UPDATE => Some(ACTION_TENANT_LIMITS_UPDATE),
         OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_CREATE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE),
+        OP_TENANT_USERS_S3_CREDENTIALS_REVOKE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE),
         _ => None,
     }
 }

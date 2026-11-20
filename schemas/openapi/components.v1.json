@@ -2519,6 +2519,26 @@
           "secret_status": { "type": "string", "enum": ["already_delivered"] }
         }
       },
+      "TenantUserS3CredentialRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke (S3.6 slice 4, API-B03; SEAM-03 owner ruling 14a Q2): the namespace of the path's tenant the credential is for. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialRevoked": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The revoked S3 credential of a tenant user (S3.6 slice 4, API-B03; SEAM-14 owner rulings Q1 as amended and Q4). The same answer for a credential that was already revoked; no secret is ever returned",
+        "required": ["credential_id", "access_key_id", "state"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "state": { "type": "string", "enum": ["revoked"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,

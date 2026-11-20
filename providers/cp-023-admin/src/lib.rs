@@ -22,6 +22,9 @@ pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
 pub mod tenant_installation;
+/// S3.6 slice 4: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`, the revoke of one
+/// S3 key of a tenant user (storage and CP-019 write it).
+pub mod tenant_user_credential_revoke;
 /// S3.6 slice 3: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, one more S3 key of an existing tenant
 /// user (storage and CP-019 write it).
 pub mod tenant_user_credentials;
