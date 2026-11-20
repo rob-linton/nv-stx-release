@@ -29,9 +29,18 @@ message PluginBinding {
   repeated Subscription subscriptions = 12; // 1..=26 entries, strictly increasing hook codes
   uint32 order = 13;                   // >= 1: the position in the owner-selected order (SEAM-16 §3.8)
   reserved 14;                         // INV-EXT-75 critical-flagged extensions; refused in v1 (R4)
-  reserved 15 to 31;                   // the remaining SEAM-16 §3.8 fields (selectors, input_policy, output,
-                                       // config_generation/config_ref, limits, replay_policy, capabilities_effective,
-                                       // processing_revision, revocation_floor), added append-only
+  reserved 15, 16;                     // SEAM-16 §3.8 number map, each added append-only: selectors 15,
+                                       // input_policy 16, output 17, config_generation 18, config_ref 19, limits 20,
+                                       // replay_policy 21, capabilities_effective 22, processing_revision 23,
+                                       // revocation_floor 24, 25-29 spare, created_by 30
+  BindingOutput output = 17;           // S3.5 (b): absent = the binding publishes no derived output; present exactly
+                                       // when the value header's required_caps names md.binding-output (0x0008)
+  reserved 18 to 29;
+  optional bytes created_by = 30;      // the PrincipalId (16 bytes, a principal kind) of the verified session that
+                                       // created the binding, set once at create and carried unchanged to every later
+                                       // generation; present exactly when the value header's required_caps names
+                                       // md.binding-created-by (0x0009); absent on a binding created before the field
+  reserved 31;
   optional bytes settings = 32;        // C2: the binding's settings values, RFC 8785 canonical JSON of one object,
                                        // 2..=16,384 bytes, never under a configless schema_digest; present exactly
                                        // when the value header's required_caps names md.binding-settings (0x0004)
@@ -44,6 +53,14 @@ message Subscription {
   bool required = 3;                   // a required gate never fails open (INV-EXT-18)
   uint32 deadline_ms = 4;              // 1..=30,000 for modes sync and streaming; absent for every other mode
   reserved 5 to 7;                     // budget, failure_policy, feature, added append-only
+}
+
+// A binding's derived output (SEAM-16 §3.8 `output`). Only `destination_grant` is built; SEAM-16's `output.prefix`
+// (field 2 when it arrives) stays unbuilt.
+message BindingOutput {
+  bytes destination_grant = 1;         // DestinationGrantId (AUZ 0x00D8, SEAM-14 §3.16), 16 non-zero bytes: the
+                                       // DestinationGrant 0x44 row of the binding's namespace its outputs publish under
+  reserved 2;                          // prefix, unbuilt
 }
 
 // The scope's binding-set head row (R23): `0x80` key (scope_id, all-zero binding_id, inv_u64(0)), so a scan under the
