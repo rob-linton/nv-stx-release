@@ -45,11 +45,14 @@ struct Map {
     add_fault: Mutex<Option<AddFault>>,
     /// q162 C2: a put over another revision answers `MD_CONFLICT` (CP-019's CAS) instead of failing the harness.
     cas: AtomicBool,
-    /// q163 = B: the LIST_EXPIRED records committed (victim, buckets, all), in seq order.
-    expiries: Mutex<Vec<(NodeId, Vec<[u8; 16]>, bool)>>,
+    /// q163 = B: the LIST_EXPIRED records committed, in seq order.
+    expiries: Mutex<Vec<Expiry>>,
     /// q163 = B: the next committed expiry answers an error (a crash after the commit: an unknown outcome).
     expire_unknown: AtomicBool,
 }
+
+/// q163 = B: one LIST_EXPIRED record [`Map::expire_fenced_list`] committed: the victim, its buckets, `pending_all`.
+type Expiry = (NodeId, Vec<[u8; 16]>, bool);
 
 /// q162 C2: how [`Map::add_pending_bucket`] fails.
 #[derive(Clone, Copy, Debug)]
