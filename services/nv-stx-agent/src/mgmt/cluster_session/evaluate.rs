@@ -185,12 +185,19 @@ pub(crate) fn authorize(
 pub(crate) struct SystemPermit {
     snapshot_ts: u64,
     principal_state_generation: u64,
+    binding: Option<[u8; 16]>,
 }
 
 impl SystemPermit {
     /// The snapshot TSO the System decision was taken on.
     pub(crate) const fn snapshot_ts(&self) -> u64 {
         self.snapshot_ts
+    }
+
+    /// (S4.19 T1 slice 5) The RoleBindingId that granted it (echo field 10); `None` for the system root's implicit
+    /// grant.
+    pub(crate) const fn binding(&self) -> Option<[u8; 16]> {
+        self.binding
     }
 
     /// The principal's state generation the ALLOW answered for: the session's, or the re-resolved one's after a
@@ -309,9 +316,14 @@ pub(crate) fn authorize_system(
     };
     match answer {
         // SEAM-14 INV-AUZ-22: only an explicit allow grants
-        SystemAnswer::Allow { snapshot_ts, .. } => Ok(SystemPermit {
+        SystemAnswer::Allow {
+            snapshot_ts,
+            binding,
+            ..
+        } => Ok(SystemPermit {
             snapshot_ts,
             principal_state_generation: generation,
+            binding,
         }),
         SystemAnswer::Concealed => Err(SystemRefused::Concealed),
         SystemAnswer::Unavailable(u) => Err(SystemRefused::Code(

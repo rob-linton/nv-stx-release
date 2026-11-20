@@ -3377,6 +3377,46 @@ fn s27_a_tenantless_installation_admin_scope_gets_no_gate() {
     assert!(crate::scope_gate::ScopeGate::new(&own).is_ok());
 }
 
+/// S3.6 task 1 (SEAM-03 condition C2), DENY: a tenantless InstallationAdmin scope gets no installation range from the
+/// codec (nor a gate, above), and a scanned key under another tenant's installation header does not parse under the
+/// scope; ALLOW: the scope's own tenant's range and its own installation key.
+#[test]
+fn s36_a_tenantless_installation_admin_scope_has_no_installation_range() {
+    use crate::records::tenant_installation::TenantInstallation;
+    let commit = CommitId::from_bytes([0xC7; 16]).unwrap();
+    let d = Deadline::after(Instant::now(), Duration::from_secs(5));
+    let tenantless = MetadataScope::admin_audit(ScopePurpose::InstallationAdmin, None, commit, d);
+    let e = ScopedRange::<TenantInstallation>::family()
+        .bounds(&tenantless)
+        .unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    let actor = PrincipalId::from_bytes([0x71; 16]).unwrap();
+    let a = MetadataScope::for_test_installation_admin(
+        TenantId::from_bytes([0x61; 16]).unwrap(),
+        commit,
+        d,
+        actor,
+    );
+    let b = MetadataScope::for_test_installation_admin(
+        TenantId::from_bytes([0x62; 16]).unwrap(),
+        commit,
+        d,
+        actor,
+    );
+    let r = ScopedRange::<TenantInstallation>::family()
+        .bounds(&a)
+        .unwrap();
+    let key = TenantInstallationKey {
+        install: nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap(),
+    };
+    let own = key.encode(&a).unwrap();
+    assert!(own.starts_with(&r.start) && own < r.end);
+    assert_eq!(TenantInstallationKey::decode_under(&a, &own).unwrap(), key);
+    let foreign = key.encode(&b).unwrap();
+    assert!(TenantInstallationKey::decode_under(&a, &foreign).is_err());
+    assert!(foreign < r.start || foreign >= r.end);
+}
+
 // ---- S4.3 PR-B: the SupersedingEnvelope `0x26` codec (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b))
 
 use crate::records::record_directory::SupersedingEnvelope;

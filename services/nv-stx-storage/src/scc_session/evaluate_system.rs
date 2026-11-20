@@ -33,7 +33,9 @@
 
 use nv_stx_auth::authz_evaluate::{SystemAnswer, SystemEvaluateRequest, Unavailable};
 use nv_stx_auth::cluster_session::wire;
-use nv_stx_auth::rbac::{Condition, HeldBinding, Permission, ResourceScope, system_permission};
+use nv_stx_auth::rbac::{
+    Condition, Grounds, HeldBinding, Permission, ResourceScope, system_permission,
+};
 use nv_stx_cp_019_tikv_metadata::system_authz::{SystemAuthzFacts, read_system_authz};
 use nv_stx_errors::{ErrorCode, md};
 use nv_stx_kernel::authority::DispatchOriginRef;
@@ -214,29 +216,28 @@ pub(crate) fn decide_timed(
     // SEAM-14 INV-AUZ-17: the root as an authority record names it, never by name or login; (S4.2-D) it holds only the
     // closed implicit set `system_permission` applies
     let root = system_root == Some(rq.principal);
-    let allows = |bindings: &[HeldBinding], at_ns: u64| {
-        matches!(
-            system_permission(
-                rq.principal,
-                PrincipalHome::System,
-                root,
-                &rq.action,
-                bindings,
-                at_ns
-            ),
-            Permission::Allow(_)
-        )
+    // (S4.19 T1 slice 5) the grounds of an allow: the granting binding is echoed (field 10) for the system read's audit
+    let allows = |bindings: &[HeldBinding], at_ns: u64| match system_permission(
+        rq.principal,
+        PrincipalHome::System,
+        root,
+        &rq.action,
+        bindings,
+        at_ns,
+    ) {
+        Permission::Allow(g) => Some(g),
+        _ => None,
     };
     // SEAM-14 OD-AUZ-05: a timeless grant (or the root's implicit one) needs no clock
-    let granted = if allows(&timeless, 0) {
-        true
+    let granted = if let Some(g) = allows(&timeless, 0) {
+        Some(g)
     } else if timed.is_empty() {
-        false
+        None
     } else if let Some(t) = now {
-        // a time-limited grant counts only at both ends of the qualified reading
+        // a time-limited grant counts only at both ends of the qualified reading (the lower end's grounds are named)
         let all: Vec<HeldBinding> = timeless.iter().chain(&timed).cloned().collect();
         allows(&all, t.lower_ms.saturating_mul(1_000_000))
-            && allows(&all, t.upper_ms.saturating_mul(1_000_000))
+            .filter(|_| allows(&all, t.upper_ms.saturating_mul(1_000_000)).is_some())
     } else {
         tracing::debug!(
             outcome = "unavailable",
@@ -246,14 +247,19 @@ pub(crate) fn decide_timed(
         // SEAM-14 OD-AUZ-05: never decided on the local clock, and never a deny
         return Err(TimeUntrusted);
     };
-    if granted {
-        tracing::debug!(outcome = "allow", "SCC evaluate (system)");
-        Ok(SystemAnswer::Allow {
-            snapshot_ts: facts.snapshot_ts,
-            facts_digest: facts.digest,
-        })
-    } else {
-        Ok(concealed(Reason::NoGrant))
+    match granted {
+        Some(g) => {
+            tracing::debug!(outcome = "allow", "SCC evaluate (system)");
+            Ok(SystemAnswer::Allow {
+                snapshot_ts: facts.snapshot_ts,
+                facts_digest: facts.digest,
+                binding: match g {
+                    Grounds::Binding(b) => Some(*b.as_bytes()),
+                    _ => None,
+                },
+            })
+        }
+        None => Ok(concealed(Reason::NoGrant)),
     }
 }
 

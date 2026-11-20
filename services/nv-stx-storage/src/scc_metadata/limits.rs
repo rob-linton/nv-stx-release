@@ -72,7 +72,7 @@ const TENANT_LIMITS_OPERATION: &str = "tenants.limits.update";
 const TENANT_LIMITS_ACTION: u32 = 100;
 
 /// The `[tenant]` a request's `target_chain` names, or `None` for any other chain.
-fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
+pub(super) fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
     use nv_stx_mgmt_api::dispatch::ScopeKind;
     let [t] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 {
@@ -167,7 +167,28 @@ fn mint_grant(
     }
 }
 
-fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+/// (S4.19 T1 slice 3) The kernel's read-only tenant inventory grant over `live` (purpose 42; SEAM-03 owner nv-stx5's
+/// yes of 18 November 2026, C5), with the limits grant's error mapping.
+fn mint_inventory_grant(
+    live: &dyn nv_stx_kernel::authority::LiveAuthority,
+    local: &nv_stx_kernel::authority::LocalService,
+    tenant: nv_stx_types::id::TenantId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<nv_stx_types::context::TenantInventoryReadGrant, ErrorCode> {
+    // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C5) the scope comes from the kernel's
+    // grant over the live view, never from the request alone
+    match nv_stx_kernel::authority::mint_tenant_inventory_read_grant(live, local, tenant, deadline)
+    {
+        Ok(g) => Ok(g),
+        Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC tenant inventory: grant refused");
+            Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+        }
+    }
+}
+
+pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
         .unwrap_or(DispatchResponse {
@@ -178,8 +199,9 @@ fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
         })
 }
 
-/// A storage-kernel CommitId (SEAM-02 kind 0x0013): a limits scope's reconcile identity, also for a read.
-fn mint_commit() -> Result<nv_stx_types::id::CommitId, ErrorCode> {
+/// A storage-kernel CommitId (SEAM-02 kind 0x0013): a limits scope's reconcile identity, also for a read (and for the
+/// S4.19 task 1 tenant reads, [`super::tenants`]).
+pub(super) fn mint_commit() -> Result<nv_stx_types::id::CommitId, ErrorCode> {
     let mut entropy = crate::exec::entropy::OsEntropy::new();
     nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
         &mut entropy,
@@ -195,8 +217,9 @@ impl ProductHandler {
         Ok(self.own.admitted_now().ok())
     }
 
-    /// The grant for a read or a write of `tenant`'s document (`namespace` `None`) or a namespace's.
-    fn limits_grant(
+    /// The grant for a read or a write of `tenant`'s document (`namespace` `None`) or a namespace's. (S4.19 task 1) The
+    /// tenant reads ([`super::tenants`]) take the tenant target's.
+    pub(super) fn limits_grant(
         &self,
         tenant: nv_stx_types::id::TenantId,
         namespace: Option<nv_stx_types::id::NamespaceId>,
@@ -222,6 +245,21 @@ impl ProductHandler {
                 Ok((mint_grant(&live, &self.local, tenant, None, deadline)?, 0))
             }
         }
+    }
+
+    /// (S4.19 T1 slice 3) The read-only tenant inventory grant for `tenant` (the tenant user reads,
+    /// [`super::tenant_users`]): this instance's admission now, as the tenant limits read's.
+    pub(super) fn inventory_grant(
+        &self,
+        tenant: nv_stx_types::id::TenantId,
+        deadline_unix_ms: u64,
+    ) -> Result<nv_stx_types::context::TenantInventoryReadGrant, ErrorCode> {
+        let deadline = deadline_of(deadline_unix_ms, nv_stx_kernel_clock::read())?;
+        let live = TenantLive {
+            local: self.local,
+            admission: self.admission_now()?,
+        };
+        mint_inventory_grant(&live, &self.local, tenant, deadline)
     }
 
     /// `metadata.tenant_limits.get` / `metadata.namespace_limits.get` (module docs).
