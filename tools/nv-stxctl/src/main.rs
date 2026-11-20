@@ -24,6 +24,8 @@
 //! stdout with a structured error object, the SEAM-20 §3.26 exit codes unchanged, no prompt unless asked for
 //! (`--password-prompt`), and secret sources limited to a 0600 file, a descriptor or the operator host's SSM helper
 //! ([`secrets`]). `--output` is global: `main` takes it off the local verbs, which have none of their own.
+//! S5.3 (WP-D4-03 task 2) adds `package verify` ([`package`]): a signed `.nvx` verified against a trust policy offline
+//! by `nv-stx-package`'s target-independent verifier, with no node.
 #![forbid(unsafe_code)]
 
 // S2.19 slice 2: the envelope, the error object and the exit table
@@ -37,6 +39,8 @@ mod development;
 // WP-D1-10 task 4 (S2.10 a1): `development explain`, a request's causal explanation from the span spools
 mod explain;
 mod local;
+// S5.3 (WP-D4-03 task 2): `package verify`, a signed .nvx against a trust policy, offline
+mod package;
 mod profile;
 mod traces;
 // WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
@@ -87,6 +91,8 @@ enum Family {
     Local,
     /// S4.18 (SEAM-24 §3.10.2): `backup verify-object`, offline over one object file.
     Backup,
+    /// S5.3 (SEAM-19 §3.15, SEAM-23 §3.16.3): `package verify`, offline over one `.nvx` and a trust policy.
+    Package,
     /// WP-D2-05 task 2: `grant create|revoke`.
     Grant,
     /// S4.7: `s3 identity-mappings …`.
@@ -119,6 +125,8 @@ fn family(argv: &[&str]) -> Family {
         Family::Local
     } else if backup::is_backup_verify(argv) {
         Family::Backup
+    } else if package::is_package_verify(argv) {
+        Family::Package
     } else if s3::is_grant(argv) {
         Family::Grant
     } else if s3::identity::is_identity_mappings(argv) {
@@ -163,6 +171,7 @@ fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn
             }
         },
         Family::Backup => backup::cli(argv, &mut out, &mut err),
+        Family::Package => package::cli(argv, &mut out, &mut err),
         Family::Grant => s3::cli(argv, &mut out, &mut err),
         Family::Identity => s3::identity::cli(argv, &mut out, &mut err),
         Family::Folder => s3::folder::cli(argv, &mut out, &mut err),
