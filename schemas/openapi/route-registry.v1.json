@@ -21,7 +21,8 @@
     "plugin_binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
     "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
     "ingress_group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
-    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -2911,6 +2912,65 @@
       }
     },
     {
+      "operation": "system.time_policy.get",
+      "method": "GET",
+      "path_template": "/v1/system/time-policy",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.time_policy.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B35",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "TimePolicyView",
+      "openapi": {
+        "summary": "The cluster's trusted-time policy (SEAM-06 §3.15.2, §3.15.5 GET S/time-policy; the TimePolicy 0x0F record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.get). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.read on the system target first (built-in system.infrastructure-admin and system.super-admin, SEAM-14; the system-home root implicitly): a tenant principal and an unbound system principal are 403. No path or query parameter (any query is 422 MGT_FIELD_INVALID). No policy stored is the concealed 404. generation is the policy's TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "success": {
+          "status": 200,
+          "description": "The stored policy",
+          "headers": [{ "name": "ETag", "description": "`\"r<generation>\"`, the policy's generation" }]
+        },
+        "problems": [401, 403, 404, 421, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.time_policy.update",
+      "method": "PATCH",
+      "path_template": "/v1/system/time-policy",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.time_policy.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B35",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 144,
+      "request_schema": "TimePolicyPatch",
+      "response_schema": "TimePolicyView",
+      "openapi": {
+        "summary": "Replace the cluster's trusted-time policy (SEAM-06 §3.15.5 PATCH S/time-policy; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.update on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.super-admin only, SEAM-14: the time policy is trust, not infrastructure): an infrastructure administrator, a read-only, unbound or tenant principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" (or \"r0\") expects no policy, \"r<n>\" (the ETag GET answered) the stored generation n; any other is 412 ERR_REVISION_CONFLICT naming the current generation, with nothing written. Idempotency-Key is required (400 without it). The body is the whole policy without generation, at most 16384 bytes; an unknown, missing or ill-typed field, or a record rule broken, is 422 MGT_FIELD_INVALID; a policy that is not NTS only, from at least two independent operators (no single operator able to reach min_agreeing_sources alone), is 422 MGT_FIELD_INVALID naming the rule. The change and its T2 audit event lk.time_policy.updated (action 144) commit in one CP-019 compare-and-swap transaction (INV-MGT-12); every node then re-qualifies its time (Qualifying) at its next sample. A body equal to the stored policy is answered unchanged, with no new generation and no audit event. The answer is the policy as stored, the ETag \"r<generation>\"",
+        "success": {
+          "status": 200,
+          "description": "The policy as stored",
+          "headers": [{ "name": "ETag", "description": "`\"r<generation>\"`, the policy's new generation" }]
+        },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 503]
+      }
+    },
+    {
       "operation": "system.membership.get",
       "method": "GET",
       "path_template": "/v1/system/membership",
@@ -3502,6 +3562,56 @@
         "summary": "One namespace of the caller's tenant (S4.19 task 1 slice 4, WP-D3-19; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespaces.get in storage under the namespace limits read's LimitsAdmin scope; no gate change). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the caller's home tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.get): the target is [the caller's home tenant, the path's namespace], the kernel mints the scope only for a live namespace of that tenant, CP-019's owner check runs in one read-only transaction, rolled back, and the verified catalog stand-in must list the namespace under that tenant (no namespace record body exists, SEAM-03 OD-MD-36). Another tenant's principal, a non-root, a stale session, an unknown or malformed namespace ID and another tenant's namespace are the same concealed 404. No verified catalog is 503 ERR_DEPENDENCY_UNAVAILABLE (the tenant usage read's answer). (S4.19 T1 slice 6) A system principal is authorized by storage's System evaluate first, before the path ID is read: an Active System-scope system.super-admin or system.read-only binding gets the same NamespaceView of any namespace the catalog stand-in names (CP-019 metadata.system_namespaces.get: the owner tenant's TenantRecord 0x01 by one exact get under the read-only SystemInventoryRead scope); a namespace the catalog does not name, one whose owner tenant has no record, and a malformed ID are the plain 404 AUZ_NOT_FOUND, never the concealed one; no verified catalog is 503. Any other system principal (no binding, a revoked, expired or not-yet-active one, another system role, a stale session) gets the system deny, 403 AUZ_DENIED. Every system caller's get is audited on the agent's node stream (SEAM-18 auz.system_read.allowed with the binding, the owner tenant and the namespace, durable before the 200, or the read is refused; auz.system_read.denied with its reason). The view is exactly namespace_id and tenant_id. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
         "success": { "status": 200, "description": "The namespace" },
         "problems": [400, 401, 403, 404, 421, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.list",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/keys",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.list" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "KeyList",
+      "openapi": {
+        "summary": "The namespace's key lineages (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys; SEAM-17 §3.21.3 path 2). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.list on the path's namespace with the op and the SHA-256 of its body; on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a KMS refusal is its own code. No query parameters or body are read. 503 when storage cannot mint (no qualified time, no KMS authority learned, no signing leaf), when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The namespace's KeyList" },
+        "problems": [401, 403, 404, 409, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "KeyDetail",
+      "openapi": {
+        "summary": "One key lineage of the namespace and its versions (S4.14; SEAM-22 §3.19 op 0x0228 GetKey; SEAM-17 §3.21.3 N/keys item GET). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.list: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.get on the path's namespace with the op and the SHA-256 of its body (GetKeyBody {key_id, sub_op GET, after_version 0}); on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a lineage the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; another KMS refusal is 503. No query parameters or body are read. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The lineage's KeyDetail" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 503]
       }
     }
   ]

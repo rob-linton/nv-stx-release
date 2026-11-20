@@ -38,6 +38,18 @@ message AuthzEvaluateRequest {
   AuthzPrincipal principal = 2;
   string action = 3;                       // SEAM-14 ActionId text, e.g. "mgmt:namespaces.observability.racks.read"
   AuthzTarget target = 4;
+  // (S4.14 keys-list e2e) Only on a cluster key route: the KMS admin op the route sends on an ALLOW. Storage mints the
+  // the SEAM-14 KmsAdminAssertion for it (result field 4) after ALLOW and only then; absent on every other route.
+  AuthzKmsOp kms_op = 5;
+}
+
+// (S4.14) What the assertion binds that storage cannot read itself. Storage takes the principal, roles (the names of
+// the principal's own Active namespace bindings that grant the action, never an agent claim), cluster authority,
+// audience (its KMS client's KeyAuthorityId and member), scope [tenant, namespace], time and nonce itself.
+message AuthzKmsOp {
+  uint32 op = 1;                           // op code per SEAM-22 §3.19, 1..0xFFFF
+  bytes op_body_digest = 2;                // 32 B: SHA-256 of the exact op_body the route sends
+  bytes session_id = 3;                    // 16 B: the verified cluster session's CredentialId (assertion key 3)
 }
 
 // The verified cluster session's principal.
@@ -74,6 +86,10 @@ message AuthzEvaluateResult {
   AuthzEvaluateOutcome outcome = 1;
   AuthzEvaluateEcho echo = 2;              // every outcome
   string unavailable_code = 3;             // UNAVAILABLE only; empty otherwise
+  // (S4.14) ALLOW to a request with kms_op only: the minted KmsAdminAssertion (untagged COSE_Sign1, at most 8 KiB);
+  // empty otherwise. A request with kms_op whose mint fails is UNAVAILABLE (AUZ_DEPENDENCY_UNAVAILABLE), never an
+  // ALLOW without it. Opaque to the agent; never logged.
+  bytes kms_admin_assertion = 4;
 }
 
 message AuthzEvaluateEcho {

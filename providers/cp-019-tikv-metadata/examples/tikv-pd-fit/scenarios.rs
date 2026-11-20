@@ -4609,6 +4609,8 @@ async fn s44_release_audit_race(
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
     let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
@@ -4818,7 +4820,8 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe
+    // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe;
+    // 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
     let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);
@@ -4864,6 +4867,8 @@ async fn s45_member_methods_product(
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         };
         let created = ClusterMembership {
             cluster_epoch: 3,
@@ -5068,6 +5073,8 @@ async fn s49_release_member_product(
             protocol: u32::from(g != 0),
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         };
         let planted = ClusterMembership {
             cluster_epoch: 5,
@@ -6463,6 +6470,9 @@ async fn s30_metadata_layout_refusals(
 ///   commits and its value reads back.
 /// - ALLOW (idle): with nothing open, the next advancement moves the safe point to `ts(now - min_mvcc_history)`, the
 ///   GC call answers OK or PD-newer, and the recorded SafePoint is that value.
+/// - DENY (pinned reader, S6.29-P2): a read-only snapshot held open while its key is overwritten holds the next
+///   advancement below its timestamp, and the version it sees survives that pass's GC call; ALLOW: once it ends, the
+///   next pass advances past it, and a read pinned at its timestamp is then `MD_SNAPSHOT_TOO_OLD`.
 /// - DENY/ALLOW (reads, OD-MD-35): a snapshot pinned at a timestamp the safe point passed is `MD_SNAPSHOT_TOO_OLD`; a
 ///   fresh one reads.
 /// - CT-MD-66 real-TiKV half (records, never decides): a raw read below PD's GC safe point after TiKV's eager GC
@@ -6581,6 +6591,59 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
     if s.get(probe_key).await.map_err(|e| e.to_string())? != Some(b"held".to_vec()) {
         return Err("the in-flight transaction's write is not there".into());
     }
+    // S6.29-P2 DENY (a reader pinned across a GC pass, the XO's condition on the product coordinator): a read-only
+    // snapshot of the leased broker, held open while its key is overwritten, holds the next advancement below its
+    // timestamp, and the version it sees survives that pass's GC call (polled past TiKV's eager GC, which collected a
+    // passed version in 4.0 s on the first run): the coordinator never collects what a held reader can still see
+    let pin_key = b"\xFEnvstx-s24/pinned-reader".to_vec();
+    raw_write(raw, pin_key.clone(), Some(b"r1".to_vec())).await?;
+    let reader = auth.read_snapshot(a, None).await.map_err(code)?;
+    let reader_at = reader.read_ts();
+    let reader_ts = reader_at.store_version();
+    raw_write(raw, pin_key.clone(), Some(b"r2".to_vec())).await?;
+    let pin_get = |ts: u64| {
+        let k = pin_key.clone();
+        async move {
+            raw.snapshot(
+                tikv_client::Timestamp::from_version(ts),
+                TransactionOptions::new_optimistic().read_only(),
+            )
+            .get(k)
+            .await
+            .map_err(|e| e.to_string())
+        }
+    };
+    tokio::time::sleep(history + Duration::from_secs(1)).await;
+    auth.renew_gc_lease()
+        .await
+        .ok_or("no lease")?
+        .map_err(code)?;
+    let sp_r = match auth.gc_tick(&c1).await {
+        Tick::Advanced { safe_point, gc, .. } => {
+            if !matches!(gc, None | Some(GcCallOutcome::Ok | GcCallOutcome::PdNewer)) {
+                return Err(format!("pinned-reader GC call: {gc:?}"));
+            }
+            safe_point
+        }
+        t => return Err(format!("pinned-reader tick: {t:?}")),
+    };
+    if sp_r >= reader_ts || sp_r < sp1 {
+        return Err(format!(
+            "safe point {sp1} -> {sp_r} not held below the pinned reader at {reader_ts}"
+        ));
+    }
+    let held_since = Instant::now();
+    while held_since.elapsed() < Duration::from_secs(8) {
+        match pin_get(reader_ts).await? {
+            Some(v) if v == b"r1" => tokio::time::sleep(Duration::from_secs(1)).await,
+            other => {
+                return Err(format!(
+                    "the pinned reader's version is gone after the GC pass: {other:?}"
+                ));
+            }
+        }
+    }
+    drop(reader);
     // ALLOW (idle): the next advancement reaches ts(now - history)
     tokio::time::sleep(history + Duration::from_secs(1)).await;
     auth.renew_gc_lease()
@@ -6608,6 +6671,12 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
             "idle advance {sp1} -> {sp2}, in-flight {old_ts}, now {now_ms} ms"
         ));
     }
+    // S6.29-P2 ALLOW: once the pinned reader ended, the next pass advances past its timestamp
+    if sp2 <= reader_ts || sp2 <= sp_r {
+        return Err(format!(
+            "after the pinned reader ended: {sp_r} -> {sp2}, reader at {reader_ts}"
+        ));
+    }
     let (rec, rev_before) = read_sp().await?.ok_or("no SafePoint record")?;
     if rec.safe_point_ts != sp2 || rec.coordinator_epoch != e1 {
         return Err(format!(
@@ -6621,6 +6690,12 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
         .map_err(code)?;
     expect_code(
         auth.read_snapshot(a, Some(pinned)).await.map(|_| ()),
+        md::MD_SNAPSHOT_TOO_OLD,
+    )?;
+    // S6.29-P2 DENY (nv-stx5): a read pinned at the ended reader's timestamp, now below the advanced safe point, is
+    // refused, never served (TiKV would answer it empty with no error, CT-MD-66 below)
+    expect_code(
+        auth.read_snapshot(a, Some(reader_at)).await.map(|_| ()),
         md::MD_SNAPSHOT_TOO_OLD,
     )?;
     auth.read_snapshot(a, None)

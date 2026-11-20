@@ -1128,8 +1128,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
     // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
-    // (ProductAdmin), and S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits. By name, one
-    // "METHOD path" per line in byte order, as SERVED above.
+    // (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, and SEAM-06
+    // §3.15.5's time policy read and change (ProductAdmin). By name, one "METHOD path" per line in byte order, as
+    // SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
@@ -1142,6 +1143,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        "GET /v1/namespaces/{namespace_id}/keys",
+        "GET /v1/namespaces/{namespace_id}/keys/{key_id}",
         "GET /v1/namespaces/{namespace_id}/limits",
         "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
         "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
@@ -1152,6 +1155,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.19 task 1: the tenant list and get (ProductAdmin)
         "GET /v1/tenants",
         "GET /v1/tenants/{tenant_id}",
+        "GET /v1/system/time-policy",
         "GET /v1/tenants/{tenant_id}/limits",
         // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
         "GET /v1/tenants/{tenant_id}/namespaces",
@@ -1166,6 +1170,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
+        "PATCH /v1/system/time-policy",
         "PATCH /v1/tenants/{tenant_id}/limits",
         "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
@@ -4763,6 +4768,46 @@ fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
             .collect::<Vec<_>>(),
         before.iter().collect::<Vec<_>>()
     );
+}
+
+/// R40: readiness `management.clock` is advisory. A host whose clock reads 113 days below the node's mark answers with
+/// `management.clock.sync_state` `suspect_behind` and the same `management.ready`, listeners, `data` and roles as a
+/// host with no clock watch, whose body omits the member.
+#[test]
+fn readiness_reports_a_clock_behind_without_changing_ready() {
+    use crate::mgmt::clock_watch::{ClockWatch, HIGH_WATER_FILE};
+    let (d1, d2, dc) = (tmp("ready-noclock"), tmp("ready-clock"), tmp("clock-dir"));
+    let without = readiness_body(&host(&d1.0, 23)).unwrap();
+    let v = serde_json::to_value(&without).unwrap();
+    assert!(v["management"].get("clock").is_none(), "{v}");
+
+    std::fs::create_dir_all(&dc.0).unwrap();
+    let mark: u64 = 1_795_003_200_000;
+    std::fs::write(
+        dc.0.join(HIGH_WATER_FILE),
+        format!("nvstx-clock-high-water v1 {mark}\n"),
+    )
+    .unwrap();
+    let watch = ClockWatch::open(&dc.0, mark - 113 * 86_400_000, 1_797_000_000);
+    let h = Arc::try_unwrap(host(&d2.0, 24))
+        .unwrap()
+        .with_clock(Some(watch));
+    let with = readiness_body(&h).unwrap();
+    let clock = with
+        .management
+        .clock
+        .clone()
+        .expect("the member is present");
+    assert_eq!(clock.sync_state, "suspect_behind");
+    assert_eq!(clock.source, "agent_observed");
+    assert!(with.management.ready);
+    assert_eq!(with.management.ready, without.management.ready);
+    assert_eq!(with.management.listeners, without.management.listeners);
+    assert_eq!(with.data, without.data);
+    assert_eq!(with.roles, without.roles);
+    let w = serde_json::to_value(&with).unwrap();
+    assert_eq!(w["management"]["clock"]["sync_state"], "suspect_behind");
+    assert_eq!(serde_json::from_value::<Readiness>(w).unwrap(), with);
 }
 
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
