@@ -301,6 +301,9 @@ pub(crate) struct PackageHost {
     /// OQ-D0-17 (B) slice 1 (`roll_safety`): the CP-019 broker client (`storage.broker.local`) the third-party-runtime
     /// roll's quorum gate reads PD's view through. Unset (a test's store): no view can be read, so every roll is refused.
     broker: std::sync::OnceLock<Arc<dyn super::search::BrokerClient>>,
+    /// Held by a metadata member roll's job for its whole run and by `meta_roll::reconcile_left_scheduler` while it
+    /// reads and acts: the reconcile never resumes a store a roll is draining.
+    pub(crate) roll_guard: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -1080,6 +1083,7 @@ impl PackageHost {
             preset_dropins: std::sync::OnceLock::new(),
             card_facts: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
+            roll_guard: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
