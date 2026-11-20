@@ -297,8 +297,9 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
-    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134) and lb (S4.22)
-    for role in ["kms", "storage", "lb"] {
+    // the activated role targets: kms (the co-owners' Q2 lift), storage (the XO's q134), lb (S4.22), and the TiKV and
+    // PD members (OQ-D0-17 (B) slice 2)
+    for role in ["kms", "storage", "lb", "metadata-tikv", "metadata-pd"] {
         let mut v = activate_fixture();
         v["action"]["target"] = json!({ "role": role });
         assert_eq!(both(&v), (Ok(()), true), "{role}");
@@ -551,6 +552,42 @@ fn s211_dev_profile_validates_and_parses_and_refuses_like_the_parser() {
     let mut v = dev_profile_fixture();
     v["action"].as_object_mut().unwrap().remove("hz");
     cases.push(("missing hz".to_owned(), v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+}
+
+fn withdraw_fixture() -> Value {
+    with_action(
+        json!({"verb": "withdraw_release", "artifact": format!("sha256:{}", "ab".repeat(32))}),
+    )
+}
+
+/// `withdraw_release` in the schema: the parser's members, validates and parses, refuses what the parser refuses.
+#[test]
+fn s16_withdraw_release_schema_validates_and_refuses_like_the_parser() {
+    let s = schema();
+    let mut keys: Vec<String> = s["$defs"]["withdraw_release"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["artifact", "verb"]);
+    assert_eq!(both(&withdraw_fixture()), (Ok(()), true));
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut v = withdraw_fixture();
+    v["action"]["path"] = json!("/var/lib/nv-stx/releases-withdrawn");
+    cases.push(("path", v));
+    let mut v = withdraw_fixture();
+    v["action"]["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+    cases.push(("uppercase digest", v));
+    let mut v = withdraw_fixture();
+    v["action"].as_object_mut().unwrap().remove("artifact");
+    cases.push(("missing artifact", v));
     for (name, v) in cases {
         let (schema_ok, parsed) = both(&v);
         assert!(schema_ok.is_err(), "{name}: the schema accepted it");

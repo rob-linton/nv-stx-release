@@ -709,6 +709,10 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_devmode_test_clock_frontier_discarded":
+        # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
+        need(m.get("generation", 0) >= 1, "details.generation")
+        need(id16(m.get("node", b"")), "details.node")
     elif name == "mgt_system_role_binding_created":
         # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
         common_ok(m.get("common"))
@@ -1251,10 +1255,16 @@ K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
+# discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
+K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
+# S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
+# reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
+K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
 # S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
 K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
 NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
@@ -2223,6 +2233,17 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # test-clock slice (a): CP-019 discards the test-clock TimeFrontier at generation 7 for a production re-entry, its
+    # T2 record appended in the discard's transaction (the infrastructure stream, partition 0); actor the system
+    # nv-stx-agent (the local agent's re-entry asked over its SCC), target the node, action 105, no request
+    ev = base(140, K_TEST_CLOCK_FRONTIER_DISCARDED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-agent"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE},
+              action=LOCAL_DEVELOPMENT_REQUALIFY, request_id=b"",
+              details={"mgt_devmode_test_clock_frontier_discarded": {"generation": 7, "node": NODE}})
+    g["kind-mgt-devmode-test-clock-frontier-discarded"] = ev
     # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
     # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
     # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
@@ -2238,6 +2259,22 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
+    # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
+    # no details, no request ID
+    for n, name, outcome, revisions in (
+            (120, "kind-mgt-frontend-config-internal-read", {"succeeded": {}},
+             {"old_revision": 1, "new_revision": 2}),
+            (121, "mgt-frontend-config-internal-read-refused",
+             {"failed": {"error_code": "NET_FRONTEND_RENDER_INVALID"}}, None)):
+        ev = base(n, K_FRONTEND_CONFIG_INTERNAL_READ)
+        ev.update(source={"live": {"node_id": NODE, "service": "agent"}},
+                  actor={"system": {"service": "agent"}}, action=UNROUTED, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "ingress_group", "resource_id": INGRESS_GROUP},
+                  outcome=outcome)
+        if revisions:
+            ev["revisions"] = revisions
+        g[name] = ev
     # S3.6 slice 2: CP-019 creates a tenant user and its first S3 credential for a super administrator's POST
     # /v1/tenants/{tenant_id}/users, its T1 record the create transaction's own audit.required event in the namespace
     # the user joins (outbox partition 0); actor the dispatch's principal, target the namespace, action 146
@@ -2737,6 +2774,12 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # test-clock slice (a): a discard record naming generation 0 or no node
+    tcf = "mgt_devmode_test_clock_frontier_discarded"
+    mutate("refuse-test-clock-frontier-discarded-generation-zero", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.generation)", lambda e: e["details"][tcf].update(generation=0))
+    mutate("refuse-test-clock-frontier-discarded-no-node", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.node)", lambda e: e["details"][tcf].update(node=bytes(16)))
     # S3.6 slice 2: a tenant-user record naming no principal, a short credential, or an access key ID off its shape
     # (lowercase, or a 40-character secret-text-sized value)
     apc = "auz_principal_created"

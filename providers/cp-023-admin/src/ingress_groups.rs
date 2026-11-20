@@ -22,9 +22,9 @@
 //! - **`get`.** The group as JSON, field names mirroring SEAM-12 `IngressGroupNet` (IDs and addresses as their text
 //!   forms, codes as lowercase names), plus `revision` and `etag`.
 //! - **`frontend_config`.** The query is exactly `frontend=<token>` (SEAM-12 `Token`), re-validated here whatever the
-//!   agent checked; anything else is `MGT_FIELD_INVALID`, with nothing sent. Only a `CustomerManaged` frontend is served
-//!   (the SEAM-12 L1183 pull): a `Managed` one is `ERR_FEATURE_PLANNED` (501) with no text, since agent-managed reload
-//!   (§3.10.4) is a later slice. The answer is `{frontend, revision, digest, text}`: `text` is
+//!   agent checked; anything else is `MGT_FIELD_INVALID`, with nothing sent. Both modes render (S5.8 slice 9 lifted the
+//!   `Managed` refusal: the render model is mode-independent; a `Managed` frontend's host agent also takes it through
+//!   the closed internal op, [`frontend_config_internal`]). The answer is `{frontend, revision, digest, text}`: `text` is
 //!   `nv_stx_net::ingress::render_frontend` of the group at its `IngressRevision` (lint-clean by construction:
 //!   INV-NET-07), `digest` its SHA-256 in lowercase hex. A group the model refuses (an unknown frontend, no endpoint, no
 //!   serving member, ...) is `NET_FRONTEND_RENDER_INVALID` with no text (INV-NET-07).
@@ -1029,48 +1029,16 @@ fn frontend_config(
         Ok(r) => r,
         Err(r) => return r,
     };
-    // only a CustomerManaged frontend is pulled (SEAM-12 L1183); a Managed one is the agent's reload (§3.10.4), a later
-    // slice, so it is planned, never rendered (an unknown frontend is the model's refusal below)
-    if g.frontends
-        .iter()
-        .any(|f| f.frontend_id == frontend && f.mode == FrontendMode::Managed)
-    {
-        tracing::info!("cp-023: frontend-config for a managed frontend; planned, not served");
-        return refuse(err::ERR_FEATURE_PLANNED, id);
-    }
-    let Some(check) = check_policy() else {
-        return refuse(err::ERR_INTERNAL, id);
-    };
-    // SEAM-12 INV-NET-27: every endpoint's opaque name, derived before rendering (none may fail)
-    let Some(names) = g
-        .endpoints
-        .iter()
-        .map(|e| Some((e.endpoint_id, backend_name(&g.group_id, &e.endpoint_id)?)))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return refuse(err::ERR_INTERNAL, id);
-    };
-    let Some((_, fallback)) = names.first().cloned() else {
-        // SEAM-12 INV-NET-07: a group with no endpoint renders nothing
-        return refuse(net::NET_FRONTEND_RENDER_INVALID, id);
-    };
-    let name_of = |e: &EndpointId| {
-        names
-            .iter()
-            .find(|(n, _)| n == e)
-            .map_or_else(|| fallback.clone(), |(_, b)| b.clone())
-    };
-    // SEAM-12 INV-NET-07: a model or render refusal (lint included) delivers no text
-    match nv_stx_net::ingress::render_frontend(&g, ingress_revision, &frontend, name_of, &check) {
-        Ok(rendered) => {
-            let digest =
-                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, rendered.text.as_bytes());
+    // (S5.8 slice 9) both modes render the same text: the render model is mode-independent; a Managed frontend is also
+    // delivered by its host's agent reconciler (§3.10.4) through the closed internal op ([`frontend_config_internal`])
+    match rendered(&g, ingress_revision, &frontend, id) {
+        Ok((text, digest)) => {
             let body = serde_json::json!({
                 "frontend": frontend.as_str(),
                 // a generation in JSON is a decimal string (SEAM-02)
                 "revision": ingress_revision.get().to_string(),
-                "digest": hex(digest.as_ref()),
-                "text": rendered.text,
+                "digest": digest,
+                "text": text,
             });
             DispatchResponse {
                 status: 200,
@@ -1079,10 +1047,225 @@ fn frontend_config(
                 audit_ref: Vec::new(),
             }
         }
+        Err(r) => r,
+    }
+}
+
+/// `frontend` of `g` at `ingress_revision`, rendered: the text and its SHA-256 in lowercase hex.
+///
+/// # Errors
+/// The refusal to answer: `ERR_INTERNAL` (no check settings or backend name), `NET_FRONTEND_RENDER_INVALID` (no
+/// endpoint) or the model's own code (INV-NET-07: no text is ever delivered on a refusal).
+fn rendered(
+    g: &IngressGroupNet,
+    ingress_revision: IngressRevision,
+    frontend: &Token,
+    id: &[u8; 16],
+) -> Result<(String, String), DispatchResponse> {
+    let Some(check) = check_policy() else {
+        return Err(refuse(err::ERR_INTERNAL, id));
+    };
+    // SEAM-12 INV-NET-27: every endpoint's opaque name, derived before rendering (none may fail)
+    let Some(names) = g
+        .endpoints
+        .iter()
+        .map(|e| Some((e.endpoint_id, backend_name(&g.group_id, &e.endpoint_id)?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(refuse(err::ERR_INTERNAL, id));
+    };
+    let Some((_, fallback)) = names.first().cloned() else {
+        // SEAM-12 INV-NET-07: a group with no endpoint renders nothing
+        return Err(refuse(net::NET_FRONTEND_RENDER_INVALID, id));
+    };
+    let name_of = |e: &EndpointId| {
+        names
+            .iter()
+            .find(|(n, _)| n == e)
+            .map_or_else(|| fallback.clone(), |(_, b)| b.clone())
+    };
+    // SEAM-12 INV-NET-07: a model or render refusal (lint included) delivers no text
+    match nv_stx_net::ingress::render_frontend(g, ingress_revision, frontend, name_of, &check) {
+        Ok(rendered) => {
+            let digest =
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, rendered.text.as_bytes());
+            Ok((rendered.text, hex(digest.as_ref())))
+        }
         Err(e) => {
             tracing::info!(reason = ?e, "cp-023: the ingress group does not render for this frontend");
-            refuse(e.code(), id)
+            Err(refuse(e.code(), id))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 9: the closed internal frontend-config op (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9,
+// option b); the XO's four conditions; the `OutboxScanGrant` precedent of SEAM-14 §3.16.1).
+//
+// - **Who.** Only the agent: the op rides `nv_stx_mgmt_api::dispatch::METHOD_FRONTEND_CONFIG_INTERNAL` on CP-023's
+//   `nvpv/1` session, whose peer `nv_stx_provider_sdk::nvpv::serve_session` authenticated before `HELLO` as the agent's
+//   account (`SO_PEERCRED` uid = `NVSTX_PROVIDER_HOST_UID`, initial pid namespace only, INV-EXT-85). No field names the
+//   caller. It builds no RequestContext or PrincipalContext and asks no evaluator: a request carrying a principal (the
+//   routed path's shape) is refused, and the op is refused on `METHOD_ROUTE` ([`crate::provider::route_bound`]).
+// - **Scope from authority.** The binding is this node's `[frontend]` (interim (D3), replaced by the assignment record
+//   (SEAM-11/12)): root-owned node.toml, written by the helper into this process's drop-in, read once at start
+//   ([`FrontendBinding`]). The op takes no group or frontend: a request that names any scope (chain, path parameter,
+//   query, body) is the concealed not-found, and so are no binding and a binding whose frontend the live record no
+//   longer lists (a stale node.toml never renders a removed frontend).
+// - **Read-only.** One `metadata.ingress_group.get` through the agent (no key, no If-Match, no write path); the answer
+//   is exactly `{text, digest, revision}`. The text names certificate paths only: a rendering that held PEM material
+//   is refused, never stripped.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// This node's frontend binding (S5.8 slice 9; interim (D3), replaced by the assignment record (SEAM-11/12)): the
+/// root-owned node.toml's `[frontend] ingress_group` and `frontend`, as the helper wrote them into this process's
+/// drop-in. The only scope [`frontend_config_internal`] renders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontendBinding {
+    /// The bound ingress group.
+    pub group: IngressGroupId,
+    /// The bound frontend.
+    pub frontend: Token,
+}
+
+/// The inner read of the internal op: its request ID and deadline, the chain `[System(cluster)]` of the agent's own
+/// cluster (field 3; storage holds it to its own verified catalog), the bound group, and no principal, key or field 14.
+fn inner_internal(
+    request: &DispatchRequest,
+    cluster: &nv_stx_types::id::ClusterId,
+    group: IngressGroupId,
+) -> DispatchRequest {
+    DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: INNER_GET.to_owned(),
+        target_chain: vec![dispatch::ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: cluster.as_bytes().to_vec(),
+        }],
+        path_params: vec![PathParam {
+            name: PARAM_INGRESS_GROUP_ID.to_owned(),
+            value: group.to_text(),
+        }],
+        deadline_unix_ms: request.deadline_unix_ms,
+        ..DispatchRequest::default()
+    }
+}
+
+/// Whether `text` holds PEM material (a key or certificate inlined): the rendering must name paths only.
+fn holds_pem(text: &str) -> bool {
+    text.contains("-----BEGIN") || text.contains("PRIVATE KEY")
+}
+
+/// The closed internal op `ingress_group.frontend_config.internal` (section above): this node's bound frontend
+/// rendered from the live ingress group, `{text, digest, revision}`.
+#[must_use]
+pub fn frontend_config_internal(
+    request: &DispatchRequest,
+    binding: Option<&FrontendBinding>,
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request checked it; never reached
+        return refuse(err::ERR_MALFORMED_MESSAGE, &[0; 16]);
+    };
+    // SEAM-14 INV-AUZ-15: the caller is the channel's authenticated peer, never a field; a principal is the routed
+    // path's shape and is refused here (SEAM-14 owner ruling, nv-stx7, 20 Nov 2026 (S5.8 slice 9, option b))
+    if request.principal.is_some() || request.principal_state_generation != 0 {
+        tracing::warn!(
+            actor = "agent",
+            "cp-023: the internal frontend-config op with a principal; refused"
+        );
+        return refuse(auz::AUZ_DENIED, &id);
+    }
+    // SEAM-14 INV-AUZ-15: scope comes from authority only: a request naming any scope is concealed, never served
+    if !request.target_chain.is_empty()
+        || !request.path_params.is_empty()
+        || !request.query.is_empty()
+        || !request.body.is_empty()
+    {
+        tracing::warn!(
+            actor = "agent",
+            "cp-023: the internal frontend-config op named a scope; concealed"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    // read-only: no key, no revision, no development stamp
+    if request.idempotency.is_some() || request.if_match.is_some() || request.development_epoch != 0
+    {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    }
+    let Some(AuthorityScope::Cluster(cluster)) = request
+        .authority
+        .as_ref()
+        .and_then(dispatch::AuthorityScope::to_domain)
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // fail closed: no binding, no rendering (no default, no first-frontend fallback)
+    let Some(binding) = binding else {
+        tracing::warn!(
+            actor = "agent",
+            "cp-023: the internal frontend-config op with no [frontend] binding; concealed"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    };
+    let r = match forward.forward(&inner_internal(request, &cluster, binding.group)) {
+        Forwarded::Answered(r) if r.status == 200 => r,
+        Forwarded::Answered(r) => return r,
+        Forwarded::NotSent | Forwarded::Unknown => {
+            return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id);
+        }
+    };
+    let Read {
+        group: g,
+        ingress_revision,
+        ..
+    } = match decoded(&r, binding.group, &id) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    // interim (D3): a frontend the live record no longer lists is concealed, so a stale node.toml renders nothing
+    if !g
+        .frontends
+        .iter()
+        .any(|f| f.frontend_id == binding.frontend)
+    {
+        tracing::warn!(
+            actor = "agent",
+            revision = ingress_revision.get(),
+            "cp-023: the bound frontend is not in the ingress group; concealed"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    let (text, digest) = match rendered(&g, ingress_revision, &binding.frontend, &id) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    // the answer carries paths and fingerprints only: inlined key material is refused, never stripped
+    if holds_pem(&text) {
+        tracing::error!(
+            actor = "agent",
+            revision = ingress_revision.get(),
+            "cp-023: a rendering held PEM material; refused"
+        );
+        return refuse(err::ERR_INTERNAL, &id);
+    }
+    tracing::info!(
+        actor = "agent",
+        revision = ingress_revision.get(),
+        "cp-023: the internal frontend-config op served"
+    );
+    let body = serde_json::json!({
+        "text": text,
+        "digest": digest,
+        // a generation in JSON is a decimal string (SEAM-02)
+        "revision": ingress_revision.get().to_string(),
+    });
+    DispatchResponse {
+        status: 200,
+        body: body.to_string().into_bytes(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
     }
 }
 
