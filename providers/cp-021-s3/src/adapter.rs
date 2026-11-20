@@ -668,6 +668,56 @@ fn put_checksum_sha256(
         .map_err(|_| malformed())
 }
 
+/// The one `x-amz-checksum-*` request header an UploadPart serves (S4.3 row 45: the pinned mc sends it signed on every
+/// part, with `x-amz-checksum-algorithm: CRC32C` at Create): validated against the part body and stored as the part's
+/// checksum, as an aws-chunked CRC32C trailer is.
+const CHECKSUM_CRC32C: &[u8] = b"x-amz-checksum-crc32c";
+
+/// Whether a request carries `x-amz-checksum-crc32c`, in any header-name case.
+fn has_checksum_crc32c(req: &ParsedRequest<'_>) -> bool {
+    req.headers()
+        .iter()
+        .any(|&(n, _)| n.eq_ignore_ascii_case(CHECKSUM_CRC32C))
+}
+
+/// The CRC-32C an UploadPart's `x-amz-checksum-crc32c` header names over its single-shot body (S4.3 row 45), `None`
+/// when it sends none. The body validator compares it with the CRC-32C of the part's bytes before the permit, and the
+/// matched value is the part's checksum (as an aws-chunked CRC32C trailer's is); storage refuses it on an upload that
+/// requested another algorithm. Only an UploadPart calls this (`put_args_with` with `whole_put` false, `validator`
+/// and `part_checksum_algorithm` for an UploadPart).
+///
+/// # Errors
+/// `S3_HEADER_UNSUPPORTED` (`501`) for the header on an aws-chunked request (the form is not served there, SEAM-07
+/// INV-S3-22); SigV4 `SignedHeaderMissing` (`403 SignatureDoesNotMatch`) for a header outside SignedHeaders;
+/// `S3_DIGEST_MALFORMED` (`400 InvalidDigest`) for a value that is not standard base64 of exactly 4 bytes, or for the
+/// header sent twice.
+fn part_checksum_crc32c(
+    req: &ParsedRequest<'_>,
+    payload: PayloadMode,
+) -> Result<Option<[u8; 4]>, S3Error> {
+    if !has_checksum_crc32c(req) {
+        return Ok(None);
+    }
+    if matches!(payload, PayloadMode::Streaming { .. }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    // SEAM-07 INV-S3-02: the checksum decides whether the part is accepted and is stored as its checksum, so it counts
+    // only when the signature covers it (the pinned mc signs it); one outside SignedHeaders is refused before any body
+    // byte, never read from a header a proxy could have added
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(CHECKSUM_CRC32C) {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    let malformed = || fail(codes::S3_DIGEST_MALFORMED);
+    let value = single(req.headers(), CHECKSUM_CRC32C)
+        .map_err(|()| malformed())?
+        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+    let raw = checksum::decode_base64(value).ok_or_else(malformed)?;
+    <[u8; 4]>::try_from(raw.as_slice())
+        .map(Some)
+        .map_err(|_| malformed())
+}
+
 /// The §3.10 headers refused on any operation in this version: server-side encryption (`501` until FF-023, no false
 /// SSE claim), grants (`501`, OD-S3-08), and the expected-owner checks, which need the bucket owner that P5-3d-2
 /// supplies (`501` until then; never ignored, since a mismatch must be `403`).
@@ -1361,12 +1411,23 @@ fn put_args_with(
         && cuobject_len.is_none()
         && !matches!(ev.payload, PayloadMode::Streaming { .. })
         && has_checksum_sha256(req);
+    // S4.3 row 45: an UploadPart with a single-shot body serves x-amz-checksum-crc32c (and an
+    // x-amz-sdk-checksum-algorithm naming CRC32C beside it), validated against the part and stored as its checksum.
+    // Every other algorithm's header form and the aws-chunked header form stay refused
+    let header_crc32c = !whole_put
+        && cuobject_len.is_none()
+        && !matches!(ev.payload, PayloadMode::Streaming { .. })
+        && has_checksum_crc32c(req);
     let served_checksum = |n: &[u8], v: &[u8]| {
-        header_sha256
-            && (n.eq_ignore_ascii_case(CHECKSUM_SHA256)
-                || (n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
-                    && checksum::Algorithm::from_sdk_name(v.trim_ascii())
-                        == Some(checksum::Algorithm::Sha256)))
+        let sdk_names = |alg| {
+            n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+                && checksum::Algorithm::from_sdk_name(v.trim_ascii()) == Some(alg)
+        };
+        (header_sha256
+            && (n.eq_ignore_ascii_case(CHECKSUM_SHA256) || sdk_names(checksum::Algorithm::Sha256)))
+            || (header_crc32c
+                && (n.eq_ignore_ascii_case(CHECKSUM_CRC32C)
+                    || sdk_names(checksum::Algorithm::Crc32c)))
     };
     // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
@@ -1388,6 +1449,9 @@ fn put_args_with(
     // validator compares it with the body's SHA-256 before the permit
     if header_sha256 {
         put_checksum_sha256(req, ev.payload)?;
+    }
+    if header_crc32c {
+        part_checksum_crc32c(req, ev.payload)?;
     }
     // SEAM-06 INV-LK-17: a malformed token on a whole PutObject is the one LK_TOKEN_INVALID, before any dispatch
     if whole_put {
@@ -1518,17 +1582,22 @@ pub fn create_checksum_algorithm(
     }
 }
 
-/// The checksum algorithm an UploadPart's checksum names: its aws-chunked trailer's (the body validator compares the
-/// trailing value with the checksum it computes before the permit), `None` for a part without one. Storage refuses a
-/// part naming another algorithm than its upload's.
+/// The checksum algorithm an UploadPart's checksum names: its aws-chunked trailer's, or CRC32C for a single-shot part
+/// with a signed `x-amz-checksum-crc32c` header (S4.3 row 45; the body validator compares either value with the
+/// checksum it computes before the permit), `None` for a part without one. Storage refuses a part naming another
+/// algorithm than its upload's.
 ///
 /// # Errors
-/// As the trailer checks of a PUT (`S3_HEADER_UNSUPPORTED`, `S3_CHUNK_FRAMING_INVALID`).
+/// As the trailer checks of a PUT (`S3_HEADER_UNSUPPORTED`, `S3_CHUNK_FRAMING_INVALID`), and the header's
+/// ([`part_checksum_crc32c`]).
 pub fn part_checksum_algorithm(
     req: &ParsedRequest<'_>,
     ev: &VerifiedRequestEvidence,
 ) -> Result<Option<checksum::Algorithm>, S3Error> {
-    trailer_algorithm(req, ev.payload)
+    match trailer_algorithm(req, ev.payload)? {
+        Some(alg) => Ok(Some(alg)),
+        None => Ok(part_checksum_crc32c(req, ev.payload)?.map(|_| checksum::Algorithm::Crc32c)),
+    }
 }
 
 /// An UploadPart's `partNumber`: exactly one, a decimal 1..=10,000 with no sign or leading zero.
@@ -3131,6 +3200,16 @@ fn validator(
         }
         _ => None,
     };
+    // S4.3 row 45: an UploadPart's signed x-amz-checksum-crc32c (single-shot bodies only; the head's checks again), the
+    // part's checksum once it matches. Under the CRC-32C permit digest (bit 18) the hasher's own CRC-32C is compared,
+    // so the bytes are checksummed once; otherwise one CRC-32C (hardware, crc-fast) runs beside the SHA-256
+    let expected_crc32c = match req.op() {
+        S3OperationId::UploadPart => part_checksum_crc32c(req, ev.payload)?,
+        _ => None,
+    };
+    let crc32c_running = expected_crc32c
+        .filter(|_| !crc32c)
+        .map(|_| checksum::Running::new(checksum::Algorithm::Crc32c));
     // the stream hasher: SHA-256 unless the caller asked for the CRC-32C permit digest, which only an unsigned payload
     // with no SHA-256 checksum may have (rule (SEAM-08 §3.14 rule 14, bit 18); the SHA-256 checksums a body can carry
     // are a SHA-256 trailer and a PutObject's signed x-amz-checksum-sha256 header, every other x-amz-checksum-* header
@@ -3187,6 +3266,8 @@ fn validator(
             payload: ev.payload,
             declared: Some(declared),
             expected_sha256,
+            expected_crc32c,
+            crc32c_running,
         })),
         PayloadMode::Unsigned => Ok(Box::new(Plain {
             left: wire_len,
@@ -3194,6 +3275,8 @@ fn validator(
             payload: ev.payload,
             declared: None,
             expected_sha256,
+            expected_crc32c,
+            crc32c_running,
         })),
     }
 }
@@ -3221,6 +3304,12 @@ struct Plain {
     /// A PutObject's signed `x-amz-checksum-sha256` (q143), compared with the SHA-256 the hasher computes for the
     /// permit; `None` without one.
     expected_sha256: Option<[u8; 32]>,
+    /// An UploadPart's signed `x-amz-checksum-crc32c` (S4.3 row 45), compared with the part's CRC-32C and, matched, the
+    /// part's checksum; `None` without one.
+    expected_crc32c: Option<[u8; 4]>,
+    /// The CRC-32C beside a SHA-256 hasher for `expected_crc32c`; `None` when the hasher computes the CRC-32C itself
+    /// (the bit-18 permit digest) or there is no header.
+    crc32c_running: Option<checksum::Running>,
 }
 
 impl BodyValidator for Plain {
@@ -3232,6 +3321,9 @@ impl BodyValidator for Plain {
         };
         dst.copy_from_slice(src);
         self.hasher.absorb(src);
+        if let Some(running) = self.crc32c_running.as_mut() {
+            running.update(src);
+        }
         self.left = self
             .left
             .saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
@@ -3265,11 +3357,37 @@ impl BodyValidator for Plain {
                 return Err(fail(codes::S3_CHECKSUM_MISMATCH));
             }
         }
+        let mut part_checksum = None;
+        if let Some(expected) = self.expected_crc32c {
+            let computed: [u8; 4] = match (self.crc32c_running, digest) {
+                (Some(running), _) => <[u8; 4]>::try_from(running.finish().as_slice())
+                    .map_err(|_| fail(err::ERR_INTERNAL))?,
+                (None, StreamDigest::Crc32c(c)) => c.to_be_bytes(),
+                // a header checksum has a CRC-32C beside a SHA-256 hasher (`validator`); neither is a bug, refused
+                (None, StreamDigest::Sha256(_)) => return Err(fail(err::ERR_INTERNAL)),
+            };
+            // SEAM-07 INV-S3-20: the header checksum equals the part's CRC-32C before the permit; a mismatch stores
+            // nothing (S3_CHECKSUM_MISMATCH, `400 BadDigest`)
+            if computed != expected {
+                return Err(fail(codes::S3_CHECKSUM_MISMATCH));
+            }
+            let mut value = [0u8; 32];
+            value
+                .get_mut(..4)
+                .ok_or_else(|| fail(err::ERR_INTERNAL))?
+                .copy_from_slice(&expected);
+            part_checksum = Some(VerifiedChecksum {
+                algorithm: checksum::Algorithm::Crc32c.sdk_name(),
+                value,
+                len: 4,
+            });
+        }
         Ok(FinalValidation {
             decoded_length: len,
             received_digest: received(digest, self.payload, self.expected_sha256.is_some())?,
-            // validated, not stored (SEAM-03 OD-MD-33 (a)): the permit carries no client checksum for a PutObject
-            checksum: None,
+            // a PutObject's header checksum is validated, not stored (SEAM-03 OD-MD-33 (a)); an UploadPart's CRC32C
+            // header is the part's checksum, as an aws-chunked trailer's is (S4.3 row 45)
+            checksum: part_checksum,
         })
     }
 }
