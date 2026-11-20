@@ -125,7 +125,7 @@ pub(crate) async fn list(
         ),
         // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
         Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
-        Ok(BrokerAnswer::Page(_) | BrokerAnswer::Counts(_)) | Err(_) => {
+        Ok(BrokerAnswer::Page(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_)) | Err(_) => {
             tracing::warn!(
                 listener = "storage.broker.local",
                 "the broker's index list answer did not decode"

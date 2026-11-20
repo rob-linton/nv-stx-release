@@ -31,6 +31,12 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::cluster_bootstrap::ClusterBootstrap;
 use nv_stx_types::id::{CommitId, NamespaceId, TenantId};
 
+#[path = "first_tenant_system_root.rs"]
+mod system_root;
+pub use system_root::{
+    SystemRootRecord, SystemRootRows, SystemRootWrite, read_system_root, write_system_root,
+};
+
 /// What T1 latches: the verified statement's payload digest (nv-stx-identity `VerifiedBootstrap::payload_digest`) and
 /// the IDs drawn for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

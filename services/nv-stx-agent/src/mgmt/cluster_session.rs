@@ -516,6 +516,32 @@ impl super::accelerators::StorageCapability for SupervisorStorageScc {
     }
 }
 
+/// S2.13 (`dev-failpoints` only): storage failpoints relayed on a fresh session of their own to the storage launch this
+/// handle holds, so the token the storage launch holds here is the one the relay checks the `HelloAck` against. No
+/// launch dials nothing (`Unavailable`, rendered `ERR_DEPENDENCY_UNAVAILABLE`); the fresh session shares the capability
+/// query's gate, so the agent never opens more than storage's two agent connections.
+#[cfg(feature = "dev-failpoints")]
+impl crate::mgmt::console::faults::StorageFaults for SupervisorStorageScc {
+    fn relay(
+        &self,
+        request: nv_stx_mgmt_api::scc::FaultRequest,
+        audit: &mut dyn FnMut() -> bool,
+    ) -> Result<nv_stx_mgmt_api::scc::FaultResult, nv_stx_mgmt_api::scc::FaultRelayError> {
+        use nv_stx_mgmt_api::scc::FaultRelayError;
+        let token = self
+            .launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(FaultRelayError::Unavailable)?;
+        let Some(_one) = lock_within(&self.capability_gate, self.lock_wait) else {
+            return Err(FaultRelayError::Unavailable);
+        };
+        let mut t = (self.dial)().map_err(|_| FaultRelayError::Unavailable)?;
+        nv_stx_mgmt_api::scc::relay_fault(&mut *t, &token, request, audit)
+    }
+}
+
 /// The request ID of the session check of HTTP request `request` (KMS 2e (ii-a2), with #2250 review M1): the first 16
 /// bytes of SHA-256("nv-stx/agent/session-resolve/v1" 0x00 ‖ request ID). One shared SCC session refuses a request
 /// ID it has already seen (`DispatchAssembler`, `ClosedRequest`), and the route's own dispatch keeps the request's ID

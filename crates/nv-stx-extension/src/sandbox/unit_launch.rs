@@ -337,6 +337,11 @@ impl UnitWorker {
         self.digest
     }
 
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation (`BrokerSession::last_usage`).
+    pub fn last_usage(&self) -> crate::broker::meters::InvocationUsage {
+        self.session.last_usage()
+    }
+
     /// The worker's pid in storage's pid namespace (diagnostics only).
     pub fn pid(&self) -> i32 {
         self.pid
@@ -389,6 +394,32 @@ impl UnitWorker {
             correlation: Vec::new(),
         };
         self.session.pre_publish(hook, context, input, deadline)
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (S2.8; cut to the 2 s callback wall time
+    /// by the session), bound to the release this unit was started from. `Ok` is the verdict the worker stated
+    /// explicitly; every `Err` is an unavailable validator, never valid. A callback acts for no operation, so it names
+    /// no `ReconcileRef`.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a missing or contradictory verdict, a timeout, a crash or a broken session.
+    pub fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_validate(context, query, digest, deadline)
     }
 
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is

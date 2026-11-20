@@ -104,6 +104,16 @@ pub(crate) fn ctx_for_format(
     encryption: BucketEncryptionSummary,
     storage_format: u16,
 ) -> Arc<RequestContext> {
+    ctx_for_transforms(scope, encryption, storage_format, Selection::None)
+}
+
+/// (S4.8 task 3) [`ctx_for_format`] for a bucket whose compression selection is `compression`.
+pub(crate) fn ctx_for_transforms(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -157,7 +167,7 @@ pub(crate) fn ctx_for_format(
                 bucket_generation: BucketGeneration::new(1).unwrap(),
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
-                compression: Selection::None,
+                compression,
                 encryption,
             },
         }),
@@ -296,6 +306,13 @@ pub(crate) struct Mem {
     /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
     /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
     pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
+    /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
+    pub(crate) membership:
+        Mutex<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>>,
+    /// S6.29-P4b: `cluster_membership_for_update` calls through a transaction.
+    pub(crate) membership_reads: AtomicUsize,
+    /// S6.29-P4b: point reads of a NodeWindow `0x1B` row through a transaction.
+    pub(crate) window_reads: AtomicUsize,
     /// S6.23 (XO design B): CP-019's membership fence of a released process, at commit as CP-019 checks it (after
     /// every read and guard of the transaction, so G3 is decided first): a commit whose write set is not withdraw-only
     /// (`fence_exemption::withdraw_only`) answers `MD_INSTANCE_FENCED` with nothing written. `false`: no fence.
@@ -500,8 +517,9 @@ pub(crate) struct MemTxn<'a> {
     typed: Vec<(Vec<u8>, &'static str)>,
     /// Events this transaction emitted, typed (the sealer's `outbox_after` reads this map), added to it at commit.
     emitted: Vec<(OutboxEventKey, OutboxEvent)>,
-    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
-    gate: ScopeGate,
+    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it. Boxed so the test
+    /// futures that hold a double's transaction do not grow with the gate (clippy large_futures in the drive tests).
+    gate: Box<ScopeGate>,
     id: u64,
     hold: Hold<'a>,
 }
@@ -535,7 +553,7 @@ impl MetadataAuthority for Mem {
             writes: vec![],
             locked: false,
             typed: vec![],
-            gate,
+            gate: Box::new(gate),
             emitted: vec![],
             id,
             hold: Hold {
@@ -560,6 +578,9 @@ impl MemTxn<'_> {
         // S6.25 (F) D3: the purpose's family gate, before the rows are asked
         self.gate.get::<R>(&key)?;
         let found = self.mem.rows.lock().unwrap().get(&key).cloned();
+        if R::FAMILY == nv_stx_metadata::authority::FAMILY_NODE_WINDOW {
+            self.mem.window_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.reads
             .push((key.clone(), found.as_ref().map(|(r, _)| *r)));
         let got = found
@@ -676,6 +697,19 @@ impl GuardedTxn for MemTxn<'_> {
     }
     /// As CP-019 (S6.23 D2-1): another commit's `Abandoned` marker, through the purpose's gate, expected absent, in
     /// this transaction's write set (the blind DELETE's withdrawal, E3b-3 residual test).
+    // S6.29-P4b: as CP-019's locked point read of the 0x22 record (counted)
+    fn cluster_membership_for_update(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<
+            Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
+            MdError,
+        >,
+    > + Send {
+        self.mem.membership_reads.fetch_add(1, Ordering::SeqCst);
+        let got = self.mem.membership.lock().unwrap().clone();
+        async move { Ok(got) }
+    }
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         nv_stx_metadata::authority::check_withdrawal(&m)?;
         self.gate.marker(&m)?;
@@ -743,6 +777,22 @@ impl GuardedTxn for MemTxn<'_> {
                 partition: p,
                 commit_order: next,
             });
+        }
+        // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
+        // purpose's gate only: the double keeps no head row, but a gated scope judges the head write as it would there
+        if failed.is_none()
+            && let Some(p) = out.first().map(|o| o.partition)
+        {
+            use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+            use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+            let head = OutboxPartitionHeadKey { partition: p }
+                .encode(&self.scope)
+                .and_then(|k| {
+                    self.gate.get::<OutboxPartitionHead>(&k)?;
+                    self.gate
+                        .put(&k, &OutboxPartitionHead::default(), Some(None))
+                });
+            failed = head.err();
         }
         async move { failed.map_or(Ok(out), Err) }
     }

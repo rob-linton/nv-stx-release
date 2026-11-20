@@ -86,6 +86,8 @@ pub(crate) struct Mem {
     reads: AtomicUsize,
     /// (KMS 2e (ii-a2)) Each point read's key and whether it was locking (`get_for_update`), in order.
     read_log: Mutex<Vec<(Vec<u8>, bool)>>,
+    /// (S6.29-P4b) For each fresh NodeWindow scan, how many point reads `read_log` held when it ran.
+    scan_at: Mutex<Vec<usize>>,
     /// (KMS 2e (ii-a2)) Guards a transaction asked to bind (every one is refused here).
     guards: AtomicUsize,
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
@@ -95,6 +97,8 @@ pub(crate) struct Mem {
     /// put and delete and shows it every point read's answer, in `TikvTxn`'s order. Off by default (the family rule
     /// only), so every other test sees the double unchanged.
     gated: bool,
+    /// (S2.7 binding read) Each transaction's options as `begin` was asked for them, in order.
+    opened: Mutex<Vec<TxnOptions>>,
 }
 
 impl Mem {
@@ -134,6 +138,10 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    /// Every transaction's options so far, in order.
+    pub(crate) fn opened(&self) -> Vec<TxnOptions> {
+        self.opened.lock().unwrap().clone()
     }
     /// Every point read so far: its key and whether it was locking.
     pub(crate) fn read_log(&self) -> Vec<(Vec<u8>, bool)> {
@@ -221,18 +229,39 @@ pub(crate) struct MemTxn<'a> {
     /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
     /// LimitsAdmin scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
+    /// (S5.8 slice 2) As `TikvTxn`'s: the joined audit scope and its own real gate, answering for the T2 audit families.
+    audit: Option<(MetadataScope, nv_stx_metadata::scope_gate::ScopeGate)>,
 }
 
 impl MemTxn<'_> {
+    /// (S5.8 slice 2) `TikvTxn::audit_lane`: a T2 audit family once a scope was joined.
+    fn audit_lane<R: Record>(&self) -> bool {
+        self.audit.is_some()
+            && nv_stx_metadata::admin_audit::is_admin_audit_family(R::DOMAIN, R::FAMILY)
+    }
+    fn scope_of<R: Record>(&self) -> &MetadataScope {
+        match &self.audit {
+            Some((s, _)) if self.audit_lane::<R>() => s,
+            _ => &self.scope,
+        }
+    }
+    fn gate_of<R: Record>(&mut self) -> Option<&mut nv_stx_metadata::scope_gate::ScopeGate> {
+        let lane = self.audit_lane::<R>();
+        match &mut self.audit {
+            Some((_, g)) if lane => Some(g),
+            _ => self.gate.as_mut(),
+        }
+    }
+
     fn read<R: Record>(
         &mut self,
         k: &R::Key,
         locked: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // TikvTxn's order: the purpose's gate before the store is asked
-        if let Some(g) = &self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             g.get::<R>(&key)?;
         }
         self.mem
@@ -248,7 +277,7 @@ impl MemTxn<'_> {
         let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
             .transpose()?;
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             g.read::<R>(&key, got.as_ref());
         }
         Ok(got)
@@ -268,16 +297,16 @@ impl MemTxn<'_> {
             nv_stx_metadata::scope_gate::FamilyOp::Delete
         };
         if !nv_stx_metadata::scope_gate::family_admitted(
-            self.scope.purpose(),
+            self.scope_of::<R>().purpose(),
             R::DOMAIN,
             R::FAMILY,
             op,
         ) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             match v {
                 Some(v) => g.put(
                     &key,
@@ -348,10 +377,16 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
-        if let Some(g) = &self.gate {
-            g.scan_of::<R>()?;
-        }
         let b = r.bounds(&self.scope)?;
+        if let Some(g) = &self.gate {
+            // (S2.7 binding read) a BindingAdmin scan asks the gate with its bounds, as `TikvTxn::scan` does
+            // (`scan_range`; the bound-less `scan_of` refuses every BindingAdmin scan); every other purpose as before
+            if self.scope.purpose() == ScopePurpose::BindingAdmin {
+                g.scan_range::<R>(&b)?;
+            } else {
+                g.scan_of::<R>()?;
+            }
+        }
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())
@@ -381,15 +416,17 @@ impl GuardedTxn for MemTxn<'_> {
         )>,
         MdError,
     > {
-        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&self.scope, partition)?;
-        if let Some(g) = &self.gate {
-            g.scan_range::<nv_stx_metadata::records::admin_audit::AdminAuditBatch>(&r)?;
+        use nv_stx_metadata::records::admin_audit::AdminAuditBatch;
+        let scope = self.scope_of::<AdminAuditBatch>().clone();
+        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&scope, partition)?;
+        if let Some(g) = self.gate_of::<AdminAuditBatch>() {
+            g.scan_range::<AdminAuditBatch>(&r)?;
         }
         let rows = self.mem.visible();
         let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
             return Ok(None);
         };
-        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&self.scope, k)?;
+        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&scope, k)?;
         let body = crate::authority::decode_record::<
             nv_stx_metadata::records::admin_audit::AdminAuditBatch,
         >(k, v)?
@@ -414,6 +451,16 @@ impl GuardedTxn for MemTxn<'_> {
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
         self.queue::<R>(k, None, Expect::Any)
     }
+    // (S5.8 slice 2) `TikvTxn::join_admin_audit`: the one rule, once, with the audit scope's own real gate
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        if self.audit.is_some() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        MetadataScope::check_admin_audit_join(&self.scope, audit)?;
+        let gate = nv_stx_metadata::scope_gate::ScopeGate::new(audit)?;
+        self.audit = Some((audit.clone(), gate));
+        Ok(())
+    }
     async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
         self.mem.guards.fetch_add(1, Ordering::SeqCst);
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
@@ -424,6 +471,23 @@ impl GuardedTxn for MemTxn<'_> {
         _expected: NamespaceEpoch,
     ) -> Result<Option<Versioned<R>>, MdError> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+    // (S6.29-P4b) TikvTxn's shape: the 0x22 key read locked (logged as a locking point read), the latest rows, decoded
+    // through the record's codec
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>, MdError>
+    {
+        use nv_stx_metadata::records::cluster_membership::{
+            cluster_membership_key, decode_cluster_membership,
+        };
+        let key = cluster_membership_key()?;
+        self.mem.read_log.lock().unwrap().push((key.clone(), true));
+        let got = self.mem.rows.lock().unwrap().get(&key).cloned();
+        Ok(got
+            .map(|v| decode_cluster_membership(&key, &v))
+            .transpose()?
+            .map(|(r, _)| r))
     }
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13), unless the scope is self-marked (P9 9b-1)
@@ -449,7 +513,11 @@ impl GuardedTxn for MemTxn<'_> {
             let (kh, _) = validate_key(&w.key)?;
             let current = staged
                 .get(&w.key)
-                .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
+                // the broker's own revision read (`authority::revision_of`): every capability this binary knows
+                .map(|b| {
+                    decode_value(&kh, b, crate::authority::KNOWN_CAPS)
+                        .map(|v| v.header.record_revision)
+                })
                 .transpose()?;
             let next = next_revision(current, w.expect)?;
             match w.put {
@@ -516,6 +584,9 @@ impl BucketAdminTxn for MemTxn<'_> {
     // committed rows as they stand now (a fresh snapshot)
     async fn node_windows_fresh(&mut self) -> Result<ScanPairs, MdError> {
         self.mem.pages.fetch_add(1, Ordering::SeqCst);
+        // (S6.29-P4b) where the scan sits among the transaction's point reads
+        let at = self.mem.read_log.lock().unwrap().len();
+        self.mem.scan_at.lock().unwrap().push(at);
         let mut out = Vec::new();
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -550,12 +621,15 @@ impl MetadataAuthority for Mem {
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
+        self.opened.lock().unwrap().push(opts);
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
         // `TikvTxn` does, even on an ungated store, and (S4.2-C) so does the System grant's; other scopes are gated
         // only on a `Mem::gated` store
+        // (S5.8 slice 2) and so does an IngressGroupsWrite transaction
         let gate = if self.gated
             || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
             || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope)
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
         {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
@@ -566,6 +640,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             writes: Vec::new(),
             gate,
+            audit: None,
         })
     }
 
@@ -812,6 +887,140 @@ fn concurrent_creates_of_one_name_commit_once() {
             }
         )
         .is_none()
+    );
+}
+
+/// (S4.19 metering-on follow-up) Stores bucket `b`'s UsageDelta `0x64` row of commit `[c; 16]` in namespace `ns`
+/// (tenant 1), holding `delta`, as a metered growth writes it; read back through CP-019's own decoder.
+pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
+    use nv_stx_metadata::authority::UsageDeltaKey;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let s = scope(ns, OWNER, None);
+    let key = UsageDeltaKey {
+        bucket: bucket(b),
+        dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        commit: commit(c),
+    }
+    .encode(&s)
+    .unwrap();
+    let body = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket(b).as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        commit_id: commit(c).as_bytes().to_vec(),
+        delta,
+    };
+    let mut bytes = Vec::new();
+    body.encode_body(&mut bytes).unwrap();
+    let header = ValueHeader {
+        domain: UsageDelta::DOMAIN,
+        family: UsageDelta::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <UsageDelta as Record>::SCHEMA_ID,
+        schema_version: UsageDelta::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [ns; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let value = encode_value(&kh, &header, &bytes).unwrap();
+    crate::authority::decode_record::<UsageDelta>(&key, &value).unwrap();
+    mem.insert_value(key, value);
+}
+
+/// (S4.19 metering-on follow-up) The `delta` of every UsageDelta `0x64` row of bucket `b` in namespace `ns`, in key
+/// order.
+pub(crate) fn deltas_in(mem: &Mem, ns: u8, b: u8) -> Vec<i64> {
+    use nv_stx_metadata::authority::ScopedRange;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let r = ScopedRange::<UsageDelta>::bucket_deltas(&bucket(b))
+        .bounds(&scope(ns, OWNER, None))
+        .unwrap();
+    mem.snapshot()
+        .range(r.start..r.end)
+        .map(|(k, v)| {
+            crate::authority::decode_record::<UsageDelta>(k, v)
+                .unwrap()
+                .record
+                .delta
+        })
+        .collect()
+}
+
+/// S4.19 metering-on follow-up (T5): DeleteBucket of an emptied, counted bucket folds its unfolded UsageDelta rows into
+/// shard 0 and deletes them in the delete's own commit: no delta row is left behind and the bucket's usage (shards +
+/// deltas) is unchanged, exactly 0 (60 + 40 counted, then freed on shard 3). DENY (isolation): another namespace's
+/// delta rows of the same bucket ID are untouched.
+#[test]
+fn s419_t5_delete_bucket_folds_and_removes_its_delta_rows() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let mut r = create(&c, 0x30, b"metered", 0x50);
+    r.metered = true;
+    block_on(create_bucket(&mem, &r)).unwrap();
+    plant_delta(&mem, A, 0x30, 0x61, 60);
+    plant_delta(&mem, A, 0x30, 0x62, 40);
+    plant_delta(&mem, B, 0x30, 0x63, 7);
+    // the two objects were deleted (metered): their frees landed on shard 3
+    let shard = |s: u16| UsageCounterShardKey {
+        bucket: bucket(0x30),
+        dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        shard: s,
+    };
+    {
+        let body = UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket(0x30).as_bytes().to_vec(),
+            dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+            shard: 3,
+            committed: -100,
+            ..UsageCounterShard::default()
+        };
+        let key = shard(3).encode(&d).unwrap();
+        let mut bytes = Vec::new();
+        body.encode_body(&mut bytes).unwrap();
+        let header = ValueHeader {
+            domain: UsageCounterShard::DOMAIN,
+            family: UsageCounterShard::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: <UsageCounterShard as Record>::SCHEMA_ID,
+            schema_version: 2,
+            flags: 0,
+            owner_tenant: [1; 16],
+            owner_namespace: [A; 16],
+            record_revision: 1,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        let (kh, _) = validate_key(&key).unwrap();
+        mem.insert_value(key, encode_value(&kh, &header, &bytes).unwrap());
+    }
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    assert_eq!(
+        deltas_in(&mem, A, 0x30),
+        Vec::<i64>::new(),
+        "no delta row left"
+    );
+    let zero = mem.get::<UsageCounterShard>(&d, &shard(0)).unwrap().record;
+    assert_eq!(
+        (zero.committed, zero.coverage),
+        (100, COVERAGE_SINCE_CREATE),
+        "shard 0 carries the folded rows"
+    );
+    let three = mem.get::<UsageCounterShard>(&d, &shard(3)).unwrap().record;
+    assert_eq!(
+        zero.committed + three.committed,
+        0,
+        "the usage is unchanged"
+    );
+    assert_eq!(
+        deltas_in(&mem, B, 0x30),
+        vec![7],
+        "another namespace's row untouched"
     );
 }
 
@@ -1201,6 +1410,206 @@ fn s623_j1b_delete_bucket_scans_every_window_row_but_its_own() {
         )
         .unwrap();
     assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
+/// S6.29-P4b: `members` as the stored ClusterMembership `0x22` record of `mem` (the codec's own bytes).
+fn put_membership(mem: &Mem, members: Vec<nv_stx_metadata::records::cluster_membership::Member>) {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, cluster_membership_key, encode_cluster_membership,
+    };
+    let key = cluster_membership_key().unwrap();
+    let rec = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members,
+    };
+    let bytes = encode_cluster_membership(&key, &rec, 1).unwrap();
+    mem.insert_value(key, bytes);
+}
+
+/// S6.29-P4b: a valid member entry of `node` in state `s` (declared entries carry no generation, running ones do).
+fn member(
+    node: nv_stx_types::id::NodeId,
+    s: nv_stx_metadata::records::cluster_membership::MemberState,
+) -> nv_stx_metadata::records::cluster_membership::Member {
+    let running = !s.declared();
+    nv_stx_metadata::records::cluster_membership::Member {
+        node: node.as_bytes().to_vec(),
+        state: s as i32,
+        instance_generation: u64::from(running),
+        protocol: u32::from(running),
+        fenced_at_generation: 0,
+        windowless_acks: false,
+    }
+}
+
+/// S6.29-P4b DENY/ALLOW (rulings 1 and 2, membership off): on a multi-holder product node `me`, another node X's row
+/// lists the bucket and there is no ClusterMembership record, so X counts as live: the member-fenced DeleteBucket is
+/// refused `MD_AUTHORITY_UNAVAILABLE` (retryable 503, never 404 and never the non-retryable BucketNotEmpty) and writes
+/// nothing. ALLOW: once X's row settles (lists another bucket only), the same DeleteBucket commits `Deleting`; this
+/// node's own listing never blocks it. Oracle: the unfenced `delete_bucket` over the same rows deletes the bucket.
+#[test]
+fn p4b_product_delete_bucket_refuses_retryably_while_a_live_nodes_row_lists_the_bucket() {
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let (km, vm) = window_row(&d, me, &[0x30]);
+    mem.insert_value(km, vm);
+    let (kx, vx) = window_row(&d, x, &[0x30]);
+    mem.insert_value(kx, vx);
+    let before = mem.snapshot();
+    let e = block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x60),
+        me,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(mem.snapshot(), before, "a refused delete wrote something");
+    let probe = Mem::default();
+    *probe.rows.lock().unwrap() = mem.snapshot();
+    block_on(delete_bucket(&probe, &delete(&d, 0x30, 0x62))).unwrap();
+    // ALLOW: X's row settled; this node's own row still lists the bucket
+    let (kx, vx) = window_row(&d, x, &[0x31]);
+    mem.insert_value(kx, vx);
+    block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        me,
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
+/// S6.29-P4b ruling 2: with a ClusterMembership record, X's row listing the bucket is ignored (ALLOW: Deleting) only
+/// when X's entry is Fenced, Removed, Drained or Declared-api, the set `membership::activate` lets pass; it refuses
+/// (DENY: `MD_AUTHORITY_UNAVAILABLE`, nothing written) when X is Joining, Active, Draining or Declared-seeded (a
+/// may-hold-ack member, live or with a stale lease: the record alone decides, fail closed), and when the record does
+/// not name X at all.
+#[test]
+fn p4b_only_rows_of_members_that_hold_no_ack_are_ignored() {
+    use nv_stx_metadata::records::cluster_membership::MemberState;
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let x = NodeId::from_bytes([0x58; 16]).unwrap();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let cases: Vec<(Option<MemberState>, bool)> = vec![
+        (Some(MemberState::Fenced), true),
+        (Some(MemberState::Removed), true),
+        (Some(MemberState::Drained), true),
+        (Some(MemberState::DeclaredApi), true),
+        (Some(MemberState::Joining), false),
+        (Some(MemberState::Active), false),
+        (Some(MemberState::Draining), false),
+        (Some(MemberState::DeclaredSeeded), false),
+        (None, false),
+    ];
+    for (state, allowed) in cases {
+        let mem = Mem::default();
+        block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+        let mut members = vec![member(me, MemberState::Active)];
+        if let Some(s) = state {
+            members.push(member(x, s));
+        }
+        put_membership(&mem, members);
+        let (kx, vx) = window_row(&d, x, &[0x30]);
+        mem.insert_value(kx, vx);
+        let before = mem.snapshot();
+        let out = block_on(delete_bucket_member_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            me,
+        ));
+        if allowed {
+            out.unwrap_or_else(|e| panic!("{state:?}: {}", e.code()));
+            let rec = mem
+                .get::<BucketRecord>(
+                    &d,
+                    &BucketRecordKey {
+                        bucket: bucket(0x30),
+                    },
+                )
+                .unwrap();
+            assert_eq!(rec.record.state, BucketState::Deleting as i32, "{state:?}");
+        } else {
+            assert_eq!(code(out), md::MD_AUTHORITY_UNAVAILABLE, "{state:?}");
+            assert_eq!(mem.snapshot(), before, "{state:?}: wrote something");
+        }
+    }
+}
+
+/// S6.29-P4b ruling 2 (the 0x22 read is in the fence's transaction): one transaction begins; its point reads are the
+/// bucket record LOCKED, then the ClusterMembership `0x22` record LOCKED (never a cached view: a release or rejoin
+/// serialises on it), and the fresh NodeWindow scan runs after both; then the delete's own reads. A membership record
+/// that does not decode refuses (never "no record"), and nothing is written.
+#[test]
+fn p4b_the_membership_point_read_sits_inside_the_fence_transaction() {
+    use nv_stx_metadata::records::cluster_membership::cluster_membership_key;
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let begins = mem.begins();
+    let log_from = mem.read_log().len();
+    block_on(delete_bucket_member_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x60),
+        me,
+    ))
+    .unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    let log = mem.read_log();
+    let ours = log.get(log_from..).unwrap();
+    let record_key = BucketRecordKey {
+        bucket: bucket(0x30),
+    }
+    .encode(&d)
+    .unwrap();
+    assert_eq!(
+        ours.first(),
+        Some(&(record_key, true)),
+        "the bucket record locked first"
+    );
+    assert_eq!(
+        ours.get(1),
+        Some(&(cluster_membership_key().unwrap(), true)),
+        "then the 0x22 record, locked, in the same transaction"
+    );
+    assert_eq!(
+        mem.scan_at.lock().unwrap().last(),
+        Some(&(log_from + 2)),
+        "the fresh scan after both locks"
+    );
+    // a record that does not decode is a refusal, never read as "membership off"
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x31, b"photos", 0x50))).unwrap();
+    mem.insert_value(cluster_membership_key().unwrap(), vec![1, 2, 3]);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(delete_bucket_member_fenced(
+            &mem,
+            &delete(&d, 0x31, 0x61),
+            me,
+        ))),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(mem.snapshot(), before);
 }
 
 /// S6.23 J1b: the scan is bounded. DENY: more than `NODE_WINDOW_MAX` rows in the namespace is `MD_BOUND_EXCEEDED`
