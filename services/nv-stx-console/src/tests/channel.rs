@@ -3559,7 +3559,7 @@ fn inline_ok(req: &ChannelRequest, body: Vec<u8>) -> ChannelResponse {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
-    use nv_stx_console_proto::envelope::{DEV_DUMPS_LIST_OP, DevDump, DevDumps};
+    use nv_stx_console_proto::envelope::{CaptureKind, DEV_DUMPS_LIST_OP, DevDump, DevDumps};
     use nv_stx_dcbor::DValue;
     use nv_stx_types::id::{CaptureId, InstallationId};
     rt().block_on(async {
@@ -3609,6 +3609,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                     truncated_bytes: 0,
                     unreadable_segments: 2,
                     development_epoch: NonZeroU64::new(5).unwrap(),
+                    kind: CaptureKind::Core,
                 },
                 DevDump {
                     capture_id: cp2,
@@ -3618,6 +3619,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                     truncated_bytes: u64::MAX,
                     unreadable_segments: u64::MAX,
                     development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    kind: CaptureKind::Profile,
                 },
             ],
             omitted: 7,
@@ -3652,6 +3654,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                         "truncated_bytes": "0",
                         "unreadable_segments": "2",
                         "development_epoch": "5",
+                        "kind": "core",
                     },
                     {
                         "capture_id": cp2.to_text(),
@@ -3661,6 +3664,7 @@ fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
                         "truncated_bytes": max,
                         "unreadable_segments": max,
                         "development_epoch": max,
+                        "kind": "profile",
                     },
                 ],
                 "omitted": "7",
@@ -3890,7 +3894,7 @@ const REPRO_BUNDLE_SCHEMA: &str =
 /// sorted by their names' UTF-16 code units, no whitespace, strings in serde_json's escaping (RFC 8785 §3.2.2.2's:
 /// the short escapes, `\u00xx` lowercase for the other controls, nothing else escaped), and only integers below 2^53
 /// (whose ECMAScript form is their decimal text). Any other number fails the test.
-fn jcs_oracle(v: &serde_json::Value, out: &mut String) {
+pub(super) fn jcs_oracle(v: &serde_json::Value, out: &mut String) {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
@@ -4173,10 +4177,23 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
             (Some(text.as_str()), Some(want.as_str()))
         );
 
-        // the shape, against the schema file
-        assert_eq!(member_names(doc), schema_required("/required"));
+        // the shape, against the schema file: its required members plus S2.13's optional content and labels
+        let plus = |mut set: std::collections::BTreeSet<String>, extra: &[&str]| {
+            set.extend(extra.iter().map(|x| (*x).to_owned()));
+            set
+        };
+        assert_eq!(
+            member_names(doc),
+            plus(
+                schema_required("/required"),
+                &["seeds", "signature_bypass", "dev_limitations", "restore"]
+            )
+        );
         let c0 = &doc["cards"][0];
-        assert_eq!(member_names(c0), schema_required("/$defs/card/required"));
+        assert_eq!(
+            member_names(c0),
+            plus(schema_required("/$defs/card/required"), &["labels"])
+        );
         assert_eq!(
             member_names(&c0["platform"]),
             schema_required("/$defs/card/properties/platform/required")
@@ -4216,6 +4233,7 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
             c0,
             &serde_json::json!({
                 "node_id": node,
+                "labels": {},
                 "loaded_core": format!("sha256:{}", "c0".repeat(32)),
                 "core_generation": "7",
                 "platform": {
@@ -4304,6 +4322,468 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
             );
         }
         s.still_up().await;
+    });
+}
+
+/// S2.13 EX-D1-10, EX-D1-14 and EX-D1-15, in an active session over one card:
+/// - the captured document carries the card's console device labels, the armed probability fault's trigger seed, the
+///   create's `workload` (order and seed, the seed a decimal string) and `fixtures` as given, `signature_bypass`
+///   (`not_required_development`/`unverified`), `dev_limitations` (the SEAM-01 §3.20 words, `single-card` for one card)
+///   and `restore: "unsupported_feature"`; `grants`, `traces` stay `[]` and the card's `storage` `null`; every new
+///   member stays inside its schema bound;
+/// - `POST …/bundles/1/export` answers 200 with exactly the stored JCS bytes: their SHA-256 is the bundle's
+///   `bundle_digest`, the JCS computed here independently from the create's document is the same text, and the export
+///   writes nothing (the journal is byte-identical before and after).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_bundles_capture_carries_the_ex_d1_10_content_and_exports_the_digested_jcs_bytes() {
+    use crate::store::{DevFault, Rec};
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+    rt().block_on(async {
+        let d = scratch("chan-dev-bundle-content");
+        let b = bed_at(&d, None).await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x59, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        // the card's console device labels, as a registry PATCH leaves them
+        b.console
+            .store()
+            .transact(|e| {
+                let mut dev = e.device(&node).unwrap().clone();
+                dev.labels = [("rack", "r1"), ("site", "fsp01")]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                Ok::<_, ()>((vec![Rec::Device(dev)], ()))
+            })
+            .unwrap();
+        let ds = bundle_session(&b, &card.node, &["bundles"]).await;
+        // D/faults seq 1 with a seeded trigger, armed (the card reports seq 1 armed in its contribution)
+        let fault: DevFault = serde_json::from_value(serde_json::json!({
+            "session": ds,
+            "seq": 1,
+            "failpoint": "mgt.journal.after_persist_before_reply",
+            "target": {"node_id": node, "service": "nv-stx-agent"},
+            "action": "crash",
+            "trigger": {"probability": {"p": "0.25", "seed": "18446744073709551615"}},
+            "lifetime": {"max_hits": 1, "expires_ms": 60000},
+            "cleanup": "auto",
+            "state": "armed",
+            "requested_by": "pr_x",
+            "created_unix_ms": 1,
+        }))
+        .unwrap();
+        b.console
+            .store()
+            .transact(|_| Ok::<_, ()>((vec![Rec::Fault(fault)], ())))
+            .unwrap();
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 4),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+
+        let fixture = format!("sha256:{}", "f1".repeat(32));
+        let create = serde_json::json!({
+            "label": "repro-2",
+            "workload": {"order": ["ct-io/put-crash-w4", "ct-io/reconcile"], "seed": "9007199254740993"},
+            "fixtures": [{"name": "objects-1k", "digest": fixture}],
+        })
+        .to_string();
+        let p = {
+            let (http, addr, req) = (
+                b.http.clone(),
+                b.addr,
+                admin_req(
+                    "POST",
+                    &format!("/dev/v1/sessions/{ds}/bundles"),
+                    &b.token,
+                    &create,
+                ),
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let (stream, req) = s.dev_request_of(DEV_BUNDLES_CAPTURE_OP).await;
+        s.respond(
+            stream,
+            &inline_ok(&req, bundle_contribution(4).encode().unwrap()),
+        );
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["state"], "captured", "{body}");
+        let doc = &v["document"];
+
+        // the content
+        assert_eq!(
+            doc["cards"][0]["labels"],
+            serde_json::json!({"rack": "r1", "site": "fsp01"})
+        );
+        assert_eq!(doc["cards"][0]["storage"], serde_json::Value::Null);
+        assert_eq!(
+            doc["seeds"],
+            serde_json::json!([{"node_id": node, "fault_seq": 1, "seed": "18446744073709551615"}])
+        );
+        assert_eq!(
+            doc["workload"],
+            serde_json::json!({"order": ["ct-io/put-crash-w4", "ct-io/reconcile"], "seed": "9007199254740993"})
+        );
+        assert_eq!(
+            doc["fixtures"],
+            serde_json::json!([{"name": "objects-1k", "digest": fixture}])
+        );
+        assert_eq!(
+            doc["signature_bypass"],
+            serde_json::json!({"signature_status": "not_required_development", "provenance_status": "unverified"})
+        );
+        assert_eq!(
+            doc["dev_limitations"],
+            serde_json::json!(["development-mode", "unsigned-development", "crash-consistency-only", "single-card"])
+        );
+        assert_eq!(doc["restore"], "unsupported_feature");
+        assert_eq!(
+            doc["development_epochs"],
+            serde_json::json!([{"node_id": node, "development_epoch": "4"}])
+        );
+        for empty in ["grants", "traces"] {
+            assert_eq!(doc[empty], serde_json::json!([]), "{empty}");
+        }
+        // each new member inside its schema bound, read from the schema file
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../schemas/records/mgmt/repro-bundle.v1.schema.json"
+        ))
+        .unwrap();
+        let words: Vec<&str> = schema["properties"]["dev_limitations"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert!(
+            doc["dev_limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| words.contains(&w.as_str().unwrap()))
+        );
+        assert_eq!(
+            schema["properties"]["restore"]["enum"],
+            serde_json::json!(["unsupported_feature"])
+        );
+        let bound = |v: &serde_json::Value| usize::try_from(v.as_u64().unwrap()).unwrap();
+        assert!(
+            doc["workload"]["order"].as_array().unwrap().len()
+                <= bound(&schema["properties"]["workload"]["oneOf"][0]["properties"]["order"]["maxItems"])
+        );
+        assert!(
+            doc["fixtures"].as_array().unwrap().len()
+                <= bound(&schema["properties"]["fixtures"]["maxItems"])
+        );
+
+        // the export: the stored JCS bytes, digest = bundle_digest, nothing written
+        let journal = || std::fs::read(d.join(crate::store::JOURNAL_FILE)).unwrap();
+        let before = journal();
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{exported}");
+        let digest = format!(
+            "sha256:{}",
+            crate::api::rollout::hex(
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, exported.as_bytes()).as_ref()
+            )
+        );
+        assert_eq!(v["bundle_digest"], digest.as_str());
+        let mut text = String::new();
+        jcs_oracle(doc, &mut text);
+        assert_eq!(exported, text);
+        assert_eq!(journal(), before, "the export wrote nothing");
+        // an empty JSON object is the same request
+        let (st, again) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "{}",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, again), (200, exported));
+        s.still_up().await;
+    });
+}
+
+/// One active session over one card, a create answered with `contribution`: the create's status and body, the scratch
+/// dir (its journal) and the session id; the bed and the card session stay up for the caller.
+async fn bundle_capture_with(
+    name: &str,
+    contribution: nv_stx_console_proto::envelope::DevBundleContribution,
+) -> (Bed, std::path::PathBuf, String, u16, String) {
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+    let d = scratch(name);
+    let b = bed_at(&d, None).await;
+    b.console.channels.set_heartbeat_ms(20_000);
+    let g = 3;
+    let card = Card::new(&b.console, 0x59, g);
+    delegate_dev(&b.console, &card.node);
+    let ds = bundle_session(&b, &card.node, &["bundles"]).await;
+    let mut s = connect(
+        &b,
+        &card,
+        g,
+        &dev_hello(&card, &b, g, true, ModeCode::Development, 4),
+    )
+    .await;
+    let (st, body) = start_session(&b, &ds).await;
+    assert_eq!(st, 200, "{body}");
+    let p = {
+        let (http, addr, req) = (
+            b.http.clone(),
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles"),
+                &b.token,
+                r#"{"label": "repro-1"}"#,
+            ),
+        );
+        tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+    };
+    let (stream, req) = s.dev_request_of(DEV_BUNDLES_CAPTURE_OP).await;
+    s.respond(stream, &inline_ok(&req, contribution.encode().unwrap()));
+    let (st, body) = p.await.unwrap();
+    s.still_up().await;
+    (b, d, ds, st, body)
+}
+
+/// The session's `con.dev_session.operation` records, in C1 order: `(action, op, seq, digest as sha256:<hex> or "")`.
+fn dev_session_ops(b: &Bed, ds: &str) -> Vec<(u32, u32, Option<u64>, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                    Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                        let digest = if d.digest.is_empty() {
+                            String::new()
+                        } else {
+                            format!("sha256:{}", crate::api::rollout::hex(&d.digest))
+                        };
+                        Some((v.action, d.op, d.seq, digest))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+/// The session's `con.dev_session.operation` records' outcomes, in C1 order: `(action, "succeeded" | "failed:<code>" |
+/// "other")`.
+fn dev_session_outcomes(b: &Bed, ds: &str) -> Vec<(u32, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| {
+                    let outcome = match v.event.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+                        Some(Outcome::Succeeded(_)) => "succeeded".to_owned(),
+                        Some(Outcome::Failed(f)) => format!("failed:{}", f.error_code),
+                        _ => "other".to_owned(),
+                    };
+                    match v.event.details.and_then(|x| x.details) {
+                        Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                            Some((v.action, outcome))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+/// S2.13 M1 (XO: MAJOR, secrets), DENY: the CT-TEL-04 canary scan runs at the settle, not only at the export. A card
+/// contribution carrying a secret-shaped string (an `nvx1` token in `platform.firmware`, printable ASCII the wire
+/// admits) makes the create answer the export's 422 `MGT_FIELD_INVALID` on `/document` without echoing the value; the
+/// bundle is `failed` with no document, digest or capture time, the journal never holds the string, and the export
+/// has nothing to serve (`ERR_FAILED_PREREQUISITE`).
+#[test]
+fn dev_bundles_create_refuses_a_secret_shaped_capture_with_the_export_422_and_stores_nothing() {
+    rt().block_on(async {
+        let canary = "nvx1CANARYc4n4ryS2d13M1";
+        let mut c = bundle_contribution(4);
+        c.platform.firmware = Some(canary.to_owned());
+        let (b, d, ds, st, body) = bundle_capture_with("chan-dev-bundle-canary", c).await;
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (422, "MGT_FIELD_INVALID"),
+            "{body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["field_errors"][0]["pointer"], "/document", "{body}");
+        assert!(!body.contains(canary), "the 422 echoes the value: {body}");
+
+        let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{ds}/bundles/1")).await;
+        assert_eq!(st, 200, "{one}");
+        assert_eq!(
+            (
+                one["state"].clone(),
+                one["detail_code"].clone(),
+                one["bundle_digest"].clone(),
+                one["captured_at"].clone(),
+                one.get("document").is_none()
+            ),
+            (
+                "failed".into(),
+                "MGT_FIELD_INVALID".into(),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                true
+            ),
+            "{one}"
+        );
+        let rec = b
+            .console
+            .store()
+            .read(|e| {
+                e.bundles
+                    .iter()
+                    .find(|x| x.session == ds && x.seq == 1)
+                    .cloned()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rec.document, rec.bundle_digest, rec.captured_unix_ms),
+            (None, None, None)
+        );
+        let journal = std::fs::read(d.join(crate::store::JOURNAL_FILE)).unwrap();
+        assert!(
+            !journal
+                .windows(canary.len())
+                .any(|w| w == canary.as_bytes()),
+            "the journal holds the secret-shaped string"
+        );
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            detail_code(&exported),
+            "ERR_FAILED_PREREQUISITE",
+            "{st} {exported}"
+        );
+        // S2.13 settle audit (XO ruling (A)): the create's op 6 (68) and the settle's op 6 (145), the failure with no
+        // digest, never one of the refused bytes
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![
+                (68, 6, Some(1), String::new()),
+                (145, 6, Some(1), String::new())
+            ]
+        );
+        // the settle's record is outcome Failed with the settle's code, never Succeeded (XO: a false audit record)
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![
+                (68, "succeeded".to_owned()),
+                (145, "failed:MGT_FIELD_INVALID".to_owned())
+            ]
+        );
+    });
+}
+
+/// S2.13 M1, ALLOW: a normal capture (the shared contribution, every text clean) passes the settle's scan and its one
+/// stored document is served byte-identical everywhere: the create's document, the detail's document and the export's
+/// bytes have one RFC 8785 JCS text, whose SHA-256 is the bundle's `bundle_digest`.
+#[test]
+fn dev_bundles_a_clean_capture_round_trips_byte_identical_through_create_get_and_export() {
+    rt().block_on(async {
+        let (b, _d, ds, st, body) =
+            bundle_capture_with("chan-dev-bundle-clean", bundle_contribution(4)).await;
+        assert_eq!(st, 201, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["state"], "captured", "{body}");
+        let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{ds}/bundles/1")).await;
+        assert_eq!(st, 200, "{one}");
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{exported}");
+        let (mut at_create, mut at_get) = (String::new(), String::new());
+        jcs_oracle(&created["document"], &mut at_create);
+        jcs_oracle(&one["document"], &mut at_get);
+        assert_eq!(at_create, exported);
+        assert_eq!(at_get, exported);
+        let digest = format!(
+            "sha256:{}",
+            crate::api::rollout::hex(
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, exported.as_bytes()).as_ref()
+            )
+        );
+        assert_eq!(created["bundle_digest"], digest.as_str());
+        assert_eq!(one["bundle_digest"], digest.as_str());
+        // S2.13 settle audit (XO ruling (A)): exactly one settle record, op 6 under code 145, its digest the
+        // bundle_digest
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![(68, 6, Some(1), String::new()), (145, 6, Some(1), digest)]
+        );
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![(68, "succeeded".to_owned()), (145, "succeeded".to_owned())]
+        );
     });
 }
 
@@ -4436,6 +4916,177 @@ fn dev_bundles_create_settles_failed_on_a_card_refusal_and_a_created_session_ask
         s.still_up().await;
         let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{created}/bundles/1")).await;
         assert_eq!((st, one), (200, v));
+    });
+}
+
+/// S2.11 slice 3, `POST D/cards/{node_id}/profiles`. ALLOW: the owner's active session, for the card it pinned: the
+/// console sends `dev.profiles.start` (group `dev`, key 14 at the pinned epoch, a fresh `con-dev-profile-{ds}-…` key,
+/// TTL 8.5 s, the body `{1: installation_id, 2: seconds, 3: hz}`, hz 99 when absent) and renders the card's answer as
+/// `{capture_id, size, sha256, seconds, hz}`; no C1 record. The card's refusal passes through. DENY, nothing sent: a
+/// malformed body (seconds 0 or 6, hz 0 or 1000, no seconds, an unknown member); a card the session did not pin (the
+/// concealed 404).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_profiles_start_relays_to_the_pinned_card_and_renders_its_answer() {
+    use nv_stx_console_proto::envelope::{
+        DEV_PROFILES_START_OP, DevProfileStart, DevProfileStarted,
+    };
+    use nv_stx_types::id::{CaptureId, InstallationId};
+    rt().block_on(async {
+        let b = bed("chan-dev-profile-start").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x58, g);
+        let other = Card::new(&b.console, 0x59, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let inst = InstallationId::from_bytes([0x1a; 16]).unwrap();
+        let start = |d: &str, n: &str, body: &str| {
+            let (http, addr, token) = (b.http.clone(), b.addr, b.token.clone());
+            let req = admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{d}/cards/{n}/profiles"),
+                &token,
+                body,
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let c1_before = b
+            .console
+            .store()
+            .read(crate::store::tests::c1_view)
+            .unwrap()
+            .len();
+
+        // ALLOW: hz given, and hz absent (99)
+        let cp = CaptureId::from_bytes([0x0c; 16]).unwrap();
+        let mut keys = Vec::new();
+        for (body, seconds, hz) in [
+            (
+                serde_json::json!({"installation_id": inst.to_text(), "seconds": 5, "hz": 999}),
+                5_u64,
+                999_u64,
+            ),
+            (
+                serde_json::json!({"installation_id": inst.to_text(), "seconds": 1}),
+                1,
+                99,
+            ),
+        ] {
+            let p = start(&ds, &node, &body.to_string());
+            let (stream, req) = s.dev_request_of(DEV_PROFILES_START_OP).await;
+            let d = req.dev.clone().expect("key 14");
+            assert_eq!(
+                (
+                    req.action_group,
+                    req.ttl_ms,
+                    d.node_id,
+                    d.development_epoch.get(),
+                    d.ttl_ms
+                ),
+                (ActionGroup::Dev, 8_500, card.node, 5, 8_500)
+            );
+            let key = req.operation_key.clone().expect("a mutation carries key 9");
+            let token = key
+                .strip_prefix(&format!("con-dev-profile-{ds}-"))
+                .expect("the profile key form");
+            assert!(
+                token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{key}"
+            );
+            keys.push(key);
+            let BodyDescriptor::Inline(sent) = &req.body else {
+                panic!("inline body")
+            };
+            assert_eq!(
+                DevProfileStart::decode(sent).unwrap(),
+                DevProfileStart {
+                    installation_id: inst,
+                    seconds,
+                    hz,
+                    critical_keys: Vec::new(),
+                }
+            );
+            let answer = DevProfileStarted {
+                capture_id: cp,
+                size: 65_536,
+                sha256: [0xab; 32],
+                seconds,
+                hz,
+                critical_keys: Vec::new(),
+            };
+            s.respond(stream, &inline_ok(&req, answer.encode().unwrap()));
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 200, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "capture_id": cp.to_text(),
+                    "size": "65536",
+                    "sha256": "ab".repeat(32),
+                    "seconds": seconds.to_string(),
+                    "hz": hz.to_string(),
+                }),
+                "{body}"
+            );
+        }
+        assert_ne!(keys[0], keys[1], "each profile is a new operation");
+        assert_eq!(
+            b.console
+                .store()
+                .read(crate::store::tests::c1_view)
+                .unwrap()
+                .len(),
+            c1_before
+        );
+
+        // the card's refusal passes through with its code
+        let good = serde_json::json!({"installation_id": inst.to_text(), "seconds": 2}).to_string();
+        let p = start(&ds, &node, &good);
+        let (stream, req) = s.dev_request_of(DEV_PROFILES_START_OP).await;
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_MODE_EPOCH_STALE"),
+            "{body}"
+        );
+
+        // DENY: a malformed body, nothing sent
+        let i = inst.to_text();
+        for bad in [
+            serde_json::json!({"installation_id": i, "seconds": 0}),
+            serde_json::json!({"installation_id": i, "seconds": 6}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "hz": 0}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "hz": 1000}),
+            serde_json::json!({"installation_id": i}),
+            serde_json::json!({"installation_id": i, "seconds": 2, "pid": 1}),
+            serde_json::json!({"installation_id": cp.to_text(), "seconds": 2}),
+        ] {
+            let (st, body) = start(&ds, &node, &bad.to_string()).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{bad}: {body}"
+            );
+        }
+        s.still_up().await;
+
+        // DENY: a card the session did not pin; nothing sent
+        let (st, body) = start(&ds, &other.node.to_text(), &good).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
     });
 }
 
@@ -4817,5 +5468,124 @@ fn desired_state_receipts_are_signed_sent_and_settled_over_the_live_session() {
         let v = get().await;
         assert_eq!(v["receipt"], serde_json::json!({"revision": 4, "state": "delivered"}), "{v}");
         assert_eq!(v["desired_state_revision_seen"], 4, "{v}");
+    });
+}
+
+/// S2.11 slice 2b, `GET D/cards/{node_id}/dumps/{capture_id}/core?offset=&length=`. ALLOW: the owner's active
+/// session, for the card it pinned: the console sends `dev.dumps.fetch` (group `dev`, no operation key, key 14 at the
+/// pinned epoch, the read TTL) with the capture, offset and length, and renders the chunk as hex with the recorded
+/// digest. DENY: a length of 0 or above 61440, a missing or reordered query and a bad capture ID are 400 with nothing
+/// sent; a card answer for another offset is a 500, never relayed; a card the session did not pin is the concealed 404.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_dump_fetch_relays_one_chunk_of_the_pinned_cards_core() {
+    use nv_stx_console_proto::envelope::{DEV_DUMPS_FETCH_OP, DevDumpChunk, DevDumpFetch};
+    use nv_stx_types::id::CaptureId;
+    rt().block_on(async {
+        let b = bed("chan-dev-dump-fetch").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x56, g);
+        let other = Card::new(&b.console, 0x57, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let cp = CaptureId::from_bytes([0x0e; 16]).unwrap();
+        let get = |n: String, tail: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/dumps/{tail} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let core = |q: &str| format!("{}/core?{q}", cp.to_text());
+        // ALLOW: offset 0 carries the recorded digest
+        let p = get(node.clone(), core("offset=0&length=61440"));
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_FETCH_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                req.ttl_ms,
+                d.node_id,
+                d.development_epoch.get()
+            ),
+            (ActionGroup::Dev, true, 5_000, card.node, 5)
+        );
+        let BodyDescriptor::Inline(sent) = &req.body else {
+            panic!("an inline body")
+        };
+        let f = DevDumpFetch::decode(sent).unwrap();
+        assert_eq!((f.capture_id, f.offset, f.length), (cp, 0, 61_440));
+        let chunk = DevDumpChunk {
+            offset: 0,
+            data: vec![0xde, 0xad],
+            total: u64::MAX,
+            sha256: Some([0xe3; 32]),
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, chunk.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "offset": "0",
+                "total": "18446744073709551615",
+                "data_hex": "dead",
+                "sha256": "e3".repeat(32),
+            })
+        );
+        // DENY: a bad query or capture ID is malformed, and nothing is sent (the next card request is the one below)
+        for tail in [
+            core("offset=0&length=0"),
+            core("offset=0&length=61441"),
+            core("length=1&offset=0"),
+            core("offset=0"),
+            core("offset=0&length=1&x=1"),
+            "nd_bad/core?offset=0&length=1".to_owned(),
+        ] {
+            let (st, body) = get(node.clone(), tail.clone()).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body)),
+                (400, "ERR_MALFORMED_MESSAGE".to_owned()),
+                "{tail}: {body}"
+            );
+        }
+        // DENY: a card answer for another offset is never relayed
+        let p = get(node.clone(), core("offset=61440&length=10"));
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_FETCH_OP).await;
+        let later = DevDumpChunk {
+            offset: 5,
+            data: vec![0x77],
+            total: 9,
+            sha256: None,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline_ok(&req, later.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 500, "{body}");
+        assert!(!body.contains("data_hex"), "{body}");
+        // DENY: a card the session did not pin
+        let (st, body) = get(other.node.to_text(), core("offset=0&length=1")).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
     });
 }

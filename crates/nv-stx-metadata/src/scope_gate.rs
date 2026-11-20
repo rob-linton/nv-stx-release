@@ -205,6 +205,7 @@ use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
 use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_DESTINATION_GRANT;
 use crate::authority::FAMILY_HELD_KEY_MARKER;
 use crate::authority::FAMILY_IDEMPOTENCY;
 use crate::authority::FAMILY_JOB;
@@ -703,11 +704,13 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
         // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
-        // to the scope's bucket, actor and partition 0
+        // to the scope's bucket, actor and partition 0. (S3.5 (b)) A point get of one DestinationGrant 0x44 row of the
+        // scope's own namespace, the output grant a create names; never written, never range-read
         ScopePurpose::BindingAdmin => matches!(
             (family, op),
             (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
                 | (FAMILY_BUCKET_RECORD, Get)
+                | (FAMILY_DESTINATION_GRANT, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -1238,8 +1241,8 @@ impl ScopeGate {
 
     /// Under `BindingAdmin` (S2.7 task 3, nv-stx5's conditions 1-4): `key` (of `family`, already checked to be this
     /// namespace's) is one the binding scope may name: a `0x80` row under its bucket's prefix (the head row included);
-    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it. A
-    /// scope with no bucket names no `0x80` or `0x03` row.
+    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it;
+    /// (S3.5 (b)) one `0x44` grant row of its namespace. A scope with no bucket names no `0x80` or `0x03` row.
     fn binding_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
@@ -1265,6 +1268,9 @@ impl ScopeGate {
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
             // already pinned to one of the scope tenant's installation keys by `own_key`
             FAMILY_TENANT_INSTALLATION => true,
+            // SEAM-03 INV-MD-02: (S3.5 (b)) exactly one grant key of this namespace: the family byte and one 16-byte
+            // grant_id (another namespace's grant has another header and never gets here)
+            FAMILY_DESTINATION_GRANT => tail.len() == 16,
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }

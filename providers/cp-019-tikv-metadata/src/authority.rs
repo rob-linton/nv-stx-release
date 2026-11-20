@@ -81,8 +81,9 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
-    check_lineage_caps,
+    BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP,
+    check_caps, check_cleared_at_caps, check_created_by_caps, check_lineage_caps,
+    check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1171,21 +1172,32 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
 }
 
 /// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
-/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings, and (S3.5 (b))
+/// `md.binding-output` exactly when it carries field 17 `output`.
 fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
-    let has_settings =
+    let binding =
         if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
-            Some(
-                PluginBinding::decode_body(body, header.schema_version)?
-                    .settings
-                    .is_some(),
-            )
+            Some(PluginBinding::decode_body(body, header.schema_version)?)
         } else {
             None
         };
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
-    check_caps(&header.required_caps, has_settings)?;
+    check_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.settings.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: S3.5 (b), md.binding-output exactly when a PluginBinding carries field 17; both mismatches
+    // refuse the record (a binding with output never stored without the capability an older reader must refuse it by)
+    check_output_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.output.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: md.binding-created-by exactly when a PluginBinding carries field 30; both mismatches refuse
+    check_created_by_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.created_by.is_some()),
+    )?;
     // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
     // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
     let has_lineage = if header.family == FAMILY_OBJECT_VERSION
@@ -1711,9 +1723,10 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
-/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
-/// binary advertises in its `NodeMdCapabilities` row.
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
+/// `md.binding-output` (S3.5 (b)) and `md.binding-created-by` (PluginBinding field 30). A record requiring any other code
+/// is unreadable here, never stripped or downgraded. Ascending: it is also the set this binary advertises in its
+/// `NodeMdCapabilities` row.
 pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
@@ -1721,6 +1734,8 @@ pub const KNOWN_CAPS: &[u16] = &[
     // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
     // stamp (UnstampedDeleteMark 0x1C)
     nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
+    BINDING_OUTPUT_CAP,
+    BINDING_CREATED_BY_CAP,
 ];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
@@ -2024,9 +2039,27 @@ pub enum ReleaseOutcome {
 /// process of the protocol held a lease, so it sees the fence), or it has no NodeWindow `0x1B` row in any bed
 /// namespace (nothing of it to settle). A member with window rows and no lease row may be a pre-protocol writer, which
 /// never sees a release: never released.
+///
+/// q162 option A (XO, 20 Nov 2026): a member whose entry declares windowless acks (`Member::windowless_acks`) is never
+/// released either. No window row lists which keys it may hold unpublished, so a release would let every other member
+/// serve those keys at their prior version until it returned (the S1 window); kept, the others' META reads stay refused
+/// (retryable) until it returns, publishes and clears its flag. There is no administrator path past it yet (a DELETE
+/// refuses an Active member, `removed_record`); the dead-disk step is q134's, and q162 option C replaces this pause.
 #[must_use]
-pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: bool) -> bool {
-    created_on_empty || lease_row || !window_rows
+pub fn release_allowed(
+    created_on_empty: bool,
+    lease_row: bool,
+    window_rows: bool,
+    windowless_acks: bool,
+) -> bool {
+    // q162 option A: a member that may hold acks no window row lists is never released by silence
+    !windowless_acks && (created_on_empty || lease_row || !window_rows)
+}
+
+/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+#[must_use]
+pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.member(victim).is_some_and(|m| m.windowless_acks)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2087,6 +2120,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
+        declares_windowless_acks(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
