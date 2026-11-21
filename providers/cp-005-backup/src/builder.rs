@@ -339,6 +339,10 @@ fn run(
         key_dependencies_digest(&keys, &sha256).ok_or(Fail::Refused(MALFORMED))?;
     p.key_dependencies = keys;
     p.envelopes = envelopes;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the data is put (snapshot, record, inventory and envelope parts)
+    // and the manifest is not: a builder lost here leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterData)?;
     // created_tso is advisory and CP-005 reads no TSO: 0
     let body = manifest::body(&t, &p, 0).encode_to_vec();
     let trailer = sign_manifest(host, &t, &body)?;
@@ -356,8 +360,32 @@ fn run(
         binding_mac: mf.binding_mac,
     };
     p.manifest = mf;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the manifest is put and nothing is proposed: a builder lost here
+    // leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterManifest)?;
     let body = Proposal::from(&p).encode_to_vec();
-    match host.call(PROPOSE_CHECKPOINT, &body) {
+    let reply = host.call(PROPOSE_CHECKPOINT, &body);
+    // SEAM-24 INV-BAK-04: (T6-1 failpoint, CT-BAK-06) the proposal went out and its answer is lost: the acceptance
+    // may have committed, so nothing is abandoned (an unknown outcome) and a resend is idempotent
+    #[cfg(feature = "failpoints")]
+    if let Some(a) = crate::failpoints::hit(
+        t.attempt.as_bytes(),
+        crate::failpoints::Failpoint::AfterPropose,
+    ) {
+        match a {
+            crate::failpoints::Action::Continue(h) => h(),
+            crate::failpoints::Action::Stop(h) => {
+                h();
+                return Err(Fail::Unknown(UNAVAILABLE));
+            }
+            crate::failpoints::Action::DropReply => {
+                crate::failpoints::keep_dropped(*t.attempt.as_bytes(), body);
+                return Err(Fail::Unknown(UNKNOWN));
+            }
+        }
+    }
+    match reply {
         Ok(r) if r.status.is_empty() => Ok(r.body),
         Ok(r) => Err(Fail::Refused(registered(&r.status))),
         // nothing left this process: nothing can have been accepted
@@ -365,6 +393,24 @@ fn run(
             e @ (RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge),
         ) => Err(Fail::Refused(transport(&e))),
         Err(_) => Err(Fail::Unknown(UNKNOWN)),
+    }
+}
+
+/// (S4.18 T6-1) One fault point before the proposal: `Continue` runs its hook and goes on; `Stop` runs its hook and
+/// ends the build as an unknown outcome, so nothing is abandoned, as a killed builder leaves it; `DropReply` is a miss
+/// here (it acts after the proposal only).
+#[cfg(feature = "failpoints")]
+fn point(t: &CheckpointTicket, at: crate::failpoints::Failpoint) -> Result<(), Fail> {
+    match crate::failpoints::hit(t.attempt.as_bytes(), at) {
+        Some(crate::failpoints::Action::Continue(h)) => {
+            h();
+            Ok(())
+        }
+        Some(crate::failpoints::Action::Stop(h)) => {
+            h();
+            Err(Fail::Unknown(UNAVAILABLE))
+        }
+        Some(crate::failpoints::Action::DropReply) | None => Ok(()),
     }
 }
 

@@ -26,6 +26,9 @@ pub mod backup_policy_get;
 pub mod backup_verify;
 pub mod backups;
 pub mod builder;
+/// S4.18 T6-1: the builder's fault points (development builds only).
+#[cfg(feature = "failpoints")]
+pub mod failpoints;
 pub mod provider;
 pub mod restores;
 pub mod route;

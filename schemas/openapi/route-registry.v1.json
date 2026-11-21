@@ -19,6 +19,7 @@
     "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
     "plugin_binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+    "field_id": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
     "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
     "ingress_group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
     "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2485,6 +2486,32 @@
       }
     },
     {
+      "operation": "tenants.create",
+      "method": "POST",
+      "path_template": "/v1/tenants",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 141,
+      "request_schema": "TenantCreate",
+      "response_schema": "TenantCreated",
+      "openapi": {
+        "summary": "Create a tenant (S3.6 slice 1a, EN-D2-07; SEAM-14 §3.9 row 1 tenant lifecycle; SEAM-03 TenantRecord 0x01, TenantNameIndex 0x02, Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks. The tenant ID and its root principal ID are drawn by the storage kernel, never taken from the request; the body names only the tenant's name (SEAM-02 TenantName), which is unique across tenants (a taken name is 409). The tenant's rows, its root principal and its T2 administrative audit event (mgt.tenant.created) commit together, or nothing does. The root has no credential or login yet. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The tenant as created: its ID, its name and its root principal's ID" },
+        "problems": [400, 401, 403, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
@@ -3494,6 +3521,39 @@
         "summary": "Change a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.6 PATCH P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; the binding is a path parameter beside the [tenant, namespace, bucket] chain, as on the GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. If-Match is required (the binding's revision, the GET's ETag: 428 ERR_PRECONDITION_REQUIRED missing, 412 ERR_REVISION_CONFLICT stale) and Idempotency-Key is required (a replay answers the first outcome; the same key with another request is 409 ERR_IDEMPOTENCY_KEY_REUSED). The body is schema_digest (the binding's pinned digest, else 422 MGT_FIELD_INVALID) and changes, set or unset by JSON Pointer, applied to the stored values and the complete candidate validated against the pinned release's bucket_binding schema (a refused path 422 MGT_PATCH_PATH_INVALID, a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER; the problem never echoes a value). A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; one declaring a validate callback is 503 MGT_VALIDATION_UNAVAILABLE. One CP-019 transaction writes the binding's next generation with the new settings, advances the bucket's binding set generation, emits binding.changed and the T1 ext.binding.config_updated row (a changed count only: never a value, a pointer or schema text) with the idempotency record. Values left unchanged write no generation: 200 at the same revision, with the audit row and the record only. The patch never changes the binding's desired or effective state, which may be any. Answers values, revision (also the ETag) and schema_digest, as the GET; a replay whose revision was since superseded answers revision and schema_digest without values (only the revision is recorded with the outcome)",
         "success": { "status": 200, "description": "The binding's values at its revision after the change (unchanged when the values were)" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.plugin_bindings.config_options.query",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.config_options.query" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 32768 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "non_mutating": true,
+      "request_schema": "PluginBindingConfigOptionsQuery",
+      "response_schema": "PluginBindingConfigOptionsPage",
+      "openapi": {
+        "summary": "Query one page of a plugin binding field's dynamic choices (S2.9 G3, SEAM-17 §3.16.5 POST P/config-options/{field_id}/queries, PCFG §3 L72; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then storage). Cluster authority only; the binding and the field are path parameters beside the [tenant, namespace, bucket] chain, as on the config GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404. The field must be a top-level field of the bucket_binding scope of the descriptor the binding pins, which must declare an options callback for that scope, else 422 MGT_FIELD_INVALID (as is a configless binding). The body is optional draft (field values as JSON, 16 KiB in all; only the callback's declared dependencies are sent, and the admitted descriptor profile declares none yet), search (at most 128 characters), cursor (a next_cursor this route answered) and page_size (1-200, default 100); anything else is 422 MGT_FIELD_INVALID. The pinned release's options callback runs on its preview worker under the broker's scope (the verified chain, the binding's bucket, the pinned schema digest and the namespace's policy generation, never the plugin's), within the 2 s callback budget. A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; no runner in this build, or a callback that fails, times out or answers out of bounds, is 503 MGT_VALIDATION_UNAVAILABLE, never an empty page. Non-mutating: no Idempotency-Key and no If-Match are read, nothing is written and nothing is audited, Cache-Control: no-store",
+        "success": {
+          "status": 200,
+          "description": "One page of the field's choices and the next cursor",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the page is a private scoped answer, never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
       }
     },
     {

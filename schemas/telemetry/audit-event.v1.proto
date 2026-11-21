@@ -320,6 +320,7 @@ message AuditDetails {
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
+    MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
@@ -645,6 +646,16 @@ message MgtSystemIngressGroupUpdated {
   uint64 prior_revision = 3;                    // the replaced record revision (0: created)
   uint64 new_revision = 4;                      // prior_revision + 1
   bool created = 5;                             // prior_revision == 0
+}
+
+// mgt.tenant.created (S3.6 slice 1a, EN-D2-07): a tenant created by a super administrator, its TenantRecord 0x01,
+// TenantNameIndex 0x02 and root Principal 0x04 committed by CP-019 in the create's own transaction (the system's T2
+// stream). The tenant itself is the envelope's target (resource_kind "tenant", its ID); the actor is the creator. No
+// tenant name.
+message MgtTenantCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the new SEAM-02 TenantId, never all zero
+  bytes root_principal_id = 3;                  // 16 B: its root PrincipalId, created with it, never all zero
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
