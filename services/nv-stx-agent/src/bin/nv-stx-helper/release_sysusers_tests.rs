@@ -115,11 +115,21 @@ impl Systemctl for Sysusers {
                     .passwd
                     .lines()
                     .any(|l| l.starts_with(&format!("{}:", f[1]))) => {}
+                // like systemd-sysusers, a new account's primary group is an existing group of its name when there
+                // is one (EX-D0-08: storage's `g nvstx-lb` before lb's `u nvstx-lb`), else a new one
                 "u" => {
-                    let (uid, gid) = self.ids;
+                    let (uid, new_gid) = self.ids;
+                    let existing = parse_group(&self.group)
+                        .unwrap()
+                        .into_iter()
+                        .find(|g| g.name == f[1])
+                        .map(|g| g.gid);
+                    let gid = existing.unwrap_or(new_gid);
                     self.passwd
                         .push_str(&format!("{}:x:{uid}:{gid}::/:/usr/sbin/nologin\n", f[1]));
-                    self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
+                    if existing.is_none() {
+                        self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
+                    }
                 }
                 // (EX-D0-08) a role fragment's `g` line: a group that exists already is left as it is
                 "g" if self
@@ -697,6 +707,42 @@ fn ex_d0_08_a_data_service_release_brings_its_role_account_and_the_role_becomes_
         assert_eq!(s.calls, [Call::RoleSysusers(d), Call::RoleSysusers(d)]);
         assert_eq!((s.passwd.clone(), s.group.clone()), (passwd, group));
         assert_eq!(eligible(&b, c), Ok(()));
+    }
+}
+
+/// nv-stx3's condition on storage creating group `nvstx-lb`: in either install order the storage and lb releases both
+/// apply, the group `nvstx-lb` exists exactly once with one gid, and that gid is `nvstx-lb`'s primary gid. Storage
+/// first: lb's `u nvstx-lb` reuses the group storage's `g nvstx-lb` created. Lb first: storage's `g nvstx-lb` is a
+/// no-op on lb's existing group. Read with the helper's own `/etc/passwd` and `/etc/group` parsers.
+#[test]
+fn ex_d0_08_storage_and_lb_share_one_nvstx_lb_group_in_either_install_order() {
+    for order in [[&STORAGE_ROLE, &LB_ROLE], [&LB_ROLE, &STORAGE_ROLE]] {
+        let b = bed();
+        let mut s = fresh_node(&b);
+        let mut ds = Vec::new();
+        for (n, c) in (1u32..).zip(order) {
+            let d = stage_role(&b, c, Some(&shipped_role(c)));
+            executed(&b, &op(n), run_sys(&b, &op(n), &install(&d), &mut s));
+            ds.push(Call::RoleSysusers(d));
+        }
+        let first = order[0].account;
+        assert_eq!(s.calls, ds, "{first} first");
+        let groups: Vec<_> = parse_group(&s.group)
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.name == "nvstx-lb")
+            .collect();
+        let [g] = &groups[..] else {
+            panic!("{first} first: nvstx-lb is listed {} times", groups.len());
+        };
+        let lb = parse_passwd(&s.passwd)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "nvstx-lb")
+            .unwrap();
+        assert_eq!(lb.gid, g.gid, "{first} first: nvstx-lb's primary group");
+        assert_eq!(eligible(&b, &STORAGE_ROLE), Ok(()), "{first} first");
+        assert_eq!(eligible(&b, &LB_ROLE), Ok(()), "{first} first");
     }
 }
 
