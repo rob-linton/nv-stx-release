@@ -275,6 +275,7 @@ impl CheckpointPort for Fake {
                 stored_bytes: self.recount.1,
             },
             needed_keys: Vec::new(),
+            key_refs: Vec::new(),
         };
         Ok(match k.accept(&md) {
             Ok(d) => {

@@ -75,12 +75,24 @@ message Protection {
   optional uint64 ledger_frontier = 3;
 }
 
-// §3.11 KeyDependency (T2-1 subset); a proposal lists them strictly ascending.
+// §3.11 KeyDependency; a proposal lists them strictly ascending, one per (key_id, key_version). S4.18 T2-1e-2: fields
+// 5-7 complete the seven, all from the served record's header (KEY_CONTEXT, WRAPPED_DEK), never from a KMS call.
 message KeyDep {
   bytes security_domain = 1;
   uint32 purpose = 2;
   bytes key_id = 3;
   uint64 key_version = 4;
+  bytes bep = 5;                      // bucket encryption profile (16 bytes)
+  bytes provider = 6;                 // key authority (16 bytes)
+  uint32 wrap_alg = 7;                // SEAM-15 §3.7.3
+}
+
+// §3.11 KeyDependencies.envelopes (S4.18 T2-1e-2): the Merkle root over every envelope entry of the checkpoint, the
+// encrypted records and the env/ (kind 13 EnvelopePart) parts. A plaintext checkpoint: the empty root, 0, no part.
+message Envelopes {
+  bytes merkle_root = 1;
+  uint64 records = 2;
+  repeated Receipt parts = 3;
 }
 
 // §3.5.1 backup_encryption: the SEAM-02 §3.11 code, 0x0201 explicit none (key_version 0) or 0x0203
@@ -166,6 +178,8 @@ message FetchRecordsAnswer {
   bytes image_sha256 = 5;
   uint32 representation = 6;          // S4.18 T2-1e-1b: the inventory entry's SEAM-02 encryption code, every answer
   bytes security_domain = 7;          // and its security domain (16 bytes), every answer
+  bytes envelope = 8;                 // S4.18 T2-1e-2: the stored WRAPPED_DEK value verbatim, every answer (empty: none)
+  KeyDep key = 9;                     // and the key version its sealed header names, every answer (absent: none)
 }
 
 // PutRepositoryObject request (S4.18 T2-1c): one object under the attempt's prefix; the reply is a Receipt.
@@ -217,6 +231,7 @@ message Proposal {
   repeated KeyDep key_dependencies = 22;
   bytes extension_state_digest = 23;
   Encryption encryption = 24;
+  Envelopes envelopes = 25;           // S4.18 T2-1e-2
 }
 
 // CheckpointAcceptance (§3.8), the ProposeCheckpoint reply and the seal body (§3.10.3 kind 8). The signature is over
@@ -274,4 +289,5 @@ message Manifest {
   repeated uint32 families = 21;      // the MD families the snapshot carries (§3.7.4)
   bytes extension_state_digest = 22;
   uint64 created_tso = 23;            // advisory, never a recovery ordering input
+  Envelopes envelopes = 24;           // S4.18 T2-1e-2: the signed manifest binds the envelope root
 }
