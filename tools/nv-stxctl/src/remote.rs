@@ -88,7 +88,14 @@
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
-//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
+//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes); `trust get` (S2.19
+//!   slice 13) is the same read, the declarative one: the policy and its generation;
+//! - `trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]` (S2.19
+//!   slice 13, [`declarative::trust`]): reads first, compares the canonical policy (each key by its proven
+//!   fingerprint), and prints `changed:false` with nothing sent when they are equal; else `PUT /v1/system/trust` of the
+//!   file's exact bytes under `If-Match` = the generation read and the caller's or a generated key, echoed. A stale
+//!   generation exits 6. `--dry-run` sends nothing after the read (the node has no trust validate route): the RFC 6902
+//!   diff and `"validated_by":"none"`;
 //! - `operations list` and `operations show <op_id> [--wait[=<seconds>]]` (S1.6 S6-R17; WP-D1-14): `GET
 //!   /v1/operations` and `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text. With `--wait` (only on
 //!   `operations show`; 300 s by default, 1..=3600) the read repeats with backoff until the state is terminal
@@ -185,7 +192,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
-mod declarative;
+pub(crate) mod declarative;
 pub(crate) mod idem;
 pub(crate) mod import_dir;
 pub(crate) mod upload;
@@ -341,6 +348,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
      namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      trust show\n          \
+     trust get\n          \
+     trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]   (reads first, writes only a change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none: the node has no trust validate route)\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
@@ -372,6 +381,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
      console devices desired-state get <node_id>   (--authority console; stderr names the ETag \"r<revision>\")\n          \
      console devices desired-state put <node_id> --if-match <rev> --file <json>   (--authority console; the file replaces the whole desired state; a stale revision is 412)\n          \
+     console devices desired-state apply <node_id> --file <json> [--dry-run] [--idempotency-key <key>]   (--authority console; reads first, writes only a change under If-Match = the revision read; --dry-run: the RFC 6902 diff, no write, validated_by none)\n          \
      console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
      console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
@@ -589,6 +599,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "namespaces.backup_policies.verify",
     ),
     ("trust show", "system.trust.get"),
+    // S2.19 slice 13: the declarative read, and the apply that reads first and writes only a change
+    ("trust get", "system.trust.get"),
+    ("trust apply", "system.trust.get"),
+    ("trust apply", "system.trust.update"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
     ("operations show", "operations.get"),
@@ -1318,8 +1332,20 @@ pub(crate) enum Command {
     /// 14's `tenant|namespace|user limits show`), cluster authority only, as `bucket versions`. One `GET` of the
     /// registry row's path; the JSON body is printed.
     Inventory(Inventory),
-    /// `trust show` (S6-R21): `GET /v1/system/trust`.
+    /// `trust show` (S6-R21) and `get` (S2.19 slice 13): `GET /v1/system/trust`.
     TrustShow,
+    /// `trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]`
+    /// (S2.19 slice 13, [`declarative::trust`]): read, compare, and `PUT /v1/system/trust` only a change, under the
+    /// generation read.
+    TrustApply {
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+        /// `--dry-run`: no write, the diff with `validated_by` `none`.
+        dry_run: bool,
+        /// `--timestamp <envelope.dsse.json>`: the trust timestamp envelope a changed `freshness` block needs.
+        timestamp: Option<PathBuf>,
+    },
     /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
     /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
     TrustUpdate {
@@ -2561,6 +2587,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::KeyLogin { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
+        | Command::TrustApply { .. }
         | Command::AccountCreate { .. }
         | Command::AccountDisable { .. }
         | Command::UnsealShareSubmit { .. }
@@ -3469,9 +3496,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         words.as_slice(),
         ["system", "observability", "apply"] | ["config", "apply"]
     );
+    // S2.19 slice 13: the declarative `trust apply` takes --file, the key, --dry-run and --timestamp; never --if-match
+    // (it sends the generation it reads)
+    let trust_apply = matches!(words.as_slice(), ["trust", "apply"]);
     // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || registering
+        || trust_apply
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
@@ -3503,7 +3534,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             && !pb_config_set
             && !s16_file
             && !ig_apply
-            && !limits_set)
+            && !limits_set
+            && !trust_apply)
             || (if_match.is_some()
                 && !set_state
                 && !ns_profile_set
@@ -3517,8 +3549,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
              installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
-             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
-             `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update`, `system \
+             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
+             `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
@@ -3546,11 +3578,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
-    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
-        return Err("--timestamp belongs to `trust update` only".to_owned());
+    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update" | "apply"]) {
+        return Err("--timestamp belongs to `trust update` and `trust apply` only".to_owned());
     }
-    if dry_run && !apply {
-        return Err("--dry-run belongs to `system observability apply` only".to_owned());
+    // only the verbs that honour it take --dry-run: `config apply` is in `apply` above but has no dry run, so a
+    // `config apply --dry-run` would write; it is refused here, before any connection
+    if dry_run && !matches!(words.as_slice(), ["system", "observability", "apply"]) && !trust_apply
+    {
+        return Err(
+            "--dry-run belongs to `system observability apply` and `trust apply` only (and, at their own \
+             authorities, `console devices desired-state apply` and `s3 bucket limits apply`); `config apply` has no \
+             dry run: `config validate --file` checks a document without writing"
+                .to_owned(),
+        );
     }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
@@ -3612,6 +3652,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             };
             Command::ConfigValidate {
                 file: PathBuf::from(file),
+            }
+        }
+        // S2.19 slice 13: declarative; the If-Match is the generation the run reads (--if-match was refused above)
+        (["trust", "apply"], None) => {
+            let (Some(file), _, key) = update else {
+                return Err("trust apply needs --file <policy.json>".to_owned());
+            };
+            Command::TrustApply {
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+                dry_run,
+                timestamp: timestamp.map(PathBuf::from),
             }
         }
         (["trust", "update"], None) => {
@@ -3850,7 +3902,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 namespace: n.to_owned(),
             }
         }
-        (["trust", "show"], None) => Command::TrustShow,
+        // S2.19 slice 13: `get` is the declarative read, the same request as `show`
+        (["trust", "show" | "get"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
@@ -4445,7 +4498,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `tenant show --tenant <id>`, `tenant list`, `namespace show --namespace <id>`, \
                  `namespace list --tenant <id>`, `bucket show --namespace <id> --bucket-id <id>`, \
                  `bucket list --namespace <id>`, `user show --tenant <id> --user <id>`, `user list --tenant <id>`, \
-                 `trust show`, `operations list`, `operations show <op_id>`, \
+                 `trust show`, `trust get`, `trust apply --file <policy.json> [--dry-run]`, \
+                 `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -5693,6 +5747,24 @@ pub(crate) fn run_paced(
     // WP-D1-14: the line a failed `trust update` ends with, naming its key and the replay
     let mut replay = None;
     let (built, mutation) = match &command {
+        // S2.19 slice 13 (plan §2 rule 9): declarative in every output mode (a new verb: no earlier bytes to keep)
+        Command::TrustApply {
+            file,
+            key,
+            dry_run,
+            timestamp,
+        } => {
+            return declarative::trust::apply(
+                r,
+                pin,
+                &client,
+                &host,
+                token.as_deref(),
+                (file, key.as_deref(), *dry_run, timestamp.as_deref()),
+                out,
+                err,
+            );
+        }
         Command::TrustUpdate {
             file,
             if_match,
