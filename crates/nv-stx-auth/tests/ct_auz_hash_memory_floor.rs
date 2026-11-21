@@ -10,7 +10,7 @@
 //! and below its `MemoryMax`. The two hash figures come from the code, never from literals here, so a later rise in
 //! either moves this floor with it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
-use nv_stx_auth::local::{password::PasswordPolicy, HASH_PERMITS};
+use nv_stx_auth::local::{HASH_PERMITS, password::PasswordPolicy};
 use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
