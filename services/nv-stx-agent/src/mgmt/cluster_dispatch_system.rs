@@ -35,6 +35,11 @@
 //!   `STALE` 409 `AUZ_POLICY_CHANGED`; a tenant-home principal, its tenant's root included, is `AUZ_DENIED` with
 //!   nothing sent. Storage decides again before it mints anything. The 201 holds the user's secret: the agent relays
 //!   it once and never logs a body.
+//! - **(S3.6 slice 3) The tenant user's added S3 key.** `tenants.users.s3_credentials.create` (`POST
+//!   T/users/{user_id}/s3-credentials`, [`is_system_tenant_row`]) takes the same path for
+//!   `mgmt:tenants.users.s3_credentials.create`; its `{user_id}` (a `PrincipalId` text, else `AUZ_DENIED` with nothing
+//!   sent) rides to CP-023 as path parameter [`PARAM_USER_ID`] in its canonical text, never in the target chain (it is
+//!   no scope). Storage decides before the user is looked up, so an unauthorized caller only ever gets the deny.
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -87,7 +92,7 @@ use nv_stx_auth::catalogue::{
     ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
     ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ACTION_TENANT_LIMITS_UPDATE,
     ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
-    ACTION_TENANTS_USERS_CREATE,
+    ACTION_TENANTS_USERS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -157,6 +162,14 @@ pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "tenants.limits.update";
 /// (S3.6 slice 2) `POST T/users` (CP-023's `tenant_users::OPERATION`): a tenant user and its first S3 key.
 pub(crate) const OP_TENANT_USERS_CREATE: &str = "tenants.users.create";
 
+/// (S3.6 slice 3) `POST T/users/{user_id}/s3-credentials` (CP-023's `tenant_user_credentials::OPERATION`): one more S3
+/// key of an existing tenant user, whose ID rides as path parameter [`PARAM_USER_ID`].
+pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_CREATE: &str =
+    "tenants.users.s3_credentials.create";
+
+/// (S3.6 slice 3) The user row's one path parameter below the tenant (CP-023's `tenant_user_credentials::PARAM_USER_ID`).
+pub(crate) const PARAM_USER_ID: &str = "user_id";
+
 /// Whether `row` is a tenant row a system principal acts on (module docs, "The tenant limits change" and "The tenant
 /// user create").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
@@ -168,6 +181,7 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
     match row.operation.0 {
         OP_TENANT_LIMITS_UPDATE => Some(ACTION_TENANT_LIMITS_UPDATE),
         OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
+        OP_TENANT_USERS_S3_CREDENTIALS_CREATE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE),
         _ => None,
     }
 }

@@ -22,11 +22,11 @@ use nv_stx_auth::s3cred::seal::RingSecretSealer;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
 
-const TENANT_A: [u8; 16] = [0x7A; 16];
+pub(super) const TENANT_A: [u8; 16] = [0x7A; 16];
 const TENANT_B: [u8; 16] = [0x7B; 16];
-const NS: [u8; 16] = [0x3C; 16];
+pub(super) const NS: [u8; 16] = [0x3C; 16];
 
-fn cp023() -> Origin {
+pub(super) fn cp023() -> Origin {
     Origin::Provider {
         code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
         provider: "cp-023".into(),
@@ -35,7 +35,7 @@ fn cp023() -> Origin {
 }
 
 /// The kernel clock at [`T0`], synchronised.
-fn clock_at_t0() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+pub(super) fn clock_at_t0() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
     Ok(nv_stx_kernel_clock::KernelClockReading {
         realtime_ns: i128::from(T0) * 1_000_000,
         state: 0,
@@ -45,13 +45,13 @@ fn clock_at_t0() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
     })
 }
 
-fn sealer() -> RingSecretSealer {
+pub(super) fn sealer() -> RingSecretSealer {
     RingSecretSealer::new(Some((1, zeroize::Zeroizing::new([0x6d; 32])))).unwrap()
 }
 
 /// The create as CP-023 sends it for [`PID`] (homed in `home`; `None`: the system), into namespace [`NS`] of
 /// [`TENANT_A`], under the key fingerprint `fp`.
-fn create(rid: [u8; 16], home: Option<[u8; 16]>, fp: u8) -> DispatchRequest {
+pub(super) fn create(rid: [u8; 16], home: Option<[u8; 16]>, fp: u8) -> DispatchRequest {
     DispatchRequest {
         request_id: rid.to_vec(),
         operation: OP_TENANT_USER_CREATE.into(),
@@ -89,7 +89,7 @@ fn plant_fence(d: &Deps, tenant: [u8; 16], state: FenceState) {
 }
 
 /// [`plant_fence`] for namespace `ns`.
-fn plant_fence_of(d: &Deps, tenant: [u8; 16], ns: [u8; 16], state: FenceState) {
+pub(super) fn plant_fence_of(d: &Deps, tenant: [u8; 16], ns: [u8; 16], state: FenceState) {
     let mut key = nv_stx_metadata::key::ScopeHeader::namespace(&tenant, &ns)
         .unwrap()
         .as_bytes()
@@ -103,14 +103,14 @@ fn plant_fence_of(d: &Deps, tenant: [u8; 16], ns: [u8; 16], state: FenceState) {
 }
 
 /// A writable store: the subject Active at [`GEN`] at the system home, tenant A's namespace Active.
-fn writable() -> Deps {
+pub(super) fn writable() -> Deps {
     let d = system_deps();
     d.store.writable.store(true, Ordering::SeqCst);
     plant_fence(&d, TENANT_A, FenceState::Active);
     d
 }
 
-fn run(d: &Deps, req: &DispatchRequest) -> DispatchResponse {
+pub(super) fn run(d: &Deps, req: &DispatchRequest) -> DispatchResponse {
     let id = <[u8; 16]>::try_from(req.request_id.as_slice()).unwrap();
     answer(
         d,
@@ -123,7 +123,7 @@ fn run(d: &Deps, req: &DispatchRequest) -> DispatchResponse {
     )
 }
 
-fn rows(d: &Deps) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub(super) fn rows(d: &Deps) -> BTreeMap<Vec<u8>, Vec<u8>> {
     d.store.rows.lock().unwrap().clone()
 }
 

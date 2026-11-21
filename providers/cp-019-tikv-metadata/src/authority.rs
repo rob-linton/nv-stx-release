@@ -2073,10 +2073,13 @@ pub fn release_allowed(
     !windowless_acks && (created_on_empty || lease_row || !window_rows)
 }
 
-/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+/// q162 option A as q163 narrows it (C2 implements B instead of the A default, 20 Nov 2026): whether `victim`'s entry
+/// in `rec` declares windowless acks that no pending bucket list covers (absent entry: no), the `windowless_acks` input
+/// of [`release_allowed`]. A flagged member that lists under a `protocol_floor` of at least 3 is released; its list
+/// keeps its buckets refused ([`ClusterMembership::windowless_unlisted`]). Pre-list clusters keep option A.
 #[must_use]
-pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
-    rec.member(victim).is_some_and(|m| m.windowless_acks)
+pub fn windowless_unlisted(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.windowless_unlisted(victim)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2137,7 +2140,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
-        declares_windowless_acks(&old, victim),
+        windowless_unlisted(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
@@ -5128,6 +5131,20 @@ impl TikvTxn<'_> {
                 match self.txn.get_for_update(key.clone()).await {
                     Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                         RETAKEN.note(asked.elapsed());
+                        // XO perf lead of 20 Nov (pfdel): which family a single-key lock is retaken on, as `lock_batch`
+                        // logs it; `asked_family` is the family of the key this read locks (SEAM-03 INV-MD-41: families
+                        // only, never key bytes)
+                        let (family, primary_family, _) =
+                            conflict_families(&e).unwrap_or((-1, -1, -1));
+                        tracing::debug!(
+                            target: "cp019.lockwait",
+                            asked_family = key_family(&key),
+                            family,
+                            primary_family,
+                            wait_us = us_since(asked),
+                            retaken = true,
+                            "cp-019: a lock was taken again after a newer write"
+                        );
                         tries += 1;
                     }
                     r => break r,
@@ -6575,6 +6592,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
+/// transaction runs on this authority's own client.
+#[path = "membership_unblock.rs"]
+pub mod membership_unblock;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

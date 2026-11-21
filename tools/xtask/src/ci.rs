@@ -2637,12 +2637,21 @@ mod tests {
         let l =
             crate::layers::Layers::parse(include_str!("../../../schemas/workspace/layers.toml"))
                 .expect("layers.toml parses");
-        let may_link: Vec<&str> = l
+        // (S4.23 task 5 L6) a bin shipped as an artifact of its own is built by its package's invocation (every
+        // target), so it counts as that package
+        let mut may_link: Vec<&str> = l
             .artifacts
             .iter()
             .filter(|(_, edges)| edges.iter().any(|e| l.layer_of(e) == Some("L5")))
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| {
+                crate::dist::BIN_ARTIFACTS
+                    .iter()
+                    .find(|(bin, _)| *bin == name.as_str())
+                    .map_or(name.as_str(), |(_, owner)| *owner)
+            })
             .collect();
+        may_link.sort_unstable();
+        may_link.dedup();
         let mut want: Vec<&str> = ZERO_PROVIDER_SERVICES.to_vec();
         want.sort_unstable();
         assert_eq!(may_link, want);
