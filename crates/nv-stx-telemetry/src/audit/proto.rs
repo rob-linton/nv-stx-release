@@ -642,6 +642,12 @@ pub mod audit_details {
         /// 0x00080016 `ext.job.replayed` (SEAM-16; S3.7, ruling R45).
         #[prost(message, tag = "524310")]
         ExtJobReplayed(super::ExtJobReplayed),
+        /// 0x00080017 `ext.tenant_installation.enabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524311")]
+        ExtTenantInstallationEnabled(super::ExtTenantInstallationEnabled),
+        /// 0x00080018 `ext.tenant_installation.disabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524312")]
+        ExtTenantInstallationDisabled(super::ExtTenantInstallationDisabled),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -2697,6 +2703,55 @@ pub struct ExtTenantInstallationCreated {
     /// The installation's generation, at least 1.
     #[prost(uint64, tag = "5")]
     pub generation: u64,
+}
+
+/// `ExtTenantInstallationEnabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.enabled`, a
+/// tenant installation (`0x07`) desired `Enabled` by its tenant root (or found so: then `old_desired_state` equals
+/// `new_desired_state` and the generation is unchanged).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationEnabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 1 `Enabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
+}
+
+/// `ExtTenantInstallationDisabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.disabled`, the
+/// same shape as [`ExtTenantInstallationEnabled`]; `new_desired_state` is 2 `Disabled`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationDisabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 2 `Disabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
 }
 
 /// `ExtJobOutcome` (S3.7 task 4a): how a hook delivery job ended (SEAM-16 §3.18.1); closed and append-only.
