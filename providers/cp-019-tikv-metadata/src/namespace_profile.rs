@@ -454,12 +454,12 @@ const BINDINGS_SCANNED_MAX: u32 = nv_stx_metadata::authority::MAX_SCAN_READ;
 /// The most of the caller's own `Active` bindings the grant check locks: over it, nothing is granted.
 const OWN_BINDINGS_MAX: usize = 32;
 
-/// Whether a role binding of `scope`'s namespace grants `actor` the SEAM-14 `action` (the profile update's, or (S4.3)
-/// the key-rewrap step's), by SEAM-14's [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this
-/// namespace's `0x43` rows in the update's own transaction and re-reads the caller's own `Active` ones locked, so a
-/// concurrent revoke conflicts with this commit instead of racing it. No trusted time reaches this check, so a
-/// time-bound binding grants nothing.
-async fn role_grants<T: BucketAdminTxn>(
+/// Whether a role binding of `scope`'s namespace grants `actor` the SEAM-14 `action` (the profile update's, (S4.3) the
+/// key-rewrap step's, or (S4.19 T3) the bucket ownership transfer's), by SEAM-14's
+/// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
+/// write's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
+/// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
+pub(crate) async fn role_grants<T: BucketAdminTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     tenant: nv_stx_types::id::TenantId,

@@ -150,6 +150,9 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S4.19 T3 (the code nv-stx3 assigned as SEAM-17/18 owner, 18 November 2026): the owner-only bucket
+    // ownership transfer, POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership
+    (120, "namespaces.buckets.ownership.transfer"),
     // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
     // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
     (121, "dev.dumps.capture"),
@@ -190,6 +193,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 1a (EN-D2-07; nv-stx3's SEAM-18 ledger row 141, 19 November 2026): POST /v1/tenants. 137-140 are the
     // ledger's rows on main or open PR branches
     (141, "tenants.create"),
+    // S3.6 slice 1b (EN-D2-07; nv-stx3's SEAM-18 ledger row 142, 20 November 2026): POST
+    // /v1/tenants/{tenant_id}/namespaces
+    (142, "tenants.namespaces.create"),
     // Test-clock slice (c) (owner ruling "(C)" and the XO, 19 November 2026, ledger row 143): the console's PUT
     // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
     // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
@@ -204,6 +210,10 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
+    // S2.7 task 3 lend: the tenant installation enable and disable (nv-stx3 as SEAM-18 owner, 19 Nov 2026, code first
+    // under pilot; 117-136 are held by other lanes)
+    (137, "tenants.plugin_installations.enable"),
+    (138, "tenants.plugin_installations.disable"),
     // S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke, the next free
     // code (none on main above 146 at the re-scan of 20 November 2026; 147 is slice 3's)
     (148, "tenants.users.s3_credentials.revoke"),

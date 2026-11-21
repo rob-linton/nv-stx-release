@@ -50,7 +50,7 @@ use nv_stx_backup::verify::{
 use nv_stx_cp_005_backup::failpoints::{self as fp, Action, Failpoint};
 use nv_stx_cp_005_backup::provider::{ProviderConfig, serve_one};
 use nv_stx_cp_019_tikv_metadata::backup_ticket::{
-    OpenFacts, OpenedTicket, TicketOpen, TicketRequest,
+    OpenFacts, OpenedTicket, TicketClose, TicketOpen, TicketRequest,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{CheckpointAsk, PolicyAsk};
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
@@ -73,7 +73,7 @@ use crate::exec::audit_sealer::run_tests::ctx as home_ctx;
 use crate::exec::repository_write::tests::e2e::{Pooled, Real, Refuse};
 use crate::recovery_methods::tests as rm;
 use crate::recovery_methods::{CheckpointPort as _, StorageRecoveryMethods};
-use crate::scc_metadata::backups::{self, BackupOps, OpenEvent};
+use crate::scc_metadata::backups::{self, BackupOps, OpenEvent, Stranded};
 
 type Methods<S = Refuse> = StorageRecoveryMethods<Real<S>>;
 
@@ -199,6 +199,10 @@ impl<S: EncodedStore> BackupOps for Ops<S> {
             <Checkpoint as Record>::decode_body(body, <Checkpoint as Record>::SCHEMA_VERSION)
                 .unwrap()
         }))
+    }
+    // this open always answers Opened (one ticket per run), so the stranded-ticket abandon is never asked
+    fn abandon_expired(&self, _: &Stranded) -> Result<TicketClose, MdError> {
+        Ok(TicketClose::StillLeased)
     }
 }
 

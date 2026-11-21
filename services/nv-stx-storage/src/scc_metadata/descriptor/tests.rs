@@ -774,3 +774,59 @@ fn s29_g3_a_declared_options_callback_answers_the_fields_choices() {
         Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
     );
 }
+
+/// S2.6 run 14 (`nv-stx-plugin dev --session`'s binding, MAJOR): the create body `dev --session` sends for the
+/// `plugins/pdk-probe` release, through the steps `create_binding` runs (`create_input`, then `grant_then_settings`),
+/// against the exact `config/descriptor.json` that `nv-stx-plugin pack` wrote into run 14's kit probe (591 bytes,
+/// release `sha256:142d44b7…`; the probe's `#[config] Settings` require `mode` and `max_id_len` and declare no default).
+/// DENY: without `settings` (absent settings are `{}`) the create is refused `MGT_FIELD_INVALID`, a 422 whose
+/// `detail_code` is the one `dev --session` reads to name `--config`. ALLOW: the same body with the settings
+/// `--config` carries (`nv-stx-plugin`'s `a_config_file_carries_the_bindings_settings_in_the_create_body`) is admitted
+/// and stored canonical under the descriptor's digest.
+#[test]
+fn s26_a_dev_session_bind_body_is_admitted_with_its_settings() {
+    use crate::scc_metadata::plugin_binding::{create_input, grant_then_settings, refuse};
+    use crate::scc_metadata::tests::{
+        RID, admitted_live, binding_request, grant_local, grant_scope,
+    };
+    const PROBE_DESCRIPTOR: &str = r#"{"callbacks":[],"configless":false,"descriptor_version":"1","fields":[],"package_id":"nv-stx-pdk-probe","required_features":[],"schema_digest":"sha256:b776f36331abffdb797e35a4dd09fb17ac021167dc421f41f7344cc0b7344d50","schema_version":"1","scopes":[{"schema":{"additionalProperties":false,"properties":{"max_id_len":{"maximum":256,"minimum":4,"type":"integer","x-nv-stx-step":{"base":"4","size":"4"}},"mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"probe_key":{"maxLength":64,"type":"string"}},"required":["max_id_len","mode"],"type":"object"},"scope":"bucket_binding"}]}"#;
+    const PROBE_RELEASE: &str = "142d44b74a7707d4629d6305b3ef12c7275722fc18549a3c5959c1cc1e786f01";
+    let body = |settings: &str| {
+        format!(
+            r#"{{"installation_id":"in_4hz8hn4f6qm7mfrndrwjr0y87c","release_digest":"sha256:{PROBE_RELEASE}",{settings}"subscriptions":[{{"deadline_ms":2000,"hook":"put.admit","mode":"sync","required":true}},{{"hook":"object.committed","mode":"async","required":false}}]}}"#
+        )
+    };
+    assert_eq!(PROBE_DESCRIPTOR.len(), 591);
+    let d = StagedDescriptor::admit(PROBE_DESCRIPTOR.as_bytes()).unwrap();
+    let release = hex_digest(PROBE_RELEASE);
+    let (live, local) = (admitted_live(grant_scope()), grant_local());
+    let admit = |text: &str| {
+        let mut input = create_input(&binding_request(text)).unwrap();
+        let deadline = nv_stx_errors::Deadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(2),
+        );
+        grant_then_settings(&live, &local, &mut input, deadline, Some(&d), None, release)
+    };
+    // DENY: the body without settings
+    let code = admit(&body("")).err().unwrap();
+    assert_eq!(code, nv_stx_errors::mgt::MGT_FIELD_INVALID);
+    let answer = refuse(code, &RID);
+    let problem: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(
+        (answer.status, &problem["detail_code"]),
+        (422, &json!("MGT_FIELD_INVALID"))
+    );
+    // ALLOW: the body with the settings `--config` carries
+    let a = admit(&body(r#""settings":{"max_id_len":256,"mode":"enforce"},"#))
+        .ok()
+        .unwrap();
+    assert_eq!(
+        hex(a.schema_digest),
+        "b776f36331abffdb797e35a4dd09fb17ac021167dc421f41f7344cc0b7344d50"
+    );
+    assert_eq!(
+        a.settings.as_deref(),
+        Some(&br#"{"max_id_len":256,"mode":"enforce"}"#[..])
+    );
+}

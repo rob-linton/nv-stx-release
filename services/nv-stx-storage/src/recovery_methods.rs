@@ -561,9 +561,8 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
     /// `bak.checkpoint.abandoned` audit in one commit, then the lease released), then forgets it, and answers
     /// `BAK_SNAPSHOT_FENCED`. An abandon that fails or finds the ticket closed is logged and changes no answer: the
     /// attempt is forgotten either way, so nothing more is written or accepted under the old snapshot. A ticket the
-    /// failed abandon leaves open stays open: main has no production caller of CP-019's `Expired` abandon yet, so the
-    /// policy's next open finds it (CP-019's `TicketOpen::Busy`) until that ticket is closed (a residual, not a
-    /// regression).
+    /// failed abandon leaves open stays open until the policy's next open finds it (CP-019's `TicketOpen::Busy`) and
+    /// abandons it for expiry once its lease is over (`scc_metadata::backups`, module docs step 8).
     fn snapshot_fenced(&self, b: &AttemptBinding) -> ErrorCode {
         // SEAM-24 INV-BAK-05: an expired snapshot lease ends the attempt (abandoned by the kernel, D-3a); it is never
         // continued from a newer snapshot: a retry is a new ticket at a new barrier

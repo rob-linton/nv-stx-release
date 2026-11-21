@@ -352,3 +352,16 @@ message        = "The tenant name is already held by another tenant."
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-03 §3.19 TenantNameIndex 0x02 (S3.6 slice 1a, EN-D2-07; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants names a tenant name the system TenantNameIndex already maps to another tenant; nothing is written (409 by the kind)"
+
+[[code]]
+name           = "MD_NAMESPACE_NAME_TAKEN"
+ordinal        = 27
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.namespace_name_taken"
+message        = "The namespace name is already held in this tenant."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-03 §3.19 NamespaceNameIndex 0x2E (S3.6 slice 1b, EN-D2-07; SEAM-03 owner nv-stx5's condition (iii); the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants/{tenant_id}/namespaces names a namespace name the tenant's NamespaceNameIndex already holds; raised only from the index insert losing inside the create's transaction, after the authorization decision, and echoing no ID; nothing is written (409 by the kind)"

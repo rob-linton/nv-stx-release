@@ -642,6 +642,12 @@ pub mod audit_details {
         /// 0x00080016 `ext.job.replayed` (SEAM-16; S3.7, ruling R45).
         #[prost(message, tag = "524310")]
         ExtJobReplayed(super::ExtJobReplayed),
+        /// 0x00080017 `ext.tenant_installation.enabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524311")]
+        ExtTenantInstallationEnabled(super::ExtTenantInstallationEnabled),
+        /// 0x00080018 `ext.tenant_installation.disabled` (SEAM-16; S2.7 task 3 lend).
+        #[prost(message, tag = "524312")]
+        ExtTenantInstallationDisabled(super::ExtTenantInstallationDisabled),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -729,6 +735,9 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
+        #[prost(message, tag = "458778")]
+        MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
         /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
         #[prost(message, tag = "458779")]
         AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
@@ -750,6 +759,9 @@ pub mod audit_details {
         /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
         #[prost(message, tag = "458784")]
         MgtTenantCreated(super::MgtTenantCreated),
+        /// 0x00070021 `mgt.tenant.namespace_created` (SEAM-17; S3.6 slice 1b).
+        #[prost(message, tag = "458785")]
+        MgtTenantNamespaceCreated(super::MgtTenantNamespaceCreated),
         /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
         #[prost(message, tag = "458786")]
         MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
@@ -1474,6 +1486,22 @@ pub struct MgtTenantCreated {
     pub root_principal_id: Vec<u8>,
 }
 
+/// `MgtTenantNamespaceCreated` (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator, its
+/// rows committed by CP-019 in the create's own transaction (the system's T2 stream). The namespace is the envelope's
+/// target; the actor is the creator. No namespace name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTenantNamespaceCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the owning TenantId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 B: the new NamespaceId, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace_id: Vec<u8>,
+}
+
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share
 /// byte, its length or anything derived from it (SEAM-22 §3.14).
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1609,6 +1637,25 @@ pub struct MgtDevFault {
     /// A disarm-all's count of arms storage removed (>= 1); 0 otherwise.
     #[prost(uint32, tag = "12")]
     pub removed: u32,
+}
+
+/// `MgtBucketOwnershipTransferred` (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
+/// within one namespace, committed by CP-019 in the transfer's own transaction (T1). IDs only: never a bucket name, a
+/// key or a policy; the actor is the event's actor.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtBucketOwnershipTransferred {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The bucket (16 bytes).
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket_id: Vec<u8>,
+    /// The owner before the transfer (16 bytes).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_principal_id: Vec<u8>,
+    /// The owner after it (16 bytes).
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_principal_id: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
@@ -2730,6 +2777,55 @@ pub struct ExtTenantInstallationCreated {
     /// The installation's generation, at least 1.
     #[prost(uint64, tag = "5")]
     pub generation: u64,
+}
+
+/// `ExtTenantInstallationEnabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.enabled`, a
+/// tenant installation (`0x07`) desired `Enabled` by its tenant root (or found so: then `old_desired_state` equals
+/// `new_desired_state` and the generation is unchanged).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationEnabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 1 `Enabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
+}
+
+/// `ExtTenantInstallationDisabled` (SEAM-16; S2.7 task 3 lend): the details of `ext.tenant_installation.disabled`, the
+/// same shape as [`ExtTenantInstallationEnabled`]; `new_desired_state` is 2 `Disabled`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationDisabled {
+    /// 16 bytes, the SEAM-02 `InstallationId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 16 bytes, the installation's tenant, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// The record's `desired_state` before: 1 `Enabled` or 2 `Disabled`.
+    #[prost(uint32, tag = "3")]
+    pub old_desired_state: u32,
+    /// The record's `desired_state` after: 2 `Disabled`.
+    #[prost(uint32, tag = "4")]
+    pub new_desired_state: u32,
+    /// The record's generation after the write, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub release_digest: Vec<u8>,
 }
 
 /// `ExtJobOutcome` (S3.7 task 4a): how a hook delivery job ended (SEAM-16 §3.18.1); closed and append-only.

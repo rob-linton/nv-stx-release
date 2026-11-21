@@ -59,6 +59,12 @@ pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.me
 /// is [`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`], the first grant only.
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
+/// (S4.19 T3; nv-stx7's SEAM-14 conditions of 18 November 2026) A bucket's ownership transfer within its namespace:
+/// `mgmt:` + SEAM-17 `namespaces.buckets.ownership.transfer`. Held by the built-in `namespace.admin` (§3.9: "bucket
+/// administration") and by the bucket's current owner (CP-019's owner check, not a binding); never by `tenant.admin`
+/// alone, nor by `bucket.admin` ("owner actions except ownership transfer"). Ownership confers no data rights (§3.9).
+pub const ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER: &str =
+    "mgmt:namespaces.buckets.ownership.transfer";
 /// (S4.14) The namespace key item: `mgmt:` + SEAM-17 `namespaces.keys.get`, the cluster route
 /// `GET /v1/namespaces/{namespace_id}/keys/{key_id}` that reaches nv-stx-kms's op 0x0228 (GetKey) through CP-023. Held
 /// as the list is: by the built-in `namespace.key-admin` only (never `namespace.admin`, INV-AUZ-47).
@@ -227,6 +233,16 @@ pub const ACTION_TENANTS_CREATE: &str = "mgmt:tenants.create";
 /// root holds it implicitly; `namespace.admin` never does). Never self (INV-AUZ-59). Tenant-scope bindings do not
 /// resolve on this base yet, so today the route decides root-only.
 pub const ACTION_TENANT_USERS_LIMITS_UPDATE: &str = "mgmt:tenants.users.limits.update";
+/// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b), decided as
+/// `mgmt:tenants.create` was) A namespace's creation in a tenant, `POST /v1/tenants/{tenant_id}/namespaces`: `mgmt:` +
+/// SEAM-17's generated `tenants.namespaces.create`. Scope System, system-only (a tenant-home principal, the tenant's
+/// own root and admin included, never holds it, INV-AUZ-17): the evaluator has no Tenant-scope decide today, so no new
+/// evaluator path exists for it. The target tenant comes from the route path only, never a body field or header
+/// (INV-AUZ-15). Held by the built-in `system.super-admin` alone, through an Active System-scope binding; the
+/// system-home root's implicit `system.infrastructure-admin` does NOT hold it.
+// SEAM-14 INV-AUZ-17: system-only, so a tenant-home principal is refused before any binding is read
+// TODO(tenant.admin): the tenant.admin slice adds a Tenant-scope action with a new id; this System action stays super-admin only
+pub const ACTION_TENANTS_NAMESPACES_CREATE: &str = "mgmt:tenants.namespaces.create";
 
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +540,15 @@ pub static ACTIONS: &[ActionRow] = &[
         data_access: false,
     },
     ActionRow {
+        id: ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER,
+        scope_kind: ScopeKind::Bucket,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
         id: ACTION_TENANT_USERS_GET,
         scope_kind: ScopeKind::Tenant,
         system_only: false,
@@ -569,6 +594,17 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 1b, XO ruling of 19 November 2026, option (b)) the tenant is the route path's; no reason is ruled
+    // TODO(tenant.admin): the tenant.admin slice adds a Tenant-scope action with a new id; this System action stays super-admin only
+    ActionRow {
+        id: ACTION_TENANTS_NAMESPACES_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -593,7 +629,7 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`, (S4.2-C)
 /// `mgmt:system.role_bindings.create`, (S4.19 T1 slice 5) the tenant reads `mgmt:tenants.get` / `.list`, (slice 6)
 /// the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, (S5.8 slice 3)
-/// `mgmt:system.ingress_groups.read` and `.write`, and (S3.6 slice 1a) `mgmt:tenants.create`.
+/// `mgmt:system.ingress_groups.read` and `.write`, and (S3.6 slice 1a) `mgmt:tenants.create`, and (S3.6 slice 1b) `mgmt:tenants.namespaces.create`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -661,11 +697,13 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         system_only: false,
         // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026); (S4.22 task 2
         // slices 2-3) plus the namespace metrics read, the racks read's twin
+        // (S4.19 T3) plus the bucket ownership transfer (nv-stx7's conditions of 18 November 2026)
         actions: &[
             ACTION_GET_BUCKET_LIMITS,
             ACTION_PUT_BUCKET_LIMITS,
             ACTION_NAMESPACE_RACKS_READ,
             ACTION_NAMESPACE_METRICS_GET,
+            ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER,
         ],
         never_combined_with: &["namespace.key-admin"],
     },
@@ -694,7 +732,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         scope_kind: ScopeKind::System,
         system_only: true,
         // (S4.19 T1 slice 5) plus the SEAM-14 §3.22 tenant reads, every tenant; (slice 6) and the namespace reads;
-        // (slice 6) and the namespace reads; (S3.6 slice 1a) the tenant create;
+        // (slice 6) and the namespace reads; (S3.6 slice 1a) the tenant create; (S3.6 slice 1b) the namespace create in a tenant;
         // (SEAM-06 §3.15.5) plus the time policy's read and change, the change to this role alone (nv-stx7's ruling)
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
@@ -716,6 +754,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_SYSTEM_TIME_POLICY_READ,
             ACTION_SYSTEM_TIME_POLICY_UPDATE,
             ACTION_TENANTS_CREATE,
+            ACTION_TENANTS_NAMESPACES_CREATE,
         ],
         never_combined_with: &[],
     },

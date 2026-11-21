@@ -132,6 +132,7 @@ fn staged(n: u8) -> pp::StagedRecord {
         payload_sha256: sha(&p),
         payload: p,
         tlvs: vec![profile_context()],
+        payload_len: 0,
     }
 }
 
@@ -894,3 +895,6 @@ fn s432_s2_deny_the_issuers_refusal_rules() {
         );
     }
 }
+
+// S4.32 S2b: the windowed stage through the real session machines
+mod window_tests;

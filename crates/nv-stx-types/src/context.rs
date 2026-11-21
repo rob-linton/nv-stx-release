@@ -1590,6 +1590,8 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S4.19 T3) `metadata.bucket_ownership.transfer` (`0x03` and `0x02` owner, the bucket's policy stripes).
+    BucketOwnershipTransfer,
     /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
     /// `KeyRewrapAdmin` metadata scope writes only its actor's Idempotency `0x0B` record (inserted in progress, then
     /// finished by compare-and-set) and outbox partition 0 (`0x70`/`0x71`, the step's T1 audit row); it reads the
@@ -3312,6 +3314,94 @@ impl TenantCreateGrant {
 impl core::fmt::Debug for TenantCreateGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TenantCreateGrant").finish_non_exhaustive()
+    }
+}
+
+/// (S3.6 slice 1b, EN-D2-07; nv-stx's SEAM-02 ruling Q1 and the XO's ruling of 19 November 2026) A storage instance's
+/// authority to write, for ONE `metadata.tenant.namespace.create` dispatch that CP-023 forwarded, exactly one new
+/// namespace in [`NamespaceCreateGrant::tenant`]: its NamespaceOwnership `0x02`, its NamespaceNameIndex `0x2E` row, its
+/// fence, security profile and policy stripes, with its AdminIdempotency record and its T2 audit event. The new
+/// [`NamespaceCreateGrant::namespace`] is drawn by the kernel inside the mint (its `tenant-create-mint` funnel), never by
+/// a caller or a request; the tenant is the dispatch's chain (the route's path), never a body field. Like
+/// [`TenantCreateGrant`] it grants nothing about the actor: who may create the namespace is decided inside the write's own
+/// CP-019 transaction on the System rows it locks, and the tenant's TenantRecord is read there too. The fields are
+/// private and the one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`
+/// (`nv_stx_kernel::tenant_create::mint_namespace_create_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::NamespaceCreateGrant;
+/// let _ = NamespaceCreateGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::NamespaceCreateGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::NamespaceCreateGrant>();
+/// fn by(g: &nv_stx_types::context::NamespaceCreateGrant) -> nv_stx_types::scope::NamespaceScope {
+///     g.scope()
+/// }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct NamespaceCreateGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl NamespaceCreateGrant {
+    /// The kernel's constructor; the namespace is the kernel's draw, `deadline` the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: crate::id::NamespaceId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant the namespace is created in: the dispatch's chain, never a body field.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The new namespace (0x0002), drawn by the kernel: the one namespace whose rows the write may insert.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The new namespace's scope, `[tenant, namespace]`.
+    pub fn scope(&self) -> crate::scope::NamespaceScope {
+        crate::scope::NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for NamespaceCreateGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NamespaceCreateGrant")
+            .finish_non_exhaustive()
     }
 }
 

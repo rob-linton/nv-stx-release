@@ -479,7 +479,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -540,6 +540,9 @@ pub mod response_envelope {
         /// PEER 4 (S4.32 S2).
         #[prost(message, tag = "31")]
         StageStatusAnswer(super::peer::StageStatusAnswer),
+        /// PEER 1 windowed (S4.32 S2b): not terminal; the windows, then the `StageReceipt`, follow on the stream.
+        #[prost(message, tag = "32")]
+        StageAccepted(super::peer::StageAccepted),
     }
 
     impl core::fmt::Debug for Body {
@@ -568,6 +571,7 @@ pub mod response_envelope {
                 Body::StageStatusAnswer(b) => {
                     write!(f, "StageStatusAnswer({} stages)", b.stages.len())
                 }
+                Body::StageAccepted(b) => write!(f, "StageAccepted({} windows)", b.windows.len()),
             }
         }
     }

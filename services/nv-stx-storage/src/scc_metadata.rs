@@ -130,6 +130,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // S2.7 task 3 lend: the tenant root's installation enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_DISABLE,
+        ),
         // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -229,6 +240,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_create::OP_TENANT_CREATE,
         ),
+        // (S3.6 slice 1b) a super administrator's namespace create in the path's tenant (decided as the tenant create;
+        // the namespace is drawn in the kernel's NamespaceCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_create::OP_NAMESPACE_CREATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -255,6 +273,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             limits::OP_NAMESPACE_LIMITS_UPDATE,
+        ),
+        // S4.19 T3: the owner-only bucket ownership transfer within one namespace (purpose 40)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_ownership::OP_BUCKET_OWNERSHIP_TRANSFER,
         ),
         // S4.19 slice (c): the namespace usage read (SEAM-21 owner ruling (B), 14 November 2026)
         (
@@ -1101,6 +1125,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.19 T3) The exec host's effective metering switch ([`crate::exec::serve::ExecHost::metering`]); `None` (never
+    /// handed over) or `Enabled` refuses every bucket ownership transfer (fail closed).
+    metering: Option<nv_stx_kernel::resources::metering::Metering>,
     /// (S4.3 slices (a)+(b)) The exec server's key-rewrap step; `None` refuses every step `ERR_FEATURE_DISABLED`.
     rewrap: Option<Arc<dyn key_rewrap::KeyRewrap>>,
     /// (S4.18 T2-1d-3b) Where `metadata.backup.open` hands an opened ticket: the recovery session's attempts and its
@@ -1576,12 +1603,23 @@ impl ProductHandler {
             #[cfg(feature = "backup-loopback")]
             authz: None,
             statement_digest: None,
+            metering: None,
             rewrap: None,
             backups: None,
             kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
             sealer: None,
         }
+    }
+
+    /// (S4.19 T3) The exec host's effective metering switch, read by the bucket ownership transfer.
+    #[must_use]
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = Some(metering);
+        self
     }
 
     /// (S4.18 T2-1d-3b) This handler handing the tickets `metadata.backup.open` opens to `starter`.
@@ -1956,6 +1994,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         // never an allow and never generation 0
         self.stand_ins.namespace_authority(scope).is_some()
     }
+    fn namespace_owned(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        subject: nv_stx_types::id::PrincipalId,
+    ) -> bool {
+        // (S3.6 slice 1b) a namespace created after the catalog: its NamespaceOwnership row, read under its own grant
+        crate::scc_session::evaluate::namespace_owned_by_row(self, scope, subject)
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -2032,6 +2078,12 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_ENABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Enable)
+            }
+            tenant_installation::OP_INSTALLATION_DISABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Disable)
+            }
             tenant_installation::OP_INSTALLATION_GET
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
@@ -2051,6 +2103,9 @@ impl MetadataHandler for ProductHandler {
                 self.limits_get(&id, request)
             }
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
+            bucket_ownership::OP_BUCKET_OWNERSHIP_TRANSFER => {
+                self.bucket_ownership_transfer(&id, request)
+            }
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
             // S4.19 T3 user grant: admitted for CP-023 only (`allowed`); CP-019 decides the caller
@@ -2062,6 +2117,8 @@ impl MetadataHandler for ProductHandler {
             }
             // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
             tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
+            // (S3.6 slice 1b) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            namespace_create::OP_NAMESPACE_CREATE => self.namespace_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
@@ -2360,6 +2417,8 @@ mod role_binding;
 pub(crate) mod key_rewrap;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.19 T3: the bucket ownership transfer
+mod bucket_ownership;
 // S4.19 task 1: the tenant root's own tenant, get and list
 mod tenants;
 // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list
@@ -2376,6 +2435,8 @@ mod namespace_buckets;
 pub(crate) mod system_role_binding;
 // S3.6 slice 1a: the super administrator's tenant create
 mod tenant_create;
+// S3.6 slice 1b: the super administrator's namespace create in a tenant
+mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // q143 PR 3: one bucket's integrity setting, read and changed

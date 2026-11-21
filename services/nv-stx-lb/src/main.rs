@@ -1024,7 +1024,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // off); either way a node that declines a namespace is cached and passed over
             let pool = pool
                 .with_put_local_preference(cfg.put_local_preference)
-                .with_membership(membership.clone(), pipeline::exec::membership_node);
+                .with_membership(membership.clone(), pipeline::exec::membership_node)
+                // CT-RPC-40: a member is scored local only at the pool's current topology generation
+                .with_topology(pipeline::exec::session_topology);
             tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session

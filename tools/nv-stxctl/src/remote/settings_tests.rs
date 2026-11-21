@@ -889,7 +889,7 @@ fn s219_slice16_refusals_bad_ids_missing_options_and_option_ownership() {
     .unwrap_err();
     assert_eq!(
         e,
-        "--seq and --trust-anchor belong to `namespace backup-policies verify` only"
+        "--seq and --trust-anchor belong to `namespace backup-policies verify` and `namespace restores create` only"
     );
     let e = parse(&["system", "time-policy", "show", "--if-match", "1"]).unwrap_err();
     // the --if-match clause (up to its first " only") names both new verbs; other slices' verbs share the list

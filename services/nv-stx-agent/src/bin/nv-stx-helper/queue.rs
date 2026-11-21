@@ -89,12 +89,16 @@ pub(crate) struct Taken {
 }
 
 /// Removes one queue entry beneath the queue's descriptor: a file or symlink itself (never its target), an empty
-/// directory; a non-empty directory is refused and left.
-fn remove_entry(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), Errno> {
+/// directory; a non-empty directory is refused and left. `Ok(true)`: this call removed it; `Ok(false)`: it was already
+/// gone (the agent withdrew it, S4.22 row 43r8c: the unlink is the claim, so an entry this call did not remove was
+/// never taken).
+fn remove_entry(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<bool, Errno> {
     match unlinkat(dir, name, AtFlags::empty()) {
-        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
         Err(Errno::ISDIR | Errno::PERM) => match unlinkat(dir, name, AtFlags::REMOVEDIR) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
             Err(e) => Err(e),
         },
         Err(e) => Err(e),
@@ -174,12 +178,20 @@ pub(crate) fn take(
     // INV-DEP-34 drain: consume first, every entry, also from an untrusted directory (an unlink beneath its
     // descriptor touches nothing else), so the path unit has nothing left to fire on whatever happens next
     let mut kept: Option<Refusal> = None;
+    let mut withdrawn = false;
     for n in &names {
-        if let Err(e) = remove_entry(&dir, n) {
-            tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.errno = %e,
-                "drain-queue: a queue entry could not be removed");
-            if chosen.as_deref().map(str::as_bytes) == Some(n.to_bytes()) {
-                kept = Some(errno("the request could not be removed", e));
+        let is_chosen = chosen.as_deref().map(str::as_bytes) == Some(n.to_bytes());
+        match remove_entry(&dir, n) {
+            Ok(true) => {}
+            // S4.22 (row 43r8c review H1): the chosen request was unlinked by someone else between the read and
+            // this drain, i.e. the agent withdrew it after a refused start and already settled it: never act on it
+            Ok(false) => withdrawn |= is_chosen,
+            Err(e) => {
+                tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.errno = %e,
+                    "drain-queue: a queue entry could not be removed");
+                if is_chosen {
+                    kept = Some(errno("the request could not be removed", e));
+                }
             }
         }
     }
@@ -193,6 +205,11 @@ pub(crate) fn take(
     if let Some(e) = kept {
         // a request that is still there is never acted on
         return Err(e);
+    }
+    if withdrawn {
+        tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.request = %name,
+            "drain-queue: the request was withdrawn before this drain removed it; not acted on");
+        return Ok(None);
     }
     Ok(Some(Taken {
         name,

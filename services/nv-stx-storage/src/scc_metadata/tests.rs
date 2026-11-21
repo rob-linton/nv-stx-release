@@ -2091,6 +2091,191 @@ fn s27_both_create_events_pass_the_audit_codec() {
     );
 }
 
+/// The text of the installation the change requests name.
+fn in_text() -> String {
+    nv_stx_types::id::InstallationId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text()
+}
+
+/// An installation enable or disable as CP-023 forwards it: `[tenant]`, the installation as field 6 `installation_id`,
+/// no If-Match, fields 4, 9 and 14 filled, no body.
+fn installation_change_request(op: &str) -> DispatchRequest {
+    let mut r = installation_request("");
+    r.operation = op.into();
+    r.path_params = vec![nv_stx_mgmt_api::dispatch::PathParam {
+        name: tenant_installation::INSTALLATION_ID.into(),
+        value: in_text(),
+    }];
+    r
+}
+
+/// S2.7 task 3 lend, ALLOW: CP-023's installation enable and disable are on the allowlist (and not the host's); a
+/// request with no body is admitted, naming the chain's tenant, field 6's installation and the caller of fields 4 and 9.
+#[test]
+fn s27ti_an_installation_change_is_admitted() {
+    use tenant_installation::{OP_INSTALLATION_DISABLE, OP_INSTALLATION_ENABLE, change_input};
+    for op in [OP_INSTALLATION_ENABLE, OP_INSTALLATION_DISABLE] {
+        let cp023 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        };
+        assert!(allowed(&cp023, op), "{op}");
+        assert!(!allowed(&Origin::Host, op), "{op}");
+        let i = change_input(&installation_change_request(op)).unwrap();
+        assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+        assert_eq!(i.install.as_bytes(), &[0x42; 16]);
+        assert_eq!(i.caller.principal.as_bytes(), &PRINCIPAL);
+    }
+}
+
+/// S2.7 task 3 lend, DENY: before any grant, a `[tenant, namespace]` chain and a missing field 4 are malformed; a field 6
+/// that names no well-formed installation (missing, another name, another kind's ID, a non-canonical or unparseable
+/// text, two entries) is the concealed not-found; an If-Match is 412; any body is `MGT_FIELD_INVALID`.
+#[test]
+fn s27ti_a_malformed_installation_change_is_refused_before_any_grant() {
+    use nv_stx_mgmt_api::dispatch::PathParam;
+    use tenant_installation::{OP_INSTALLATION_ENABLE, change_input};
+    let ok = || installation_change_request(OP_INSTALLATION_ENABLE);
+    let mut long = ok();
+    long.target_chain = profile_request().target_chain;
+    assert_eq!(change_input(&long).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let mut anon = ok();
+    anon.principal = None;
+    assert_eq!(change_input(&anon).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let p = |n: &str, v: &str| PathParam {
+        name: n.into(),
+        value: v.into(),
+    };
+    let upper = in_text().to_uppercase().replacen("IN_", "in_", 1);
+    assert_ne!(upper, in_text(), "the non-canonical case must differ");
+    for params in [
+        vec![],
+        vec![p("plugin_binding_id", &in_text())],
+        vec![p("installation_id", &in_text().replacen("in_", "bd_", 1))],
+        vec![p("installation_id", "in_zzzzzzzzzzzzzzzzzzzzzzzzzz")],
+        vec![p("installation_id", &upper)],
+        vec![
+            p("installation_id", &in_text()),
+            p("installation_id", &in_text()),
+        ],
+    ] {
+        let mut r = ok();
+        r.path_params = params;
+        assert_eq!(
+            change_input(&r).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{:?}",
+            r.path_params
+        );
+    }
+    let mut matched = ok();
+    matched.if_match = Some(1);
+    assert_eq!(
+        change_input(&matched).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    for body in [&b"{}"[..], b"{\"teardown\":\"drain\"}", b" "] {
+        let mut r = ok();
+        r.body = body.to_vec();
+        assert_eq!(
+            change_input(&r).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID
+        );
+    }
+}
+
+/// S2.7 task 3 lend: both change events, as the handler builds them, pass SEAM-18's own codec under their registered
+/// kinds and actions (137, 138), with the tenant, the states and the generation in their details; DENY: a state after
+/// that is not the kind's own is refused by the codec, so nothing could commit with it.
+#[test]
+fn s27ti_both_installation_change_events_pass_the_audit_codec() {
+    use nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationChangeAudit;
+    use nv_stx_metadata::records::plugin_binding::DesiredState;
+    use nv_stx_metadata::records::tenant_installation::TenantInstallation;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use tenant_installation::Verb;
+    let tenant = nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap();
+    let event = || tenant_installation::InstallationEvent {
+        event_id: [0xAE; 16],
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        tenant,
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xA7; 32]),
+    };
+    let install = |desired: u32, effective: u32, generation: u64| TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation,
+        release_digest: vec![0xD1; 32],
+        schema_digest: vec![0; 32],
+        allowed_hooks: vec![1, 8],
+        desired_state: desired,
+        effective_state: effective,
+        revocation_floor: 0,
+    };
+    for (verb, after, old, kind, action, wrong) in [
+        (
+            Verb::Disable,
+            install(2, 6, 2),
+            DesiredState::Enabled,
+            nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_DISABLED,
+            138,
+            install(1, 2, 2),
+        ),
+        (
+            Verb::Enable,
+            install(1, 2, 3),
+            DesiredState::Disabled,
+            nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_ENABLED,
+            137,
+            install(2, 6, 3),
+        ),
+    ] {
+        let a = InstallationChangeAudit {
+            installation: &after,
+            old_desired: old,
+        };
+        let bytes = nv_stx_telemetry::audit::encode(&event().change_event(verb, &a)).unwrap();
+        let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let ev = d.event();
+        assert_eq!((ev.kind_code, ev.action), (kind, action), "{verb:?}");
+        let details = ev.details.as_ref().and_then(|x| x.details.as_ref());
+        let (t, o, n, g) = match details {
+            Some(Details::ExtTenantInstallationEnabled(x)) => (
+                x.tenant_id.clone(),
+                x.old_desired_state,
+                x.new_desired_state,
+                x.generation,
+            ),
+            Some(Details::ExtTenantInstallationDisabled(x)) => (
+                x.tenant_id.clone(),
+                x.old_desired_state,
+                x.new_desired_state,
+                x.generation,
+            ),
+            other => panic!("{verb:?}: {other:?}"),
+        };
+        assert_eq!(
+            (t.as_slice(), o, n, g),
+            (
+                &[0x61u8; 16][..],
+                old as u32,
+                after.desired_state,
+                after.generation
+            )
+        );
+        let wrong = InstallationChangeAudit {
+            installation: &wrong,
+            old_desired: old,
+        };
+        assert!(nv_stx_telemetry::audit::encode(&event().change_event(verb, &wrong)).is_err());
+    }
+}
+
 /// S4.7 slice 5, nv-stx5's condition (3): a kernel grant carries the operation it was minted for, and each metadata
 /// scope takes only its own. DENY: a security-profile grant never builds a role-binding scope, and a role-binding grant
 /// never builds a profile scope (`MD_SCOPE_VIOLATION`). ALLOW: each grant builds its own operation's scope.
@@ -3695,6 +3880,45 @@ fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
         nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S2.6 run 15 F1 (XO: MAJOR): under C4 (no `[dev_gate]` release) an enable after a product install stages the binding's
+/// own pinned release, so CP-019's gate makes it `Active` (ALLOW); with no release installed, another release
+/// installed, no release store or a malformed stored pin it is refused and nothing is staged (DENY).
+#[test]
+fn s26_f1_a_c4_enable_stages_the_installed_pin_and_refuses_without_it() {
+    use super::plugin_binding::enable_staged_release;
+    use crate::releases::tests::{Plugin, WORKER, me, scratch};
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{ReleaseStaging, StagedRelease};
+    use nv_stx_errors::ext::EXT_PROVIDER_MISSING;
+    let root = scratch("scc-enable");
+    let release = Plugin::new(WORKER).install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    // ALLOW: the product install's tree stages exactly the pinned release
+    let staged = enable_staged_release(Some(&store), &release).unwrap();
+    assert_eq!(staged, release);
+    assert!(StagedRelease(staged).staged_here(&release));
+    // DENY: nothing installed on this node, the pin not installed here, no store, a pin that is not 32 bytes
+    let empty_root = scratch("scc-enable-empty");
+    let empty = crate::releases::ReleaseTree::at(&empty_root, me());
+    assert_eq!(
+        enable_staged_release(Some(&empty), &release).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(Some(&store), &[0x42; 32]).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(None, &release).unwrap_err(),
+        EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        enable_staged_release(Some(&store), &release[..31]).unwrap_err(),
+        nv_stx_errors::md::MD_VALUE_MALFORMED
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty_root);
 }
 
 /// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs

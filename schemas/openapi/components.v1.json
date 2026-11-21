@@ -2571,6 +2571,26 @@
           "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
         }
       },
+      "TenantNamespaceCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/namespaces (S3.6 slice 1b, API-B14; SEAM-03 NamespaceOwnership 0x02 and NamespaceNameIndex 0x2E): the new namespace's name, the SEAM-02 §3.3 NamespaceName (the TenantName rule: lowercase, never folded), unique within the tenant. The tenant is the path's only (a body naming a tenant is refused); the namespace ID is drawn by the storage kernel, never by the client",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      },
+      "TenantNamespaceCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace as created (S3.6 slice 1b, API-B14): its ID, the ID of the tenant that owns it (the path's) and its name",
+        "required": ["namespace_id", "tenant_id", "name"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 }
+        }
+      },
       "KeyRewrapStep": {
         "type": "object",
         "additionalProperties": false,
@@ -2827,6 +2847,16 @@
         "type": "object",
         "additionalProperties": false,
         "description": "A tenant installation as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["installation_id", "generation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantInstallationChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant installation after an enable or disable (S2.7 task 3 lend, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the installation already was in the asked state. A replay of the same request answers the same body",
         "required": ["installation_id", "generation"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3122,6 +3152,26 @@
           "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" }
+        }
+      },
+      "BucketOwnershipTransfer": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A bucket ownership transfer within the bucket's namespace (S4.19 T3, API-B05; SEAM-21 §3.10, owner-only slice): the principal that becomes the bucket's owner, an Active principal of the caller's tenant with membership in the namespace. Any other member is malformed",
+        "required": ["new_owner_principal_id"],
+        "properties": {
+          "new_owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BucketOwnershipTransferred": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) bucket ownership transfer (S4.19 T3, API-B05): the bucket, its new owner and the ETag of the bucket's new policy generation. A replay under the same Idempotency-Key answers the same bytes",
+        "required": ["bucket_id", "owner_principal_id", "etag"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
           "etag": { "type": "string" }
         }
       },

@@ -75,7 +75,7 @@ fn request() -> DispatchRequest {
 }
 
 /// ALLOW: cp-023 under host method 0x0101 reaches the create. DENY: the agent's own dispatch, another provider, and
-/// names near it (no namespace create in this slice).
+/// names near it (slice 1b's `metadata.tenant.namespace.create` is its own operation, held by its own test).
 #[test]
 fn s36_the_allowlist_names_the_tenant_create_for_cp023_only() {
     let cp = Origin::Provider {
@@ -94,7 +94,6 @@ fn s36_the_allowlist_names_the_tenant_create_for_cp023_only() {
     for op in [
         "metadata.tenant.delete",
         "metadata.tenant.create.x",
-        "metadata.tenant.namespace.create",
         "metadata.namespace.create",
     ] {
         assert!(!allowed(&cp, op), "{op}");

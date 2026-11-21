@@ -223,6 +223,14 @@ fn scope_for(
 #[cfg(feature = "test-doubles")]
 const S24_SCOPE_DEADLINE: Duration = Duration::from_secs(180);
 
+/// S24 on its own fresh scope, as the full run calls it (`clockstep`, WP-M0-11 task 4a: lease expiry and the GC
+/// safe-point candidate, CT-MD-24 with its paired valid-snapshot read, while PD's TSO leads the wall clock).
+#[cfg(feature = "test-doubles")]
+pub(crate) async fn s24_fresh(raw: &TransactionClient) -> Result<(), String> {
+    let fresh = scope_within(1, 2, None, S24_SCOPE_DEADLINE)?;
+    Box::pin(s24_mvcc_safe_point(raw, &fresh)).await
+}
+
 /// [`scope_for`] with a deadline `within` from now.
 fn scope_within(
     tenant: u8,
@@ -3142,7 +3150,7 @@ pub(crate) async fn run(
         out.push((
             "s31_crashed_publication_locks",
             // boxed (clippy large_futures, --all-features): 16632 bytes once the scope holds #3237's grants and
-            // main's TimePolicyWrite slot
+            // main's TimePolicyWrite slot; S4.19 T3's ownership bucket and budget grant grow it further
             Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
         ));
         return out;
@@ -3493,8 +3501,8 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey and the wider ScopedRange grew this future past
-    // clippy's large_futures bound
+    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey, the wider ScopedRange and the transfer's bucket
+    // in the metadata scope grew this future past clippy's large_futures bound
     out.push((
         "s21_abandon_race",
         Box::pin(s21_abandon_race(auth, &a, bucket)).await,
@@ -3518,7 +3526,11 @@ pub(crate) async fn run(
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
-    out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
+    // boxed: with the T3 and S3.6 slice 4 scope fields its future is past clippy's large_futures bound
+    out.push((
+        "s41_head_in_group",
+        Box::pin(s41_head_in_group(auth, raw)).await,
+    ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         // boxed: `MetadataScope`'s S4.19 user-grant `target_user` field, on top of `binding_bucket` and `budget_grant`,
@@ -3542,6 +3554,7 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             traced(
                 "s18_split_write_set_two_phase",
+                // boxed: with the T3 and S3.6 scope fields its future is past clippy's large_futures bound
                 Box::pin(s18_split_write_set_two_phase(auth, &a, bucket, p)).await,
             ),
         ));
@@ -3592,8 +3605,8 @@ pub(crate) async fn run(
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
     if let Some(p) = probe {
-        // boxed: `MetadataScope` grew by S2.7's `binding_bucket` and S4.19's `budget_grant` fields together, which
-        // pushed this future past clippy's large_futures bound
+        // boxed: `MetadataScope` grew by S2.7's `binding_bucket`, S4.19's `budget_grant` and S4.19 T3's
+        // `ownership_bucket` fields together, which pushed this future past clippy's large_futures bound
         out.push((
             "s27_async_commit",
             traced(
@@ -3618,7 +3631,7 @@ pub(crate) async fn run(
     out.push((
         "s31_crashed_publication_locks",
         // boxed (clippy large_futures, --all-features): 16632 bytes once the scope holds #3237's grants and main's
-        // TimePolicyWrite slot
+        // TimePolicyWrite slot; S4.19 T3's ownership bucket and budget grant grow it further
         Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
     ));
     // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
