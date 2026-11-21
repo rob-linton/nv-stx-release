@@ -16,6 +16,11 @@
 //!   of them. None of the 21 operations is unauthenticated, so no verb lacks a protected case. `local.node.claim` is
 //!   `LocalOnly` with no roles: its gate is the socket peer's uid, driven over the local socket
 //!   ([`node_claim_allow_and_deny_over_the_local_socket`]).
+//! - **S2.19 plan slice 15** (the backfill) adds the [`ACCOUNTS`], [`OBSERVABILITY`], [`DIAGNOSTICS`] and [`UPLOADS`]
+//!   tables and the other `agent.mgmt.local` verbs ([`local_verbs_allow_and_deny_over_the_local_socket`]). An operation
+//!   whose ALLOW needs a state this stack cannot reach has its DENY rows only and an [`OWED_ALLOW`] entry naming why.
+//!   The S3-served verbs (destination grants, identity mappings, folder security), `agent.admin.local` and
+//!   `agent.recovery.local` need fixtures this stack does not have.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -41,6 +46,20 @@ const TRUST_KEY: &str = "ik_nodee2etrustupdate000001";
 /// The `--if-match` of `trust update`: the generation in force when the stack starts.
 const TRUST_IF_MATCH: &str = "5";
 
+/// S2.19 plan slice 15: `accounts create`'s key (the oracle replays it with the same body: the stored answer is the
+/// oracle body) and the login it creates.
+const ACCOUNT_KEY: &str = "ik_nodee2eaccountcreate0001";
+const ACCOUNT_LOGIN: &str = "backfill1";
+/// `accounts disable`'s key (the oracle's identical request finds the account already disabled: its unchanged view).
+const DISABLE_KEY: &str = "ik_nodee2eaccountdisable001";
+/// `system observability apply`'s key (its rows are DENY rows: nothing is stored under it).
+const SINKS_KEY: &str = "ik_nodee2eobservability0001";
+/// The key the oracle's reservation carries on the `plugins upload` DENY rows (refused before it is read).
+const UPLOAD_KEY: &str = "ik_nodee2euploaddeny0000001";
+/// A well-formed artifact digest nothing staged (`sha256:` + SHA-256 of `x`).
+const STAGED_DIGEST: &str =
+    "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
 /// What a row expects.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
@@ -65,6 +84,16 @@ const fn allow(op: &'static str, argv: &'static [&'static str]) -> Case {
         op,
         argv,
         who: Who::Admin,
+        expect: Expect::Allow,
+    }
+}
+
+/// An ALLOW row run as `who` (a row whose roles admit more than `node.admin`).
+const fn allow_as(op: &'static str, argv: &'static [&'static str], who: Who) -> Case {
+    Case {
+        op,
+        argv,
+        who,
         expect: Expect::Allow,
     }
 }
@@ -199,6 +228,147 @@ const NODE: &[Case] = &[
     deny("system.nodes.inventory.get", NODE_INVENTORY, Who::Operator, DENIED),
 ];
 
+const ACCOUNTS_LIST: &[&str] = &["accounts", "list"];
+const ACCOUNTS_CREATE: &[&str] = &[
+    "accounts",
+    "create",
+    "--login",
+    ACCOUNT_LOGIN,
+    "--roles",
+    "node.read-only",
+    "--password-file",
+    "{pwfile}",
+    "--idempotency-key",
+    ACCOUNT_KEY,
+];
+const ACCOUNTS_DISABLE: &[&str] = &[
+    "accounts",
+    "disable",
+    "{spare}",
+    "--idempotency-key",
+    DISABLE_KEY,
+];
+
+/// S2.19 plan slice 15: the three `accounts` verbs (node.admin only). The DENY rows of `create` and `disable` run
+/// before their ALLOW; the ALLOW of `disable` disables the stack's spare account, which no caller uses.
+#[rustfmt::skip]
+const ACCOUNTS: &[Case] = &[
+    allow("system.accounts.list", ACCOUNTS_LIST),
+    deny("system.accounts.list", ACCOUNTS_LIST, Who::Unknown, UNAUTH),
+    deny("system.accounts.list", ACCOUNTS_LIST, Who::Restricted, DENIED),
+    deny("system.accounts.list", ACCOUNTS_LIST, Who::Operator, DENIED),
+    deny("system.accounts.create", ACCOUNTS_CREATE, Who::Unknown, UNAUTH),
+    deny("system.accounts.create", ACCOUNTS_CREATE, Who::Restricted, DENIED),
+    deny("system.accounts.create", ACCOUNTS_CREATE, Who::Operator, DENIED),
+    allow("system.accounts.create", ACCOUNTS_CREATE),
+    deny("system.accounts.disable", ACCOUNTS_DISABLE, Who::Unknown, UNAUTH),
+    deny("system.accounts.disable", ACCOUNTS_DISABLE, Who::Restricted, DENIED),
+    deny("system.accounts.disable", ACCOUNTS_DISABLE, Who::Operator, DENIED),
+    allow("system.accounts.disable", ACCOUNTS_DISABLE),
+];
+
+const OBS_SHOW: &[&str] = &["system", "observability", "show"];
+const OBS_GET: &[&str] = &["system", "observability", "get"];
+const OBS_ALERTS: &[&str] = &["system", "observability", "alerts"];
+const OBS_VALIDATE: &[&str] = &["system", "observability", "validate", "--file", "{sinks}"];
+const OBS_APPLY: &[&str] = &[
+    "system",
+    "observability",
+    "apply",
+    "--file",
+    "{sinks}",
+    "--idempotency-key",
+    SINKS_KEY,
+];
+
+/// S2.19 plan slice 15: the five `system observability` verbs (node.admin only). `show` and `get` are the same read;
+/// `apply` reads first and is refused there, so its DENY rows are the refusal the write route gives the same caller.
+#[rustfmt::skip]
+const OBSERVABILITY: &[Case] = &[
+    allow("system.observability.config.get", OBS_SHOW),
+    deny("system.observability.config.get", OBS_SHOW, Who::Unknown, UNAUTH),
+    deny("system.observability.config.get", OBS_SHOW, Who::Restricted, DENIED),
+    deny("system.observability.config.get", OBS_SHOW, Who::Operator, DENIED),
+    allow("system.observability.config.get", OBS_GET),
+    deny("system.observability.config.get", OBS_GET, Who::Unknown, UNAUTH),
+    deny("system.observability.config.get", OBS_GET, Who::Restricted, DENIED),
+    deny("system.observability.config.get", OBS_GET, Who::Operator, DENIED),
+    allow("system.observability.alerts.list", OBS_ALERTS),
+    deny("system.observability.alerts.list", OBS_ALERTS, Who::Unknown, UNAUTH),
+    deny("system.observability.alerts.list", OBS_ALERTS, Who::Restricted, DENIED),
+    deny("system.observability.alerts.list", OBS_ALERTS, Who::Operator, DENIED),
+    allow("system.observability.config.validate", OBS_VALIDATE),
+    deny("system.observability.config.validate", OBS_VALIDATE, Who::Unknown, UNAUTH),
+    deny("system.observability.config.validate", OBS_VALIDATE, Who::Restricted, DENIED),
+    deny("system.observability.config.validate", OBS_VALIDATE, Who::Operator, DENIED),
+    deny("system.observability.config.update", OBS_APPLY, Who::Unknown, UNAUTH),
+    deny("system.observability.config.update", OBS_APPLY, Who::Restricted, DENIED),
+    deny("system.observability.config.update", OBS_APPLY, Who::Operator, DENIED),
+];
+
+const DIAG_SHOW: &[&str] = &["system", "diagnostics", "show"];
+
+/// S2.19 plan slice 15: `system diagnostics show`, for node.admin and node.operator.
+#[rustfmt::skip]
+const DIAGNOSTICS: &[Case] = &[
+    allow("system.diagnostics.get", DIAG_SHOW),
+    allow_as("system.diagnostics.get", DIAG_SHOW, Who::Operator),
+    deny("system.diagnostics.get", DIAG_SHOW, Who::Unknown, UNAUTH),
+    deny("system.diagnostics.get", DIAG_SHOW, Who::Restricted, DENIED),
+    deny("system.diagnostics.get", DIAG_SHOW, Who::ReadOnly, DENIED),
+];
+
+const UPLOAD: &[&str] = &["plugins", "upload", "{nvx}"];
+const UPLOAD_SHOW: &[&str] = &["plugins", "uploads", "show", "{upload}"];
+const UPLOAD_DELETE: &[&str] = &["plugins", "uploads", "delete", "{upload}"];
+const STAGED_SHOW: &[&str] = &["plugins", "staged", "show", STAGED_DIGEST];
+
+/// S2.19 plan slice 15: `plugins upload` and the upload-session and staged reads (node.admin only). `plugins upload`
+/// is refused at its reservation, so its DENY rows are the reservation's refusal; the `uploads delete` DENY rows run
+/// before `uploads show` reads the same session.
+#[rustfmt::skip]
+const UPLOADS: &[Case] = &[
+    deny("system.plugin_packages.uploads.create", UPLOAD, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.uploads.create", UPLOAD, Who::Restricted, DENIED),
+    deny("system.plugin_packages.uploads.create", UPLOAD, Who::Operator, DENIED),
+    deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Restricted, DENIED),
+    deny("system.plugin_packages.uploads.delete", UPLOAD_DELETE, Who::Operator, DENIED),
+    allow("system.plugin_packages.uploads.get", UPLOAD_SHOW),
+    deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Restricted, DENIED),
+    deny("system.plugin_packages.uploads.get", UPLOAD_SHOW, Who::Operator, DENIED),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Unknown, UNAUTH),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Restricted, DENIED),
+    deny("system.plugin_packages.staged.get", STAGED_SHOW, Who::Operator, DENIED),
+];
+
+/// Every table [`every_verb_has_the_cases_its_route_spec_requires`] holds to the registry.
+const TABLES: &[&[Case]] = &[SYSTEM, NODE, ACCOUNTS, OBSERVABILITY, DIAGNOSTICS, UPLOADS];
+
+/// S2.19 plan slice 15: the operations whose rows are DENY rows only, and why their ALLOW is owed (a later slice).
+const OWED_ALLOW: &[(&str, &str)] = &[
+    (
+        "system.observability.config.update",
+        "`system observability apply` answers a declarative result (changed, diff), not one response body: it needs \
+         the declarative oracle (plan slice 13), not this row's",
+    ),
+    (
+        "system.plugin_packages.uploads.create",
+        "`plugins upload` exits 0 only on a verified upload: it needs a signed .nvx this stack's generic-host facts and \
+         trust policy verify (the fixtures target the BF3 card facts)",
+    ),
+    (
+        "system.plugin_packages.uploads.delete",
+        "a DELETE with no Idempotency-Key: the oracle's identical request after the CLI's finds no session (404), so \
+         it needs a before/after oracle",
+    ),
+    (
+        "system.plugin_packages.staged.get",
+        "needs a staged artifact, so a verified upload (as `plugins upload`)",
+    ),
+];
+
 /// The registry row of `op`.
 fn spec(op: &str) -> &'static RouteSpec {
     ROUTES
@@ -207,13 +377,14 @@ fn spec(op: &str) -> &'static RouteSpec {
         .unwrap_or_else(|| panic!("no registry row {op}"))
 }
 
-/// `v` with every `as_of` (the wall time of the answer, a millisecond apart between two requests) and the top-level
-/// `request_id` removed.
+/// `v` with every `as_of` and `observed_unix_ms` (the wall time of the answer, a millisecond apart between two requests)
+/// and the top-level `request_id` removed.
 fn masked(mut v: Value) -> Value {
     fn walk(v: &mut Value) {
         match v {
             Value::Object(m) => {
                 m.remove("as_of");
+                m.remove("observed_unix_ms");
                 m.values_mut().for_each(walk);
             }
             Value::Array(a) => a.iter_mut().for_each(walk),
@@ -227,15 +398,58 @@ fn masked(mut v: Value) -> Value {
     v
 }
 
+/// The headers and body of the oracle's request for operation `op`: the CLI's own where the answer depends on them (a
+/// replayed key and body), else none.
+fn oracle_request(s: &NodeStack, op: &str) -> (Vec<(&'static str, String)>, Vec<u8>) {
+    let json = ("content-type", "application/json".to_owned());
+    let key = |k: &str| ("idempotency-key", k.to_owned());
+    match op {
+        // `trust update` sends its If-Match, key and policy bytes: the identical request replays the stored answer
+        "system.trust.update" => (
+            vec![
+                ("if-match", format!("\"{TRUST_IF_MATCH}\"")),
+                key(TRUST_KEY),
+            ],
+            std::fs::read(&s.next_policy).unwrap(),
+        ),
+        "system.accounts.create" => (
+            vec![json, key(ACCOUNT_KEY)],
+            json!({"login": ACCOUNT_LOGIN, "password": PW, "roles": ["node.read-only"]})
+                .to_string()
+                .into_bytes(),
+        ),
+        "system.accounts.disable" => (vec![key(DISABLE_KEY)], Vec::new()),
+        "system.observability.config.validate" => {
+            (vec![json], std::fs::read(&s.sinks_file).unwrap())
+        }
+        "system.observability.config.update" => (
+            vec![json, key(SINKS_KEY)],
+            std::fs::read(&s.sinks_file).unwrap(),
+        ),
+        "system.plugin_packages.uploads.create" => (vec![json, key(UPLOAD_KEY)], Vec::new()),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 /// Runs one row against the stack: `Err` names what differs.
 fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
     let policy = s.next_policy.to_str().unwrap().to_owned();
+    let pwfile = s.password_file.to_str().unwrap().to_owned();
+    let sinks = s.sinks_file.to_str().unwrap().to_owned();
+    let nvx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/formats/fixtures/artifact/valid-signed-fixture.nvx");
+    let nvx = nvx.to_str().unwrap().to_owned();
     let argv: Vec<&str> = c
         .argv
         .iter()
         .map(|a| match *a {
             "{op}" => s.op_id.as_str(),
             "{policy}" => policy.as_str(),
+            "{pwfile}" => pwfile.as_str(),
+            "{sinks}" => sinks.as_str(),
+            "{nvx}" => nvx.as_str(),
+            "{spare}" => s.spare_id.as_str(),
+            "{upload}" => s.upload_id.as_str(),
             other => other,
         })
         .collect();
@@ -251,17 +465,12 @@ fn run_case(s: &NodeStack, c: &Case) -> Result<(), String> {
     let target = row
         .path_template
         .replace("{node_id}", &s.node_id)
-        .replace("{operation_id}", &s.op_id);
-    // `trust update` sends its If-Match, key and policy bytes: the oracle's identical request replays the stored answer
-    let tag = format!("\"{TRUST_IF_MATCH}\"");
-    let (extra, body): (Vec<(&str, &str)>, Vec<u8>) = if c.op == "system.trust.update" {
-        (
-            vec![("if-match", tag.as_str()), ("idempotency-key", TRUST_KEY)],
-            std::fs::read(&s.next_policy).unwrap(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+        .replace("{operation_id}", &s.op_id)
+        .replace("{principal_id}", &s.spare_id)
+        .replace("{upload_id}", &s.upload_id)
+        .replace("{artifact_digest}", STAGED_DIGEST);
+    let (extra, body) = oracle_request(s, c.op);
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let oracle = s.ask(row.method.as_str(), &target, Some(c.who), &extra, &body);
     let ctx = || {
         format!(
@@ -391,26 +600,96 @@ fn node_verbs_allow_and_deny_through_the_real_stack() {
     run_table(NODE);
 }
 
-/// The tables against the registry (no stack needed): each of the 20 `agent.mgmt` operations is a Builtin row served
-/// at node authority with an ALLOW row and an unauthenticated DENY row, and a permission DENY row exactly when its
-/// `RouteSpec::roles` is not empty (a row with no role is gated by the session alone; none of these is
-/// unauthenticated). `local.node.claim` is LocalOnly with no role: the peer uid is its gate, driven by
+/// S2.19 plan slice 15: the `accounts` verbs through the real stack, per [`ACCOUNTS`]; then the oracle's own list
+/// names the created account and the spare account disabled.
+#[test]
+fn accounts_verbs_allow_and_deny_through_the_real_stack() {
+    run_table(ACCOUNTS);
+    let s = NodeStack::get();
+    let r = s.ask(
+        "GET",
+        nv_stx_mgmt_api::accounts::ACCOUNTS_PATH,
+        Some(Who::Admin),
+        &[],
+        b"",
+    );
+    let list = r.json();
+    let find = |k: &str, v: &str| {
+        list["accounts"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x[k] == json!(v)).cloned())
+            .unwrap_or_else(|| panic!("no account with {k} {v}: {list}"))
+    };
+    assert_eq!(
+        find("login", ACCOUNT_LOGIN)["roles"],
+        json!(["node.read-only"]),
+        "{list}"
+    );
+    assert_eq!(
+        find("principal_id", &s.spare_id)["state"],
+        json!("disabled"),
+        "{list}"
+    );
+}
+
+/// S2.19 plan slice 15: the `system observability` verbs through the real stack, per [`OBSERVABILITY`].
+#[test]
+fn observability_verbs_allow_and_deny_through_the_real_stack() {
+    run_table(OBSERVABILITY);
+}
+
+/// S2.19 plan slice 15: `system diagnostics show` through the real stack, per [`DIAGNOSTICS`].
+#[test]
+fn diagnostics_verbs_allow_and_deny_through_the_real_stack() {
+    run_table(DIAGNOSTICS);
+}
+
+/// S2.19 plan slice 15: `plugins upload` and the upload-session and staged reads through the real stack, per
+/// [`UPLOADS`]; then the session the refused deletes named is still there.
+#[test]
+fn upload_verbs_allow_and_deny_through_the_real_stack() {
+    run_table(UPLOADS);
+    let s = NodeStack::get();
+    let target = format!("{}/{}", nv_stx_mgmt_api::package::UPLOADS_PATH, s.upload_id);
+    let r = s.ask("GET", &target, Some(Who::Admin), &[], b"");
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// The tables against the registry (no stack needed): each of the 20 `agent.mgmt` operations of slice 8 and the 12
+/// of plan slice 15 is a Builtin row served at node authority with an ALLOW row (unless [`OWED_ALLOW`] names it, then
+/// none) and an unauthenticated DENY row, and a permission DENY row exactly when its `RouteSpec::roles` is not empty
+/// (a row with no role is gated by the session alone; none of these is unauthenticated). Every [`OWED_ALLOW`] entry
+/// is an operation of the tables. `local.node.claim` is LocalOnly with no role: the peer uid is its gate, driven by
 /// [`node_claim_allow_and_deny_over_the_local_socket`].
 #[test]
 fn every_verb_has_the_cases_its_route_spec_requires() {
-    let ops: std::collections::BTreeSet<&str> = SYSTEM.iter().chain(NODE).map(|c| c.op).collect();
+    let all = || TABLES.iter().flat_map(|t| t.iter());
+    let slice8: std::collections::BTreeSet<&str> =
+        SYSTEM.iter().chain(NODE).map(|c| c.op).collect();
+    assert_eq!(
+        slice8.len(),
+        20,
+        "12 system verbs and 8 node verbs on agent.mgmt: {slice8:?}"
+    );
+    let ops: std::collections::BTreeSet<&str> = all().map(|c| c.op).collect();
     assert_eq!(
         ops.len(),
-        20,
-        "12 system verbs and 8 node verbs on agent.mgmt: {ops:?}"
+        32,
+        "slice 8's 20 operations and plan slice 15's 12: {ops:?}"
     );
+    for (op, why) in OWED_ALLOW {
+        assert!(
+            ops.contains(op),
+            "OWED_ALLOW names {op}, no table row ({why})"
+        );
+    }
     for op in ops {
         let row = spec(op);
         assert!(
             row.authorities.node && row.class == RouteClass::Builtin,
             "{op}"
         );
-        let rows: Vec<&Case> = SYSTEM.iter().chain(NODE).filter(|c| c.op == op).collect();
+        let rows: Vec<&Case> = all().filter(|c| c.op == op).collect();
         let has = |k: Option<&str>| {
             rows.iter().any(|c| match (c.expect, k) {
                 (Expect::Allow, None) => true,
@@ -418,7 +697,12 @@ fn every_verb_has_the_cases_its_route_spec_requires() {
                 _ => false,
             })
         };
-        assert!(has(None), "{op}: no ALLOW row");
+        let owed = OWED_ALLOW.iter().find(|(o, _)| *o == op);
+        assert_eq!(
+            has(None),
+            owed.is_none(),
+            "{op}: an ALLOW row exactly when no OWED_ALLOW entry names it ({owed:?})"
+        );
         assert!(has(Some(UNAUTH)), "{op}: no unauthenticated row");
         assert_eq!(
             has(Some(DENIED)),
@@ -578,5 +862,178 @@ fn node_claim_allow_and_deny_over_the_local_socket() {
     denied(ran, o, "not_found", 404, "AUZ_BOOTSTRAP_CLOSED");
     drop(rt);
     drop(id);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An Ed25519 SubjectPublicKeyInfo PEM (the public key bytes 1..=32), `recovery policy set --public-key-file`.
+const RECOVERY_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\n-----END PUBLIC KEY-----\n";
+/// A well-formed console binding ID no binding has.
+const CB: &str = "cb_00000000000000000000000001";
+
+/// S2.19 plan slice 15: the other `agent.mgmt.local` verbs over a real Unix socket, the shipping CLI with `--socket`.
+/// Every `/local/v1` route and LocalOnly row there is node-root only (SEAM-17 OD-MGT-13).
+/// - DENY (non-root peer, the real accept loop `local::serve`): `recovery policy show|set`, `development status`,
+///   `node claim-info`, `console unregister` and `console renew` are each 403 `MGT_LOCAL_ONLY_OPERATION`, exit 4, the
+///   problem the oracle's own request on the same socket gets; `claim-info` writes no secret file.
+/// - ALLOW (a uid-0 peer: the real accept loop when run as root, else the tests' door `local::respond` with uid 0):
+///   `recovery policy show` exits 0 with `result` the oracle's body.
+/// - Owed ALLOWs (a later slice): `development status` needs the development-mode state machine (the bare host
+///   answers 503); `node claim-info` mints a new secret each call (no replayable oracle body); `recovery policy set`
+///   sends a key the CLI mints (no `--idempotency-key`), so the oracle cannot replay it; `console unregister|renew`
+///   need a console binding.
+#[test]
+fn local_verbs_allow_and_deny_over_the_local_socket() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    for op in [
+        "local.recovery.policy.get",
+        "local.recovery.policy.update",
+        "system.console_bindings.delete",
+        "system.console_bindings.credentials_renew",
+    ] {
+        let row = spec(op);
+        assert!(
+            row.class == RouteClass::LocalOnly && row.roles.is_empty(),
+            "{op}"
+        );
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let d = stack::tmp_dir("local-verbs");
+    let key_file = d.join("recovery.pub");
+    std::fs::write(&key_file, RECOVERY_PUB_PEM).unwrap();
+    let key_file = key_file.to_str().unwrap().to_owned();
+    let secret_out = d.join("claim-secret");
+    let secret_path = secret_out.to_str().unwrap().to_owned();
+    let cli = |sock: &Path, argv: &[&str]| {
+        let argv = [argv, &["--socket", sock.to_str().unwrap()]].concat();
+        let ran = stack::run(stack::ctl_bin(), &d, &argv, None);
+        let env: Value = serde_json::from_str(&ran.stdout).unwrap_or_else(
+            |e| json!({"no_envelope": e.to_string(), "stdout": ran.stdout, "stderr": ran.stderr}),
+        );
+        (ran.code, env)
+    };
+    // the oracle: this test's own request on the same socket
+    let oracle = |sock: &Path, req: &str| -> (u16, Value) {
+        let mut u = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        u.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        u.read_to_string(&mut out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (
+            head[9..12].parse().unwrap(),
+            serde_json::from_str(body).unwrap_or(Value::Null),
+        )
+    };
+    let policy_path = spec("local.recovery.policy.get").path_template;
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+    let post = |path: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+             idempotency-key: ik_nodee2elocalverbs000001\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let unregister = spec("system.console_bindings.delete")
+        .path_template
+        .replace("{binding_id}", CB);
+    let renew = spec("system.console_bindings.credentials_renew")
+        .path_template
+        .replace("{binding_id}", CB);
+    let new_host = |tag: &str| {
+        let id = stack::node_identity(&d.join(tag));
+        let host = Arc::new(stack::bare_host(&id));
+        let bound = rt.block_on(async { crate::mgmt::local::bind(&d.join(tag).join("run")) });
+        let (l, sock) = bound.unwrap();
+        (id, host, l, sock)
+    };
+    let probe = stack::tmp_dir("uid");
+    let root = std::fs::metadata(&probe).unwrap().uid() == 0;
+    let _ = std::fs::remove_dir(&probe);
+
+    let mut failed: Vec<String> = Vec::new();
+    if root {
+        tracing::warn!(
+            "node e2e: run as root, the non-root DENY of the local verbs has no peer (NOT_AVAILABLE)"
+        );
+    } else {
+        let (id, host, l, sock) = new_host("deny");
+        rt.spawn(crate::mgmt::local::serve(l, Arc::clone(&host)));
+        let rows: [(Vec<&str>, String); 6] = [
+            (vec!["recovery", "policy", "show"], get(policy_path)),
+            (
+                vec!["recovery", "policy", "set", "--public-key-file", &key_file],
+                post(policy_path, r#"{"keys":[]}"#),
+            ),
+            (vec!["development", "status"], get("/local/v1/development")),
+            (
+                vec!["node", "claim-info", "--secret-out", &secret_path],
+                post(nv_stx_mgmt_api::auth::LOCAL_CLAIM_INFO_PATH, ""),
+            ),
+            (
+                vec!["console", "unregister", CB],
+                format!("DELETE {unregister} HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+            ),
+            (vec!["console", "renew", CB], post(&renew, "{}")),
+        ];
+        for (argv, req) in rows {
+            let (rc, env) = cli(&sock, &argv);
+            let (st, problem) = oracle(&sock, &req);
+            let ok = rc == exit_for(DENIED)
+                && st == 403
+                && env["ok"] == json!(false)
+                && env["error"]["kind"] == json!(DENIED)
+                && problem["detail_code"] == json!("MGT_LOCAL_ONLY_OPERATION")
+                && masked(env["error"]["problem"].clone()) == masked(problem.clone());
+            if !ok {
+                failed.push(format!(
+                    "[DENY {}] exit {rc} (want {}), envelope {env}, oracle {st} {problem}",
+                    argv.join(" "),
+                    exit_for(DENIED)
+                ));
+            }
+        }
+        if secret_out.exists() {
+            failed.push("[DENY node claim-info] a secret file was written".to_owned());
+        }
+        drop(id);
+    }
+
+    let (id, host, l, sock) = new_host("allow");
+    if root {
+        rt.spawn(crate::mgmt::local::serve(l, Arc::clone(&host)));
+    } else {
+        let h = Arc::clone(&host);
+        rt.spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let h = Arc::clone(&h);
+                tokio::spawn(async move { crate::mgmt::local::respond(&mut s, 0, &h).await });
+            }
+        });
+    }
+    let (rc, env) = cli(&sock, &["recovery", "policy", "show"]);
+    let (st, body) = oracle(&sock, &get(policy_path));
+    if !(rc == 0
+        && st == 200
+        && env["ok"] == json!(true)
+        && env["operation"] == json!("local.recovery.policy.get")
+        && masked(env["result"].clone()) == masked(body.clone()))
+    {
+        failed.push(format!(
+            "[ALLOW recovery policy show] exit {rc}, envelope {env}, oracle {st} {body}"
+        ));
+    }
+    drop(rt);
+    drop(id);
+    assert!(
+        failed.is_empty(),
+        "{} local-verb cases failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
