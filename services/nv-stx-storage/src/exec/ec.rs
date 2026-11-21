@@ -95,9 +95,8 @@ pub(crate) fn plan<'a>(
         coder: Arc::clone(&setup.coder),
         drives,
         pools,
-        // SEAM-04 stripe descriptors record the SEAM-11 topology generation the stripe is written under (MVP §11 L756:
-        // validated at publication), not the pinned placement generation: the worker's one current generation
-        // (SEAM-08 INV-RPC-24)
+        // SEAM-08 INV-RPC-24: the stripe descriptor records the worker's one current topology generation, the one the
+        // stripe is written under, not the pinned placement generation
         topology_generation: crate::exec::topology_generation().get(),
     })
 }
