@@ -3,18 +3,37 @@
 //! still below [`NEED`] is logged at error naming the unit and both figures. Never a refused start and never a throttle:
 //! the limit is a capacity, and CP-014 absorbs a residual EMFILE inside the call (its idle lanes closed, the open retried).
 //!
-//! [`NEED`] from the measured need: a c32 load (32 concurrent 4+2 PUTs, then 32 concurrent GETs, on a six-pool bed) peaks
-//! at 49 open descriptors in the whole test process, 34 above the bed at rest, about one per request in flight (CP-014
-//! holds three per open lane and one, or two in the `direct` read mode, per read for the call). 65,536 leaves more than a
-//! thousandfold headroom over that load and is a quarter of the unit's `LimitNOFILE` (262,144).
+//! [`NEED`] is derived (S5.6-3a-R1, the XO's addition to nv-stx8's session-budget ruling: the fd budget counts every
+//! session slot) as the sum of:
+//!
+//! - [`REQUEST_FDS`], the request path, from the measured need: a c32 load (32 concurrent 4+2 PUTs, then 32 concurrent
+//!   GETs, on a six-pool bed) peaks at 49 open descriptors in the whole test process, 34 above the bed at rest, about
+//!   one per request in flight (CP-014 holds three per open lane and one, or two in the `direct` read mode, per read for
+//!   the call). 65,536 leaves more than a thousandfold headroom over that load;
+//! - [`LB_SESSION_FDS`], the lb pool at its largest (56, a big generic host) times 2: the session's socket and the
+//!   relay-pool descriptor a `rpc.sock` session may hold (bit 19);
+//! - [`PEER_SESSION_FDS`], the C4 peer budget at its cap (16) times 1: the `storage.rpc` TCP socket;
+//! - [`OTHER_FDS`], a reserve for the rest (the two listeners, the supervisor, broker and agent sockets, the metadata
+//!   client's connections, log and state files): a reserve, not a measurement.
+//!
+//! 66,688 in all, a quarter of the unit's `LimitNOFILE` (262,144) with room; the opt-in preset
+//! `dev-combined-bf3-b3220@3` caps storage at 69,632 (`dev-combined-bf3-b3220@2`'s 65,536 is below the sum).
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// The unit whose `LimitNOFILE` sets the hard limit storage runs under.
 pub(crate) const UNIT: &str = "nv-stx-storage.service";
 
-/// The open descriptors storage is sized for (module docs).
-pub(crate) const NEED: u64 = 65_536;
+/// The request path's descriptors (module docs).
+pub(crate) const REQUEST_FDS: u64 = 65_536;
+/// The lb pool's descriptors: the largest pool ([`crate::acceptor::max_sessions_for`] a big generic host), 2 each.
+pub(crate) const LB_SESSION_FDS: u64 = 2 * crate::acceptor::max_sessions_for(true) as u64;
+/// The C4 peer budget's descriptors: [`crate::acceptor::session_budget::MAX_PEER_SESSIONS`], 1 each.
+pub(crate) const PEER_SESSION_FDS: u64 = crate::acceptor::session_budget::MAX_PEER_SESSIONS as u64;
+/// The reserve for every other descriptor (module docs).
+pub(crate) const OTHER_FDS: u64 = 1_024;
+/// The open descriptors storage is sized for: the sum (module docs).
+pub(crate) const NEED: u64 = REQUEST_FDS + LB_SESSION_FDS + PEER_SESSION_FDS + OTHER_FDS;
 
 /// Raises the soft `RLIMIT_NOFILE` to the hard limit, logs both, and logs at error when the soft limit in force is below
 /// [`NEED`]. Returns the soft limit in force (`None`: unlimited).
@@ -71,12 +90,60 @@ mod tests {
     #[test]
     fn the_start_reports_an_open_file_limit_below_the_need() {
         let low = check(Some(1024), NEED, UNIT).unwrap_err();
-        for part in ["1024", "65536", "nv-stx-storage.service", "LimitNOFILE"] {
+        for part in ["1024", "66688", "nv-stx-storage.service", "LimitNOFILE"] {
             assert!(low.contains(part), "{part} in {low}");
         }
         assert_eq!(check(Some(NEED), NEED, UNIT), Ok(()));
         assert_eq!(check(Some(262_144), NEED, UNIT), Ok(()));
         assert_eq!(check(None, NEED, UNIT), Ok(()));
+    }
+
+    /// The `LimitNOFILE` the preset `id`, as shipped, gives storage (plain JSON, read as shipped: the independent oracle).
+    fn shipped_storage_cap(id: &str) -> u64 {
+        let path = format!(
+            "{}/../../packaging/core/share/presets/{id}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("harness: {path} unreadable (NO DATA): {e}"));
+        let v: serde_json::Value = serde_json::from_str(&text).expect("harness: preset JSON");
+        v["slices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["units"].as_array().into_iter().flatten())
+            .find(|u| u["unit"] == UNIT)
+            .and_then(|u| u["nofile_max"].as_u64())
+            .expect("harness: the preset budgets nv-stx-storage.service")
+    }
+
+    /// S5.6-3a-R1 (test 5): the derived fd budget counts the C4 peer slots (16, one socket each) and the lb pool at its
+    /// largest (56, two each), and stays within the shipped `dev-combined-bf3-b3220@3` storage cap and the unit's own
+    /// `LimitNOFILE` (both read from the shipped files). `@2`'s cap, left byte-identical, is below it: the reason for @3.
+    #[test]
+    fn s56_3ar1_the_storage_fd_budget_counts_the_peer_slots_and_fits_the_preset() {
+        assert_eq!(PEER_SESSION_FDS, 16);
+        assert_eq!(LB_SESSION_FDS, 112);
+        assert_eq!(NEED, 65_536 + 112 + 16 + 1_024);
+        assert_eq!(NEED, 66_688);
+        let at3 = shipped_storage_cap("dev-combined-bf3-b3220@3");
+        assert!(NEED <= at3, "NEED {NEED} over dev-combined@3's {at3}");
+        assert_eq!(at3, 69_632);
+        assert_eq!(check(Some(at3), NEED, UNIT), Ok(()));
+        let at2 = shipped_storage_cap("dev-combined-bf3-b3220@2");
+        assert_eq!(at2, 65_536);
+        assert!(check(Some(at2), NEED, UNIT).is_err());
+        let unit = std::fs::read_to_string(format!(
+            "{}/../../packaging/storage/systemd/nv-stx-storage.service",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("harness: the storage unit (NO DATA)");
+        let limit: u64 = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("LimitNOFILE="))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("harness: the unit's LimitNOFILE");
+        assert!(NEED <= limit, "NEED {NEED} over the unit's {limit}");
     }
 
     /// After the start's call the soft limit equals the hard limit and never fell.

@@ -214,21 +214,31 @@ fn ct_dep_26_the_starting_table_fits_16_cpus_and_not_8_online_naming_the_offline
 /// The shipped budgeted preset (WP-M0-20 task 0): `dev-combined-bf3-b3220@2`, `proposed`, laid out for fsp01's 8
 /// online CPUs and bound to the r3 BOM.
 fn shipped_at2() -> Value {
-    serde_json::from_str(&repo(
-        "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
-    ))
-    .expect("harness: shipped preset is not JSON (NO DATA)")
+    shipped_dev_combined("dev-combined-bf3-b3220@2")
 }
 
-/// ALLOW: the shipped `dev-combined-bf3-b3220@2` is a budgeted, `proposed` `dev-combined` preset whose card totals
-/// are the r3 BOM's (plain JSON, the independent oracle) and that fits fsp01 as the agent sees it under `nr_cpus=8`,
-/// hosting CP-020 and CP-023. The sums are by hand: units 16 GiB + workers 2 GiB + baseline 4 GiB + reserves
+/// The shipped budgeted preset `id` (`dev-combined-bf3-b3220@2`, or `@3`: `@2` with storage's open-file cap raised,
+/// S5.6-3a-R1).
+fn shipped_dev_combined(id: &str) -> Value {
+    serde_json::from_str(&repo(&format!("packaging/core/share/presets/{id}.json")))
+        .expect("harness: shipped preset is not JSON (NO DATA)")
+}
+
+/// ALLOW: the shipped `dev-combined-bf3-b3220@2` and `@3` are budgeted, `proposed` `dev-combined` presets whose card
+/// totals are the r3 BOM's (plain JSON, the independent oracle) and that fit fsp01 as the agent sees it under
+/// `nr_cpus=8`, hosting CP-020 and CP-023. The sums are by hand: units 16 GiB + workers 2 GiB + baseline 4 GiB + reserves
 /// 6.5 GiB = 28.5 GiB of 31,989 MiB; memlock 320 + 196 MiB; CPU quota 6 cores on CPUs 2-7.
 #[test]
 fn ct_dep_26_the_shipped_8_core_preset_fits_fsp01() {
-    let v = shipped_at2();
+    for id in ["dev-combined-bf3-b3220@2", "dev-combined-bf3-b3220@3"] {
+        shipped_8_core_preset_fits_fsp01(id);
+    }
+}
+
+fn shipped_8_core_preset_fits_fsp01(id: &str) {
+    let v = shipped_dev_combined(id);
     let bom = r3();
-    assert_eq!(v["id"], "dev-combined-bf3-b3220@2");
+    assert_eq!(v["id"], id);
     assert_eq!(v["bom"], bom["bom_digest"]);
     let card = &v["card"];
     assert_eq!(
@@ -825,6 +835,7 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
         "packaging/core/share/presets/empty-core@1.json",
         "packaging/core/share/presets/empty-core@2.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
+        "packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
         GENERIC_AT3,
         "schemas/config/fixtures/resource-preset/fit-bf3-8c@1.json",

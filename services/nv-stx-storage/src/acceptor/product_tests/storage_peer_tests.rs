@@ -486,3 +486,48 @@ fn s432_s4_deny_an_lb_or_unadmitted_peer_cannot_open_a_storage_session() {
     drop(acc);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// S5.6-3a-R1 DENY (SEAM-08 INV-RPC-16), over the real mTLS acceptor: with one admitted storage peer the C4 budget is
+/// 2 sessions; the peer's 3rd HELLO is closed with no SESSION_ERROR (the over-cap close) and never Ready, while its two
+/// sessions still serve PEER. ALLOW: once one of them ends, the peer opens a session again.
+#[test]
+fn s56_3ar1_deny_a_third_c4_session_from_one_peer_over_the_real_acceptor() {
+    let w = World::new_tls("s56-3ar1-peer-cap");
+    let rt = rt();
+    let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
+    let p = peer(&w, "cap", PEER_NODE, "storage", STORAGE_ROLE);
+    let me = dial_identity(&w, &p);
+    let mut held: Vec<PeerConn> = (0..2)
+        .map(|_| dial(&me, node(STORAGE_NODE), addr, 10_000).expect("within the C4 budget"))
+        .collect();
+    assert_eq!(
+        dial(&me, node(STORAGE_NODE), addr, 10_000).unwrap_err(),
+        DialError::Refused(0),
+        "the 3rd C4 session from one peer is closed at HELLO"
+    );
+    let st = envelope(
+        &scope(),
+        method::STAGE_STATUS,
+        5_000,
+        Req::StageStatus(pp::StageStatus {}),
+    );
+    for c in &mut held {
+        let r = c.call(&st, 5_000).unwrap();
+        assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{r:?}");
+    }
+    drop(held.pop());
+    // the acceptor releases the charge when the session thread sees the close (within its receive slice)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let again = loop {
+        match dial(&me, node(STORAGE_NODE), addr, 10_000) {
+            Ok(c) => break c,
+            Err(e) if std::time::Instant::now() >= deadline => {
+                panic!("the freed C4 slot was never reusable: {e:?}")
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    drop((again, held));
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}

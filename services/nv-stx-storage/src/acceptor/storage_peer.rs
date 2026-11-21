@@ -47,6 +47,7 @@ use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
+use super::session_budget::{BudgetRole, RoleCharge};
 use super::tcp::TlsFacts;
 use super::{
     Conn, INITIAL_EVENT_CREDITS, KEY_NAME, MAX_STREAMS, ProcessCtx, Recv, Refusal, STORAGE_ROLE,
@@ -90,11 +91,24 @@ impl StoragePeers {
     pub(crate) fn admits(&self, node: &NodeId) -> bool {
         self.admitted.contains(node)
     }
+
+    /// How many distinct storage peers are admitted (S5.6-3a-R1: the C4 session budget is 2 per peer, at most 16).
+    pub(crate) fn admitted_count(&self) -> usize {
+        let mut nodes: Vec<&NodeId> = Vec::with_capacity(self.admitted.len());
+        for n in &self.admitted {
+            if !nodes.contains(&n) {
+                nodes.push(n);
+            }
+        }
+        nodes.len()
+    }
 }
 
 /// A Ready C4 session's state at the acceptor.
 pub(super) struct ReadyPeer {
     session: PeerSession,
+    /// S5.6-3a-R1: the session's charge to the C4 peer budget, released when the session ends.
+    _charge: RoleCharge,
 }
 
 /// The offer on a C4 session, either side: core and bit 6, both required; the hard frame cap (the §3.3 bound keeps
@@ -202,6 +216,9 @@ pub(super) fn handshake_storage<S: Wire>(
             return None;
         }
     };
+    // S5.6-3a-R1 (SEAM-08 INV-RPC-16): charged to the C4 peer budget (and its node's 2) by the verified role, before
+    // HELLO_ACK; a full budget closes the session as the accept-level cap does, and never borrows an lb slot
+    let charge = ctx.budget.admit(BudgetRole::Peer, peer.node)?;
     let Some(ours) = peer_hello() else {
         conn.refuse(internal(), "local offer");
         return None;
@@ -377,6 +394,7 @@ pub(super) fn handshake_storage<S: Wire>(
             cap_key,
             negotiated.features,
         ),
+        _charge: charge,
     })
 }
 
