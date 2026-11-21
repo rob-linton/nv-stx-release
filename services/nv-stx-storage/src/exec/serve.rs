@@ -3288,8 +3288,9 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             cross_node_barrier = self.reclaim.live().has_remote(),
             "exec: reclaimer started"
         );
-        // S4.32 S6r: the lost-rows census of every namespace with pools here, under the kernel's ProtectionCensus grant
-        // (a storage with no admitted cluster has no members to judge: no census). A monitoring signal only
+        // S4.32 S6r: the lost-rows census of every namespace the source lists (M3) and every namespace with pools here,
+        // under the kernel's ProtectionCensus grant (a storage with no admitted cluster has no members to judge: no
+        // census). A monitoring signal only
         if self.cluster.is_some() {
             super::lost_rows::spawn(super::lost_rows::Host {
                 own: *self.service.issuer.node.as_bytes(),
@@ -3307,7 +3308,8 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                     admitted: self.admitted.clone(),
                 }),
                 snaps: self.meta.clone(),
-                namespaces: pool_namespaces(pools.iter().flat_map(|p| p.allocations.iter())),
+                list: Box::new(HostNamespaces(self.source.clone())),
+                pools: pool_namespaces(pools.iter().flat_map(|p| p.allocations.iter())),
                 flag: self.protection_rows_lost(),
                 absent_after: std::time::Duration::from_millis(self.release_after_ms),
                 // below the lease TTL and above its renewal: a live holder renews between the two reads
@@ -3564,6 +3566,16 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
         })
+    }
+}
+
+/// S4.32 S6r M3: the lost-rows census's namespace list, the exec source's own (`ExecSource::listed_namespaces`), read
+/// at each run.
+struct HostNamespaces<X>(X);
+
+impl<X: super::source::ExecSource> super::lost_rows::NamespaceList for HostNamespaces<X> {
+    fn listed(&self) -> Option<Vec<NamespaceScope>> {
+        self.0.listed_namespaces()
     }
 }
 

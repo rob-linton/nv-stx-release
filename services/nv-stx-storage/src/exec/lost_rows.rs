@@ -27,6 +27,11 @@
 //!   only the lowest live NodeId (the owner): a minority node never counts and never raises an ERROR, and a node that
 //!   is not the owner clears what it published. An unreadable record or lease read is no census this tick, never "all
 //!   dead".
+//! - **Which namespaces (M3).** Every namespace the source lists at each run ([`NamespaceList`]: the catalog's
+//!   `namespaces[]`, the OD-MD-29 stand-in of the Active namespaces), whether or not it has an allocation on this
+//!   node's pools, and this node's pool namespaces besides. A namespace whose live view or grant fails is NO DATA for
+//!   that namespace, never 0 lost. When the list cannot be read, or any namespace is NO DATA, the run's node total is a
+//!   lower bound and its line says so ([`Total`]).
 //! - **When.** Not every tick ([`Trigger`]): once when a member has been absent for `membership.release_after_ms`, then
 //!   hourly while one stays absent, and once more when none is absent but a namespace still counts lost rows.
 //!
@@ -735,24 +740,35 @@ impl LostRows {
         )
     }
 
-    /// One census of each of `namespaces` against `v`'s liveness: the gauge after each counted namespace, the
-    /// transitions' events, and the advisory flag after the last.
+    /// One census of each of `listing`'s namespaces against `v`'s liveness: the gauge after each counted namespace,
+    /// the transitions' events, and the advisory flag after the last; answers the run's node [`Total`].
     // LOST is a monitoring signal only (SEAM-03 owner nv-stx-6e's P7): nothing in reclaim, GC, repair-skip or deletion
     // may act on this count, the gauge or the advisory without its own verified read
     pub(crate) async fn run<S: SnapshotSource>(
         &mut self,
         grants: &dyn GrantLive,
         snaps: &S,
-        namespaces: &[NamespaceScope],
+        listing: &Listing,
         v: &View,
         max_rows: u64,
         events: &mut Vec<Event>,
-    ) {
-        for ns in namespaces {
+    ) -> Total {
+        let mut total = Total {
+            listed: listing.listed,
+            ..Total::default()
+        };
+        for ns in &listing.namespaces {
             let c = match mint(grants, *ns).await {
                 Ok(grant) => census_namespace(snaps, grant, v, max_rows).await,
                 Err(code) => Census::NoData(code),
             };
+            match &c {
+                Census::Count(n) => {
+                    total.lost = total.lost.saturating_add(n.lost);
+                    total.counted += 1;
+                }
+                Census::NoData(_) => total.no_data += 1,
+            }
             if let Census::Count(n) = &c {
                 tracing::info!(
                     nvstx_storage_lost_rows = n.lost,
@@ -770,6 +786,77 @@ impl LostRows {
             events.extend(self.states.note(*ns, &c));
         }
         self.flag.store(self.states.any_lost(), Ordering::Relaxed);
+        total
+    }
+}
+
+/// Where the census takes its namespaces from, read at each run (M3).
+pub(crate) trait NamespaceList: Send + Sync {
+    /// Every namespace the source lists now; `None` when it lists none (no catalog).
+    fn listed(&self) -> Option<Vec<NamespaceScope>>;
+}
+
+/// The namespaces one run counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Listing {
+    /// Each once: the listed ones in their order, then this node's pool namespaces the list did not name.
+    pub(crate) namespaces: Vec<NamespaceScope>,
+    /// Whether the list was read: when not, only the pool namespaces are counted and the total is a lower bound.
+    pub(crate) listed: bool,
+}
+
+/// The run's namespaces: every one of `listed` (each once) and each of `pools` it does not name, so a list that omits a
+/// namespace with records on this node never drops it.
+pub(crate) fn listing(listed: Option<Vec<NamespaceScope>>, pools: &[NamespaceScope]) -> Listing {
+    let was_listed = listed.is_some();
+    let mut namespaces: Vec<NamespaceScope> = Vec::new();
+    for ns in listed.into_iter().flatten().chain(pools.iter().copied()) {
+        if !namespaces.contains(&ns) {
+            namespaces.push(ns);
+        }
+    }
+    Listing {
+        namespaces,
+        listed: was_listed,
+    }
+}
+
+/// One run's node-level line (M3): the lost rows of the namespaces counted in this run, and what was not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Total {
+    /// Lost rows over the namespaces this run counted.
+    pub(crate) lost: u64,
+    /// Namespaces this run counted.
+    pub(crate) counted: usize,
+    /// Namespaces this run tried and got NO DATA for (their last count stands).
+    pub(crate) no_data: usize,
+    /// Whether the namespace list was read.
+    pub(crate) listed: bool,
+}
+
+impl Total {
+    /// Whether every namespace was counted: when not, `lost` is a lower bound.
+    pub(crate) fn complete(&self) -> bool {
+        self.listed && self.no_data == 0
+    }
+
+    /// Logs the line: INFO when complete, WARN (a lower bound) when not.
+    pub(crate) fn emit(&self) {
+        if self.complete() {
+            tracing::info!(
+                lost = self.lost,
+                namespaces = self.counted,
+                "storage: lost-rows census: node total over every namespace"
+            );
+        } else {
+            tracing::warn!(
+                lost = self.lost,
+                namespaces = self.counted,
+                no_data = self.no_data,
+                listed = self.listed,
+                "storage: lost-rows census: node total is a LOWER BOUND: some namespaces were not counted"
+            );
+        }
     }
 }
 
@@ -798,8 +885,10 @@ pub(crate) struct Host<S> {
     pub(crate) clock: Arc<dyn WindowClock>,
     pub(crate) grants: Box<dyn GrantLive>,
     pub(crate) snaps: S,
-    /// The namespaces with an allocation on this node's pools.
-    pub(crate) namespaces: Vec<NamespaceScope>,
+    /// Every namespace the source lists, read at each run.
+    pub(crate) list: Box<dyn NamespaceList>,
+    /// The namespaces with an allocation on this node's pools (counted even when the list omits them).
+    pub(crate) pools: Vec<NamespaceScope>,
     pub(crate) flag: Arc<AtomicBool>,
     /// `membership.release_after_ms`.
     pub(crate) absent_after: Duration,
@@ -820,18 +909,23 @@ pub(crate) fn spawn<S: SnapshotSource>(host: Host<S>) {
                     continue;
                 };
                 let mut events = Vec::new();
+                let mut total = None;
                 if census.decide(&v, host.clock.now(), &mut events) {
-                    host.rt.block_on(census.run(
+                    let listing = listing(host.list.listed(), &host.pools);
+                    total = Some(host.rt.block_on(census.run(
                         &*host.grants,
                         &host.snaps,
-                        &host.namespaces,
+                        &listing,
                         &v,
                         CENSUS_MAX_ROWS,
                         &mut events,
-                    ));
+                    )));
                 }
                 for e in &events {
                     e.emit();
+                }
+                if let Some(t) = total {
+                    t.emit();
                 }
             }
         });

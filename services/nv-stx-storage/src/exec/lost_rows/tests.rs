@@ -787,7 +787,7 @@ async fn s432_s6r_the_owner_run_raises_once_and_sets_the_advisory() {
     c.run(
         &Grants,
         &lost,
-        &[ns()],
+        &listing(Some(vec![ns()]), &[]),
         &live(),
         CENSUS_MAX_ROWS,
         &mut events,
@@ -802,7 +802,7 @@ async fn s432_s6r_the_owner_run_raises_once_and_sets_the_advisory() {
     c.run(
         &Grants,
         &lost,
-        &[ns()],
+        &listing(Some(vec![ns()]), &[]),
         &live(),
         CENSUS_MAX_ROWS,
         &mut again,
@@ -814,7 +814,7 @@ async fn s432_s6r_the_owner_run_raises_once_and_sets_the_advisory() {
     c.run(
         &Grants,
         &served,
-        &[ns()],
+        &listing(Some(vec![ns()]), &[]),
         &live(),
         CENSUS_MAX_ROWS,
         &mut cleared,
@@ -1073,4 +1073,105 @@ async fn s432_s6r_m2_an_unknown_ec_member_counts_toward_neither() {
         .plain(&entry(0x12, ProtectionState::Protected, &[DEAD, UNK], None));
     let c = count(&store).await;
     assert_eq!((c.lost, c.unknown, c.safe), (0, 2, 0), "{c:?}");
+}
+
+fn other_ns() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes(T).unwrap(),
+        namespace: NamespaceId::from_bytes([0x82; 16]).unwrap(),
+    }
+}
+
+/// M3: the run's namespaces are every listed one, each once, then the pool namespaces the list did not name; with no
+/// list, only the pool namespaces, marked unlisted.
+#[test]
+fn s432_s6r_m3_the_listing_is_every_listed_namespace_and_the_pools_besides() {
+    let l = listing(Some(vec![ns(), ns()]), &[other_ns(), ns()]);
+    assert_eq!(l.namespaces, [ns(), other_ns()]);
+    assert!(l.listed);
+    let l = listing(Some(vec![other_ns()]), &[]);
+    assert_eq!(l.namespaces, [other_ns()]);
+    let l = listing(None, &[ns()]);
+    assert_eq!(l.namespaces, [ns()]);
+    assert!(!l.listed);
+}
+
+/// M3 ALLOW: a listed namespace with no allocation on this node's pools (no pool namespaces at all) is counted: its
+/// lost row raises the ERROR and the node total is complete.
+#[tokio::test]
+async fn s432_s6r_m3_a_namespace_with_no_pool_on_the_owner_is_counted() {
+    let store = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None));
+    let mut c = census(LIVE);
+    let mut events = Vec::new();
+    let total = c
+        .run(
+            &Grants,
+            &store,
+            &listing(Some(vec![ns()]), &[]),
+            &live(),
+            CENSUS_MAX_ROWS,
+            &mut events,
+        )
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Event::Raised(n, k)] if *n == ns() && k.lost == 1),
+        "{events:?}"
+    );
+    assert_eq!(
+        total,
+        Total {
+            lost: 1,
+            counted: 1,
+            no_data: 0,
+            listed: true
+        }
+    );
+    assert!(total.complete());
+}
+
+/// M3 DENY (nv-stx-6e's second condition): a namespace that was not counted (its live view holds no namespace, so the
+/// kernel refuses its grant) is NO DATA for that namespace, never a count of 0; the node total is then a lower bound,
+/// and so is a run whose namespace list was not read.
+#[tokio::test]
+async fn s432_s6r_m3_an_uncounted_namespace_is_no_data_and_the_total_a_lower_bound() {
+    let store = Store::default().plain(&entry(0x11, ProtectionState::Protected, &[DEAD], None));
+    let mut c = census(LIVE);
+    let mut events = Vec::new();
+    let total = c
+        .run(
+            &Grants,
+            &store,
+            &listing(Some(vec![ns(), other_ns()]), &[]),
+            &live(),
+            CENSUS_MAX_ROWS,
+            &mut events,
+        )
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::NoData(n, _) if *n == other_ns())),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::Raised(n, _) | Event::Cleared(n, _) | Event::UnknownChanged(n, _) if *n == other_ns()
+        )),
+        "{events:?}"
+    );
+    assert_eq!((total.lost, total.counted, total.no_data), (1, 1, 1));
+    assert!(!total.complete(), "a lower bound");
+    let total = census(LIVE)
+        .run(
+            &Grants,
+            &store,
+            &listing(None, &[ns()]),
+            &live(),
+            CENSUS_MAX_ROWS,
+            &mut Vec::new(),
+        )
+        .await;
+    assert_eq!((total.counted, total.no_data, total.listed), (1, 0, false));
+    assert!(!total.complete(), "no list: a lower bound");
 }
