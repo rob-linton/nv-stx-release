@@ -1,0 +1,34 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body for SEAM-24 §3.3, §3.16 (S4.18 T5-2): BackupRecord 0xB0 kind 0x08 ImportRecord (`schema_id`
+// 0x034F, a pilot allocation in MD's 0x03xx range, nv-stx 21 Nov 2026) keyed `(kind 0x08, import_id)`, `schema_version`
+// 1. One operator-directed import into this (the destination) namespace and its ImportAdmission outcome. Decode rules
+// R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value
+// header, never in the body (INV-MD-05). Identifiers, codes and digests only (SEAM-24 INV-BAK-10). Field numbers are
+// never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// SEAM-24 §3.16 I5: one operator bucket mapping entry.
+message ImportBucketMapping {
+  string source_bucket = 1;          // the package's bucket name, non-empty
+  string destination_bucket = 2;     // this namespace's bucket name, non-empty
+  bytes destination_bucket_id = 3;   // 16 B BucketId, non-zero
+}
+
+// SEAM-24 §3.3 ImportRecord.
+message ImportRecord {
+  bytes import_id = 1;                       // 16 B ImportId (0x0085 `im`), equal to the key's id
+  bytes export_id = 2;                       // 16 B ExportId (0x0084 `xp`)
+  bytes dest_id = 3;                         // 16 B, the MD 0x0E Destination row of THIS namespace read through
+  uint32 state = 4;                          // 1 Admitted, 2 Refused (3.. reserved for publication); 0 invalid
+  uint32 check = 5;                          // 0 when admitted; 1..5 = I1..I5 when refused
+  string code = 6;                           // the refusal's SEAM-20 code, [A-Z][A-Z0-9_]{0,63}; empty when admitted
+  uint64 objects_total = 7;                  // the verified manifest's object count
+  uint64 objects_published = 8;              // <= objects_total; 0 when refused
+  repeated ImportBucketMapping mapping = 9;  // <= 64 entries; non-empty when admitted
+  bytes manifest_digest = 10;                // 32 B SHA-256 of the stored kind-12 manifest container
+  bytes anchor_spki_sha256 = 11;             // 32 B SHA-256 of the operator-supplied anchor SPKI (DER)
+}
