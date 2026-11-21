@@ -117,3 +117,127 @@ fn s5_19_dev4_benchmark_plans_load_for_the_generic_host_runner_and_a_broken_copy
         assert!(validate_plan(&p, Target::GenericHost).is_err(), "{rel}");
     }
 }
+
+const DEV4_BF3: &str = "tests/benchmarks/dev4/s3-get-64m-bf3/benchmark.toml";
+
+/// The value after `flag` in one whitespace-split s3-load call.
+fn flag_value<'a>(call: &[&'a str], flag: &str) -> &'a str {
+    let i = call
+        .iter()
+        .position(|w| *w == flag)
+        .unwrap_or_else(|| panic!("{flag} missing"));
+    call[i + 1].trim_end_matches(';')
+}
+
+/// S5.19 slice 2: the BF3 single-card profile's plan loads the way `nv-stx-scenarios run` loads a card plan (read, then
+/// `validate_plan` for the card transport once the session adds build provenance), carries the benchmark's labels,
+/// passes only flags `s3-load` parses, and its GET set is larger than the card memory the source summary measured (the
+/// stand-in for the source's root-only `drop_caches`). Broken copies are refused.
+#[test]
+fn s5_19_dev4_bf3_benchmark_plan_loads_for_the_card_runner_and_a_broken_copy_is_refused() {
+    let text = std::fs::read_to_string(root().join(DEV4_BF3)).unwrap();
+    let b: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(b["purpose"].as_str(), Some("qualification"));
+    assert_eq!(b["level"].as_str(), Some("real-card"));
+    assert_eq!(strings(&b, "cards"), ["bf3"]);
+    let qualifies = strings(&b, "qualifies");
+    assert_eq!(qualifies, ["WP-D4-19"]);
+    let required = strings(&b, "required_dev_limitations");
+    let cap = u64::try_from(b["max_duration_s"].as_integer().unwrap()).unwrap();
+    let record = b["thresholds"][0]["record"].as_str().unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root().join(record)).unwrap()).unwrap();
+    let mem_total_kib = summary["windows"][0]["meminfo_kB"]["MemTotal"]
+        .as_u64()
+        .unwrap();
+    let runs = strings(&b, "runs");
+    assert_eq!(runs.len(), 1);
+    let driver =
+        std::fs::read_to_string(root().join("tests/scenarios/examples/s3-load.rs")).unwrap();
+    for rel in &runs {
+        let p = load(rel);
+        // PRESERVE: off-card dry run, and the card transport once provenance is added
+        validate_plan(&p, Target::OffCardDryRun).unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        validate_definition(&p.guard).unwrap_or_else(|e| panic!("{rel}: guard {e:?}"));
+        let e = validate_plan(&p, Target::Card).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("provenance")), "{rel}: {e:?}");
+        let ready = with_provenance(&p);
+        validate_plan(&ready, Target::Card).unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        assert_eq!(p.level, Level::RealCard, "{rel}");
+        assert_eq!(p.guard.guard_profile, GuardProfile::Card, "{rel}");
+        assert_eq!(p.topology.len(), 1, "{rel}: single card");
+        assert_eq!(p.qualifies, qualifies, "{rel}");
+        assert!(p.ct_ids.is_empty(), "{rel}");
+        assert!(
+            p.target.is_none(),
+            "{rel}: no generic-host target on a card plan"
+        );
+        assert!(p.guard.max_duration_s <= cap, "{rel}");
+        assert!(p.guard.thermal_margin_c.is_some(), "{rel}: D40 margin");
+        assert!(p.guard.uses_data_disk, "{rel}");
+        for l in &required {
+            assert!(p.dev_limitations.contains(l), "{rel}: {l}");
+        }
+        assert!(
+            p.artifacts
+                .iter()
+                .all(|a| a.local.contains("aarch64-unknown-linux-gnu")),
+            "{rel}: card artifacts are aarch64"
+        );
+        // every s3-load call: only flags the driver parses; the populate fills exactly the set the GET reads
+        let script = p.guard.workload.join(" ");
+        let words: Vec<&str> = script.split_whitespace().collect();
+        let calls: Vec<Vec<&str>> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == "./s3-load")
+            .map(|(i, _)| {
+                let rest = &words[i..];
+                let end = rest.iter().position(|w| w.ends_with(';')).unwrap();
+                rest[..=end].to_vec()
+            })
+            .collect();
+        assert_eq!(calls.len(), 2, "{rel}: populate then get");
+        for call in &calls {
+            let mut flags = 0;
+            for w in call {
+                if let Some(flag) = w.strip_prefix("--").map(|f| format!("\"--{f}\"")) {
+                    assert!(
+                        driver.contains(&flag),
+                        "{rel}: s3-load does not parse {flag}"
+                    );
+                    flags += 1;
+                }
+            }
+            assert!(flags >= 12, "{rel}: {flags} flags");
+        }
+        let (pop, get) = (&calls[0], &calls[1]);
+        assert_eq!(flag_value(pop, "--mode"), "populate");
+        assert_eq!(flag_value(get, "--mode"), "get");
+        for f in ["--size", "--objects", "--seed", "--content", "--bucket"] {
+            assert_eq!(flag_value(pop, f), flag_value(get, f), "{rel}: {f}");
+        }
+        assert_eq!(flag_value(get, "--size"), "67108864");
+        assert_eq!(flag_value(get, "--concurrency"), "1");
+        assert_eq!(flag_value(get, "--windows"), "5");
+        assert_eq!(flag_value(get, "--window-s"), "60");
+        let objects: u64 = flag_value(get, "--objects").parse().unwrap();
+        let set_kib = objects * 67_108_864 / 1024;
+        assert!(
+            set_kib > mem_total_kib,
+            "{rel}: GET set {set_kib} KiB fits in the card's {mem_total_kib} KiB"
+        );
+        // the whole run fits the guard: warm-up plus windows leave the populate at least half the cap
+        let timed = 30 + 5 * 60;
+        assert!(timed * 2 <= p.guard.max_duration_s, "{rel}");
+        // DENY: the host guard profile, a generic-host level, or no provenance is refused by the card loader
+        let mut host = ready.clone();
+        host.guard.guard_profile = GuardProfile::Host;
+        assert!(validate_plan(&host, Target::Card).is_err(), "{rel}");
+        let mut generic = ready.clone();
+        generic.level = Level::GenericHost;
+        assert!(validate_plan(&generic, Target::Card).is_err(), "{rel}");
+        assert!(validate_plan(&p, Target::Card).is_err(), "{rel}");
+        assert!(validate_plan(&ready, Target::GenericHost).is_err(), "{rel}");
+    }
+}
