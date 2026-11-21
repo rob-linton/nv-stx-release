@@ -1,5 +1,7 @@
 // Test-only fake DOCA (WP-M0-09 task 2b-ii, plan E7): controls for the tests. Never linked into the shim library.
 #pragma once
+#include <cstdint>
+#include <vector>
 
 namespace fake_doca {
 
@@ -19,5 +21,7 @@ int live_tasks() noexcept;    // tasks allocated and not yet freed
 int devices_opened() noexcept;  // doca_dev_open calls
 int live_mmaps() noexcept;      // doca_mmap objects created and not yet destroyed
 int live_contexts() noexcept;   // doca_ec contexts created and not yet destroyed
+// The raw coding-matrix bytes the backend passed to the last doca_ec_matrix_create_from_raw (k * m bytes).
+const std::vector<uint8_t> &last_raw_matrix() noexcept;
 
 }  // namespace fake_doca
