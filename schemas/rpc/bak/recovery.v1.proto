@@ -147,6 +147,21 @@ message PutRepositoryObjectRequest {
   bytes sha256 = 4;
 }
 
+// SignManifest (0x021A) request (S4.18 T2-1d-3a): the manifest body of the held attempt, to be signed by storage's
+// service leaf over "nv-stx backup-manifest v1" || commitment.
+message SignManifestRequest {
+  bytes attempt = 1;
+  bytes manifest_body = 2;
+}
+
+// SignManifest reply: the NXBK manifest trailer's fields (alg 1 = ES256, ASN.1 DER) and chain = [leaf DER, CA DER].
+message SignManifestAnswer {
+  uint32 alg = 1;
+  bytes signer_spki_sha256 = 2;
+  bytes signature = 3;
+  repeated bytes chain = 4;
+}
+
 // ProposeCheckpoint (0x0217) request (§3.8 CheckpointProposal).
 message Proposal {
   bytes attempt = 1;

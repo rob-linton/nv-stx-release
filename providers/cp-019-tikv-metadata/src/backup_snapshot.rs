@@ -11,16 +11,18 @@
 //! - **The page** ([`backup_snapshot_page`]) walks the namespace's families in key order, at `T`, and keeps the rows
 //!   SEAM-24 §3.7.4 carries (`nv_stx_backup::families::in_snapshot`, and of `0xB0` only the listed kinds), their MD
 //!   key and value bytes verbatim. Every kept row passes the owner check (its header names this tenant and
-//!   namespace). The page ends at `limit` rows or `max_bytes`; its `next` is the last examined row's STORED key
-//!   (layout 4 answers a grouped head under its logical key, `count_versions` module doc), which the caller passes back
-//!   as `after`.
+//!   namespace). The page ends at `limit` rows or `max_bytes`, a hard bound on its key and value bytes: a row that
+//!   would pass it ends the page before it (`next` is then the last carried row's stored key), and a single row that
+//!   passes it alone is `ERR_LIMIT_EXCEEDED`, never sent (S4.18 T2-1d L3); otherwise its `next` is the last examined
+//!   row's STORED key (layout 4 answers a grouped head under its logical key, `count_versions` module doc), which the
+//!   caller passes back as `after`.
 //! - **The recount** ([`backup_recount`], A13): the live RecordDirectory `0x22` rows at `T` (every state but
 //!   `Retired`), counted and their `stored_length` summed, through the owner check.
 
 use nv_stx_backup::barrier::BarrierVector;
 use nv_stx_backup::families::{self, Coverage};
 use nv_stx_backup::proposal::Recount;
-use nv_stx_errors::{Deadline, NvStxError, md};
+use nv_stx_errors::{Deadline, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     BackupStateKey, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OUTBOX_PARTITION_HEAD,
     FAMILY_RECORD_DIRECTORY, MdError, MetadataScope, OUTBOX_PARTITIONS, RecordKey, ScopePurpose,
@@ -48,7 +50,7 @@ pub const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
 /// The most rows one [`backup_snapshot_page`] answers.
 pub const SNAPSHOT_PAGE_MAX_ROWS: u32 = 1_000;
 
-/// The most key and value bytes one [`backup_snapshot_page`] answers (it stops after the row that reaches it).
+/// The most key and value bytes one [`backup_snapshot_page`] answers (a hard bound, module docs).
 pub const SNAPSHOT_PAGE_MAX_BYTES: usize = 4 << 20;
 
 /// One page of a checkpoint's metadata snapshot.
@@ -416,6 +418,7 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
     let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
     let kind_at = h.as_bytes().len().saturating_add(1);
     let (mut rows, mut bytes, mut next) = (Vec::new(), 0usize, None);
+    let mut before = false;
     for f in walked_families() {
         let (lo, hi) = family_range(&h, f)?;
         let start = match &resume {
@@ -433,11 +436,28 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
             if header.owner_tenant != *t.as_bytes() || header.owner_namespace != *n.as_bytes() {
                 return Err(malformed());
             }
-            bytes = bytes.saturating_add(k.len()).saturating_add(v.len());
+            let size = k.len().saturating_add(v.len());
+            // SEAM-03 INV-MD-08: (S4.18 T2-1d L3) a page never passes `max_bytes`: a row that would push it past ends
+            // the page before it (it starts the next one), and a row that alone passes it can never be sent
+            if bytes.saturating_add(size) > max_bytes {
+                if rows.is_empty() {
+                    return Err(NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build());
+                }
+                before = true;
+                return Ok(false);
+            }
+            bytes = bytes.saturating_add(size);
             rows.push((k.to_vec(), v.to_vec()));
             Ok(rows.len() < limit && bytes < max_bytes)
         })
         .await?;
+        if before {
+            // resume after the last row carried: the refused row is examined again, first, on the next page
+            next = rows
+                .last()
+                .map(|(k, _)| Placement::HEADS_GROUPED.store_key(k.clone()));
+            break;
+        }
         if stopped.is_some() {
             next = stopped;
             break;

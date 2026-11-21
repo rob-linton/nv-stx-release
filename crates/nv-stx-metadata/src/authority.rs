@@ -444,6 +444,15 @@ pub enum ScopePurpose {
     LimitsAdmin = 19,
     Management = 4,
     MeteringReconcile = 9,
+    /// (B5-18 M1, design S1; SEAM-03 owner nv-stx5's and SEAM-14 owner nv-stx7's yes of 17 November 2026) The namespace
+    /// T1 audit sealer's scope ([`MetadataScope::for_audit_seal`]), built only from a kernel-minted audit-seal context
+    /// ([`OP_AUDIT_SEAL`]) and self-marked with its own CommitId. It reaches exactly the rows today's seal transaction
+    /// touches, in its own namespace: OutboxEvent `0x70` range reads inside one partition, the `audit-sealer`
+    /// OutboxConsumer `0x72` rows (get, and a compare-and-set forward at the revision this transaction read) and the T1
+    /// AuditBatch `0x90` rows (a range read inside one `(T1, partition)` and insert-if-absent). Every other family
+    /// (AuditStreamHead `0x91` included), every delete, overwrite, marker, unbounded or cross-partition range and
+    /// unchecked operation is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceAuditSeal = 33,
     /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; `RoleBindingRead`
     /// stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
     /// under a kernel-minted [`NamespaceAuthzReadGrant`] ([`MetadataScope::for_namespace_authz_read`]): its own
@@ -600,6 +609,13 @@ pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 /// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
 /// never publishes, deletes or reads as a request.
 pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+/// (B5-18 M1, SEAM-14 owner nv-stx7's yes of 17 November 2026, condition 2, pilot allocation) `AuditSeal` (0x7F02):
+/// internal, no `S3OperationId`; the operation of the kernel's storage-minted namespace audit-seal context
+/// (`mint_audit_seal_context`). Equal to the kernel's `op::AUDIT_SEAL`; the SEAM-07 §3.9 row is owed in the daily docs
+/// PR. A context of this operation opens only [`ScopePurpose::NamespaceAuditSeal`] ([`MetadataScope::for_audit_seal`],
+/// and [`MetadataScope::for_maintenance`] maps it there), and no other purpose opens for it (the gate checks the pair
+/// both ways).
+pub const OP_AUDIT_SEAL: OperationCode = OperationCode(0x7F02);
 /// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02 is
 /// held by #2873) `ScrubOpen` (0x7F03): internal, no `S3OperationId`; the operation of the kernel's storage-minted
 /// scrub-open context (`mint_scrub_open_context`), under which the parity scrub opens one sealed stripe member to verify
@@ -776,12 +792,17 @@ impl MetadataScope {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
     /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
-    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope.
+    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope,
+    /// or an audit-seal context ([`OP_AUDIT_SEAL`]), which opens only [`ScopePurpose::NamespaceAuditSeal`].
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
         // opens a request scope, so no publication, delete or write guard runs under it
         // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context opens no request scope either
-        if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) an audit-seal context opens no other purpose
+        if ctx.operation() == OP_PARITY_SCRUB
+            || ctx.operation() == OP_SCRUB_OPEN
+            || ctx.operation() == OP_AUDIT_SEAL
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
@@ -1033,6 +1054,8 @@ impl MetadataScope {
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
     /// never widens the request's namespace, principal or generations, so it reaches only records the request could.
     /// (S4.12b M3) A scrub context's (`OP_PARITY_SCRUB`) is the restricted [`ScopePurpose::ParityScrub`] instead.
+    /// (B5-18 M1) An audit-seal context's (`OP_AUDIT_SEAL`) is the restricted [`ScopePurpose::NamespaceAuditSeal`],
+    /// with no CommitId, so it commits no write ([`MetadataScope::for_audit_seal`] is the sealer's constructor).
     pub fn for_maintenance(ctx: &RequestContext, deadline: Deadline) -> Self {
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
         let mut parts = Self::parts_of(ctx);
@@ -1042,12 +1065,69 @@ impl MetadataScope {
         // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
         // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context, minted only by
         // `mint_scrub_open_context`, opens ParityScrub too and nothing else
-        let purpose = if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
-            ScopePurpose::ParityScrub
-        } else {
-            ScopePurpose::GcPlanning
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) likewise an audit-seal context, minted only by
+        // `mint_audit_seal_context`, opens only its own restricted purpose here, never GcPlanning
+        let purpose = match ctx.operation() {
+            OP_PARITY_SCRUB | OP_SCRUB_OPEN => ScopePurpose::ParityScrub,
+            OP_AUDIT_SEAL => ScopePurpose::NamespaceAuditSeal,
+            _ => ScopePurpose::GcPlanning,
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (B5-18 M1, design S1; SEAM-03 owner nv-stx5's and SEAM-14 owner nv-stx7's yes of 17 November 2026) The
+    /// [`ScopePurpose::NamespaceAuditSeal`] scope of one seal transaction: every field from the kernel-minted audit-seal
+    /// context `ctx` (its namespace, the storage instance's own service principal, policy generation and epoch), the
+    /// earlier of `deadline` and the context's, and `commit` its reconcile identity (self-marked: no PublicationMarker,
+    /// so no bucket is named). The store admits under it only the sealer's own rows ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is [`OP_AUDIT_SEAL`]: no other context opens this purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's audit-seal context), never from a request field
+    pub fn for_audit_seal(
+        ctx: &RequestContext,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        // SEAM-14 INV-AUZ-13: (nv-stx7's condition 3) NamespaceAuditSeal opens only for an audit-seal context
+        if ctx.operation() != OP_AUDIT_SEAL {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut parts = Self::parts_of(ctx);
+        parts.deadline = deadline.earliest(ctx.deadline());
+        let mut scope = Self::build(parts, ScopePurpose::NamespaceAuditSeal, Some(OP_AUDIT_SEAL));
+        scope.self_marked = Some(commit);
+        Ok(scope)
+    }
+
+    /// (B5-18 M1) A test scope of `purpose` carrying `operation`, self-marked with `commit`, in `tenant`'s `namespace`:
+    /// the gate's tests pair `NamespaceAuditSeal` with another operation and another purpose with [`OP_AUDIT_SEAL`],
+    /// which no product constructor builds; CP-019's tests (`test-doubles`) build the sealer's scope with it to prove
+    /// the value-ownership check of its decode site. Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_paired(
+        purpose: ScopePurpose,
+        operation: Option<OperationCode>,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            operation,
+        );
+        s.self_marked = Some(commit);
+        s
     }
 
     /// (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) The `HeldKeyMarker` scope of a
@@ -5945,7 +6025,7 @@ pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
 /// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
 pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 /// The UsageDelta family tag (S4.19 metering-on follow-up; the §3.4.4 row follows in the daily docs PR): one metered
-/// growth of an unlimited bucket, keyed by its commit.
+/// change of an unlimited bucket (a growth, or (M32) a decrement), keyed by its commit.
 pub const FAMILY_USAGE_DELTA: u8 = 0x64;
 
 /// (S4.19 T3) The SEAM-21 §3.3 scope of an escrow key, inside the transaction's own namespace: the namespace itself

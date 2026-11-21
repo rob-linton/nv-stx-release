@@ -1,0 +1,555 @@
+//! The checkpoint builder against a scripted `nv-stx.recovery.v1` host (the [`RecoveryCalls`] seam, as route.rs's tests
+//! script `MetadataForward`; the real socket path is storage's `recovery_host` test over CP-005's `serve_one`).
+//! - ALLOW: the exact request sequence and keys, every part within the bound and whole frames only (split, never
+//!   truncated), a proposal the pure acceptance function (`proposal::validate`, A1..A13) accepts against the stored
+//!   manifest, and the answer equal to the host's acceptance bytes; no `.seal` is ever put.
+//! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
+//!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
+//!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::cell::RefCell;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use nv_stx_backup::destination::DurabilityClass;
+use nv_stx_backup::proposal::{
+    AcceptanceInputs, BackupState, ManifestRead, PolicyView, Recount, SyncScope, validate,
+};
+use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
+use nv_stx_backup::snapshot::push_row;
+use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
+use nv_stx_backup::wire::{Barrier, Encryption, Manifest};
+
+use super::*;
+
+const ATTEMPT: [u8; 16] = [0xBA; 16];
+const CK: [u8; 16] = [0xC4; 16];
+const POLICY: [u8; 16] = [0xB1; 16];
+const REPO: [u8; 16] = [0xB2; 16];
+const TENANT: [u8; 16] = [0x7E; 16];
+const NS: [u8; 16] = [0x5E; 16];
+const LEASE: [u8; 16] = [0x1E; 16];
+const RELEASE: ArtifactDigest = ArtifactDigest([0x5A; 32]);
+/// A small inline bound (the manifest of five parts still fits), so a few frames need several parts.
+const INLINE: usize = 4096;
+const ACCEPTANCE: &[u8] = b"the host's signed acceptance bytes";
+
+fn ticket() -> Ticket {
+    Ticket {
+        attempt: ATTEMPT.to_vec(),
+        checkpoint_id: CK.to_vec(),
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        policy: POLICY.to_vec(),
+        policy_generation: 1,
+        repository: REPO.to_vec(),
+        seq: 1,
+        kind: 1,
+        base_seq: 1,
+        barrier: Some(Barrier {
+            barrier_ts: 100,
+            partitions: 1,
+            last_order: vec![5],
+        }),
+        prev: None,
+        snapshot_lease: LEASE.to_vec(),
+        builder_fence: 0,
+        encryption: Some(Encryption {
+            code: 0x0201,
+            key_version: 0,
+        }),
+        expires_at_tso_ms: 0,
+        profile_version: 0,
+        provider_profile_generation: 0,
+    }
+}
+
+fn build_body() -> Vec<u8> {
+    BuildCheckpointRequest {
+        policy: POLICY.to_vec(),
+        policy_generation: 1,
+        force_full: false,
+        operation_id: vec![0x0B; 16],
+    }
+    .encode_to_vec()
+}
+
+/// One §3.10.3 row frame of family `family` with a `value_len`-byte value tagged `tag`.
+fn frame(family: u8, value_len: usize, tag: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_row(&mut out, family, &[tag], &vec![tag; value_len]).unwrap();
+    out
+}
+
+fn page(frames: &[Vec<u8>], next: &[u8]) -> SnapshotPage {
+    SnapshotPage {
+        frames: frames.concat(),
+        next_cursor: next.to_vec(),
+        done: next.is_empty(),
+    }
+}
+
+/// The scripted host's receipt MAC (the kernel's is an in-memory per-attempt key).
+struct ToyMac;
+
+impl ReceiptMac for ToyMac {
+    fn mac(&self, input: &[u8]) -> [u8; 32] {
+        sha256(&[b"toy-attempt-key".as_slice(), input].concat())
+    }
+}
+
+fn scope() -> ReceiptScope {
+    let t = CheckpointTicket::try_from(&ticket()).unwrap();
+    ReceiptScope {
+        namespace: t.namespace,
+        repository: t.repository,
+        attempt: t.attempt,
+        seq: t.seq,
+    }
+}
+
+/// What the scripted host does on the `nth` (from 0) call of `method`.
+#[derive(Clone)]
+enum Fault {
+    /// A `RESPONSE` with this status.
+    Status(&'static str),
+    /// No `RESPONSE`.
+    NoAnswer(RequestError),
+}
+
+/// A scripted host: answers in the order storage's `recovery_methods` does, records every call, stores every put, and
+/// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
+struct Host {
+    pages: Vec<SnapshotPage>,
+    fault: Option<(u16, usize, Fault)>,
+    calls: RefCell<Vec<(u16, Vec<u8>)>>,
+    stored: RefCell<Vec<(String, Vec<u8>)>>,
+    leaf: EcdsaKeyPair,
+}
+
+impl Host {
+    fn new(pages: Vec<SnapshotPage>) -> Self {
+        Self {
+            pages,
+            fault: None,
+            calls: RefCell::default(),
+            stored: RefCell::default(),
+            leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
+        }
+    }
+    /// The leaf's DER SubjectPublicKeyInfo (the operator's trust anchor in the verify).
+    fn leaf_spki(&self) -> Vec<u8> {
+        [P256_SPKI_PREFIX.as_slice(), self.leaf.public_key().as_ref()].concat()
+    }
+    fn failing(mut self, method: u16, nth: usize, f: Fault) -> Self {
+        self.fault = Some((method, nth, f));
+        self
+    }
+    fn methods(&self) -> Vec<u16> {
+        self.calls.borrow().iter().map(|(m, _)| *m).collect()
+    }
+    fn bodies(&self, method: u16) -> Vec<Vec<u8>> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| *m == method)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+}
+
+impl RecoveryCalls for Host {
+    fn call(&self, method: u16, body: &[u8]) -> Result<Reply, RequestError> {
+        let nth = self.methods().iter().filter(|m| **m == method).count();
+        self.calls.borrow_mut().push((method, body.to_vec()));
+        if let Some((m, n, f)) = &self.fault
+            && *m == method
+            && *n == nth
+        {
+            return match f {
+                Fault::Status(code) => Ok(Reply {
+                    status: (*code).to_owned(),
+                    body: Vec::new(),
+                }),
+                Fault::NoAnswer(e) => Err(e.clone()),
+            };
+        }
+        let ok = |body: Vec<u8>| {
+            Ok(Reply {
+                status: String::new(),
+                body,
+            })
+        };
+        match method {
+            OPEN_CHECKPOINT => ok(ticket().encode_to_vec()),
+            READ_SNAPSHOT => ok(self.pages[nth].encode_to_vec()),
+            PUT_REPOSITORY_OBJECT => {
+                let r = PutRepositoryObjectRequest::decode(body).unwrap();
+                let size = r.bytes.len() as u64;
+                let sha: [u8; 32] = r.sha256.clone().try_into().unwrap();
+                let mac = ToyMac.mac(&mac_input(&scope(), &r.key, size, &sha, None));
+                self.stored.borrow_mut().push((r.key.clone(), r.bytes));
+                ok(Receipt {
+                    key: r.key,
+                    size,
+                    sha256: r.sha256,
+                    etag: "\"e\"".into(),
+                    durability: 1,
+                    binding_mac: mac.to_vec(),
+                    ..Receipt::default()
+                }
+                .encode_to_vec())
+            }
+            SIGN_MANIFEST => {
+                let r = SignManifestRequest::decode(body).unwrap();
+                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                let m = Manifest::decode(r.manifest_body.as_slice()).unwrap();
+                let digest = manifest::commitment(&manifest::strip(&m), &sha256);
+                let sig = self
+                    .leaf
+                    .sign(
+                        &SystemRandom::new(),
+                        &manifest::manifest_signing_input(&digest),
+                    )
+                    .unwrap();
+                ok(SignManifestAnswer {
+                    alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
+                    signer_spki_sha256: sha256(&self.leaf_spki()).to_vec(),
+                    signature: sig.as_ref().to_vec(),
+                    chain: vec![b"leaf DER".to_vec(), b"CA DER".to_vec()],
+                }
+                .encode_to_vec())
+            }
+            PROPOSE_CHECKPOINT => ok(ACCEPTANCE.to_vec()),
+            ABANDON_CHECKPOINT => ok(Vec::new()),
+            m => panic!("unexpected host method {m:#06x}"),
+        }
+    }
+}
+
+/// Three frames, then two: with [`INLINE`], two frames fit a part and a third does not.
+fn five_frames() -> (Vec<Vec<u8>>, Vec<SnapshotPage>) {
+    let f: Vec<Vec<u8>> = (1..=5).map(|i| frame(0x01, 1_800, i)).collect();
+    let pages = vec![page(&f[..3], b"cursor-1"), page(&f[3..], b"")];
+    (f, pages)
+}
+
+const CK_HEX: &str = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
+
+#[test]
+fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptance() {
+    assert_eq!(part_bound(INLINE_MAX_DEFAULT), 128 * 1024);
+    assert_eq!(part_bound(4 << 20), 960 * 1024);
+    let (frames, pages) = five_frames();
+    let host = Host::new(pages);
+    let answer = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE).unwrap();
+    // the DISPATCH's answer is the host's acceptance, verbatim
+    assert_eq!(answer, ACCEPTANCE);
+    assert_eq!(
+        host.methods(),
+        [
+            OPEN_CHECKPOINT,
+            READ_SNAPSHOT,
+            READ_SNAPSHOT,
+            PUT_REPOSITORY_OBJECT,
+            PUT_REPOSITORY_OBJECT,
+            PUT_REPOSITORY_OBJECT,
+            PUT_REPOSITORY_OBJECT,
+            SIGN_MANIFEST,
+            PUT_REPOSITORY_OBJECT,
+            PROPOSE_CHECKPOINT,
+        ]
+    );
+    // OpenCheckpoint names the dispatch's policy and generation; the cursors follow the pages
+    let open = OpenCheckpointRequest::decode(&*host.bodies(OPEN_CHECKPOINT)[0]).unwrap();
+    assert_eq!((open.policy, open.policy_generation), (POLICY.to_vec(), 1));
+    let cursors: Vec<Vec<u8>> = host
+        .bodies(READ_SNAPSHOT)
+        .iter()
+        .map(|b| ReadSnapshotRequest::decode(b.as_slice()).unwrap().cursor)
+        .collect();
+    assert_eq!(cursors, [Vec::new(), b"cursor-1".to_vec()]);
+    // the owner's per-attempt keys, in order; never a .seal
+    let stored = host.stored.borrow().clone();
+    let keys: Vec<&str> = stored.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            format!("snap/0000000000000001-{CK_HEX}/00000000.sp"),
+            format!("snap/0000000000000001-{CK_HEX}/00000001.sp"),
+            format!("snap/0000000000000001-{CK_HEX}/00000002.sp"),
+            format!("inv/0000000000000001-{CK_HEX}/00000000.iv"),
+            format!("ckpt/0000000000000001-{CK_HEX}.mf"),
+        ]
+    );
+    assert!(keys.iter().all(|k| !k.ends_with(".seal")));
+    // every object within the bound; the parts' bodies are whole frames, in order, and together every frame once
+    let mut bodies = Vec::new();
+    for (key, bytes) in &stored {
+        assert!(bytes.len() <= INLINE, "{key}: {} bytes", bytes.len());
+        let c = container::decode(bytes, &sha256).unwrap();
+        if key.starts_with("snap/") {
+            assert_eq!(c.header.kind, ObjectKind::SnapshotPart);
+            assert!(snapshot::rows(&c.body).is_some(), "{key}: whole frames");
+            bodies.push(c.body);
+        }
+    }
+    assert_eq!(
+        bodies,
+        [
+            frames[..2].concat(),
+            frames[2..4].concat(),
+            frames[4].clone()
+        ]
+    );
+    assert_eq!(bodies.concat(), frames.concat(), "split, never truncated");
+    // the proposal: an independent check by the pure acceptance function over the stored manifest
+    let wire = Proposal::decode(&*host.bodies(PROPOSE_CHECKPOINT)[0]).unwrap();
+    let p = CheckpointProposal::try_from(&wire).unwrap();
+    let t = CheckpointTicket::try_from(&ticket()).unwrap();
+    let (mf_key, mf_bytes) = stored.last().unwrap().clone();
+    assert_eq!(p.manifest.key, mf_key);
+    let c = container::decode(&mf_bytes, &sha256).unwrap();
+    assert_eq!(c.header.kind, ObjectKind::Manifest);
+    // S4.18 T2-1d-3a: the manifest put carries the trailer storage's leaf answered for exactly the body SignManifest
+    // carried, and it verifies against the leaf as the trust anchor (the placeholder trailer is gone)
+    let signed = SignManifestRequest::decode(&*host.bodies(SIGN_MANIFEST)[0]).unwrap();
+    assert_eq!(signed.manifest_body, c.body);
+    let anchor = TrustAnchor::from_spki_der(&host.leaf_spki()).unwrap();
+    let v = verify_object(&mf_bytes, &anchor, &crate::trust_anchor::AwsLc).unwrap();
+    assert!(v.signed);
+    // PRESERVE of the oracle: another key as the anchor refuses the same bytes
+    let other = Host::new(Vec::new());
+    let wrong = TrustAnchor::from_spki_der(&other.leaf_spki()).unwrap();
+    assert!(verify_object(&mf_bytes, &wrong, &crate::trust_anchor::AwsLc).is_err());
+    let read = ManifestRead {
+        sha256: sha256(&mf_bytes),
+        body: Manifest::decode(c.body.as_slice()).unwrap(),
+    };
+    let t_repo = t.repository;
+    let state = BackupState {
+        builder_fence: 0,
+        accepted: None,
+        open: Some(t.clone()),
+    };
+    let policy = PolicyView {
+        policy: t.policy,
+        generation: 1,
+        repository: t_repo,
+        repository_namespace: t.namespace,
+        active: true,
+        sync_scope: SyncScope::None,
+        encryption: BackupEncryption::None,
+        durability: DurabilityClass::DestinationCommitted,
+    };
+    let inputs = AcceptanceInputs {
+        admitted_session: true,
+        admitted_release: RELEASE,
+        tenant: t.tenant,
+        namespace: t.namespace,
+        state: &state,
+        policy: &policy,
+        profile_version: 0,
+        provider_profile_generation: 0,
+        lease_active: true,
+        protection_generation_at_barrier: None,
+        manifest: Some(&read),
+        recount: Recount {
+            records: 0,
+            stored_bytes: 0,
+        },
+        needed_keys: &[],
+        mac: &ToyMac,
+        sha256: &sha256,
+    };
+    assert_eq!(validate(&p, &inputs), Ok(()));
+    assert_eq!(p.snapshot_parts.len(), 3);
+    assert_eq!(p.manifest_readback.read_after_receipt_index, 3);
+    // PRESERVE of the oracle: the same proposal under another attempt's MAC is refused (A8)
+    struct OtherMac;
+    impl ReceiptMac for OtherMac {
+        fn mac(&self, input: &[u8]) -> [u8; 32] {
+            sha256(input)
+        }
+    }
+    let other = AcceptanceInputs {
+        mac: &OtherMac,
+        ..inputs
+    };
+    assert!(validate(&p, &other).is_err());
+}
+
+#[test]
+fn deny_a_read_snapshot_refusal_abandons_then_answers_its_code() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(READ_SNAPSHOT, 1, Fault::Status("ERR_SNAPSHOT_EXPIRED"));
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_SNAPSHOT_EXPIRED")
+    );
+    assert_eq!(
+        host.methods(),
+        [
+            OPEN_CHECKPOINT,
+            READ_SNAPSHOT,
+            READ_SNAPSHOT,
+            ABANDON_CHECKPOINT
+        ]
+    );
+    let a = AbandonCheckpointRequest::decode(&*host.bodies(ABANDON_CHECKPOINT)[0]).unwrap();
+    assert_eq!(a.attempt, ATTEMPT.to_vec());
+    assert!(host.stored.borrow().is_empty(), "nothing put");
+}
+
+#[test]
+fn deny_a_put_refusal_abandons_and_proposes_nothing() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PUT_REPOSITORY_OBJECT,
+        1,
+        Fault::Status("BAK_REPOSITORY_INTEGRITY"),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("BAK_REPOSITORY_INTEGRITY")
+    );
+    let methods = host.methods();
+    assert_eq!(methods.last(), Some(&ABANDON_CHECKPOINT));
+    assert!(!methods.contains(&PROPOSE_CHECKPOINT));
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|m| **m == PUT_REPOSITORY_OBJECT)
+            .count(),
+        2,
+        "no put after the refused one"
+    );
+}
+
+/// S4.18 T2-1d-3a DENY: a `SignManifest` refusal (storage without its leaf key) abandons the attempt; no manifest is
+/// put (never an unsigned or placeholder-signed one) and nothing is proposed.
+#[test]
+fn deny_a_sign_manifest_refusal_abandons_with_no_manifest_put() {
+    let (_, pages) = five_frames();
+    let host =
+        Host::new(pages).failing(SIGN_MANIFEST, 0, Fault::Status("ERR_FEATURE_NOT_INSTALLED"));
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_FEATURE_NOT_INSTALLED")
+    );
+    let methods = host.methods();
+    assert_eq!(methods.last(), Some(&ABANDON_CHECKPOINT));
+    assert!(!methods.contains(&PROPOSE_CHECKPOINT));
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| !k.ends_with(".mf")),
+        "no manifest put"
+    );
+}
+
+#[test]
+fn deny_a_single_frame_over_the_bound_is_refused_with_nothing_put() {
+    let host = Host::new(vec![page(&[frame(0x01, INLINE, 1)], b"")]);
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_LIMIT_EXCEEDED")
+    );
+    assert_eq!(
+        host.methods(),
+        [OPEN_CHECKPOINT, READ_SNAPSHOT, ABANDON_CHECKPOINT]
+    );
+    // PRESERVE: the same frame under the default bound is one part
+    let host = Host::new(vec![page(&[frame(0x01, INLINE, 1)], b"")]);
+    assert_eq!(
+        dispatch(
+            BUILD_CHECKPOINT,
+            &build_body(),
+            RELEASE,
+            &host,
+            INLINE_MAX_DEFAULT
+        ),
+        Ok(ACCEPTANCE.to_vec())
+    );
+}
+
+#[test]
+fn deny_a_record_directory_row_is_planned_with_nothing_put() {
+    let host = Host::new(vec![page(&[frame(FAMILY_RECORD_DIRECTORY, 8, 1)], b"")]);
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_FEATURE_PLANNED")
+    );
+    assert_eq!(
+        host.methods(),
+        [OPEN_CHECKPOINT, READ_SNAPSHOT, ABANDON_CHECKPOINT]
+    );
+}
+
+#[test]
+fn deny_a_proposal_with_no_answer_is_outcome_unknown_and_abandons_nothing() {
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::NoAnswer(RequestError::Timeout),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(host.methods().last(), Some(&PROPOSE_CHECKPOINT));
+    // PRESERVE: a host refusal of the proposal abandons
+    let (_, pages) = five_frames();
+    let host = Host::new(pages).failing(
+        PROPOSE_CHECKPOINT,
+        0,
+        Fault::Status("ERR_FAILED_PREREQUISITE"),
+    );
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_FAILED_PREREQUISITE")
+    );
+    assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+}
+
+#[test]
+fn deny_an_open_refusal_answers_its_code_and_abandons_nothing() {
+    let host =
+        Host::new(Vec::new()).failing(OPEN_CHECKPOINT, 0, Fault::Status("ERR_CONCEALED_NOT_FOUND"));
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_CONCEALED_NOT_FOUND")
+    );
+    assert_eq!(host.methods(), [OPEN_CHECKPOINT]);
+}
+
+#[test]
+fn another_method_or_a_malformed_body_calls_no_host_method() {
+    let host = Host::new(Vec::new());
+    for m in [0x0299, OPEN_CHECKPOINT, 0x0101] {
+        assert_eq!(
+            dispatch(m, &build_body(), RELEASE, &host, INLINE),
+            Err(NO_METHOD_STATUS),
+            "{m:#06x}"
+        );
+    }
+    // no policy, or an all-zero one
+    for body in [
+        Vec::new(),
+        BuildCheckpointRequest {
+            policy: vec![0; 16],
+            ..BuildCheckpointRequest::default()
+        }
+        .encode_to_vec(),
+        vec![0xFF, 0xFF],
+    ] {
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &body, RELEASE, &host, INLINE),
+            Err("ERR_MALFORMED_MESSAGE")
+        );
+    }
+    assert!(host.methods().is_empty());
+}
