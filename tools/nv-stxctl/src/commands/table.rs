@@ -1221,7 +1221,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--seq", "checkpoint_seq"),
             Arg::req("--trust-anchor", "spki_base64"),
         ],
-        "Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating).",
+        "Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.",
     ),
     node(
         "logout",

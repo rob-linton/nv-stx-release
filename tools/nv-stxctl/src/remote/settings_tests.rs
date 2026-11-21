@@ -11,8 +11,8 @@ use nv_stx_mgmt_api::route::{self, BodyKind, IdempotencyRule, Method, ROUTES, Re
 
 use super::*;
 use crate::remote::{
-    BACKUP_POLICY_MAX_BYTES, BACKUP_VERIFY_MAX_BYTES, BUCKET_INTEGRITY_MAX_BYTES, EXIT_USAGE,
-    TIME_POLICY_MAX_BYTES, get_target, installation_request,
+    BACKUP_POLICY_MAX_BYTES, BACKUP_VERIFY_MAX_BYTES, BUCKET_INTEGRITY_MAX_BYTES, EXIT_INTEGRITY,
+    EXIT_USAGE, TIME_POLICY_MAX_BYTES, get_target, installation_request,
 };
 
 const BK: &str = "bk_00000000000000000000000001";
@@ -1071,9 +1071,15 @@ fn s219_slice16_allow_all_seven_served_at_cluster_authority() {
             "{w:?}: {:?}",
             profile::parse(&v, &no_env).err()
         );
-        let (code, out, err, head, _) = run_full(&w, json_response(200, "{\"ok\":true}"));
+        // the verify's answer is a verify answer: it exits 0 only on `"verified": true` (the XO's MAJOR ruling)
+        let answer = if w.get(2) == Some(&"verify") {
+            "{\"verified\":true,\"refused\":[]}"
+        } else {
+            "{\"ok\":true}"
+        };
+        let (code, out, err, head, _) = run_full(&w, json_response(200, answer));
         assert_eq!(code, 0, "{w:?}: {err}");
-        assert_eq!(out.trim_end(), "{\"ok\":true}", "{w:?}");
+        assert_eq!(out.trim_end(), answer, "{w:?}");
         assert!(
             head.starts_with(&format!("{line} HTTP/1.1\r\n")),
             "{w:?}: {head}"
@@ -1362,4 +1368,36 @@ fn s219_slice16_the_bounds_are_the_rows() {
     let n = body.unwrap().len();
     assert_eq!(n, 172);
     assert!(n <= BACKUP_VERIFY_MAX_BYTES, "{n}");
+}
+
+/// XO ruling (MAJOR, 21 November 2026): a backup verification that did not verify never reads as success to a script.
+/// `"verified": true` exits 0; `"verified": false` is the integrity exit 14, and so is an answer that does not say
+/// `true` (absent, not a bool), fail closed. The body is still printed either way.
+#[test]
+fn s219_slice16_verify_exits_14_unless_the_answer_says_verified_true() {
+    let verify = verbs()[6].clone();
+    let (code, out, err, _, _) = run_full(
+        &verify,
+        json_response(200, r#"{"verified":true,"refused":[]}"#),
+    );
+    assert_eq!(code, 0, "verified:true is success: {err}");
+    assert!(out.contains("\"verified\":true"), "{out}");
+    let (code, out, err, _, _) = run_full(
+        &verify,
+        json_response(200, r#"{"verified":false,"refused":["sig"]}"#),
+    );
+    assert_eq!(
+        code, EXIT_INTEGRITY,
+        "verified:false is the integrity exit: {out} {err}"
+    );
+    assert_eq!(EXIT_INTEGRITY, 14);
+    assert!(
+        out.contains("\"verified\":false"),
+        "the answer is still printed: {out}"
+    );
+    assert!(err.contains("backup verification failed"), "{err}");
+    for body in [r#"{"refused":[]}"#, r#"{"verified":"true"}"#, "not json"] {
+        let (code, _, err, _, _) = run_full(&verify, json_response(200, body));
+        assert_eq!(code, EXIT_INTEGRITY, "{body}: {err}");
+    }
 }

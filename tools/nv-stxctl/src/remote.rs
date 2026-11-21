@@ -319,7 +319,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      bucket integrity set --namespace <namespace_id> --bucket-id <bucket_id> --file <integrity.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; --if-match the revision `bucket integrity show` answered; key generated when absent)\n          \
      namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
-     namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key)\n          \
+     namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -590,6 +590,18 @@ pub(crate) const EXIT_USAGE: u8 = 2;
 pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
+/// Exit 14: integrity failure (`cli-exit-codes.v1.toml`); `namespace backup-policies verify`'s answer when the
+/// checkpoint did not verify.
+pub(crate) const EXIT_INTEGRITY: u8 = 14;
+
+/// `namespace backup-policies verify`'s 2xx answer passed only if it holds `"verified": true` (fail closed: false,
+/// absent, not a bool or not JSON is a failed verification).
+fn verify_passed(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("verified").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
 /// Connect, read and write deadline.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The response byte cap: a 1 MiB body (the support bundle's bound, G2-R5) plus its head.
@@ -5718,6 +5730,15 @@ pub(crate) fn run_paced(
                 None => print_body(r, &body, out),
             }
             if (200..300).contains(&status) {
+                // S2.19 C16 (XO ruling, MAJOR): a backup verification that did not verify never reads as success to
+                // a script. Only `"verified": true` exits 0; false, absent or not a bool is the integrity exit.
+                if matches!(command, Command::BackupPolicyVerify { .. }) && !verify_passed(&body) {
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: backup verification failed (the answer's `verified` is not true)"
+                    );
+                    return EXIT_INTEGRITY;
+                }
                 0
             } else {
                 let _ = writeln!(err, "HTTP {status}");
