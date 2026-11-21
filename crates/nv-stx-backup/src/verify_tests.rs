@@ -391,10 +391,28 @@ fn keys_map_to_their_kinds_and_sequences() {
     ] {
         assert_eq!(key_kind(bad), None, "{bad}");
     }
-    assert_eq!(
-        key_kind("rec/ab/x.rc"),
-        Some((ObjectKind::DataRecord, None, None))
-    );
+    // S4.18 T2-1e (R-e2): a DataRecord lives in parts under its record's key; the part-less §3.10.1 form names none
+    let rid = [0xAB, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F];
+    let key = data_record_key(&rid, 0x12);
+    assert_eq!(key, "rec/ab/ab01000000000000000000000000007f/00000012.rc");
+    assert_eq!(key_kind(&key), Some((ObjectKind::DataRecord, None, None)));
+    assert_eq!(data_record_of(&key), Some((rid, 0x12)));
+    for bad in [
+        "rec/ab/x.rc",
+        "rec/ab/ab01000000000000000000000000007f.rc",
+        // a fan-out segment that is not the ID's first two digits
+        "rec/ac/ab01000000000000000000000000007f/00000012.rc",
+        // uppercase, short, zero or misformatted parts
+        "rec/AB/AB01000000000000000000000000007F/00000012.rc",
+        "rec/ab/ab01/00000012.rc",
+        "rec/00/00000000000000000000000000000000/00000000.rc",
+        "rec/ab/ab01000000000000000000000000007f/12.rc",
+        "rec/ab/ab01000000000000000000000000007f/00000012.rx",
+        "rec/ab/ab01000000000000000000000000007f/00000012.rc/x",
+    ] {
+        assert_eq!(key_kind(bad), None, "{bad}");
+        assert_eq!(data_record_of(bad), None, "{bad}");
+    }
 }
 
 /// The seal the storage kernel stores (S4.18 T2-1d-3a): an `NXBK` kind-8 container at `seq` whose body is the

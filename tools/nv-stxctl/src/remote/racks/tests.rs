@@ -1636,6 +1636,9 @@ fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+// S2.19 slice 15: the bucket plugin-binding verbs, beside this module's TLS fixture and helpers
+#[path = "../plugin_bindings_tests.rs"]
+mod plugin_bindings_tests;
 // ------------------------------------------------------------------------------------------------ S2.19 slice 13
 
 const ND13: &str = "nd_00000000000000000000000001";
@@ -2570,3 +2573,8 @@ fn s219_slice13_the_ingress_group_bound_is_the_rows() {
 // S2.19 slice 14: the limits verbs' tests share this module's TLS fixture and helpers
 #[path = "../limits_tests.rs"]
 mod limits_tests;
+
+/// S2.19 slice 16: the time policy, bucket integrity and backup policy verbs (their own file, with this module's TLS
+/// fixture and helpers).
+#[path = "../settings_tests.rs"]
+mod settings_tests;

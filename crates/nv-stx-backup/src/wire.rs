@@ -222,6 +222,11 @@ pub struct Ticket {
     pub profile_version: u64,
     #[prost(uint64, tag = "18")]
     pub provider_profile_generation: u64,
+    /// (S4.18 T2-1e-1b) The largest repository object the host's `PutRepositoryObject` takes, `min(960 KiB, B4)`, which
+    /// bounds every part and `FetchRecords` chunk CP-005 sends (refused past it, never truncated); answered by the host's
+    /// `OpenCheckpoint` only, never part of the kernel's ticket. 0: not named.
+    #[prost(uint32, tag = "19")]
+    pub object_max: u32,
 }
 
 /// `ReadSnapshot` (`0x0214`) request: the next page of the ticket's snapshot after `cursor` (empty: the start).
@@ -244,6 +249,59 @@ pub struct SnapshotPage {
     pub next_cursor: Vec<u8>,
     #[prost(bool, tag = "3")]
     pub done: bool,
+    /// (S4.18 T2-1e) One per live RecordDirectory `0x22` row the page's frames carry (top level or grouped), in frame
+    /// order.
+    #[prost(message, repeated, tag = "4")]
+    pub records: Vec<SnapshotRecord>,
+}
+
+/// (S4.18 T2-1e) One record a snapshot page names: its ID, its `stored_length` and the opaque `record_ref` CP-005 passes
+/// back to `FetchRecords`. The image length is not known here (the SEAM-24 owner's ruling): the first `FetchRecords`
+/// answer carries it.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SnapshotRecord {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stored_length: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub record_ref: Vec<u8>,
+}
+
+/// `FetchRecords` (`0x0216`) request (S4.18 T2-1e): `max_len` bytes of the record image `record_ref` names, from
+/// `offset` (offsets run in order from 0).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub attempt: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub record_ref: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub offset: u64,
+    #[prost(uint32, tag = "4")]
+    pub max_len: u32,
+}
+
+/// The `FetchRecords` answer: the chunk of the record image at `offset`, the image's length (every answer) and its
+/// SHA-256 (the last chunk's answer only; empty otherwise). (S4.18 T2-1e-1b) Every answer also repeats the two fields of
+/// the record's inventory entry the kernel took from the record it read and CP-005 cannot know without decoding it: its
+/// SEAM-02 encryption code and its security domain.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsAnswer {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub bytes: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub image_len: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub image_sha256: Vec<u8>,
+    #[prost(uint32, tag = "6")]
+    pub representation: u32,
+    #[prost(bytes = "vec", tag = "7")]
+    pub security_domain: Vec<u8>,
 }
 
 /// `PutRepositoryObject` request (S4.18 T2-1c, the loopback put): one repository object under the attempt's prefix,
@@ -601,6 +659,7 @@ impl From<&CheckpointTicket> for Ticket {
             expires_at_tso_ms: t.expires_at_tso_ms,
             profile_version: t.profile_version,
             provider_profile_generation: t.provider_profile_generation,
+            object_max: 0,
         }
     }
 }

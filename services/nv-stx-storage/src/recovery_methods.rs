@@ -1,6 +1,8 @@
 //! S4.18 T2-1c: storage's [`RecoveryMethods`], the host side of `nv-stx.recovery.v1`'s `REQUEST`s (SEAM-24 §3.6). The
-//! kernel serves five of the family's host methods; the other four (`Renew`, `ReadEvents`, `ReadKeysAtBarrier`,
-//! `FetchRecords`) are answered `ERR_FEATURE_PLANNED` (S4.18 slice e). Every refusal before a write writes nothing.
+//! kernel serves seven of the family's host methods; the other three (`Renew`, `ReadEvents`, `ReadKeysAtBarrier`) are
+//! answered `ERR_FEATURE_PLANNED` (later S4.18 slices). Every refusal before a write writes nothing. Backups cover
+//! unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption profiles are
+//! refused until slice e-2.
 //!
 //! - **`OpenCheckpoint` (0x0211)** adopts the ticket the kernel already opened (T2-1d's `POST N/backups`, builder fence
 //!   0, through `open_backup_ticket`); it never opens one. CP-005 names a policy only: the namespace is the one the
@@ -8,14 +10,18 @@
 //!   namespace's open one, read now. A policy the kernel opened nothing for, a closed ticket or one of another
 //!   namespace is the concealed `ERR_CONCEALED_NOT_FOUND`; a policy generation or builder fence other than the ticket's
 //!   is `ERR_REVISION_CONFLICT`. The adopt draws the attempt's in-memory MAC key ([`seal::AttemptMac`]) and holds the
-//!   attempt; an identical resend answers the same ticket under the same key. XO R6 (live `0x22`, non-`none`
-//!   `0xC0`/`0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
+//!   attempt; an identical resend answers the same ticket under the same key. XO R6 as narrowed by T2-1e-1 (a live
+//!   encrypted, keyed or striped `0x22`, a non-`none` `0xC0`, any `0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
 //!   no ticket of such a namespace exists to adopt and the adopt adds no second check.
 //! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
 //!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
 //!   `max_body`; a single row past it is `ERR_LIMIT_EXCEEDED`, never sent). Its cursor is tagged under the attempt's
-//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt.
-//! - **`PutRepositoryObject` (0x0219)**: [`crate::exec::repository_write`].
+//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt. (S4.18 T2-1e) The page's
+//!   `records` name each live RecordDirectory row it carries (CP-019 carries them without placements, R-e6), each with
+//!   a `record_ref` tagged under the attempt's key ([`seal::record_ref`]).
+//! - **`FetchRecords` (0x0216)**, S4.18 T2-1e: [`fetch`] (nv-stx6's SEAM-16 C1-C9).
+//! - **`PutRepositoryObject` (0x0219)**: [`crate::exec::repository_write`]; (S4.18 T2-1e) a `rec/` part only through
+//!   [`fetch::check_part`] (nv-stx6's C10-C11, nv-stx7's S1-S6).
 //! - **`SignManifest` (0x021A)**, S4.18 T2-1d-3a (the SEAM-24 owner's ruling and nv-stx6's SEAM-16 conditions of 17
 //!   November 2026): 0x0219's body limits (`HARD_MAX_BODY`, the manifest within the object bound), an attempt the kernel
 //!   holds open (else concealed), no signature without the svc leaf (`ERR_FEATURE_NOT_INSTALLED`), a body that
@@ -49,6 +55,7 @@
 //!
 //! Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
 
+pub(crate) mod fetch;
 pub(crate) mod port;
 pub(crate) mod seal;
 
@@ -56,17 +63,19 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use nv_stx_backup::container::{self, ObjectKind};
+use nv_stx_backup::inventory::ServedSet;
 use nv_stx_backup::proposal::{
     BakCode, BakRefusal, CheckpointProposal, CheckpointTicket, ManifestRead, MdReads,
 };
 use nv_stx_backup::receipt::ReceiptMac;
 use nv_stx_backup::recovery_family::{
-    ABANDON_CHECKPOINT, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT, PUT_REPOSITORY_OBJECT, READ_SNAPSHOT,
-    SIGN_MANIFEST,
+    ABANDON_CHECKPOINT, FETCH_RECORDS, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT, PUT_REPOSITORY_OBJECT,
+    READ_SNAPSHOT, SIGN_MANIFEST,
 };
 use nv_stx_backup::wire::{
-    AbandonCheckpointRequest, Acceptance, OpenCheckpointRequest, Proposal, ReadSnapshotRequest,
-    Receipt, RepositoryDescriptor, SignManifestRequest, SnapshotPage, Ticket,
+    AbandonCheckpointRequest, Acceptance, FetchRecordsAnswer, FetchRecordsRequest,
+    OpenCheckpointRequest, Proposal, ReadSnapshotRequest, Receipt, RepositoryDescriptor,
+    SignManifestRequest, SnapshotPage, SnapshotRecord, Ticket,
 };
 use nv_stx_cp_019_tikv_metadata::backup_accept::{
     CheckpointAccept, CheckpointAcceptance, ends_attempt,
@@ -82,7 +91,7 @@ use nv_stx_types::scope::NamespaceScope;
 use prost::Message as _;
 
 use crate::exec::repository_write::{
-    AttemptBinding, OpenAttempts, PutInput, check_request, key_seq, object_bound,
+    AttemptBinding, KeyScope, OpenAttempts, PutInput, check_request, key_seq, object_bound,
 };
 use crate::recovery_host::RecoveryMethods;
 
@@ -96,8 +105,14 @@ pub(crate) const PAGE_BYTES: usize = 192 * 1024;
 /// How many signed acceptances are kept for an identical resend.
 pub(crate) const REPLAY_KEPT: usize = 64;
 
-/// One snapshot page: its rows (MD key and value bytes, in key order) and the next page's start key.
-pub(crate) type SnapshotRows = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
+/// One snapshot page: its rows (MD key and value bytes, in key order), the next page's start key and (S4.18 T2-1e) the
+/// live records among the rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotRows {
+    pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) next: Option<Vec<u8>>,
+    pub(crate) records: Vec<nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord>,
+}
 
 /// SHA-256 (the workspace crypto provider; the kernel takes no crypto edge).
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
@@ -107,6 +122,54 @@ pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
 }
 
 /// A digest's lowercase hex, for logs (a manifest digest; never a body or key byte).
+/// (S4.18 T2-1e, nv-stx7's S6) What one `rec/` put came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecOutcome {
+    /// A new part was published.
+    Written,
+    /// The key already held these exact bytes: nothing published, the receipt answered again.
+    IdempotentIdentical,
+    /// Refused under the named condition (S1, S2, S3, V1, V3' or `put` for the writer's own refusal).
+    Refused(&'static str),
+}
+
+impl core::fmt::Display for RecOutcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Written => f.write_str("written"),
+            Self::IdempotentIdentical => f.write_str("idempotent_identical"),
+            Self::Refused(c) => write!(f, "refused({c})"),
+        }
+    }
+}
+
+/// (nv-stx7's S6) The one line of a `rec/` put's outcome: the principal, the ticket (attempt and checkpoint), the
+/// repository, the record, the part and the object's SHA-256, never a byte of it. A written part's SEAM-18 audit is the
+/// backup-writer publication's own (E10 `metering.evidence` and E11 `audit.required`, in its commit transaction, from
+/// S4.18 T2-1c); a refusal publishes nothing, and no registered audit kind names a refused `rec/` part (a new kind is a
+/// new SEAM-18 code, out of this slice's scope), so a refusal is this tracing line only, at warn.
+fn rec_outcome(
+    b: &AttemptBinding,
+    repository: &[u8; 16],
+    record_id: &[u8; 16],
+    part: u32,
+    digest: &[u8; 32],
+    outcome: RecOutcome,
+) {
+    let (principal, attempt, checkpoint) = (&b.ticket.principal, &b.attempt, &b.checkpoint);
+    let (repository, record, digest) = (hex(repository), hex(record_id), hex(digest));
+    match outcome {
+        RecOutcome::Refused(_) => tracing::warn!(
+            ?principal, ?attempt, ?checkpoint, %repository, %record, part, %digest, %outcome,
+            "recovery: a rec/ part"
+        ),
+        _ => tracing::info!(
+            ?principal, ?attempt, ?checkpoint, %repository, %record, part, %digest, %outcome,
+            "recovery: a rec/ part"
+        ),
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -115,11 +178,23 @@ fn hex(b: &[u8]) -> String {
 pub(crate) trait RepositoryPut: Send + Sync {
     /// The engine's inline bound (B4), which bounds the object with 960 KiB.
     fn inline_max(&self) -> u64;
-    /// Stores `input` for the open `binding`.
+    /// Stores `input` for the open `binding`: its receipt, and whether the key already held these bytes (an
+    /// idempotent replay: nothing published).
     ///
     /// # Errors
     /// The answer's registered code.
-    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode>;
+    fn put_stored(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode>;
+    /// [`Self::put_stored`]'s receipt.
+    ///
+    /// # Errors
+    /// As [`Self::put_stored`].
+    fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+        self.put_stored(binding, input).map(|(r, _)| r)
+    }
 }
 
 /// The checkpoint's metadata and readback, as the session thread calls them (blocking; the product's is
@@ -175,6 +250,27 @@ pub(crate) trait CheckpointPort: RepositoryPut {
     /// # Errors
     /// The transaction's registered code (nothing written).
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode>;
+    /// (S4.18 T2-1e, V1) Storage's own development switch: `FetchRecords` and `rec/` only then.
+    fn development(&self) -> bool;
+    /// (S4.18 T2-1e) CP-019's RecordDirectory row at stored `key` of `b`'s snapshot at its barrier, placements
+    /// included (`backup_record_at`); `None` when none is stored there.
+    ///
+    /// # Errors
+    /// The read's registered code; a fenced lease is `ERR_SNAPSHOT_EXPIRED`.
+    fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>, ErrorCode>;
+    /// (S4.18 T2-1e) Row `e`'s record of `b`'s namespace read whole ([`fetch::read_whole`]): its header and payload.
+    ///
+    /// # Errors
+    /// The read's registered code.
+    fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+    ) -> Result<(nv_stx_format::record::RecordHeaderV1, Vec<u8>), ErrorCode>;
 }
 
 /// The storage kernel's acceptance of one proposal (CP-019's [`CheckpointAcceptance`]): the kernel's
@@ -190,6 +286,8 @@ pub(crate) struct KernelAcceptance<'a> {
     pub(crate) read: Option<ManifestRead>,
     /// A8: the attempt's MAC.
     pub(crate) mac: &'a (dyn ReceiptMac + Send + Sync),
+    /// A13 (S4.18 T2-1e): the attempt's served set.
+    pub(crate) served: ServedSet<'a>,
 }
 
 impl KernelAcceptance<'_> {
@@ -201,6 +299,8 @@ impl KernelAcceptance<'_> {
             tenant: self.tenant,
             namespace: self.namespace,
             manifest: self.read.as_ref(),
+            // SEAM-24 INV-BAK-01: (T2-1e) always the kernel's own served set, an empty one included
+            served: Some(&self.served),
             mac: self.mac,
             sha256: &sha256,
         }
@@ -443,7 +543,12 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         if t.policy_generation != req.policy_generation || t.builder_fence != req.builder_fence {
             return Err(err::ERR_REVISION_CONFLICT);
         }
-        let answer = Ticket::from(&t).encode_to_vec();
+        // (T2-1e-1b) the answer names the object bound, which every part and FetchRecords chunk is held to
+        let answer = Ticket {
+            object_max: u32::try_from(object_bound(self.writer.inline_max())).unwrap_or(u32::MAX),
+            ..Ticket::from(&t)
+        }
+        .encode_to_vec();
         if self
             .attempts
             .get(&t.attempt)
@@ -474,7 +579,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             0 => PAGE_ROWS,
             n => n.min(PAGE_ROWS),
         };
-        let (rows, next) = self
+        let page = self
             .writer
             .snapshot_page(&b, after.as_deref(), limit, PAGE_BYTES)
             .inspect_err(|code| {
@@ -484,7 +589,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 }
             })?;
         let mut frames = Vec::new();
-        for (k, v) in &rows {
+        for (k, v) in &page.rows {
             let (h, tuple) = nv_stx_metadata::key::read_header(k).map_err(|_| err::ERR_INTERNAL)?;
             // SEAM-24 INV-BAK-07: every framed row is the ticket's own namespace's (CP-019 checked key and value)
             if h.namespace != Some(*b.ticket.scope.namespace.as_bytes()) {
@@ -494,10 +599,120 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             nv_stx_backup::snapshot::push_row(&mut frames, h.family, tuple.remaining(), v)
                 .map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
         }
+        // SEAM-24 INV-BAK-07: (T2-1e, C2) each record's reference is tagged under this attempt's key at its T
+        let t = b
+            .view
+            .as_ref()
+            .map(|v| v.barrier.barrier_ts)
+            .ok_or(err::ERR_INTERNAL)?;
+        let records = page
+            .records
+            .iter()
+            .map(|r| SnapshotRecord {
+                record_id: r.record_id.to_vec(),
+                stored_length: r.stored_length,
+                record_ref: seal::record_ref(
+                    &*b.mac,
+                    b.attempt.as_bytes(),
+                    t,
+                    &r.record_id,
+                    &r.key,
+                ),
+            })
+            .collect();
         Ok(SnapshotPage {
             frames,
-            done: next.is_none(),
-            next_cursor: next.map_or_else(Vec::new, |n| seal::cursor(&*b.mac, &n)),
+            done: page.next.is_none(),
+            next_cursor: page
+                .next
+                .map_or_else(Vec::new, |n| seal::cursor(&*b.mac, &n)),
+            records,
+        }
+        .encode_to_vec())
+    }
+
+    /// 0x0216 ([`fetch`] module docs).
+    fn fetch_records(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        // Rule (SEAM-16 body exception, recovery 0x0216, interim until SEAM-09 Backup purpose)
+        let hard = nv_stx_extension_api::provider_channel::frame::HARD_MAX_BODY;
+        if u32::try_from(body.len()).map_or(true, |n| n > hard) {
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        let req = FetchRecordsRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+        let b = self.held(&attempt_of(&req.attempt)?)?;
+        // SEAM-05 INV-IO-04: (nv-stx's V1) development and loopback only; elsewhere a distinct refusal, never a skip
+        if !self.writer.development() {
+            tracing::warn!(attempt = ?b.attempt, "recovery: FetchRecords without the development switch; refused");
+            return Err(nv_stx_errors::bak::BAK_DESTINATION_NOT_QUALIFIED);
+        }
+        if req.max_len == 0 {
+            return Err(err::ERR_MALFORMED_MESSAGE);
+        }
+        // nv-stx6's condition: a chunk fits one rec/ part; more is refused, never truncated
+        if usize::try_from(req.max_len)
+            .map_or(true, |n| n > fetch::fetch_chunk(self.writer.inline_max()))
+        {
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        let t = b
+            .view
+            .as_ref()
+            .map(|v| v.barrier.barrier_ts)
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-24 INV-BAK-07: (C2) only this attempt's reference at this T
+        let (rid, key) = seal::open_ref(&*b.mac, b.attempt.as_bytes(), t, &req.record_ref)
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        // (C4, C6) order and caps before anything is read
+        b.served
+            .lock()
+            .map_err(|_| err::ERR_INTERNAL)?
+            .plan(&rid, req.offset, req.max_len)?;
+        let row = self.writer.record_at(&b, &key).inspect_err(|code| {
+            // SEAM-24 INV-BAK-05: a snapshot found expired ends the binding, never a newer snapshot
+            if *code == err::ERR_SNAPSHOT_EXPIRED {
+                self.attempts.remove(&b.attempt);
+            }
+        })?;
+        // SEAM-03 INV-MD-05: (C1) CP-019 read the row under the ticket's scope with its owner stamp checked in key and
+        // value; the row is the record the reference names
+        let row = row
+            .filter(|e| e.record_id.as_slice() == rid.as_slice())
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        // SEAM-24 INV-BAK-08: (C3, S5) planned before any byte is read
+        fetch::servable(&row)?;
+        let kept = {
+            let s = b.served.lock().map_err(|_| err::ERR_INTERNAL)?;
+            s.cached(&rid).zip(s.entry(&rid))
+        };
+        // the record is read with no lock held
+        let (image, entry) = match kept {
+            Some(kept) => kept,
+            None => {
+                let (h, payload) = self.writer.read_record(&b, &row)?;
+                let (image, entry) = fetch::image_of(&b.ticket.scope, &row, &h, &payload)?;
+                (Arc::new(image), entry)
+            }
+        };
+        let (bytes, image_len, digest) = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.serve(
+            entry,
+            image,
+            req.offset,
+            req.max_len,
+        )?;
+        // SEAM-21 INV-ADM-12: (nv-stx's V4) the backup-class rate, paced on this session thread, outside the lock
+        let pause = b.served.lock().ok().and_then(|s| s.owed_pause());
+        if let Some(d) = pause {
+            std::thread::sleep(d);
+        }
+        Ok(FetchRecordsAnswer {
+            record_id: rid.to_vec(),
+            offset: req.offset,
+            bytes,
+            image_len,
+            image_sha256: digest.map_or_else(Vec::new, |d| d.to_vec()),
+            // (T2-1e-1b) the entry fields A13 holds the inventory to, from the record the kernel read
+            representation: u32::from(entry.representation),
+            security_domain: entry.security_domain.to_vec(),
         }
         .encode_to_vec())
     }
@@ -508,12 +723,89 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         // SEAM-24 INV-BAK-07: CP-005 names no namespace or bucket; the open attempt names both, and a key of another
         // checkpoint's sequence (another attempt's prefix) is concealed like an unknown attempt
         // SEAM-24 INV-BAK-03: (S4.18 T2-1d M1) and a key of another attempt's CheckpointId at the same sequence too
-        let binding = self
-            .attempts
-            .get(&input.attempt)
-            .filter(|b| b.seq == input.seq && b.checkpoint == input.checkpoint)
-            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let held = self.attempts.get(&input.attempt);
+        let binding = match input.scope {
+            KeyScope::Attempt { seq, checkpoint } => held
+                .filter(|b| b.seq == seq && b.checkpoint == checkpoint)
+                .ok_or(err::ERR_CONCEALED_NOT_FOUND)?,
+            KeyScope::Rec { record_id, part } => {
+                let b = held.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                return self.put_rec(&b, &input, record_id, part);
+            }
+        };
         Ok(self.writer.put(&binding, &input)?.encode_to_vec())
+    }
+
+    /// (S4.18 T2-1e) A `rec/` part of the held attempt `b` ([`fetch`] module docs): the gate, then the ordinary put,
+    /// each outcome one line (nv-stx7's S6), see [`rec_outcome`].
+    fn put_rec(
+        &self,
+        b: &AttemptBinding,
+        input: &PutInput,
+        record_id: [u8; 16],
+        part: u32,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let repository = b
+            .view
+            .as_ref()
+            .map(|v| *v.repository.as_bytes())
+            .ok_or(err::ERR_INTERNAL)?;
+        let line = |outcome: RecOutcome| {
+            rec_outcome(b, &repository, &record_id, part, &input.sha256, outcome)
+        };
+        // SEAM-05 INV-IO-04: (V1) development only, a distinct refusal; the loopback destination is the put's own check
+        if !self.writer.development() {
+            line(RecOutcome::Refused("V1"));
+            return Err(nv_stx_errors::bak::BAK_DESTINATION_NOT_QUALIFIED);
+        }
+        // SEAM-14 INV-AUZ-13: (S1, S2, C10) served to THIS attempt, part i = chunk i, the body that chunk's bytes
+        let gate = {
+            let served = b.served.lock().map_err(|_| err::ERR_INTERNAL)?;
+            fetch::check_part(
+                &served,
+                &b.ticket.scope,
+                &repository,
+                &record_id,
+                part,
+                &input.bytes,
+            )
+        };
+        if let Err((code, condition)) = gate {
+            line(RecOutcome::Refused(condition));
+            return Err(code);
+        }
+        // SEAM-05 INV-IO-05: (V2) the part is its own publication through the backup writer, never inside another's
+        match self.writer.put_stored(b, input) {
+            Ok((receipt, replayed)) => {
+                let size = u64::try_from(input.bytes.len()).unwrap_or(u64::MAX);
+                b.served.lock().map_err(|_| err::ERR_INTERNAL)?.note_rec(
+                    &input.key,
+                    input.sha256,
+                    size,
+                );
+                line(if replayed {
+                    RecOutcome::IdempotentIdentical
+                } else {
+                    RecOutcome::Written
+                });
+                Ok(receipt.encode_to_vec())
+            }
+            Err(code) if code == nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY => {
+                // SEAM-24 INV-BAK-22: (C11, S3) an existing part with other bytes is never overwritten: refused, alarmed
+                tracing::error!(attempt = ?b.attempt, record = %hex(&record_id), part, "recovery: a rec/ part already holds other bytes; refused, never overwritten");
+                line(RecOutcome::Refused("S3"));
+                Err(code)
+            }
+            Err(code) if code == nv_stx_errors::adm::ADM_QUOTA_EXCEEDED => {
+                // (V3') the namespace's retained rec/ total is the loopback bucket's durable E8 quota
+                line(RecOutcome::Refused("V3'"));
+                Err(code)
+            }
+            Err(code) => {
+                line(RecOutcome::Refused("put"));
+                Err(code)
+            }
+        }
     }
 
     /// 0x021A (module docs; nv-stx6's SEAM-16 conditions 1-6 of 17 November 2026).
@@ -611,6 +903,8 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 .and_then(|s| manifest_read(&s)),
             _ => None,
         };
+        // SEAM-24 INV-BAK-01: (T2-1e, A13) the kernel's own served set, read once for this acceptance
+        let (records, rec) = b.served.lock().map_err(|_| err::ERR_INTERNAL)?.snapshot();
         let k = KernelAcceptance {
             proposal: &p,
             release: self.release,
@@ -618,6 +912,10 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             namespace: b.ticket.scope.namespace,
             read,
             mac: &*b.mac,
+            served: ServedSet {
+                records: &records,
+                rec: &rec,
+            },
         };
         let (manifest_digest, accepted_commit_ts) = match self.writer.accept(&b, &p, &k)? {
             CheckpointAccept::Accepted {
@@ -817,7 +1115,8 @@ impl<W: CheckpointPort> RecoveryMethods for StorageRecoveryMethods<W> {
             SIGN_MANIFEST => self.sign_manifest(body),
             PROPOSE_CHECKPOINT => self.propose(body),
             ABANDON_CHECKPOINT => self.abandon(body),
-            // Renew, ReadEvents, ReadKeysAtBarrier, FetchRecords: S4.18 slice e
+            FETCH_RECORDS => self.fetch_records(body),
+            // Renew, ReadEvents, ReadKeysAtBarrier: S4.18 slice e
             _ => Err(err::ERR_FEATURE_PLANNED),
         }
     }
