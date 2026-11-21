@@ -385,6 +385,37 @@ pub(crate) async fn build(
     })
 }
 
+/// What the product start sets on its connected authority ([`settle`]); the test double records it.
+pub(crate) trait StartSettings: Sized {
+    /// SEAM-03 §3.14: the broker's MVCC lease.
+    fn with_gc_lease(self, lease: Arc<BrokerLease>) -> Self;
+    /// SEAM-06 §3.15: the node this authority certifies TimeFrontier and NodeTimeStatus writes as.
+    fn with_time_writer(self, node: &NodeId) -> Self;
+}
+
+impl StartSettings for TikvAuthority {
+    fn with_gc_lease(self, lease: Arc<BrokerLease>) -> Self {
+        TikvAuthority::with_gc_lease(self, lease)
+    }
+    fn with_time_writer(self, node: &NodeId) -> Self {
+        TikvAuthority::with_time_writer(self, node)
+    }
+}
+
+/// The product start's settings on `authority`, as the bed's (`meta_host`): the MVCC `lease`, and the time writer
+/// node of storage's verified identity `id`, set once here and never per call (nv-stx's SEAM-03 ruling (b)
+/// condition 3). Without the writer CP-019 refuses every frontier CAS with `MD_SCOPE_VIOLATION`, so the TimeFrontier
+/// is never persisted and nothing raises the rollback floor across restarts.
+pub(crate) fn settle<A: StartSettings>(
+    authority: A,
+    lease: Arc<BrokerLease>,
+    id: &ProductIdentity,
+) -> A {
+    authority
+        .with_gc_lease(lease)
+        .with_time_writer(&id.service.node_id())
+}
+
 /// The product META host's store alone, for identity `id`: the meta-plane credential re-checked, CP-019's PD
 /// connection, the metadata layout check and a registered MVCC broker lease, with no adapter, ring or keeper. The
 /// start builds the adapter over it ([`build`]); the one-shot `check-front` and `read-latch` (S1.23 P6) read the
@@ -466,7 +497,7 @@ pub(crate) async fn connect(
     let lease = BrokerLease::new(GcConfig::default()).map_err(|e| {
         ProductRefused::Internal(format!("MVCC lease: no instance id ({})", e.code()))
     })?;
-    let authority = authority.with_gc_lease(lease);
+    let authority = settle(authority, lease, id);
     match tokio::time::timeout(PD_CONNECT_TIMEOUT, authority.renew_gc_lease()).await {
         Ok(Some(Ok(_))) => {}
         Ok(Some(Err(e))) => tracing::error!(
@@ -496,6 +527,8 @@ pub(crate) type ProductMetaHost = MetaHost<
 /// beside it: one renewal every `GcConfig::broker_renew_every` for the life of the process. A renewal that fails leaves
 /// the lease to lapse at its own bound, after which the authority refuses new snapshots (fail closed, SEAM-03 INV-MD-21).
 /// P3b-2 S5: the process's only MVCC lease keeper; the product exec server shares the authority and starts none.
+/// S6.29-P2 (closes XO residual R-GC): the GC coordinator ([`crate::meta_serve::spawn_gc_coordinator`], the bed's own)
+/// starts beside the keeper, over the same lease, so product MVCC history is collected below the safe point.
 /// S1.17: the host admits the CP-018 release `cfg` names (`authz.cp018_provider`) exactly as the bed's host does
 /// (`MetaHost::with_configured_cp018`); none configured admits nothing.
 pub(crate) fn serve(
@@ -516,12 +549,12 @@ pub(crate) fn serve(
     host.set_membership(membership);
     let host = Arc::new(host);
     spawn_lease_keeper(Arc::clone(&host));
+    crate::meta_serve::spawn_gc_coordinator(host.adapter.ports().store.clone(), host.rt.clone());
     host
 }
 
 /// SEAM-03 §3.14: the broker lease keeper of the product host (the bed's is `exec::serve`'s `spawn_gc` keeper; the GC
-/// coordinator, which advances the safe point, does not run in a product build yet: XO residual R-GC, so product MVCC
-/// history grows without bound until it lands).
+/// coordinator that advances the safe point is started beside it by [`serve`], S6.29-P2).
 fn spawn_lease_keeper(host: Arc<ProductMetaHost>) {
     let every = GcConfig::default().broker_renew_every;
     if host.adapter.ports().store.authority().gc_lease().is_none() {

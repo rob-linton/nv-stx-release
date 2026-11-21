@@ -314,6 +314,7 @@ pub(crate) fn store() -> MemPolicyStore {
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
     put(
@@ -562,6 +563,7 @@ fn page(a: BrokerAnswer) -> SearchPage {
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
         BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
         BrokerAnswer::Health(_) => panic!("a meta-health view answered a search"),
+        BrokerAnswer::Roll(_) => panic!("a roll state answered a search"),
     }
 }
 
@@ -572,6 +574,7 @@ fn refused(a: BrokerAnswer) -> ErrorCode {
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
         BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
         BrokerAnswer::Health(_) => panic!("a meta-health view answered a search"),
+        BrokerAnswer::Roll(_) => panic!("a roll state answered a search"),
     }
 }
 

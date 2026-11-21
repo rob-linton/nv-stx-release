@@ -10,7 +10,7 @@
 //!   --pki <new dir> --trust-domain <prod|dev-…> --cluster-id <32 hex> --now-ms "$(date +%s%3N)"
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
-//!   [--key-name <storage-service|service>] [--ttl-s 86400]
+//!   [--key-name <storage-service|service>] [--ttl-s 86400] [--instance <is_…>]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- sign-catalog \
 //!   --pki <dir> --catalog <catalog.json> --generation <n> --out <new file>
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
@@ -35,13 +35,20 @@
 //!   is loadable as is. `ring` serves storage only and defaults to `storage-service`.
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
-//!   `trust-bundle.cbor` (generation 1, planes `svc` and `meta`, the member with `admission-sign` and `feed-sign`) and
+//!   `trust-bundle.cbor` (generation 1, planes `svc` and `meta`, plus `frontend` in a `dev-<id>` domain, below; the
+//!   member with `admission-sign` and `feed-sign`) and
 //!   `root-pin.hex` (SHA-256 of the root's SPKI, which the service is configured with).
 //! - `issue` makes the role's key in its key store. It opens the store, or creates it 0700 when absent, and generates
 //!   key `--key-name`, so the private key never leaves the store. It issues the leaf from the svc CA with the §3.12
 //!   URI and signs the service decision with the member key. It writes `chain.pem`, `admission.cbor` and a copy of
 //!   `trust-bundle.cbor` into `--out`. Before it returns, it loads the result with `service_identity::load`, so it
 //!   never leaves an identity the service would refuse.
+//! - `issue --role storage --instance <is_…>` (S6.29 H1, SEAM-13 decision key 39) puts that SEAM-02 `InstanceId` in
+//!   the storage decision's `instance_id`: give it the `holders[].instance` text of `--node`'s row in the catalog the
+//!   node serves. nv-stx-lb refuses a `tcp://` storage peer whose decision carries no instance (`ID_ADMISSION_MISSING`)
+//!   or another instance than the one its HELLO_ACK asserts (`ID_ROLE_MISMATCH`), so a multi-host product cluster
+//!   needs it. Without the flag the decision carries none (a unix-socket peer needs none). Storage only: the lb's own
+//!   decision has no key 39 reader, so `--role lb --instance` is a usage error, as is a non-canonical or all-zero ID.
 //! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
 //!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
 //!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
@@ -85,6 +92,27 @@
 //! provision-identity issue --plane meta --server <metadata-pd|metadata-tikv> --pki <dir> --node <nd_…> \
 //!   --out <new dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s 86400]
 //! ```
+//!
+//! The `frontend` plane (SEAM-13 §3.1, INV-ID-48; bed tooling for HAProxy's `lb.readiness` probe, card row 53s58),
+//! in a `dev-<id>` trust domain only (§3.15a): there `init` also makes a self-signed P-256 frontend CA, outside the
+//! cluster root and with its own key, writes `frontend-ca.p8` and `frontend-ca.der`, and puts it in the bundle as its
+//! own `frontend` plane entry; a `prod` init makes none. `issue --plane frontend` refuses a bundle whose trust domain is
+//! not `dev-<id>`. It issues, from the frontend CA, a clientAuth-only leaf (`frontend-client-v1`) whose identity URI is
+//! `nvstx://<td>/<cluster>/node/<--node>/role/frontend/q/<--group>` (the role/qualifier form `lb.readiness` reads, built
+//! from the typed IDs and checked by the §3.12 parser), for a fresh P-256 key. Under `--frontend-dir` (HAProxy's
+//! `/var/lib/nv-stx/keys/frontend` layout, from nv-stx-net's `haproxy` paths) it writes
+//! `<group>/readiness-client.pem` (leaf, frontend CA, PKCS#8 key; 0600) and `trust/service-ca.pem` (0644): the
+//! self-signed cluster root and the bundle's `svc` plane CAs, the path HAProxy's OpenSSL check builds to the lb's svc
+//! leaf that `lb.readiness` serves (residual in `issue_frontend`: any plane's serverAuth leaf under the root passes
+//! that check until a readiness server-identity check exists). An existing client file is
+//! never replaced without `--force`, and an existing CA file that differs is never replaced without it. Before it
+//! returns it reads the client file back and checks the leaf against the frontend plane (clientAuth, the group), not
+//! against the svc plane or for serverAuth, and the key against the leaf. It prints no key or certificate bytes.
+//!
+//! ```text
+//! provision-identity issue --plane frontend --pki <dir> --group <ig_…> --node <nd_…> --frontend-dir <dir> \
+//!   --now-ms <ms> [--ttl-s 86400] [--force]
+//! ```
 #![allow(
     clippy::print_stderr,
     clippy::print_stdout,
@@ -119,8 +147,9 @@ use nv_stx_identity::service_identity::{ServiceIdentitySource, load};
 use nv_stx_identity::trust::{
     BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256, verify_trust_bundle,
 };
+use nv_stx_net::haproxy;
 use nv_stx_types::ServiceRole;
-use nv_stx_types::id::{ClusterId, NodeId};
+use nv_stx_types::id::{ClusterId, IngressGroupId, InstanceId, NodeId};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::Zeroizing;
@@ -151,7 +180,9 @@ fn usage(msg: &str) -> ExitCode {
         "       provision-identity issue --plane meta --pki <dir> --identity <dir> --key-store <dir> --out <dir> \
          --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
          provision-identity issue --plane meta --server <metadata-pd|metadata-tikv> --pki <dir> --node <nd_…> \
-         --out <dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s <n>]"
+         --out <dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s <n>]\n       \
+         provision-identity issue --plane frontend --pki <dir> --group <ig_…> --node <nd_…> --frontend-dir <dir> \
+         --now-ms <ms> [--ttl-s <n>] [--force]"
     );
     ExitCode::from(2)
 }
@@ -173,15 +204,47 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
 
 /// Writes `bytes` to a new 0600 file; an existing path is an error.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_new_mode(path, bytes, 0o600)
+}
+
+/// Writes `bytes` to a new file of exactly `mode` (whatever the umask); an existing path is an error. A file this call
+/// created and could not finish writing is removed, so no partial key file is left behind.
+fn write_new_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let written = f
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .and_then(|()| f.write_all(bytes))
+        .and_then(|()| f.sync_all());
+    drop(f);
+    written.map_err(|e| {
+        let _ = fs::remove_file(path);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Writes `bytes` to `path` with `mode`: a new file, or with `replace` a new file beside it renamed over it, so an
+/// existing file is never truncated in place. The parent directory is synced after the file appears.
+fn write_file(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Result<(), String> {
+    if replace {
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        write_new_mode(&tmp, bytes, mode)?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })?;
+    } else {
+        write_new_mode(path, bytes, mode)?;
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", parent.display()))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -193,8 +256,8 @@ fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(k) = it.next() {
-        // the one switch (init): it takes no value
-        if k == "--tenant-bootstrap-member" {
+        // the two switches (init's, issue --plane frontend's): they take no value
+        if k == "--tenant-bootstrap-member" || k == "--force" {
             out.push((k.clone(), String::new()));
             continue;
         }
@@ -283,15 +346,25 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     } else {
         None
     };
+    let mut planes = vec![
+        (Plane::Svc, vec![svc_ca.cert_der().to_vec()]),
+        (Plane::Meta, vec![meta_ca.cert_der().to_vec()]),
+    ];
+    // SEAM-13 INV-ID-01: no unadmitted production credential; the bed frontend CA exists only in a dev-<id> domain
+    let frontend_ca = if names::is_dev_trust_domain(td) {
+        // SEAM-13 INV-ID-48: its own self-signed key and its own plane entry, so it never chains a svc or meta leaf
+        let ca = pki::new_frontend_ca(now - SKEW_S, now + CA_LIFETIME_S)?;
+        planes.push((Plane::Frontend, vec![ca.cert_der().to_vec()]));
+        Some(ca)
+    } else {
+        None
+    };
     let content = TrustBundleContent {
         trust_domain: td.to_owned(),
         cluster_id: cluster,
         generation: 1,
         issued_at_ms: now_ms,
-        planes: vec![
-            (Plane::Svc, vec![svc_ca.cert_der().to_vec()]),
-            (Plane::Meta, vec![meta_ca.cert_der().to_vec()]),
-        ],
+        planes,
         members,
         feed_signers: vec![member_spki],
         retired: Vec::new(),
@@ -308,6 +381,10 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     write_new(&pki.join("svc-ca.der"), svc_ca.cert_der())?;
     write_new(&pki.join("meta-ca.p8"), &meta_ca.pkcs8())?;
     write_new(&pki.join("meta-ca.der"), meta_ca.cert_der())?;
+    if let Some(ca) = &frontend_ca {
+        write_new(&pki.join("frontend-ca.p8"), &ca.pkcs8())?;
+        write_new(&pki.join("frontend-ca.der"), ca.cert_der())?;
+    }
     write_new(&pki.join("member.p8"), member_p8.as_ref())?;
     write_new(&pki.join("member.der"), &member_cert)?;
     if let Some((p8, cert)) = &boot {
@@ -336,7 +413,8 @@ fn issue_plane(f: &[(String, String)]) -> Result<(), String> {
     match get(f, "--plane")? {
         "svc" => issue(f),
         "meta" => issue_meta(f),
-        p => Err(format!("--plane {p}: svc or meta")),
+        "frontend" => issue_frontend(f),
+        p => Err(format!("--plane {p}: svc, meta or frontend")),
     }
 }
 
@@ -558,6 +636,227 @@ fn issue_meta(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// The `frontend/q/<group>` identity URI of `node` in trust domain `td` and `cluster` (§3.12 `svc-uri`): built from the
+/// typed IDs and the role token, then read back through the §3.12 parser that `lb.readiness`'s `VerifiedLeaf` uses, so
+/// the leaf carries the parser's value, never a free-text string.
+fn frontend_uri(
+    td: &str,
+    cluster: ClusterId,
+    node: NodeId,
+    group: &IngressGroupId,
+) -> Result<names::SvcUri, String> {
+    let text = format!(
+        "nvstx://{td}/{}/node/{}/role/{}/q/{}",
+        cluster.to_text(),
+        node.to_text(),
+        names::role_token(ServiceRole::Frontend),
+        group.to_text()
+    );
+    let uri = names::parse_svc_uri(&text).map_err(|c| format!("frontend URI: {c}"))?;
+    // SEAM-13 INV-ID-48: role frontend, qualified by exactly this ingress group
+    if uri.role() != ServiceRole::Frontend || uri.qualifier() != Some(group.to_text().as_str()) {
+        return Err("frontend URI: not role frontend qualified by --group".into());
+    }
+    Ok(uri)
+}
+
+/// `group`'s readiness client file and the readiness CA file under `dir`, at the paths HAProxy reads below nv-stx-net's
+/// `FRONTEND_KEYS_DIR` (`haproxy::readiness_client_pem`, `haproxy::READINESS_CA_FILE`), so the layout is not restated.
+fn frontend_paths(dir: &Path, group: &IngressGroupId) -> Result<(PathBuf, PathBuf), String> {
+    let under = |abs: &str| {
+        abs.strip_prefix(haproxy::FRONTEND_KEYS_DIR)
+            .and_then(|r| r.strip_prefix('/'))
+            .map(|r| dir.join(r))
+            .ok_or_else(|| format!("{abs}: not under {}", haproxy::FRONTEND_KEYS_DIR))
+    };
+    Ok((
+        under(&haproxy::readiness_client_pem(group))?,
+        under(haproxy::READINESS_CA_FILE)?,
+    ))
+}
+
+/// `issue --plane frontend`: HAProxy's readiness client certificate for `--group` from the PKI's frontend CA, and the
+/// readiness CA file, under `--frontend-dir` (module docs). Bed tooling: a `dev-<id>` trust domain only.
+fn issue_frontend(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let group = IngressGroupId::parse_text(get(f, "--group")?)
+        .map_err(|_| "--group: a SEAM-02 IngressGroupId (ig_…)".to_owned())?;
+    let node =
+        NodeId::parse_text(get(f, "--node")?).map_err(|_| "--node: a SEAM-02 NodeId (nd_…)")?;
+    let dir = PathBuf::from(get(f, "--frontend-dir")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let ttl_s: u64 = match get(f, "--ttl-s") {
+        Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
+        Err(_) => 86_400,
+    };
+    let force = get(f, "--force").is_ok();
+    if get(f, "--role").is_ok() {
+        return Err("--role: not with --plane frontend (the role is frontend)".into());
+    }
+    let now = now_ms / 1000;
+    // the bundle verifies under this root's pin, so root.der is the bundle's root
+    let root_der = read(&pki.join("root.der"))?;
+    let pin = cert_spki_sha256(&root_der).ok_or("root.der")?;
+    let bundle = verify_trust_bundle(&read(&pki.join("trust-bundle.cbor"))?, &pin)
+        .map_err(|e| format!("trust-bundle.cbor: {e}"))?;
+    let td = bundle.trust_domain().to_owned();
+    // SEAM-13 INV-ID-01: bed tooling issues no production credential: a trust domain that is not dev-<id> is refused
+    // before any key or file
+    if !names::is_dev_trust_domain(&td) {
+        return Err(format!(
+            "trust-bundle.cbor: trust domain {td} is not dev-<id>; frontend issuance is bed tooling only"
+        ));
+    }
+    let fe_der = read(&pki.join("frontend-ca.der"))?;
+    if bundle.plane(Plane::Frontend) != std::slice::from_ref(&fe_der) {
+        return Err("trust-bundle.cbor: its frontend plane is not frontend-ca.der".into());
+    }
+    // SEAM-13 INV-ID-48: the frontend CA is its own bundle entry, outside the root, and anchors no svc, meta or kms
+    // leaf (so it is never in service-ca.pem below)
+    if fe_der == root_der
+        || [Plane::Svc, Plane::Meta, Plane::Kms]
+            .into_iter()
+            .any(|p| bundle.plane(p).contains(&fe_der))
+    {
+        return Err(
+            "trust-bundle.cbor: frontend-ca.der is also the root or another plane's CA".into(),
+        );
+    }
+    let fe_ca =
+        pki::load_frontend_ca(&Zeroizing::new(read(&pki.join("frontend-ca.p8"))?), &fe_der)?;
+    let cluster = ClusterId::from_bytes(bundle.cluster_id()).map_err(|_| "cluster id")?;
+    let uri = frontend_uri(&td, cluster, node, &group)?;
+    let (client_path, ca_path) = frontend_paths(&dir, &group)?;
+    // an existing client key is never replaced without --force (checked before a key is made)
+    if !force && fs::symlink_metadata(&client_path).is_ok() {
+        return Err(format!(
+            "{}: exists; --force replaces it",
+            client_path.display()
+        ));
+    }
+    // service-ca.pem: the self-signed cluster root, then the svc plane's CAs. The lb serves its svc leaf alone on
+    // lb.readiness (chain.pem), and HAProxy's `ca-file … verify required` is OpenSSL, which accepts only a self-signed
+    // anchor (HAProxy never sets X509_V_FLAG_PARTIAL_CHAIN), so the svc CA alone fails with "unable to get issuer
+    // certificate"; the file carries the root as the anchor and the svc CA as the intermediate.
+    // Named residual (accepted for bed tooling by the SEAM-13 owner, 20 Nov): with the root in the file, HAProxy's
+    // readiness check accepts a serverAuth leaf of ANY plane under the cluster root (svc, meta, kms; there is no
+    // verifyhost). Bed and dev-<id> domains only (refused above); tightened by a readiness server-identity check (a DNS
+    // SAN on the lb's readiness leaf plus `verifyhost`) in a later slice (MINOR-LOG). The frontend CA is outside the
+    // root and never in this file, so a frontend leaf never passes as the lb.
+    let svc_anchors = bundle.plane_anchor_certs(Plane::Svc);
+    if svc_anchors.is_empty() {
+        return Err("trust-bundle.cbor: no usable svc plane CA for service-ca.pem".into());
+    }
+    let ca_pem: String = core::iter::once(&root_der)
+        .chain(&svc_anchors)
+        .map(|c| pki::cert_pem(c))
+        .collect();
+    let ca_now = match fs::read(&ca_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", ca_path.display())),
+    };
+    if !force && ca_now.as_ref().is_some_and(|b| b != ca_pem.as_bytes()) {
+        return Err(format!(
+            "{}: exists with other CAs; --force replaces it",
+            ca_path.display()
+        ));
+    }
+    let rng = SystemRandom::new();
+    let p8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        .map_err(|_| "frontend key".to_owned())?;
+    let p8 = Zeroizing::new(p8.as_ref().to_vec());
+    let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &p8)
+        .map_err(|_| "frontend key".to_owned())?
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let role_q = format!(
+        "{}/q/{}",
+        names::role_token(ServiceRole::Frontend),
+        group.to_text()
+    );
+    let cn = format!("{role_q}.{}", node.to_text());
+    // SEAM-13 INV-ID-48: frontend-client-v1, clientAuth only, from the frontend CA (never the svc or meta CA)
+    let leaf =
+        fe_ca.issue_client_leaf(&point, &cn, &uri.to_string(), (now - SKEW_S, now + ttl_s))?;
+    let (leaf_pem, fe_pem, key) = (pki::cert_pem(&leaf), pki::cert_pem(&fe_der), key_pem(&p8));
+    drop(p8);
+    // one buffer of its final size: no copy of the key left behind by a reallocation
+    let mut body = Zeroizing::new(String::with_capacity(
+        leaf_pem.len() + fe_pem.len() + key.len(),
+    ));
+    body.push_str(&leaf_pem);
+    body.push_str(&fe_pem);
+    body.push_str(&key);
+    drop(key);
+    for d in [client_path.parent(), ca_path.parent()]
+        .into_iter()
+        .flatten()
+    {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(d)
+            .map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    // the frontend private key goes only into this 0600 file, never to argv or stdout (owner condition (d)); --force
+    // renames over it, never truncates it
+    write_file(&client_path, body.as_bytes(), 0o600, force)?;
+    drop(body);
+    if ca_now.as_deref() != Some(ca_pem.as_bytes()) {
+        // the CA file is public (haproxy::READINESS_CA_FILE, 0644)
+        write_file(&ca_path, ca_pem.as_bytes(), 0o644, force)?;
+    }
+    // the self-check: the file as written is what lb.readiness accepts for this group, and nothing more
+    let written = Zeroizing::new(read(&client_path)?);
+    let chain = nv_stx_identity::cert::pem_certificates(&written)
+        .map_err(|c| format!("self-check refused: {c}"))?;
+    let at = UnixTime::since_unix_epoch(Duration::from_millis(now_ms));
+    let der_of = |certs: &[Vec<u8>]| -> Vec<CertificateDer<'static>> {
+        certs
+            .iter()
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect()
+    };
+    let fe_anchors = der_of(&bundle.plane_anchor_certs(Plane::Frontend));
+    let v = VerifiedLeaf::verify(&chain, &fe_anchors, at, LeafUsage::ClientAuth)
+        .map_err(|c| format!("self-check refused: {c}"))?;
+    if v.uri() != &uri {
+        return Err("self-check refused: the leaf's URI is not the group's".into());
+    }
+    // SEAM-13 INV-ID-48: never a server leaf, and never a svc-plane identity
+    if VerifiedLeaf::verify(&chain, &fe_anchors, at, LeafUsage::ServerAuth).is_ok()
+        || VerifiedLeaf::verify(&chain, &der_of(&svc_anchors), at, LeafUsage::ClientAuth).is_ok()
+    {
+        return Err(
+            "self-check refused: the leaf verifies for serverAuth or on the svc plane".into(),
+        );
+    }
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(&written)
+        .map_err(|_| "self-check refused: no PKCS#8 key in the client file".to_owned())?;
+    let key_point =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key_der.secret_pkcs8_der())
+            .map_err(|_| "self-check refused: the client key is not a P-256 key".to_owned())?
+            .public_key()
+            .as_ref()
+            .to_vec();
+    let leaf_spki = leaf_spki(&leaf).ok_or("self-check refused: leaf SPKI")?;
+    if pki::p256_point(&leaf_spki)? != key_point.as_slice() {
+        return Err("self-check refused: the client key is not the leaf's key".into());
+    }
+    println!(
+        "frontend readiness client {role_q} for node {} under bundle generation {}: {} and {}",
+        node.to_text(),
+        bundle.generation(),
+        client_path.display(),
+        ca_path.display()
+    );
+    Ok(())
+}
+
 fn issue(f: &[(String, String)]) -> Result<(), String> {
     let pki = PathBuf::from(get(f, "--pki")?);
     let role = match get(f, "--role")? {
@@ -578,6 +877,23 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     let ttl_s: u64 = match get(f, "--ttl-s") {
         Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
         Err(_) => 86_400,
+    };
+    // S6.29 H1 (SEAM-13 key 39): the instance `--node`'s catalog `holders[]` row names; checked before anything is
+    // written, so a typo never yields a decision without the binding
+    let instance_id = match get(f, "--instance") {
+        Err(_) => None,
+        Ok(_) if role != ServiceRole::Storage => {
+            return Err(
+                "--instance: storage only (the lb reads key 39 from storage's decision)".to_owned(),
+            );
+        }
+        Ok(v) => Some(
+            *InstanceId::parse_text(v)
+                .map_err(|_| {
+                    format!("--instance {v}: a canonical SEAM-02 InstanceId (is_…), never all zero")
+                })?
+                .as_bytes(),
+        ),
     };
     let now = now_ms / 1000;
     let bundle_bytes = read(&pki.join("trust-bundle.cbor"))?;
@@ -673,7 +989,7 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
             },
             config_generation: 1,
             development_epoch: 1,
-            instance_id: None,
+            instance_id,
         }),
     };
     let decision = sign_decision(&d, |tbs| {
@@ -1373,6 +1689,111 @@ mod tests {
         assert!(bootstrap(&boot_args(&plain, &dir.join("statement-2"))).is_err());
     }
 
+    /// S6.29 H1 (SEAM-13 key 39). ALLOW: `issue --role storage --instance <is_…>` signs a decision whose verified
+    /// `instance_id` is exactly that instance (the one nv-stx-lb's TCP session check binds); PRESERVE: without the flag
+    /// it carries none. DENY: `--role lb --instance`, a non-canonical and an all-zero instance are usage errors that
+    /// write nothing (no `--out`, no key store), so a typo never yields a decision without the binding.
+    #[test]
+    fn issue_instance_sets_key_39_for_storage_only() {
+        use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+        let dir = std::env::temp_dir().join(format!(
+            "nvstx-provision-identity-inst-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pki = dir.join("pki");
+        let now = "1800000000000";
+        init(&s(&[
+            "--pki",
+            pki.to_str().unwrap(),
+            "--trust-domain",
+            "prod",
+            "--cluster-id",
+            "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "--now-ms",
+            now,
+        ]))
+        .unwrap();
+        let node = NodeId::from_bytes([0x3A; 16]).unwrap().to_text();
+        let inst = InstanceId::from_bytes([0x5B; 16]).unwrap();
+        let args = |role: &str, tag: &str, instance: Option<&str>| {
+            let out = dir.join(format!("out-{tag}"));
+            let keys = dir.join(format!("keys-{tag}"));
+            let mut v = vec![
+                "--pki".to_owned(),
+                pki.to_str().unwrap().to_owned(),
+                "--role".to_owned(),
+                role.to_owned(),
+                "--node".to_owned(),
+                node.clone(),
+                "--key-store".to_owned(),
+                keys.to_str().unwrap().to_owned(),
+                "--out".to_owned(),
+                out.to_str().unwrap().to_owned(),
+                "--now-ms".to_owned(),
+                now.to_owned(),
+            ];
+            if let Some(i) = instance {
+                v.extend(["--instance".to_owned(), i.to_owned()]);
+            }
+            (flags(&v).unwrap(), out, keys)
+        };
+        let pin = cert_spki_sha256(&fs::read(pki.join("root.der")).unwrap()).unwrap();
+        let bundle =
+            verify_trust_bundle(&fs::read(pki.join("trust-bundle.cbor")).unwrap(), &pin).unwrap();
+        let keys = bundle.member_keys(Capability::AdmissionSign);
+        let never = |_: &[u8; 16], _: u64| false;
+        let instance_of = |out: &Path| {
+            // the key binding a peer checks: the issued leaf's SPKI (chain.pem's first certificate)
+            let leaf = CertificateDer::pem_file_iter(out.join("chain.pem"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let ctx = VerifyContext {
+                trust_domain: bundle.trust_domain(),
+                cluster_id: bundle.cluster_id(),
+                audience: nv_stx_identity::service_identity::SERVICE_AUDIENCE,
+                expected_kind: DecisionKind::Service,
+                now_ms: 1_800_000_000_001,
+                member_keys: &keys,
+                require_production: true,
+                is_revoked: &never,
+                presented_spki_sha256: leaf_spki_sha256(leaf.as_ref()),
+            };
+            verify_decision(&fs::read(out.join("admission.cbor")).unwrap(), &ctx)
+                .unwrap()
+                .decision
+                .service
+                .unwrap()
+                .instance_id
+        };
+        // ALLOW: the verified decision names exactly the given instance
+        let text = inst.to_text();
+        let (a, out, _) = args("storage", "st", Some(&text));
+        issue(&a).unwrap();
+        assert_eq!(instance_of(&out), Some(*inst.as_bytes()));
+        // PRESERVE: no flag, no key 39
+        let (a, out, _) = args("storage", "st-none", None);
+        issue(&a).unwrap();
+        assert_eq!(instance_of(&out), None);
+        // DENY: lb, non-canonical, all zero; each refused before anything is written
+        let zero = format!("is_{}", "0".repeat(26));
+        for (role, tag, i) in [
+            ("lb", "lb", text.as_str()),
+            ("storage", "bad", "is_not-an-id"),
+            ("storage", "hex", "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"),
+            ("storage", "zero", zero.as_str()),
+        ] {
+            let (a, out, keys) = args(role, tag, Some(i));
+            let e = issue(&a).unwrap_err();
+            assert!(e.starts_with("--instance"), "{tag}: {e}");
+            assert!(!out.exists() && !keys.exists(), "{tag}: nothing written");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// ALLOW: init then issue for storage and lb yields identities `service_identity::load` accepts (the tool's own
     /// self-check plus a second load here). DENY: issuing twice into the same output refuses (no overwrite).
     #[test]
@@ -1652,6 +2073,594 @@ mod tests {
         EndpointResolver::load(&src, 1_800_000_000_000).unwrap();
         src.endpoint_alias = "ns-b.s3.example.test".to_owned();
         assert!(EndpointResolver::load(&src, 1_800_000_000_000).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The frontend plane (card row 53s58): HAProxy's readiness client certificate.
+
+    const FE_NOW: &str = "1800000000000";
+    const FE_NOW_MS: u64 = 1_800_000_000_000;
+
+    fn ig(b: u8) -> String {
+        IngressGroupId::from_bytes([b; 16]).unwrap().to_text()
+    }
+
+    /// A fresh directory with `init`'s PKI for trust domain `td` in `pki/`.
+    fn fe_pki(tag: &str, td: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-provision-fe-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        init(&s(&[
+            "--pki",
+            dir.join("pki").to_str().unwrap(),
+            "--trust-domain",
+            td,
+            "--cluster-id",
+            "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "--now-ms",
+            FE_NOW,
+        ]))
+        .unwrap();
+        dir
+    }
+
+    /// `issue --plane frontend` for `group` into `<dir>/fe`.
+    fn fe_args(dir: &Path, group: &str) -> Vec<(String, String)> {
+        s(&[
+            "--plane",
+            "frontend",
+            "--pki",
+            dir.join("pki").to_str().unwrap(),
+            "--group",
+            group,
+            "--node",
+            &NodeId::from_bytes([0x3A; 16]).unwrap().to_text(),
+            "--frontend-dir",
+            dir.join("fe").to_str().unwrap(),
+            "--now-ms",
+            FE_NOW,
+        ])
+    }
+
+    fn fe_bundle(dir: &Path) -> nv_stx_identity::trust::VerifiedTrustBundle {
+        let pin = cert_spki_sha256(&fs::read(dir.join("pki/root.der")).unwrap()).unwrap();
+        verify_trust_bundle(&fs::read(dir.join("pki/trust-bundle.cbor")).unwrap(), &pin).unwrap()
+    }
+
+    fn fe_anchors(
+        b: &nv_stx_identity::trust::VerifiedTrustBundle,
+        p: Plane,
+    ) -> Vec<CertificateDer<'static>> {
+        b.plane_anchor_certs(p)
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect()
+    }
+
+    fn fe_at() -> UnixTime {
+        UnixTime::since_unix_epoch(Duration::from_millis(FE_NOW_MS))
+    }
+
+    fn pem_file_certs(p: &Path) -> Vec<CertificateDer<'static>> {
+        nv_stx_identity::cert::pem_certificates(&fs::read(p).unwrap()).unwrap()
+    }
+
+    /// An lb svc identity issued from the PKI in `dir` (its `chain.pem` leaf is what `lb.readiness` serves).
+    fn fe_lb_leaf(dir: &Path) -> Vec<CertificateDer<'static>> {
+        issue(&s(&[
+            "--pki",
+            dir.join("pki").to_str().unwrap(),
+            "--role",
+            "lb",
+            "--node",
+            &NodeId::from_bytes([0x3B; 16]).unwrap().to_text(),
+            "--key-store",
+            dir.join("keys-lb").to_str().unwrap(),
+            "--out",
+            dir.join("id-lb").to_str().unwrap(),
+            "--now-ms",
+            FE_NOW,
+        ]))
+        .unwrap();
+        pem_file_certs(&dir.join("id-lb/chain.pem"))
+    }
+
+    /// `lb.readiness`'s client rule for an lb whose ingress group is `group`. The lb's own `readiness::verify::judge` is
+    /// crate-private to nv-stx-lb, so this repeats its steps on the same library calls (`VerifiedLeaf::verify`,
+    /// clientAuth, the bundle's `frontend` plane; the dev rule; role frontend) and adds the qualifier match that
+    /// `judge` still owes (its `TODO(S5.8 reconciler)`).
+    fn readiness_rule(
+        chain: &[CertificateDer<'_>],
+        anchors: &[CertificateDer<'_>],
+        own_dev: bool,
+        group: &str,
+    ) -> Result<(), String> {
+        let leaf = VerifiedLeaf::verify(chain, anchors, fe_at(), LeafUsage::ClientAuth)
+            .map_err(|c| format!("chain: {c}"))?;
+        let uri = leaf.uri();
+        if uri.is_dev() && !own_dev {
+            return Err("dev leaf at a production lb".into());
+        }
+        if uri.role() != ServiceRole::Frontend {
+            return Err("role".into());
+        }
+        if uri.qualifier() != Some(group) {
+            return Err("another ingress group".into());
+        }
+        Ok(())
+    }
+
+    /// ALLOW: a dev `init` puts its own frontend CA in the bundle's `frontend` plane (not the svc or meta CA); `issue
+    /// --plane frontend` writes `<group>/readiness-client.pem` (0600, directory 0700) whose leaf passes the readiness
+    /// rule for its group, and `trust/service-ca.pem` (0644) holding exactly the svc plane, against which the lb's svc
+    /// leaf (what `lb.readiness` serves) verifies for serverAuth. PRESERVE INV-ID-17: a production lb refuses it.
+    #[test]
+    fn frontend_allow_issued_leaf_passes_the_readiness_rule_for_its_group() {
+        let dir = fe_pki("allow", "dev-bed1");
+        let bundle = fe_bundle(&dir);
+        let fe_der = fs::read(dir.join("pki/frontend-ca.der")).unwrap();
+        assert_eq!(bundle.plane(Plane::Frontend), std::slice::from_ref(&fe_der));
+        assert!(!bundle.plane(Plane::Svc).contains(&fe_der));
+        assert!(!bundle.plane(Plane::Meta).contains(&fe_der));
+        assert_eq!(mode(&dir.join("pki/frontend-ca.p8")), 0o600);
+        let g = ig(0x21);
+        issue_plane(&fe_args(&dir, &g)).unwrap();
+        let client = dir.join(format!("fe/{g}/readiness-client.pem"));
+        assert_eq!(mode(&client), 0o600, "the key file is 0600");
+        assert_eq!(mode(&dir.join(format!("fe/{g}"))), 0o700);
+        let ca = dir.join("fe/trust/service-ca.pem");
+        assert_eq!(mode(&ca), 0o644);
+        // one file: leaf, frontend CA, key
+        let text = fs::read_to_string(&client).unwrap();
+        assert_eq!(text.matches("BEGIN CERTIFICATE").count(), 2);
+        assert_eq!(text.matches("PRIVATE KEY-----").count(), 2);
+        let chain = pem_file_certs(&client);
+        assert_eq!(chain[1].as_ref(), fe_der.as_slice());
+        let fe = fe_anchors(&bundle, Plane::Frontend);
+        readiness_rule(&chain, &fe, true, &g).unwrap();
+        readiness_rule(&chain[..1], &fe, true, &g).unwrap();
+        assert!(readiness_rule(&chain, &fe, false, &g).is_err());
+        // service-ca.pem is the root, then the svc plane (the chain tests are the service_ca ones below)
+        let mut want = vec![CertificateDer::from(
+            fs::read(dir.join("pki/root.der")).unwrap(),
+        )];
+        want.extend(fe_anchors(&bundle, Plane::Svc));
+        assert_eq!(pem_file_certs(&ca), want);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whether `der` is self-signed: issuer equals subject and its signature verifies with its own key (an oracle on
+    /// x509-parser and aws-lc-rs, not on webpki).
+    fn self_signed(der: &[u8]) -> bool {
+        use aws_lc_rs::signature::{
+            ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, UnparsedPublicKey,
+        };
+        let (_, c) = x509_parser::parse_x509_certificate(der).unwrap();
+        if c.issuer().as_raw() != c.subject().as_raw() {
+            return false;
+        }
+        let key: &[u8] = &c.public_key().subject_public_key.data;
+        let tbs: &[u8] = c.tbs_certificate.as_ref();
+        let sig: &[u8] = &c.signature_value.data;
+        [&ECDSA_P384_SHA384_ASN1, &ECDSA_P256_SHA256_ASN1]
+            .into_iter()
+            .any(|alg| UnparsedPublicKey::new(alg, key).verify(tbs, sig).is_ok())
+    }
+
+    /// service-ca.pem's certificates split as OpenSSL's store uses them: (self-signed anchors, the others).
+    fn split_ca_file(p: &Path) -> (Vec<CertificateDer<'static>>, Vec<CertificateDer<'static>>) {
+        pem_file_certs(p)
+            .into_iter()
+            .partition(|c| self_signed(c.as_ref()))
+    }
+
+    /// A fresh P-256 public point (the key is dropped: these leaves are only presented, never used).
+    fn fresh_point() -> Vec<u8> {
+        let p8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .unwrap();
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, p8.as_ref())
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .to_vec()
+    }
+
+    /// The `frontend/q/<group>` URI of the PKI in `dir` (the one `issue --plane frontend` writes).
+    fn fe_uri(dir: &Path, group: &str) -> String {
+        let b = fe_bundle(dir);
+        frontend_uri(
+            b.trust_domain(),
+            ClusterId::from_bytes(b.cluster_id()).unwrap(),
+            NodeId::from_bytes([0x3A; 16]).unwrap(),
+            &IngressGroupId::parse_text(group).unwrap(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    fn fe_validity() -> (u64, u64) {
+        let now = FE_NOW_MS / 1000;
+        (now - SKEW_S, now + 86_400)
+    }
+
+    /// The service-ca.pem anchor (H1, SEAM-13 owner condition (4)): exactly one self-signed certificate, the bundle's
+    /// root; the others are the svc plane; the frontend CA (self-signed too, outside the root) is never in the file.
+    #[test]
+    fn frontend_service_ca_has_one_self_signed_anchor_the_root_and_never_the_frontend_ca() {
+        let dir = fe_pki("ca-anchor", "dev-bed1");
+        issue_plane(&fe_args(&dir, &ig(0x21))).unwrap();
+        let bundle = fe_bundle(&dir);
+        let root = fs::read(dir.join("pki/root.der")).unwrap();
+        assert_eq!(&cert_spki_sha256(&root).unwrap(), bundle.root_pin());
+        let file = dir.join("fe/trust/service-ca.pem");
+        let (anchors, others) = split_ca_file(&file);
+        assert_eq!(anchors, vec![CertificateDer::from(root)]);
+        assert_eq!(others, fe_anchors(&bundle, Plane::Svc));
+        // the oracle sees a non-self-signed CA as such, and the frontend CA as self-signed
+        assert!(others.iter().all(|c| !self_signed(c.as_ref())));
+        let fe_der = fs::read(dir.join("pki/frontend-ca.der")).unwrap();
+        assert!(self_signed(&fe_der));
+        assert!(
+            pem_file_certs(&file)
+                .iter()
+                .all(|c| c.as_ref() != fe_der.as_slice())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The lb's svc leaf (what lb.readiness serves, alone) chains leaf → svc CA → root with only service-ca.pem's
+    /// certificates as the store: its self-signed certificate the one anchor, the rest intermediates. DENY: without the
+    /// file's intermediates it does not chain (the root alone is not its issuer); a serverAuth leaf of the frontend CA,
+    /// presented with that CA, chains to the file's anchors for neither usage.
+    #[test]
+    fn frontend_service_ca_chains_the_lb_leaf_to_the_root_from_the_file_only() {
+        let dir = fe_pki("ca-chain", "dev-bed1");
+        issue_plane(&fe_args(&dir, &ig(0x21))).unwrap();
+        let (anchors, others) = split_ca_file(&dir.join("fe/trust/service-ca.pem"));
+        let lb = fe_lb_leaf(&dir);
+        assert_eq!(lb.len(), 1, "the lb serves its leaf alone");
+        // the lb's leaf, the file's intermediates as the untrusted store, the file's self-signed root as the only anchor
+        assert_eq!(
+            path_to(&lb[0], &others, &anchors, webpki::KeyUsage::server_auth()),
+            Ok(())
+        );
+        assert!(
+            path_to(&lb[0], &[], &anchors, webpki::KeyUsage::server_auth()).is_err(),
+            "the root alone is not the lb leaf's issuer"
+        );
+        let fe_der = fs::read(dir.join("pki/frontend-ca.der")).unwrap();
+        let fe_ca =
+            pki::load_frontend_ca(&fs::read(dir.join("pki/frontend-ca.p8")).unwrap(), &fe_der)
+                .unwrap();
+        let (nb, na) = fe_validity();
+        let rogue = fe_ca
+            .issue_leaf(
+                &fresh_point(),
+                "lb.rogue",
+                Some(&fe_uri(&dir, &ig(0x21))),
+                nb,
+                na,
+            )
+            .unwrap();
+        let mut store = vec![CertificateDer::from(fe_der)];
+        store.extend(others.iter().cloned());
+        let rogue = CertificateDer::from(rogue);
+        for usage in [
+            webpki::KeyUsage::server_auth(),
+            webpki::KeyUsage::client_auth(),
+        ] {
+            assert!(
+                path_to(&rogue, &store, &anchors, usage).is_err(),
+                "a frontend-CA leaf as the lb"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An RFC 5280 path from `leaf` through `intermediates` to one of `anchors` (webpki, the svc/meta algorithms,
+    /// `usage` checked on the leaf and on an intermediate only when it carries an EKU, as OpenSSL does). Not
+    /// `VerifiedLeaf::verify`: its EKU is required on every intermediate too, and the plane CAs carry none, so it never
+    /// builds a path through the svc CA (it serves the planes' own anchors, where there is no intermediate).
+    fn path_to(
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        anchors: &[CertificateDer<'_>],
+        usage: webpki::KeyUsage,
+    ) -> Result<(), webpki::Error> {
+        let ta: Vec<_> = anchors
+            .iter()
+            .map(|a| webpki::anchor_from_trusted_cert(a).unwrap())
+            .collect();
+        webpki::EndEntityCert::try_from(leaf)?
+            .verify_for_usage(
+                &[
+                    webpki::aws_lc_rs::ECDSA_P256_SHA256,
+                    webpki::aws_lc_rs::ECDSA_P384_SHA384,
+                ],
+                &ta,
+                intermediates,
+                fe_at(),
+                usage,
+                None,
+                None,
+            )
+            .map(|_| ())
+    }
+
+    /// `openssl verify` at the certificates' time, as HAProxy's OpenSSL check sees them; (status ok, output).
+    fn openssl_verify(
+        purpose: &str,
+        ca_file: &Path,
+        untrusted: Option<&Path>,
+        leaf: &Path,
+    ) -> (bool, String) {
+        let mut cmd = std::process::Command::new("openssl");
+        cmd.args([
+            "verify",
+            "-purpose",
+            purpose,
+            "-attime",
+            &(FE_NOW_MS / 1000).to_string(),
+        ])
+        .arg("-CAfile")
+        .arg(ca_file);
+        if let Some(u) = untrusted {
+            cmd.arg("-untrusted").arg(u);
+        }
+        let out = match cmd.arg(leaf).output() {
+            Ok(o) => o,
+            Err(e) => panic!(
+                "openssl is not runnable in this test environment ({e}): this test needs the OpenSSL CLI as the \
+                 independent oracle for HAProxy's `ca-file … verify required` check; install it, never skip"
+            ),
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    /// The H1 oracle: OpenSSL (HAProxy's verifier) accepts the lb's svc leaf against service-ca.pem. DENY: a leaf of a
+    /// fresh root whose CA has the svc CA's very name (with that CA as untrusted); the lb leaf against the svc CA alone
+    /// (the old file, "unable to get issuer certificate"); a frontend-CA serverAuth leaf with the frontend CA.
+    #[test]
+    fn frontend_service_ca_openssl_verifies_the_lb_leaf_and_refuses_others() {
+        let dir = fe_pki("ca-openssl", "dev-bed1");
+        issue_plane(&fe_args(&dir, &ig(0x21))).unwrap();
+        let ca_file = dir.join("fe/trust/service-ca.pem");
+        fe_lb_leaf(&dir);
+        let lb_pem = dir.join("id-lb/chain.pem");
+        let (ok, out) = openssl_verify("sslserver", &ca_file, None, &lb_pem);
+        assert!(ok && out.contains(": OK"), "{out}");
+        let write = |name: &str, ders: &[&[u8]]| {
+            let p = dir.join(name);
+            let pem: String = ders.iter().map(|d| pki::cert_pem(d)).collect();
+            fs::write(&p, pem).unwrap();
+            p
+        };
+        let (nb, na) = fe_validity();
+        // another root, its CA named exactly as the svc CA
+        let other_root = pki::new_root(nb, nb + 10 * 86_400).unwrap();
+        let other_ca = other_root
+            .issue_ca(pki::SVC_CA_CN, nb, nb + 10 * 86_400)
+            .unwrap();
+        let b = fe_bundle(&dir);
+        let lb_uri = format!(
+            "nvstx://{}/{}/node/{}/role/lb",
+            b.trust_domain(),
+            ClusterId::from_bytes(b.cluster_id()).unwrap().to_text(),
+            NodeId::from_bytes([0x3B; 16]).unwrap().to_text()
+        );
+        let other_leaf = other_ca
+            .issue_leaf(&fresh_point(), "lb.other", Some(&lb_uri), nb, na)
+            .unwrap();
+        let other_leaf_pem = write("other-leaf.pem", &[other_leaf.as_slice()]);
+        let other_ca_pem = write("other-ca.pem", &[other_ca.cert_der()]);
+        // the oracle accepts the other leaf under its own root (so the DENY below is about the anchor)
+        let other_root_pem = write("other-root.pem", &[other_root.cert_der()]);
+        let (ok, out) = openssl_verify(
+            "sslserver",
+            &other_root_pem,
+            Some(&other_ca_pem),
+            &other_leaf_pem,
+        );
+        assert!(ok, "{out}");
+        let (ok, out) = openssl_verify("sslserver", &ca_file, Some(&other_ca_pem), &other_leaf_pem);
+        assert!(!ok, "a leaf of another root passed: {out}");
+        // H1 regression: the svc CA alone is not an OpenSSL anchor
+        let svc_only = write(
+            "svc-only.pem",
+            &[fs::read(dir.join("pki/svc-ca.der")).unwrap().as_slice()],
+        );
+        let (ok, out) = openssl_verify("sslserver", &svc_only, None, &lb_pem);
+        assert!(
+            !ok && out.contains("unable to get issuer certificate"),
+            "{out}"
+        );
+        // a frontend-CA serverAuth leaf presented with the frontend CA
+        let fe_der = fs::read(dir.join("pki/frontend-ca.der")).unwrap();
+        let fe_ca =
+            pki::load_frontend_ca(&fs::read(dir.join("pki/frontend-ca.p8")).unwrap(), &fe_der)
+                .unwrap();
+        let rogue = fe_ca
+            .issue_leaf(&fresh_point(), "lb.rogue", Some(&lb_uri), nb, na)
+            .unwrap();
+        let rogue_pem = write("rogue.pem", &[rogue.as_slice()]);
+        let fe_pem = write("fe-ca.pem", &[fe_der.as_slice()]);
+        let (ok, out) = openssl_verify("sslserver", &ca_file, Some(&fe_pem), &rogue_pem);
+        assert!(!ok, "a frontend-CA leaf passed as the lb: {out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// SEAM-13 owner condition (3): the lb readiness client rule refuses a client leaf of every plane other than
+    /// frontend, even one carrying this group's `frontend/q/<group>` URI: a svc-CA leaf, a meta-CA leaf and a leaf the
+    /// cluster root signs itself, each presented with its chain; and the lb's own svc leaf.
+    #[test]
+    fn frontend_readiness_rule_refuses_svc_meta_and_root_signed_client_leaves() {
+        let dir = fe_pki("other-planes", "dev-bed1");
+        let g = ig(0x21);
+        issue_plane(&fe_args(&dir, &g)).unwrap();
+        let fe = fe_anchors(&fe_bundle(&dir), Plane::Frontend);
+        let uri = fe_uri(&dir, &g);
+        let (nb, na) = fe_validity();
+        let rd = |n: &str| fs::read(dir.join("pki").join(n)).unwrap();
+        let root = pki::load_root(&rd("root.p8"), &rd("root.der")).unwrap();
+        let svc = pki::load_svc_ca(&rd("svc-ca.p8"), &rd("svc-ca.der")).unwrap();
+        let meta = pki::load_meta_ca(&rd("meta-ca.p8"), &rd("meta-ca.der")).unwrap();
+        let cases = [
+            (
+                "svc",
+                svc.issue_leaf(&fresh_point(), "svc", Some(&uri), nb, na)
+                    .unwrap(),
+                Some(rd("svc-ca.der")),
+            ),
+            (
+                "meta",
+                meta.issue_leaf(&fresh_point(), "meta", Some(&uri), nb, na)
+                    .unwrap(),
+                Some(rd("meta-ca.der")),
+            ),
+            (
+                "root",
+                root.issue_leaf(&fresh_point(), "root", Some(&uri), nb, na)
+                    .unwrap(),
+                None,
+            ),
+        ];
+        for (name, leaf, inter) in cases {
+            let mut chain = vec![CertificateDer::from(leaf)];
+            chain.extend(inter.into_iter().map(CertificateDer::from));
+            chain.push(CertificateDer::from(rd("root.der")));
+            let e = readiness_rule(&chain, &fe, true, &g).unwrap_err();
+            assert!(e.starts_with("chain: "), "{name}: {e}");
+        }
+        let lb = fe_lb_leaf(&dir);
+        assert!(
+            readiness_rule(&lb, &fe, true, &g)
+                .unwrap_err()
+                .starts_with("chain: ")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DENY: a leaf issued for one ingress group fails the readiness rule of an lb in another group.
+    #[test]
+    fn frontend_deny_wrong_group_refused() {
+        let dir = fe_pki("group", "dev-bed1");
+        let (a, b) = (ig(0x21), ig(0x22));
+        issue_plane(&fe_args(&dir, &a)).unwrap();
+        let chain = pem_file_certs(&dir.join(format!("fe/{a}/readiness-client.pem")));
+        let fe = fe_anchors(&fe_bundle(&dir), Plane::Frontend);
+        readiness_rule(&chain, &fe, true, &a).unwrap();
+        assert_eq!(
+            readiness_rule(&chain, &fe, true, &b),
+            Err("another ingress group".into())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DENY (INV-ID-48, planes never cross): the frontend leaf does not verify against the svc anchor, the lb's svc
+    /// leaf does not verify against the frontend anchor, and the frontend leaf is never a server leaf.
+    #[test]
+    fn frontend_deny_cross_plane_both_ways() {
+        let dir = fe_pki("planes", "dev-bed1");
+        let g = ig(0x21);
+        issue_plane(&fe_args(&dir, &g)).unwrap();
+        let bundle = fe_bundle(&dir);
+        let (svc, fe) = (
+            fe_anchors(&bundle, Plane::Svc),
+            fe_anchors(&bundle, Plane::Frontend),
+        );
+        let front = pem_file_certs(&dir.join(format!("fe/{g}/readiness-client.pem")));
+        for usage in [LeafUsage::ClientAuth, LeafUsage::ServerAuth] {
+            assert_eq!(
+                VerifiedLeaf::verify(&front, &svc, fe_at(), usage),
+                Err(IdCode::CertChainInvalid),
+                "frontend leaf on the svc plane"
+            );
+        }
+        let lb = fe_lb_leaf(&dir);
+        VerifiedLeaf::verify(&lb, &svc, fe_at(), LeafUsage::ClientAuth).unwrap();
+        assert_eq!(
+            VerifiedLeaf::verify(&lb, &fe, fe_at(), LeafUsage::ClientAuth),
+            Err(IdCode::CertChainInvalid),
+            "svc leaf on the frontend plane"
+        );
+        assert!(readiness_rule(&lb, &fe, true, &g).is_err());
+        // clientAuth only (frontend-client-v1)
+        assert_eq!(
+            VerifiedLeaf::verify(&front, &fe, fe_at(), LeafUsage::ServerAuth),
+            Err(IdCode::CertChainInvalid)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DENY (§3.15a, INV-ID-56): a `prod` init makes no frontend CA or plane, and `issue --plane frontend` refuses a
+    /// `prod` bundle even when frontend CA files are present, writing nothing.
+    #[test]
+    fn frontend_deny_non_dev_trust_domain() {
+        let dev = fe_pki("dev-src", "dev-bed1");
+        let dir = fe_pki("prod", "prod");
+        assert!(!dir.join("pki/frontend-ca.p8").exists());
+        assert!(!dir.join("pki/frontend-ca.der").exists());
+        assert!(fe_bundle(&dir).plane(Plane::Frontend).is_empty());
+        for f in ["frontend-ca.p8", "frontend-ca.der"] {
+            fs::copy(dev.join("pki").join(f), dir.join("pki").join(f)).unwrap();
+        }
+        let e = issue_plane(&fe_args(&dir, &ig(0x21))).unwrap_err();
+        assert!(e.contains("is not dev-<id>"), "{e}");
+        assert!(!dir.join("fe").exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dev);
+    }
+
+    /// DENY (condition (d)): a second issue for the same group refuses without `--force` and leaves the file as it was;
+    /// a service-ca.pem with other content refuses a new group without `--force`, before its key is written. ALLOW:
+    /// `--force` replaces the client file (a new leaf, still 0600, still passing the readiness rule).
+    #[test]
+    fn frontend_deny_overwrite_without_force() {
+        let dir = fe_pki("force", "dev-bed1");
+        let g = ig(0x21);
+        let client = dir.join(format!("fe/{g}/readiness-client.pem"));
+        issue_plane(&fe_args(&dir, &g)).unwrap();
+        let first = fs::read(&client).unwrap();
+        let e = issue_plane(&fe_args(&dir, &g)).unwrap_err();
+        assert!(e.contains("--force"), "{e}");
+        assert_eq!(fs::read(&client).unwrap(), first);
+        let mut forced = fe_args(&dir, &g);
+        forced.push(("--force".to_owned(), String::new()));
+        issue_plane(&forced).unwrap();
+        let second = fs::read(&client).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(mode(&client), 0o600);
+        let fe = fe_anchors(&fe_bundle(&dir), Plane::Frontend);
+        readiness_rule(&pem_file_certs(&client), &fe, true, &g).unwrap();
+        // the shared CA file: other content refuses a new group without --force
+        let ca = dir.join("fe/trust/service-ca.pem");
+        let mut f = fs::OpenOptions::new().append(true).open(&ca).unwrap();
+        std::io::Write::write_all(&mut f, b"\n").unwrap();
+        let h = ig(0x22);
+        let e = issue_plane(&fe_args(&dir, &h)).unwrap_err();
+        assert!(e.contains("--force"), "{e}");
+        assert!(!dir.join(format!("fe/{h}/readiness-client.pem")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DENY (condition (c)): a group that is not a SEAM-02 `IngressGroupId` is refused before anything is written.
+    #[test]
+    fn frontend_deny_bad_group_id() {
+        let dir = fe_pki("badgroup", "dev-bed1");
+        let node = NodeId::from_bytes([0x21; 16]).unwrap().to_text();
+        let upper = ig(0x21).to_uppercase();
+        for bad in ["", "ig_", "ig_../../etc", "ig_test", &node, &upper] {
+            let e = issue_plane(&fe_args(&dir, bad)).unwrap_err();
+            assert!(e.starts_with("--group"), "{bad}: {e}");
+        }
+        assert!(!dir.join("fe").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

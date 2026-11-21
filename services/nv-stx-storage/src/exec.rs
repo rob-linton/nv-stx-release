@@ -90,7 +90,7 @@ mod bench_ack_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
-mod bench_replay_tests;
+pub(crate) mod bench_replay_tests;
 // q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
 // its publication); data-path with the rest of option (A) (P3b-2 S4)
 #[cfg(feature = "data-path")]
@@ -129,6 +129,9 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
+// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
+#[cfg(feature = "data-path")]
+pub(crate) mod held_keys;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
 // build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
 // ack-capable members decide whether it answers one-sync
@@ -245,6 +248,9 @@ pub(crate) mod part_ready;
 pub(crate) mod reclaim;
 #[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// S4.18 T2-1c-1: recovery host method 0x0219, a repository object of a DevelopmentLoopback checkpoint (SEAM-24 §3.6)
+#[cfg(feature = "data-path")]
+pub(crate) mod repository_write;
 // S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
 #[cfg(feature = "data-path")]
 pub(crate) mod ec;
@@ -829,6 +835,9 @@ pub(crate) struct Admitted {
     pub(crate) stage_pass: Option<StagePass>,
     /// `pins.placement`, the placement generation a PUT's records are published under (D9-3 plan §3 D10).
     pub(crate) placement: u64,
+    /// (S3.3 task 6) `pins.binding`, the lb's read of the bucket's binding-set generation: a resolving host runs a bound
+    /// gate only when its own read equals it (`put_admit::worker_of`, SEAM-16 INV-EXT-22).
+    pub(crate) binding: u64,
     /// The consumed grant: the operation's slot in the worker's bound, freed when this admission drops.
     pub(crate) grant: GrantSlot,
     /// The recorded dedupe entry.
@@ -838,11 +847,12 @@ pub(crate) struct Admitted {
     /// The `Dispatch`'s `TransportPlan.digest_alg` (validate_dispatch held CRC-32C to a Put target with eligible
     /// evidence, and validate_envelope to bit 18 negotiated): the permit's algorithm must be it.
     pub(crate) digest_alg: u32,
-    /// S4.6 slice 3: a PUT's presented lock token, matched by fingerprint with the token's io before anything opened
-    /// it; `None` for an unlocked PUT and every other target.
+    /// S4.6 slice 3: a PUT's (S5.12 step 2b: or a multipart Create's, part's or Complete's) presented lock token,
+    /// matched by fingerprint with the token's io before anything opened it; `None` for a step without one and every
+    /// other target.
     pub(crate) lock: Option<lock_fp::LockFpMatched>,
-    /// S4.6 slice 3: the writer lock the PUT publishes under, set by the handler once it opened `lock` (SEAM-06 §3.9);
-    /// `None` until then and for an unlocked PUT.
+    /// S4.6 slice 3: the writer lock the PUT (S5.12 step 2b: or the multipart step) runs under, set by the handler once
+    /// it opened `lock` (SEAM-06 §3.9); `None` until then and for a step without a token.
     pub(crate) writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
 }
 
@@ -1359,11 +1369,14 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
-    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, the lb's pinned binding generation
-    // must be the one storage's gates run under; a stale pin is refused here, before any gate runs or any byte is
-    // staged, so nothing is committed. A current pin authorizes nothing on its own: storage runs every bound gate itself
+    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, a pin below the generation
+    // storage's gates run under is stale and refused here, before any gate runs or any byte is staged, so nothing is
+    // committed. (S3.3 task 6, XO MAJOR on #2912 review M1) The lb now pins the bucket's own head-row generation, which
+    // a binding disable/enable moves above the configured one: a higher pin admits, and the gate step compares it with
+    // the bucket's head row (`put_admit::admit_pinned`). A current pin authorizes nothing on its own: storage runs every
+    // bound gate itself
     if let Some(g) = s.bindings
-        && pins.binding != g
+        && pins.binding < g
     {
         return Err(stale(AdmitCheck::Binding));
     }
@@ -1550,10 +1563,15 @@ pub(crate) fn admit(
                 .map_err(|_| capability_invalid(AdmitCheck::IoFields))?,
         ),
     };
-    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token is compared in
-    // constant time with the io fingerprint before anything opens it; any other target presents none
+    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token (S5.12 step 2b:
+    // and a multipart Create's, part's or Complete's, SEAM-08 UploadTarget 7, PartTarget 8, CompleteTarget 10) is
+    // compared in constant time with the io fingerprint before anything opens it; any other target presents none, so
+    // an io fingerprint there is refused (unexpected_fp)
     let presented_token: &[u8] = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
         Some(px::target_identity::Kind::Put(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Part(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Complete(t)) => &t.lock_token,
+        Some(px::target_identity::Kind::Upload(t)) => &t.lock_token,
         _ => &[],
     };
     let lock = lock_fp::match_put_lock(
@@ -1562,7 +1580,10 @@ pub(crate) fn admit(
     )
     .map_err(|case| {
         // SEAM-18 INV-TEL-10: only the case, never the token, a fingerprint or a hash
-        tracing::debug!(case = case.case(), "exec: PUT lock token refused");
+        tracing::debug!(
+            case = case.case(),
+            "exec: PUT or multipart lock token refused"
+        );
         refused(
             AdmitCheck::LockToken,
             RpcStatus::Failed,
@@ -1878,6 +1899,7 @@ pub(crate) fn admit(
         execution,
         stage_pass,
         placement: pins.placement,
+        binding: pins.binding,
         grant,
         dedupe,
         target,

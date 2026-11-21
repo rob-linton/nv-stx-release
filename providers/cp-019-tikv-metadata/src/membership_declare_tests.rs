@@ -548,6 +548,8 @@ fn running(node: [u8; 16], state: MemberState, generation: u64) -> Member {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 

@@ -504,7 +504,8 @@ impl PutReady {
     /// (WP-D2-05 slice 1; SEAM-05 `PublishDerivedOutput`) The verdict of bytes the storage kernel itself holds, a
     /// derived output: no nv-stx-lb permit exists, so nothing is matched, and the length and SHA-256 are the engine's own
     /// count of what it ingested (INV-IO-19: never a caller's word). The publication accepts it only under a
-    /// [`super::publication::PublishJob`], and refuses a job without it, so no client PUT can use it.
+    /// [`super::publication::PublishJob`] or (S4.18 T2-1c-1) a [`super::publication::PublishBackup`], and refuses either
+    /// without it, so no client PUT can use it.
     pub fn kernel_verdict(&self, commit_id: CommitId) -> PermitVerdict {
         PermitVerdict {
             commit_id,
@@ -2282,6 +2283,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     payload: bytes,
                     earlier: Vec::new(),
                     chain: None,
+                    io: self.write_io,
                 }),
             ));
         }
@@ -2318,6 +2320,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 payload,
                 earlier: Vec::new(),
                 chain: None,
+                io: self.write_io,
             }),
         ))
     }
@@ -2566,6 +2569,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 payload,
                 earlier,
                 chain,
+                io: self.write_io,
             }),
         ))
     }
@@ -2581,6 +2585,10 @@ pub struct DeferredRecord<'s, St: EncodedStore> {
     earlier: Vec<MetaEarlierRecord>,
     /// q79 C2: a chained body's tail, for the carrier's OBJECT_META v6 chain section (`None` for v5 and single records).
     chain: Option<HeldChain>,
+    /// S6.29 q121 (i), XO 20 Nov 2026: the PUT's data-record write path ([`PutSession::write_io`]), so the held record
+    /// is written the way its earlier records were (it was always [`WriteIo::Pool`]: one direct record per gated
+    /// object, s627w3).
+    io: WriteIo,
 }
 
 /// q79 C2: what a chained body's carrier names besides its final chunk's earlier records (OBJECT_META v6's chain
@@ -2701,7 +2709,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
-                    io: WriteIo::Pool,
+                    io: self.io,
                 },
             )
             .await

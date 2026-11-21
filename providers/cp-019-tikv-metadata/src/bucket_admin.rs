@@ -175,6 +175,9 @@ pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, 
             provider_attachment: Vec::new(),
             // (SEAM-03 §3.16, S4.7) a new bucket has had no folder; only folder_admin's first create sets it
             folders_ever: false,
+            // (q143 PR 3) a new bucket does not require the whole SHA-256 (field 12 absent); only
+            // `put_bucket_integrity` sets it
+            require_whole_sha256: false,
         },
         document: PolicyDocument {
             document: OWNER_ONLY_POLICY.to_vec(),
@@ -700,11 +703,11 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
     if req.metered {
         txn.put_if_revision(
-            &UsageCounterShardKey {
-                bucket: req.bucket,
-                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
-                shard: 0,
-            },
+            &UsageCounterShardKey::bucket(
+                req.bucket,
+                nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                0,
+            ),
             &coverage_row(req.bucket),
             None,
         )?;
@@ -1057,6 +1060,312 @@ where
             Err(e)
         }
     }
+}
+
+/// q143 PR 3 (SEAM-03 owners nv-stx and nv-stx5, 17 November 2026): one bucket's "requires whole SHA-256" setting
+/// (BucketRecord field 12), as `metadata.bucket_integrity.update` asks it.
+pub struct PutBucketIntegrityRequest<'a> {
+    /// `MetadataScope::for_bucket_integrity` of the kernel's grant: self-marked, its actor `idem.actor`.
+    pub scope: &'a MetadataScope,
+    /// The bucket, resolved in the scope's namespace (another namespace's is concealed).
+    pub bucket: BucketId,
+    /// The asked state.
+    pub require_whole_sha256: bool,
+    /// The route's `If-Match`: the `bucket_policy_generation` the caller read.
+    pub if_match: u64,
+    /// The dispatch's attribution and replay binding (fields 4, 9 and 14).
+    pub idem: &'a crate::namespace_profile::ProfileIdempotency,
+}
+
+/// One bucket's integrity view: the setting and the `bucket_policy_generation` its ETag names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketIntegrity {
+    /// The bucket.
+    pub bucket: BucketId,
+    /// BucketRecord field 12.
+    pub require_whole_sha256: bool,
+    /// The record's `bucket_policy_generation` (>= 1): the route's revision.
+    pub generation: u64,
+}
+
+/// A committed (or replayed) integrity write: the view after it and where its T1 audit row sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketIntegrityWritten {
+    /// The view the write left (for a replay: the generation the first request committed and the asked state).
+    pub view: BucketIntegrity,
+    /// The audit row's outbox position.
+    pub audit: nv_stx_metadata::authority::OutboxPosition,
+    /// The audit event's SEAM-18 event ID.
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay under the same key and digest; nothing was written now.
+    pub replayed: bool,
+    /// `false`: the bucket was already in the asked state; the record, its generation and its stripes are untouched.
+    pub changed: bool,
+}
+
+/// The bucket's Active record, read for update under the scope's namespace (shared by the read and the write, each
+/// after its owner check).
+async fn integrity_record<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+) -> Result<nv_stx_metadata::authority::Versioned<BucketRecord>, MdError> {
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed exactly
+    // like one that does not exist; SEAM-03 INV-MD-05: the value's owner stamp is checked by the read itself
+    let Some(current) = txn
+        .get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?
+    else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    Ok(current)
+}
+
+/// Checks the scope a bucket-integrity read or write runs under: `BucketIntegrityAdmin`, self-marked, acting as
+/// `actor`, with a session generation.
+fn integrity_scope(
+    scope: &MetadataScope,
+    actor: &PrincipalId,
+    principal_state_generation: u64,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: only the grant's scope, with its own reconcile identity and the dispatch's actor
+    if scope.purpose() != ScopePurpose::BucketIntegrityAdmin
+        || scope.self_marked_commit().is_none()
+        || scope.profile_actor() != Some(actor)
+    {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    }
+    // SEAM-14 INV-AUZ-62: the owner check needs the generation the session was verified at; 0 names none
+    if principal_state_generation == 0 {
+        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+    }
+    Ok(())
+}
+
+/// The integrity write's reads and writes in `txn`, nothing committed (q143 PR 3; shaped as [`stage_put_versioning`]).
+async fn stage_put_integrity<T: BucketAdminTxn, F: crate::namespace_profile::ProfileAudit>(
+    txn: &mut T,
+    req: &PutBucketIntegrityRequest<'_>,
+    audit: F,
+) -> Result<BucketIntegrityWritten, MdError> {
+    use nv_stx_metadata::authority::IdempotencyRecordKey;
+    use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
+    let idem = req.idem;
+    // SEAM-14 INV-AUZ-62: owner-only, the tenant's Active root at the session's generation, first, in this transaction
+    crate::namespace_profile::owner_check_as(
+        txn,
+        req.scope,
+        idem.actor,
+        idem.principal_state_generation,
+    )
+    .await?;
+    let key = IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything is
+    // written
+    if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
+        let r = prior.record;
+        if r.binding_digest.as_slice() != idem.binding_digest {
+            return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
+        }
+        let (Some(generation), Ok(audit_event_id), Ok(partition)) = (
+            r.etag_revision,
+            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+            u16::try_from(r.audit_partition),
+        ) else {
+            return Err(integrity("idempotency record names no outcome"));
+        };
+        return Ok(BucketIntegrityWritten {
+            view: BucketIntegrity {
+                bucket: req.bucket,
+                require_whole_sha256: req.require_whole_sha256,
+                generation,
+            },
+            audit: nv_stx_metadata::authority::OutboxPosition {
+                partition,
+                commit_order: r.audit_commit_order,
+            },
+            audit_event_id,
+            replayed: true,
+            changed: false,
+        });
+    }
+    let current = integrity_record(txn, req.bucket).await?;
+    let from = current.record.bucket_policy_generation;
+    // SEAM-17 INV-MGT-11: the If-Match names the generation this transaction read, or nothing is written
+    if from != req.if_match {
+        return Err(refuse(err::ERR_REVISION_CONFLICT));
+    }
+    let changed = current.record.require_whole_sha256 != req.require_whole_sha256;
+    let to = if changed {
+        // the change advances the bucket's policy generation and every one of its S stripes, as a versioning or policy
+        // write does: nv-stx-lb's policy view (cached by generation) is invalidated with it, so its next PUT into the
+        // bucket reads the new setting
+        let next = from
+            .checked_add(1)
+            .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
+        let mut record = current.record.clone();
+        // SEAM-03 INV-MD-38: field 12 is written only when true; a clear removes it (prost omits a false bool), so the
+        // cleared body is byte-identical to one before the field
+        record.require_whole_sha256 = req.require_whole_sha256;
+        record.bucket_policy_generation = next;
+        keeps_lock(&current.record, &record)?;
+        txn.put_if_revision(
+            &BucketRecordKey { bucket: req.bucket },
+            &record,
+            Some(current.revision),
+        )?;
+        // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
+        for stripe in 0..STRIPES {
+            txn.put(
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(req.bucket),
+                    stripe,
+                },
+                &PolicyStripe {
+                    policy_generation: next,
+                },
+            )?;
+        }
+        next
+    } else {
+        // (nv-stx's condition (c)) already in the asked state: the record, its generation and its stripes stay as they
+        // are; only the request's own audit row and idempotency record are written, so the 2xx carries its audit
+        // reference (SEAM-17 INV-MGT-12)
+        from
+    };
+    // SEAM-18 INV-TEL-02: the request's T1 audit row commits with it or not at all
+    let (draft, audit_event_id) = audit(from, to)?;
+    let at = txn.emit(draft).await?;
+    let commit = req
+        .scope
+        .self_marked_commit()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?;
+    // SEAM-20 INV-ERR-24: the outcome's idempotency record, in the same transaction, insert-if-absent
+    txn.put_if_revision(
+        &key,
+        &IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 200,
+            etag_revision: Some(to),
+            commit_id: commit.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: u32::from(at.partition),
+            audit_commit_order: at.commit_order,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.bucket.as_bytes().to_vec(),
+        },
+        None,
+    )?;
+    Ok(BucketIntegrityWritten {
+        view: BucketIntegrity {
+            bucket: req.bucket,
+            require_whole_sha256: req.require_whole_sha256,
+            generation: to,
+        },
+        audit: at,
+        audit_event_id,
+        replayed: false,
+        changed,
+    })
+}
+
+/// Sets or clears one bucket's "requires whole SHA-256" setting (BucketRecord field 12) in one guarded transaction
+/// (q143 PR 3; the SEAM-03 owners' conditions): the owner check, then the actor's idempotency record (a replay answers
+/// the first outcome), then the bucket's record read for update under the scope's namespace and its
+/// `bucket_policy_generation` compared with `if_match`. A change rewrites the record by compare-and-set with
+/// `bucket_policy_generation + 1` and puts every bucket PolicyStripe at it; a request for the state the bucket is
+/// already in writes neither and bumps nothing. Either way the request's T1 audit row (`audit(from, to)`) and its
+/// idempotency record commit in the same transaction. Clearing the flag rewrites no object: an object keeps whatever
+/// checksum it stored.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `BucketIntegrityAdmin` scope acting as `idem.actor`; nothing read.
+/// - `ERR_MALFORMED_MESSAGE`: a `principal_state_generation` of 0; nothing read.
+/// - `AUZ_DENIED`: the owner check failed; nothing written.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key holds another binding digest; nothing written.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace; nothing written.
+/// - `ERR_REVISION_CONFLICT`: `if_match` is not the record's generation; nothing written.
+/// - the audit closure's refusal; `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the scope's CommitId, or the store's class.
+pub async fn put_bucket_integrity<A, F>(
+    authority: &A,
+    req: &PutBucketIntegrityRequest<'_>,
+    audit: F,
+) -> Result<BucketIntegrityWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+    F: crate::namespace_profile::ProfileAudit,
+{
+    integrity_scope(
+        req.scope,
+        &req.idem.actor,
+        req.idem.principal_state_generation,
+    )?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_integrity(&mut txn, req, audit).await {
+        // the commit is self-marked (the scope's CommitId): no marker row
+        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w),
+        // a replay wrote nothing: the transaction is let go
+        Ok(w) => {
+            let _ = txn.rollback().await;
+            Ok(w)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Reads one bucket's integrity view (q143 PR 3; `metadata.bucket_integrity.get`): the owner check, then the bucket's
+/// Active record under the scope's namespace. Writes nothing.
+///
+/// # Errors
+/// As [`put_bucket_integrity`]'s scope, owner and concealment refusals, or the store's class.
+pub async fn get_bucket_integrity<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    actor: PrincipalId,
+    principal_state_generation: u64,
+) -> Result<BucketIntegrity, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    integrity_scope(scope, &actor, principal_state_generation)?;
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    // SEAM-14 INV-AUZ-62: owner-only, first, as the write's
+    let read = match crate::namespace_profile::owner_check_as(
+        &mut txn,
+        scope,
+        actor,
+        principal_state_generation,
+    )
+    .await
+    {
+        Ok(()) => integrity_record(&mut txn, bucket).await,
+        Err(e) => Err(e),
+    };
+    let _ = txn.rollback().await;
+    let current = read?;
+    Ok(BucketIntegrity {
+        bucket,
+        require_whole_sha256: current.record.require_whole_sha256,
+        generation: current.record.bucket_policy_generation,
+    })
 }
 
 /// A PutObjectLockConfiguration's metadata (S4.6 Object Lock slice 2), under a `BucketAdmin` scope of that operation.

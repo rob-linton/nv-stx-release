@@ -72,7 +72,7 @@ struct Observation {
 //    PRESENT with direction DECOMPRESS only (the shim never runs COMPRESS on BF3, §3.7), the algorithm bits of the
 //    observed decompress tasks only (LZ4 = the block task; LZ4 stream sets no bit, OD-FFI-15), max_task_bytes the
 //    smaller of their observed max buffer sizes, and max_sge 1 (the shim submits one source and one destination
-//    buffer). vendor-pins.toml keeps fence_proof qualify-in-M0, so the report says present_unqualified
+//    buffer). vendor-pins.toml pins fence_proof none (not vendor-documented), so the report says present_unqualified
 void map(const Observation &o, nvstx_engine_caps_t *out8) noexcept;
 
 }  // namespace doca_caps

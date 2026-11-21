@@ -16,6 +16,15 @@ pub const AUZ_CREDENTIAL_SEAL_INTEGRITY_FAILED: u32 = 0x0001_0003;
 /// `auz.peer.namespace_mismatch` (owner SEAM-14).
 pub const AUZ_PEER_NAMESPACE_MISMATCH: u32 = 0x0001_0004;
 
+/// `auz.system_read.allowed` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_ALLOWED: u32 = 0x0001_0005;
+
+/// `auz.system_read.denied` (owner SEAM-14).
+pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
+
+/// `auz.principal.created` (owner SEAM-14).
+pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -45,6 +54,9 @@ pub const LK_WRITER_LOCK_BROKEN: u32 = 0x0003_0005;
 
 /// `lk.writer_lock.acquire_denied` (owner SEAM-06).
 pub const LK_WRITER_LOCK_ACQUIRE_DENIED: u32 = 0x0003_0006;
+
+/// `lk.time_policy.updated` (owner SEAM-06).
+pub const LK_TIME_POLICY_UPDATED: u32 = 0x0003_0007;
 
 /// `kms.downgrade.rejected` (owner SEAM-22).
 pub const KMS_DOWNGRADE_REJECTED: u32 = 0x0004_0001;
@@ -124,14 +136,29 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
+/// `mgt.bucket.integrity_updated` (owner SEAM-17).
+pub const MGT_BUCKET_INTEGRITY_UPDATED: u32 = 0x0007_0017;
+
 /// `mgt.tenant.limits_updated` (owner SEAM-17).
 pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 
 /// `mgt.system.role_binding_created` (owner SEAM-17).
 pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
+/// `adm.budget_grant.issued` (owner SEAM-21).
+pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
+
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
+
+/// `mgt.devmode.test_clock_frontier_discarded` (owner SEAM-17).
+pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
+
+/// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
+pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
+
+/// `mgt.frontend_config.internal_read` (owner SEAM-12).
+pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
 
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
@@ -181,6 +208,9 @@ pub const EXT_BINDING_DISABLED: u32 = 0x0008_000F;
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
 
+/// `ext.binding.config_updated` (owner SEAM-16).
+pub const EXT_BINDING_CONFIG_UPDATED: u32 = 0x0008_0012;
+
 /// `ext.job.finished` (owner SEAM-16).
 pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
 
@@ -195,6 +225,15 @@ pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
 
 /// `bak.destination.granted` (owner SEAM-24).
 pub const BAK_DESTINATION_GRANTED: u32 = 0x0009_0002;
+
+/// `bak.checkpoint.accepted` (owner SEAM-24).
+pub const BAK_CHECKPOINT_ACCEPTED: u32 = 0x0009_0003;
+
+/// `bak.checkpoint.rejected` (owner SEAM-24).
+pub const BAK_CHECKPOINT_REJECTED: u32 = 0x0009_0004;
+
+/// `bak.checkpoint.abandoned` (owner SEAM-24).
+pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -386,6 +425,33 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-14",
     },
     KindRow {
+        code: AUZ_SYSTEM_READ_ALLOWED,
+        name: "auz.system_read.allowed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadAllowed",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_SYSTEM_READ_DENIED,
+        name: "auz.system_read.denied",
+        streams: &[Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#AuzSystemReadDenied",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_PRINCIPAL_CREATED,
+        name: "auz.principal.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
         code: IO_OBJECT_PUBLISHED,
         name: "io.object.published",
         streams: &[Stream::Namespace],
@@ -472,6 +538,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-06",
+    },
+    KindRow {
+        code: LK_TIME_POLICY_UPDATED,
+        name: "lk.time_policy.updated",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#LkTimePolicyUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-06",
     },
@@ -710,6 +785,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_BUCKET_INTEGRITY_UPDATED,
+        name: "mgt.bucket.integrity_updated",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtBucketIntegrityUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: MGT_TENANT_LIMITS_UPDATED,
         name: "mgt.tenant.limits_updated",
         streams: &[Stream::Administrative],
@@ -728,6 +812,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: ADM_BUDGET_GRANT_ISSUED,
+        name: "adm.budget_grant.issued",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AdmBudgetGrantIssued",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-21",
+    },
+    KindRow {
         code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         name: "mgt.system.ingress_group_updated",
         streams: &[Stream::Administrative],
@@ -735,6 +828,33 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#MgtSystemIngressGroupUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED,
+        name: "mgt.devmode.test_clock_frontier_discarded",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
+        name: "mgt.devmode.test_clock_script_set",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtDevmodeTestClockScriptSet",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_FRONTEND_CONFIG_INTERNAL_READ,
+        name: "mgt.frontend_config.internal_read",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-12",
     },
     KindRow {
         code: EXT_PACKAGE_VERIFIED,
@@ -881,6 +1001,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-16",
     },
     KindRow {
+        code: EXT_BINDING_CONFIG_UPDATED,
+        name: "ext.binding.config_updated",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingConfigUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
         code: EXT_JOB_FINISHED,
         name: "ext.job.finished",
         streams: &[Stream::Namespace],
@@ -922,6 +1051,33 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakDestinationGranted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_ACCEPTED,
+        name: "bak.checkpoint.accepted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointAccepted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_REJECTED,
+        name: "bak.checkpoint.rejected",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointRejected",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_ABANDONED,
+        name: "bak.checkpoint.abandoned",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointAbandoned",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

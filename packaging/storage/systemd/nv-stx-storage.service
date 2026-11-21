@@ -12,6 +12,10 @@ After=nv-stx-agent.service nv-stx-tikv.service
 # release, not another role, so INV-DEP-23 allows the Requires= (as the lb release's nv-stx-lbworker-slots.service)
 Requires=nv-stx-worker-slots.service
 After=nv-stx-worker-slots.service
+# a restart storm (a failure on every start, RestartSec=5s apart) leaves the unit failed after 10 starts in 300 s, as the
+# agent, kms and verifier units; systemd's default of 5 starts in 10 s never trips at RestartSec=5s
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 # READY=1 is local start-up only; the role's data readiness is its own signal (SEAM-19 INV-DEP-31)
@@ -30,11 +34,22 @@ ExecStartPre=+/usr/bin/chmod 2750 /run/nv-stx/supervisor/storage
 # q121 (SEAM-19 §3.6 "pool-readahead"): before each start, the helper as root sets the configured pool disks'
 # read_ahead_kb (x86_64) from the storage config only, no argument; "-": a refusal or failure never blocks the start
 ExecStartPre=-+/usr/lib/nv-stx/core/bin/nv-stx-helper pool-readahead
+# UCX process-global pins for the NVIDIA shim (CP-015): native/nvidia-shim/vendor-pins.toml [profile.*.process_env]
+Environment=UCX_HANDLE_ERRORS=none
+Environment=UCX_ERROR_SIGNALS=
+Environment=UCX_DEBUG_SIGNO=0
+Environment=UCX_MEM_EVENTS=n
+Environment=UCX_MEM_MMAP_HOOK_MODE=none
+Environment=UCX_MEM_MALLOC_HOOKS=n
+Environment=UCX_MEM_MALLOC_RELOC=n
+Environment=UCX_RCACHE_ENABLE=n
+Environment=UCX_VFS_ENABLE=n
 ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
 Restart=on-failure
 RestartSec=5s
 # usage, platform unsupported, config invalid: an explicit failure, never a restart loop
 RestartPreventExitStatus=64 69 78
+# 150: a native (CP-015) fail-stop exits so that a restart releases its quarantined memory; restarted, never prevented
 # >= the drain bound + the DMA fence bound (§3.13)
 TimeoutStopSec=180s
 KillMode=mixed

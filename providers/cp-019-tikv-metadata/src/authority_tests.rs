@@ -793,6 +793,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         })
         .unwrap()
     };
@@ -1748,6 +1749,8 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         }],
     };
     let gate = capability_gate_of(
@@ -1844,6 +1847,8 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -1928,6 +1933,8 @@ fn skew_the_windowless_flag_survives_an_unrelated_cas_and_only_its_member_clears
         protocol: 2,
         fenced_at_generation: 0,
         windowless_acks,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -2011,6 +2018,8 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rec = ClusterMembership {
         cluster_epoch: 3,
@@ -2157,6 +2166,8 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
                 protocol: if y.windowless_acks { 2 } else { 1 },
                 fenced_at_generation: 0,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
             },
             y,
         ],
@@ -2168,6 +2179,8 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rkey = cluster_membership_key().unwrap();
     let lkey = member_lease_key(&Y).unwrap();
@@ -2336,6 +2349,8 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
         protocol: 1,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     };
     let rec = |empty: bool| ClusterMembership {
         cluster_epoch: 3,
@@ -3656,6 +3671,75 @@ fn s623_m9_1_unfenced_commits_decode_nothing_and_the_exemption_is_strict() {
     assert!(!TikvTxn::fenced_withdrawal(&other, Ok(1)));
 }
 
+/// S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2), the narrow exemption over the decision `commit_many`
+/// takes for a `HeldKeyMarker` scope (`marker_only` then `TikvTxn::fenced_markers` on the fence's refusal). DENY: a
+/// fenced process's marker set mixed with an ObjectHead put, or a marker naming another node or instance, is never
+/// admitted (the commit aborts `MD_SCOPE_VIOLATION`, nothing written); no decision (any other scope) is never admitted;
+/// another error is never exempted. ALLOW: its own markers pass the fence.
+#[test]
+fn s623_majb_a_fenced_process_commits_only_its_own_markers() {
+    use crate::held_marker::{MarkerWrite, marker_only};
+    use fenced_set::object_head;
+    use nv_stx_metadata::authority::{HeldKeyMarkerKey, RecordKey as _};
+    use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
+    use nv_stx_metadata::records::publication::encode_body;
+    let s = scope(0x31, 0x32);
+    let (node, instance) = ([0x51; 16], [0x52; 16]);
+    let row = |key: &[u8], node: [u8; 16], instance: [u8; 16]| {
+        let k = HeldKeyMarkerKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        let v = encode_body(&HeldKeyMarker {
+            bucket: vec![3; 16],
+            key: key.to_vec(),
+            node: node.to_vec(),
+            instance: instance.to_vec(),
+            generation: 1,
+            carrier: Vec::new(),
+            at_tso: 9,
+        })
+        .unwrap();
+        (k, v)
+    };
+    let decide = |set: &[(Vec<u8>, Vec<u8>)]| {
+        marker_only(
+            set.iter().map(|(k, v)| MarkerWrite {
+                key: k,
+                put: Some(v),
+            }),
+            ([0x31; 16], [0x32; 16]),
+            Some(node),
+            Some(instance),
+        )
+        .ok()
+    };
+    let fenced = NvStxError::builder(md::MD_INSTANCE_FENCED).build();
+    let own = vec![row(b"a", node, instance), row(b"b", node, instance)];
+    // ALLOW
+    assert!(
+        TikvTxn::fenced_markers(&fenced, decide(&own)),
+        "own markers refused"
+    );
+    // DENY: mixed with an ObjectHead put, another node's or instance's marker
+    let mut mixed = own.clone();
+    mixed.push(object_head(&s));
+    assert_eq!(decide(&mixed), None);
+    assert!(!TikvTxn::fenced_markers(&fenced, decide(&mixed)));
+    for bad in [row(b"c", [0x53; 16], instance), row(b"c", node, [0x54; 16])] {
+        let mut set = own.clone();
+        set.push(bad);
+        assert_eq!(decide(&set), None, "a foreign marker passed");
+        assert!(!TikvTxn::fenced_markers(&fenced, decide(&set)));
+    }
+    // DENY: no decision (another scope), another error
+    assert!(!TikvTxn::fenced_markers(&fenced, None));
+    let other = NvStxError::builder(md::MD_CONFLICT).build();
+    assert!(!TikvTxn::fenced_markers(&other, Some(2)));
+}
+
 /// S6.23 M6b-2 fixtures: the record with Y Fenced (released by X at epoch 4) or Joining, Y's fenced lease row, and the
 /// encoded `top.membership.changed` rows.
 mod rejoin_fixture {
@@ -3681,6 +3765,8 @@ mod rejoin_fixture {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 3,
@@ -3854,4 +3940,125 @@ fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
     // DENY: an entry that is not Fenced writes nothing
     let (cas, seq, writes) = run(false, &rows).unwrap();
     assert_eq!((cas, seq, writes.len()), (MemberLeaseCas::Fenced, None, 0));
+}
+
+/// q162 C1, CP-019's `add_pending_bucket` rule over the record read locked (`pending_bucket_apply`). ALLOW: X adds a
+/// bucket to its own flagged entry at the revision it read (the next revision written, X's list sorted, Y's entry and
+/// every cluster-wide field byte-equal); a listed bucket writes nothing (`Listed`); the 257th is `AllPending`. DENY: a
+/// stale or absent revision is `Changed` with nothing written; a writer with no entry, an unflagged or Fenced entry, a
+/// floor-2 record or a zero bucket is `MD_SCOPE_VIOLATION`, nothing written; a stored value that does not decode is
+/// refused, never overwritten. The renew race (SEAM-11 co-owner condition): Y's own write from the record before X's
+/// add is `MD_CONFLICT`, and Y's write over the record after it that drops X's bucket is `MD_SCOPE_VIOLATION`.
+#[test]
+fn q162_c1_membership_add_pending_bucket_is_own_entry_insert_only_at_the_revision() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, PENDING_BUCKETS_MAX,
+    };
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    const Z: [u8; 16] = [0x5A; 16];
+    let flagged = |n: [u8; 16], buckets: Vec<Vec<u8>>| Member {
+        node: n.to_vec(),
+        state: MemberState::Active as i32,
+        instance_generation: 2,
+        protocol: 3,
+        fenced_at_generation: 0,
+        windowless_acks: true,
+        pending_buckets: buckets,
+        pending_all: false,
+    };
+    let rec = |floor: u32, x: Member| ClusterMembership {
+        cluster_epoch: 4,
+        protocol_floor: floor,
+        created_on_empty: false,
+        members: vec![x, flagged(Y, vec![vec![0x05; 16]])],
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let stored = |r: &ClusterMembership| encode_cluster_membership(&rkey, r, 7).unwrap();
+    let base = rec(3, flagged(X, vec![vec![0x09; 16]]));
+    let v = stored(&base);
+    // ALLOW: an add at the revision read
+    let (out, value) = pending_bucket_apply(&rkey, Some(&v), &X, &[0x03; 16], 7).unwrap();
+    assert_eq!(out, PendingAddOutcome::Added { revision: 8 });
+    let (after, rev) = decode_cluster_membership(&rkey, &value.unwrap()).unwrap();
+    assert_eq!(rev, 8);
+    assert_eq!(
+        after.members[0].pending_buckets,
+        vec![vec![0x03; 16], vec![0x09; 16]]
+    );
+    assert_eq!(after.members[1], base.members[1], "Y's entry moved");
+    assert_eq!(
+        (
+            after.cluster_epoch,
+            after.protocol_floor,
+            after.created_on_empty
+        ),
+        (4, 3, false)
+    );
+    // a listed bucket writes nothing
+    assert_eq!(
+        pending_bucket_apply(&rkey, Some(&v), &X, &[0x09; 16], 7).unwrap(),
+        (PendingAddOutcome::Listed, None)
+    );
+    // the 257th bucket: pending_all
+    let full: Vec<Vec<u8>> = (0..PENDING_BUCKETS_MAX)
+        .map(|i| {
+            let mut b = [1u8; 16];
+            b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            b.to_vec()
+        })
+        .collect();
+    let vf = stored(&rec(3, flagged(X, full)));
+    let (out, value) = pending_bucket_apply(&rkey, Some(&vf), &X, &[0xEE; 16], 7).unwrap();
+    assert_eq!(out, PendingAddOutcome::AllPending { revision: 8 });
+    let (over, _) = decode_cluster_membership(&rkey, &value.unwrap()).unwrap();
+    assert!(over.members[0].pending_all && over.members[0].pending_buckets.is_empty());
+    // DENY: a stale or absent revision
+    for (stored_v, expected) in [(Some(v.as_slice()), 6), (None, 7)] {
+        assert_eq!(
+            pending_bucket_apply(&rkey, stored_v, &X, &[0x03; 16], expected).unwrap(),
+            (PendingAddOutcome::Changed, None)
+        );
+    }
+    // DENY: not an own flagged entry at floor 3
+    let mut unflagged = flagged(X, Vec::new());
+    unflagged.windowless_acks = false;
+    let fenced = Member {
+        state: MemberState::Fenced as i32,
+        fenced_at_generation: 2,
+        ..flagged(X, Vec::new())
+    };
+    let floor2 = ClusterMembership {
+        members: vec![flagged(X, Vec::new()), flagged(Y, Vec::new())],
+        ..rec(2, flagged(X, Vec::new()))
+    };
+    for (what, value, writer, b) in [
+        ("no entry", v.clone(), Z, [0x03; 16]),
+        ("unflagged", stored(&rec(3, unflagged)), X, [0x03; 16]),
+        ("Fenced", stored(&rec(3, fenced)), X, [0x03; 16]),
+        ("floor 2", stored(&floor2), X, [0x03; 16]),
+        ("zero bucket", v.clone(), X, [0; 16]),
+    ] {
+        let e = pending_bucket_apply(&rkey, Some(&value), &writer, &b, 7).unwrap_err();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "{what}");
+    }
+    // DENY: a stored value that does not decode
+    assert!(pending_bucket_apply(&rkey, Some(&[0xFF; 8]), &X, &[0x03; 16], 7).is_err());
+    // the renew race: Y's write from before X's add conflicts; Y's write dropping X's bucket is refused
+    let v8 = encode_cluster_membership(&rkey, &after, 8).unwrap();
+    let mut y_renew = base.clone();
+    y_renew.members[1].instance_generation = 3;
+    let e = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(7), &y_renew).unwrap_err();
+    assert_eq!(code(&e), md::MD_CONFLICT);
+    let e = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(8), &y_renew).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    // ALLOW: Y's own write over the record after the add keeps X's bucket
+    let mut y_ok = after.clone();
+    y_ok.members[1].instance_generation = 3;
+    let (_, v9) = cluster_membership_apply(&rkey, Some(&v8), &Y, Some(8), &y_ok).unwrap();
+    let (kept, _) = decode_cluster_membership(&rkey, &v9).unwrap();
+    assert_eq!(
+        kept.members[0].pending_buckets,
+        after.members[0].pending_buckets
+    );
 }
