@@ -8,21 +8,28 @@
 //!   namespace, its live profile and trust class, the source checkpoint (provenance), the snapshot TSO and this node.
 //!   (S4.18 T5-1b, the SEAM-24 owner's rulings Q1 (a) and (a)-(d)) The answer names `object_max`, the package object
 //!   bound from the checkpoint's own derivation (`ticket_object_max`), snapshotted for the export. Before answering,
-//!   the size pass (CP-019 `export_oversize`, at the export's snapshot): any current object over
-//!   [`export_payload_max`] of the effective bound refuses the whole export
-//!   `ERR_LIMIT_EXCEEDED` before any package object is written, naming only the count and the limit (never a key), and
-//!   closes it `Failed`.
+//!   (S4.18 T5-1b, T5-1d folded, the owner's ruling of 22 November 2026 (d), (e)) a bound whose part 0 cannot carry
+//!   the worst-case meta and one payload byte ([`export_payload_max`] 0) refuses the export naming the bound; then the
+//!   size pass (CP-019 `export_oversize`, at the export's snapshot): any current object over
+//!   `export::OBJECT_PAYLOAD_MAX` (4 MiB, CP-019's export page bound) refuses the whole export `ERR_LIMIT_EXCEEDED`
+//!   before any package object is written, naming only the count and the limit (never a key), and closes it `Failed`.
 //! - **`ExportRead`**: one page of the export's logical objects at its snapshot (CP-019 `export_page`), each converted
-//!   to the package's [`ExportObject`]: bucket name, key, version ID (`null`, or the S3 `versionId` of a versioned
-//!   bucket's current version, as data only), size, SHA-256 (the kernel checks the decoded payload against the
-//!   version's `payload_sha256`), content type, user metadata, and the decoded payload in frames. (S4.18 T5-1b) An
+//!   to the package's [`ExportObject`] bodies (one whole object, or (T5-1b) part 0 with the meta and frames-only parts,
+//!   each stored container at most the snapshotted bound, [`package_parts`]): bucket name, key, version ID (`null`, or
+//!   the S3 `versionId` of a versioned bucket's current version, as data only), size, SHA-256 (the kernel checks the
+//!   decoded payload against the version's `payload_sha256`), content type, user metadata, and the decoded payload in
+//!   frames. (S4.18 T5-1b) An
 //!   inline payload is the version's own; a pool payload is read through the GET engine
 //!   ([`ExportPort::payload`]: an export-read context, `VersionSelector::Generation`, the snapshot held at the export's
 //!   `T`), after which the export's lease is re-checked. Defence in depth: a page naming an object over
-//!   [`export_payload_max`] of the snapshotted bound is `ERR_LIMIT_EXCEEDED` before any payload is read, and the export is closed
-//!   `Failed`. The page's omitted delete-marker count is answered and held per page.
+//!   `export::OBJECT_PAYLOAD_MAX` is `ERR_LIMIT_EXCEEDED` before any payload is read, and the export is closed
+//!   `Failed`. The page's omitted delete-marker count is answered and held per page. (T5-1b) One answer carries the
+//!   page's containers from the cursor on while they fit the session's `max_body` ([`ANSWER_MAX`], at least one), so
+//!   a 4 MiB object crosses the channel over several answers; the parts of an object an answer stopped inside are held
+//!   so its payload is read once.
 //!   No record byte, RecordId, envelope or key reference is in the answer (SEAM-24 INV-BAK-20, CT-BAK-29). The cursor is
-//!   the kernel's: a page number whose start key the kernel holds; CP-005 never sees a metadata key. In the export's
+//!   the kernel's: a page number whose start key the kernel holds and the containers of it answered; CP-005 never sees
+//!   a metadata key. In the export's
 //!   own destination bucket, backup repositories and export packages (a key with a `nvstx-bak` or `nvstx-exp`
 //!   segment, which no destination prefix may contain) are not exported; the bucket's other objects are.
 //! - **`PutExportObject`**: a package object (`export`, `manifest` or `obj/<n:016x>.xo`, never another path) written
@@ -30,8 +37,12 @@
 //!   with the kernel's SHA-256 of the bytes checked against the request's; the kernel records each put's digest and
 //!   size. The `manifest` put closes the export: the stored manifest must be the body this kernel signed, carrying the
 //!   trailer it answered, and every listed entry and the header must be the bytes the kernel itself stored, and
-//!   (S4.18 T5-1b) its `skipped_delete_markers` must be the sum the kernel answered over its pages; then the
-//!   ExportRecord moves to `Completed` (manifest digest, object count, payload bytes), else to `Failed`.
+//!   (S4.18 T5-1b) its `skipped_delete_markers` must be the sum the kernel answered over its pages, and its entries
+//!   must be every object container the kernel stored, each as its body names its part, whose chain the kernel checked
+//!   as the puts came (`export::PartChain`: no part missing, duplicated, reordered or interleaved, meta on part 0 only,
+//!   lengths summing to the meta size, the whole payload its digest), with `count` and `payload_bytes` the chain's
+//!   objects (never containers) and bytes; then the ExportRecord moves to `Completed` (manifest digest, object count,
+//!   payload bytes), else to `Failed`.
 //! - **`SignExportManifest`** (nv-stx6's `SignManifest` conditions, export domain): the kernel decodes the body
 //!   (canonical, the export's tenant, namespace and ID, a 32-byte header digest), and signs
 //!   `"nv-stx export-manifest v1"` ‖ SHA-256(body) with storage's svc leaf, once per export: a retry of the same body
@@ -61,7 +72,6 @@ use nv_stx_metadata::records::backup_state::{ExportRecord, ExportState};
 use nv_stx_metadata::records::publication::{EntryKind, PublicVersionKind};
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BackupPolicyId, CheckpointId, ExportId};
-use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::version::{PublicVersionId, VersionToken};
@@ -70,83 +80,45 @@ use prost::Message as _;
 use super::seal::BackupSealer;
 use crate::recovery_host::RecoveryMethods;
 
-/// The most objects one `ExportRead` answers (a smaller `limit` is honoured).
+/// The most objects one `ExportRead` reads from CP-019 (a smaller `limit` is honoured).
 pub(crate) const PAGE_OBJECTS: u32 = 256;
-/// The most payload bytes one `ExportRead` answers (the page stops before the object that would pass it; one object
-/// alone is always answered, inline objects being bounded by B4).
+/// The most key and inline payload bytes CP-019 reads for one page (its hard bound, `EXPORT_PAGE_MAX_BYTES`).
 pub(crate) const PAGE_BYTES: usize = 4 << 20;
 /// The largest package object a `PutExportObject` takes: the repository object bound (SEAM-05 condition 8).
 pub(crate) const OBJECT_MAX: usize = crate::exec::repository_write::OBJECT_MAX;
 
-/// The bytes of a varint encoding `n`.
-const fn varint_len(n: u64) -> usize {
-    let mut len = 1;
-    let mut rest = n >> 7;
-    while rest > 0 {
-        len += 1;
-        rest >>= 7;
-    }
-    len
-}
+// SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's ruling (e)) the per-object cap is CP-019's export page bound, and the
+// worst-case meta's R3 bounds are the record codec's; nv-stx-backup states them without those edges, pinned here
+const _: () = assert!(
+    xp::OBJECT_PAYLOAD_MAX == nv_stx_cp_019_tikv_metadata::backup_export::EXPORT_PAGE_MAX_BYTES
+);
+const _: () = assert!(PAGE_BYTES == xp::OBJECT_PAYLOAD_MAX);
+const _: () =
+    assert!(xp::R3_BUCKET_NAME_MAX == nv_stx_metadata::records::policy_state::MAX_BUCKET_NAME_LEN);
+const _: () =
+    assert!(xp::R3_CONTENT_TYPE_MAX == nv_stx_metadata::records::publication::MAX_CONTENT_TYPE_LEN);
+const _: () =
+    assert!(xp::R3_USER_METADATA_MAX == nv_stx_metadata::records::publication::MAX_USER_METADATA);
 
-/// The bytes of one length-delimited protobuf field of `n` bytes: a one-byte key (every field number of the export
-/// object bodies is below 16), the varint length, the bytes.
-const fn field_len(n: usize) -> usize {
-    1 + varint_len(n as u64) + n
-}
+/// The `max_body` of the `nvpv` session CP-005 calls the export methods on (the host's `HELLO_ACK` grant).
+const MAX_BODY: usize = nv_stx_extension_api::provider_channel::frame::DEFAULT_MAX_BODY as usize;
+/// (S4.18 T5-1b) The most bytes one `ExportRead` answer (the `ExportPage` encoding) has: [`MAX_BODY`] less the
+/// `RESPONSE`'s `DispatchResult` around it (an empty status, then `body_total` and the body field, each prefix at most
+/// that of a [`MAX_BODY`]-long field), so the answer is never the channel's `ERR_LIMIT_EXCEEDED`.
+pub(crate) const ANSWER_MAX: usize = MAX_BODY - 2 * (xp::field_len(MAX_BODY) - MAX_BODY);
+/// The kernel's `ExportRead` cursor: the page number and the containers of that page already answered (u64 each).
+const CURSOR_LEN: usize = 16;
+/// The most bytes of an `ExportPage` beside its objects: the cursor field, `done` (key and byte) and
+/// `skipped_delete_markers` (key and a u64 varint).
+const PAGE_FIXED_MAX: usize = xp::field_len(CURSOR_LEN) + 2 + 1 + 10;
 
-/// The longest S3 `versionId` an export carries: `1` and the generation's 26 base32 digits (SEAM-02 §3.4, OD-DM-02 (a);
-/// `PublicVersionId`'s text form), or `null`.
-const VERSION_ID_MAX: usize = 1 + 26;
-/// The NXBK container bytes around a kind-11 body: its header (an export object names no capability and no extension
-/// TLV, so the smallest header) and the trailing SHA-256 (an export object carries no signed trailer).
-const CONTAINER_OVERHEAD: usize =
-    nv_stx_backup::container::HEADER_LEN_MIN + aws_lc_rs::digest::SHA256_OUTPUT_LEN;
-/// The largest user metadata an ObjectVersion can hold, encoded: the record codec's R3 bound is `MAX_USER_METADATA`
-/// bytes of names and values over at most as many entries (a name is at least one byte), and the encoding per byte of
-/// that budget is largest for entries of a one-byte name and an empty value (a pair of one name field).
-const USER_METADATA_MAX_ENCODED: usize =
-    nv_stx_metadata::records::publication::MAX_USER_METADATA * field_len(field_len(1));
-/// The largest `ExportObjectMeta` of any current object but its `size` field, from the record codec's bounds on what an
-/// ObjectVersion can hold (SEAM-03 R3): the bucket name (`MAX_BUCKET_NAME_LEN`), the key (`ObjectKey::MAX_BYTES`), the
-/// version ID, the SHA-256, the content type (`MAX_CONTENT_TYPE_LEN`) and the user metadata. Tags, rich metadata, an
-/// ACL and retention are not exported.
-const META_MAX_BUT_SIZE: usize =
-    field_len(nv_stx_metadata::records::policy_state::MAX_BUCKET_NAME_LEN)
-        + field_len(ObjectKey::MAX_BYTES)
-        + field_len(VERSION_ID_MAX)
-        + field_len(aws_lc_rs::digest::SHA256_OUTPUT_LEN)
-        + field_len(nv_stx_metadata::records::publication::MAX_CONTENT_TYPE_LEN)
-        + USER_METADATA_MAX_ENCODED;
-
-/// The largest stored kind-11 container of a payload of `p` bytes: the container's own bytes, the worst-case meta
-/// (with `size` = `p`, a varint) framed as `ExportObject` field 1, and the payload's frames of at most `FRAME_MAX`
-/// bytes, each `ExportObject` field 2.
-const fn package_object_max_len(p: usize) -> usize {
-    let frame = nv_stx_backup::export::FRAME_MAX;
-    let meta = META_MAX_BUT_SIZE + 1 + varint_len(p as u64);
-    let last = p % frame;
-    let frames = (p / frame) * field_len(frame) + if last > 0 { field_len(last) } else { 0 };
-    CONTAINER_OVERHEAD + field_len(meta) + frames
-}
-
-/// (S4.18 T5-1b, the SEAM-24 owner's rulings Q1 (a) and (c)) The largest decoded payload one exported object may have
-/// under the package object bound `object_max`: the largest `p` whose worst-case package object
-/// ([`package_object_max_len`]: the container's header and digest, the largest meta any current object can carry and
-/// the frames' prefixes) is at most `object_max` bytes, so every current object at or under it is stored whole as one
-/// package object (multi-part objects over it are T5-1d). Derived from the codec's constants, never a literal; 0 for a
-/// bound the empty worst-case object does not fit.
+/// (S4.18 T5-1b, the SEAM-24 owner's rulings Q1 (a), (c) and (d)) The payload part 0 of any exported object carries
+/// under the package object bound `object_max` in the worst case (`export::part0_payload_max`: the container's header
+/// and digest, the largest meta any current object can carry, the widest `parts` field and the frames' prefixes).
+/// Derived from the codec's constants, never a literal; 0 refuses the export at `BeginExport` (part 0 cannot carry the
+/// meta and one payload byte). An object over it is cut into parts (`export::cut_parts`).
 pub(crate) const fn export_payload_max(object_max: usize) -> usize {
-    if package_object_max_len(0) > object_max {
-        return 0;
-    }
-    // the overhead only grows with the payload, so a payload of object_max less its overhead at object_max fits; then
-    // take every further byte that still fits
-    let mut p = object_max.saturating_sub(package_object_max_len(object_max) - object_max);
-    while package_object_max_len(p + 1) <= object_max {
-        p += 1;
-    }
-    p
+    xp::part0_payload_max(object_max)
 }
 
 /// One export the kernel opened (module docs), as the open's handler recorded it.
@@ -179,6 +151,18 @@ struct Held {
     /// (`ExportTicket.object_max`), snapshotted then: the size pass, the pages and every put are judged against its
     /// effective value, never a live B4 read later.
     object_max: Option<u32>,
+    /// (S4.18 T5-1b, the owner's ruling (b)) The stored object containers' bodies in path order (`obj/0` up), each fed
+    /// once: the close checks the chain (parts, length sums, whole-object digests).
+    chain: xp::PartChain,
+    /// The object path number the next new container put must name.
+    next_object: u64,
+    /// Each stored object container's `(part, parts)` as its body names them (`parts` 0 read as 1).
+    parts: BTreeMap<String, (u32, u32)>,
+    /// The first refusal of the chain: the put is stored, and the close refuses the package.
+    chain_refused: Option<&'static str>,
+    /// The bodies of the object an answer stopped inside: its page, its index among the page's exported objects, and
+    /// its parts (so a multi-answer object's payload is read once).
+    straddling: Option<(usize, usize, Vec<ExportObject>)>,
 }
 
 impl ExportBinding {
@@ -396,33 +380,19 @@ pub(crate) fn is_inline(o: &ExportedObject) -> bool {
     o.version.manifest_root.is_none()
 }
 
-/// The package object of one exported version (module docs `ExportRead`) carrying its decoded `payload`, under the
-/// effective package object bound `object_max`.
+/// The §3.16 meta of one exported version from its own fields, before any payload is read (its `size` and `sha256` are
+/// the version's committed length and digest, which the payload is checked against).
 ///
 /// # Errors
 /// `ERR_FEATURE_PLANNED` for a version the slice does not export (not an object, or a field the package cannot
-/// carry); `ERR_LIMIT_EXCEEDED` for a payload over [`export_payload_max`] of `object_max` or a package object over
-/// `object_max`; `BAK_REPOSITORY_INTEGRITY` for a payload that is not the version's length or digest, or a version
-/// with no digest.
-pub(crate) fn package_object(
-    o: &ExportedObject,
-    payload: &[u8],
-    object_max: usize,
-) -> Result<ExportObject, ErrorCode> {
+/// carry); `BAK_REPOSITORY_INTEGRITY` for a version with no digest (never exported unchecked).
+pub(crate) fn object_meta(o: &ExportedObject) -> Result<ExportObjectMeta, ErrorCode> {
     let v = &o.version;
     if v.kind != EntryKind::Object as i32 {
         return Err(err::ERR_FEATURE_PLANNED);
     }
     let version_id = version_id(o)?;
-    let len = u64::try_from(payload.len()).map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
-    // SEAM-24 INV-BAK-20: (the owner's ruling Q1 (a)) one package object per object, never truncated
-    if payload.len() > export_payload_max(object_max) {
-        return Err(err::ERR_LIMIT_EXCEEDED);
-    }
-    let digest = sha256(payload);
-    // SEAM-24 INV-BAK-20: the payload exported is the decoded object, whole, checked against its own committed digest
-    // (a version with none is never exported unchecked)
-    if len != v.logical_length || v.payload_sha256.as_slice() != digest.as_slice() {
+    if v.payload_sha256.len() != aws_lc_rs::digest::SHA256_OUTPUT_LEN {
         return Err(bak::BAK_REPOSITORY_INTEGRITY);
     }
     let user_metadata = v
@@ -435,24 +405,54 @@ pub(crate) fn package_object(
             })
         })
         .collect::<Result<Vec<_>, ErrorCode>>()?;
-    let object = ExportObject {
-        meta: Some(ExportObjectMeta {
-            bucket_name: utf8(&o.bucket_name)?,
-            key: o.key.clone(),
-            version_id,
-            size: len,
-            sha256: digest.to_vec(),
-            content_type: utf8(&v.content_type)?,
-            user_metadata,
-            ..ExportObjectMeta::default()
-        }),
-        frames: xp::frames_of(payload),
-    };
-    // the derived limit's bound, checked: the stored container fits the package object bound
-    if object.encoded_len().saturating_add(CONTAINER_OVERHEAD) > object_max {
+    Ok(ExportObjectMeta {
+        bucket_name: utf8(&o.bucket_name)?,
+        key: o.key.clone(),
+        version_id,
+        size: v.logical_length,
+        sha256: v.payload_sha256.clone(),
+        content_type: utf8(&v.content_type)?,
+        user_metadata,
+        ..ExportObjectMeta::default()
+    })
+}
+
+/// (S4.18 T5-1b, T5-1d folded) The package container bodies of one exported version (module docs `ExportRead`)
+/// carrying its decoded `payload`, under the effective package object bound `object_max`: one whole body, or part 0
+/// (meta and the first frames) and frames-only parts, every stored container at most `object_max` bytes
+/// (`export::cut_parts`).
+///
+/// # Errors
+/// As [`object_meta`]; `ERR_LIMIT_EXCEEDED` for a payload over `export::OBJECT_PAYLOAD_MAX` or a bound that cannot
+/// carry it; `BAK_REPOSITORY_INTEGRITY` for a payload that is not the version's length or digest.
+pub(crate) fn package_parts(
+    o: &ExportedObject,
+    payload: &[u8],
+    object_max: usize,
+) -> Result<Vec<ExportObject>, ErrorCode> {
+    let v = &o.version;
+    if v.kind != EntryKind::Object as i32 {
+        return Err(err::ERR_FEATURE_PLANNED);
+    }
+    // SEAM-24 INV-BAK-20: (the owner's ruling (e)) never truncated: an object over the per-object cap is refused
+    if payload.len() > xp::OBJECT_PAYLOAD_MAX {
         return Err(err::ERR_LIMIT_EXCEEDED);
     }
-    Ok(object)
+    let meta = object_meta(o)?;
+    let len = u64::try_from(payload.len()).map_err(|_| err::ERR_LIMIT_EXCEEDED)?;
+    // SEAM-24 INV-BAK-20: the payload exported is the decoded object, whole, checked against its own committed digest
+    if len != v.logical_length || meta.sha256.as_slice() != sha256(payload).as_slice() {
+        return Err(bak::BAK_REPOSITORY_INTEGRITY);
+    }
+    let parts = xp::cut_parts(meta, payload, object_max).ok_or(err::ERR_LIMIT_EXCEEDED)?;
+    // the derived cut's bound, checked: every stored container fits the package object bound
+    if parts
+        .iter()
+        .any(|p| p.encoded_len().saturating_add(xp::CONTAINER_OVERHEAD) > object_max)
+    {
+        return Err(err::ERR_LIMIT_EXCEEDED);
+    }
+    Ok(parts)
 }
 
 /// Whether a destination-bucket key is a backup repository's or an export package's: it has a segment that
@@ -465,12 +465,26 @@ pub(crate) fn is_repository_or_package_key(key: &[u8]) -> bool {
     })
 }
 
-fn page_of(cursor: &[u8]) -> Result<usize, ErrorCode> {
+/// The page and the containers of it already answered that a cursor names (the empty cursor is the start).
+fn cursor_of(cursor: &[u8]) -> Result<(usize, usize), ErrorCode> {
     if cursor.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
-    let b = <[u8; 8]>::try_from(cursor).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
-    usize::try_from(u64::from_be_bytes(b)).map_err(|_| err::ERR_MALFORMED_MESSAGE)
+    let b = <[u8; CURSOR_LEN]>::try_from(cursor).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let (page, skip) = b.split_at(CURSOR_LEN / 2);
+    let n = |h: &[u8]| {
+        <[u8; 8]>::try_from(h)
+            .ok()
+            .and_then(|h| usize::try_from(u64::from_be_bytes(h)).ok())
+            .ok_or(err::ERR_MALFORMED_MESSAGE)
+    };
+    Ok((n(page)?, n(skip)?))
+}
+
+/// The cursor of `page` with `skip` of its containers answered.
+fn cursor(page: usize, skip: usize) -> Result<Vec<u8>, ErrorCode> {
+    let n = |v: usize| u64::try_from(v).map_err(|_| err::ERR_LIMIT_EXCEEDED);
+    Ok([n(page)?.to_be_bytes(), n(skip)?.to_be_bytes()].concat())
 }
 
 impl<P: ExportPort> ExportMethods<P> {
@@ -505,8 +519,21 @@ impl<P: ExportPort> ExportMethods<P> {
             let mut h = b.held.lock().map_err(|_| err::ERR_INTERNAL)?;
             *h.object_max.get_or_insert_with(|| self.port.object_max())
         };
-        let limit = u64::try_from(export_payload_max(xp::effective_object_max(object_max)))
-            .map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's ruling (d)) part 0 of the worst-case meta must carry one payload
+        // byte under the bound, else no object can be cut: the export is refused naming the bound
+        let effective = xp::effective_object_max(object_max);
+        if export_payload_max(effective) == 0 {
+            tracing::warn!(
+                export = %export.to_text(),
+                object_max_bytes = effective,
+                "recovery: the export object bound cannot carry part 0 of an object; refused before any object is written"
+            );
+            self.abandon(export, &b, err::ERR_LIMIT_EXCEEDED);
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        // SEAM-24 INV-BAK-20: (the owner's ruling (e)) the per-object cap is the export page bound (4 MiB): an object
+        // over it refuses the whole export, never skipped (ranged ExportRead is T5-1e)
+        let limit = u64::try_from(xp::OBJECT_PAYLOAD_MAX).map_err(|_| err::ERR_INTERNAL)?;
         let oversize_count = self.port.oversize(&b, export, limit)?;
         if oversize_count > 0 {
             tracing::warn!(
@@ -540,7 +567,7 @@ impl<P: ExportPort> ExportMethods<P> {
     fn read(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
         let req = ExportReadRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
         let (export, b) = self.binding(&req.export_id)?;
-        let page = page_of(&req.cursor)?;
+        let (page, skip) = cursor_of(&req.cursor)?;
         let start = {
             let h = b.held.lock().map_err(|_| err::ERR_INTERNAL)?;
             // a page the kernel did not answer the start of is refused (the cursor is the kernel's)
@@ -564,7 +591,7 @@ impl<P: ExportPort> ExportMethods<P> {
             })
             .collect();
         let bound = Self::bound(&b)?;
-        let max = u64::try_from(export_payload_max(bound)).map_err(|_| err::ERR_INTERNAL)?;
+        let max = u64::try_from(xp::OBJECT_PAYLOAD_MAX).map_err(|_| err::ERR_INTERNAL)?;
         // SEAM-24 INV-BAK-20: (the owner's follow-up (1), defence in depth) a page meeting an object over the limit is
         // refused before any payload is read, and the export abandoned: never a partial package
         let over = exported
@@ -581,18 +608,63 @@ impl<P: ExportPort> ExportMethods<P> {
             self.abandon(export, &b, err::ERR_LIMIT_EXCEEDED);
             return Err(err::ERR_LIMIT_EXCEEDED);
         }
-        let mut objects = Vec::with_capacity(exported.len());
+        // (S4.18 T5-1b, T5-1d folded) the answer is the page's containers from `skip` on, as many as fit one answer
+        // ([`ANSWER_MAX`], at least one): it may stop inside a multi-part object, whose next parts open the next answer
+        let mut objects = Vec::new();
+        let mut used = PAGE_FIXED_MAX;
         let mut read_pool = false;
-        for o in exported {
-            let pooled;
-            let payload: &[u8] = if is_inline(o) {
-                &o.version.inline_payload
-            } else {
-                read_pool = true;
-                pooled = self.port.payload(&b, export, o, max)?;
-                &pooled
+        let mut ordinal = 0usize;
+        let mut stopped = None;
+        for (i, o) in exported.iter().enumerate() {
+            let n = xp::part_count(&object_meta(o)?, bound)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(err::ERR_LIMIT_EXCEEDED)?;
+            if ordinal + n <= skip {
+                ordinal += n;
+                continue;
+            }
+            // no payload is read for an object none of whose parts could still be answered
+            if !objects.is_empty() && used + xp::field_len(bound) > ANSWER_MAX {
+                stopped = Some(ordinal);
+                break;
+            }
+            let held = b
+                .held
+                .lock()
+                .map_err(|_| err::ERR_INTERNAL)?
+                .straddling
+                .take_if(|(p, j, _)| *p == page && *j == i);
+            let parts = match held {
+                Some((_, _, parts)) => parts,
+                None => {
+                    let pooled;
+                    let payload: &[u8] = if is_inline(o) {
+                        &o.version.inline_payload
+                    } else {
+                        read_pool = true;
+                        pooled = self.port.payload(&b, export, o, max)?;
+                        &pooled
+                    };
+                    package_parts(o, payload, bound)?
+                }
             };
-            objects.push(package_object(o, payload, bound)?);
+            if parts.len() != n {
+                return Err(err::ERR_INTERNAL);
+            }
+            for (k, p) in parts.iter().enumerate().skip(skip.saturating_sub(ordinal)) {
+                let len = xp::field_len(p.encoded_len());
+                if !objects.is_empty() && used + len > ANSWER_MAX {
+                    stopped = Some(ordinal + k);
+                    break;
+                }
+                used += len;
+                objects.push(p.clone());
+            }
+            if stopped.is_some() {
+                b.held.lock().map_err(|_| err::ERR_INTERNAL)?.straddling = Some((page, i, parts));
+                break;
+            }
+            ordinal += n;
         }
         // SEAM-24 INV-BAK-05: (design (a)) the pool reads were at T only while the lease protected it throughout
         if read_pool {
@@ -603,19 +675,18 @@ impl<P: ExportPort> ExportMethods<P> {
             .map_err(|_| err::ERR_INTERNAL)?
             .skipped
             .insert(page, rows.skipped_delete_markers);
-        let done = rows.next.is_none();
+        let done = stopped.is_none() && rows.next.is_none();
         let next_cursor = if done {
             Vec::new()
+        } else if let Some(at) = stopped {
+            cursor(page, at)?
         } else {
             let mut h = b.held.lock().map_err(|_| err::ERR_INTERNAL)?;
             let n = page.checked_add(1).ok_or(err::ERR_LIMIT_EXCEEDED)?;
             if h.pages.len() == n {
                 h.pages.push(rows.next.clone());
             }
-            u64::try_from(n)
-                .map_err(|_| err::ERR_LIMIT_EXCEEDED)?
-                .to_be_bytes()
-                .to_vec()
+            cursor(n, 0)?
         };
         Ok(ExportPage {
             objects,
@@ -726,15 +797,41 @@ impl<P: ExportPort> ExportMethods<P> {
             })?;
         // the answer names the package path CP-005 put, never the bucket key under the export root
         stored.path.clone_from(&req.path);
-        b.held
-            .lock()
-            .map_err(|_| err::ERR_INTERNAL)?
-            .puts
-            .insert(req.path.clone(), (digest, size));
+        {
+            let mut h = b.held.lock().map_err(|_| err::ERR_INTERNAL)?;
+            if let Some(n) = xp::object_number(&req.path) {
+                Self::chain(&mut h, &req.path, n, &req.bytes, &digest);
+            }
+            h.puts.insert(req.path.clone(), (digest, size));
+        }
         if manifest {
             self.finish(export, &b, &req.bytes)?;
         }
         Ok(stored.encode_to_vec())
+    }
+
+    /// (S4.18 T5-1b, the owner's ruling (b)) Feeds the stored object container `bytes` at `path` (`obj/<n>`) to the
+    /// export's part chain, once: a retry of a stored container is not fed again, a new container must be the next
+    /// path, and the first refusal is kept for the close (the put itself is stored; no package can complete).
+    fn chain(h: &mut Held, path: &str, n: u64, bytes: &[u8], digest: &[u8; 32]) {
+        if h.chain_refused.is_some() || h.puts.get(path).is_some_and(|(d, _)| d == digest) {
+            return;
+        }
+        let fed = if n == h.next_object {
+            h.next_object += 1;
+            xp::decode_object(bytes)
+                .and_then(|o| {
+                    h.parts.insert(path.to_owned(), (o.part, o.parts.max(1)));
+                    h.chain.push(&o)
+                })
+                .map(|_| ())
+                .map_err(|e| e.reason())
+        } else {
+            Err("an object container put out of order")
+        };
+        if let Err(why) = fed {
+            h.chain_refused = Some(why);
+        }
     }
 
     /// The manifest container `bytes` is the body this export's manifest was signed over, carrying that signature.
@@ -810,9 +907,38 @@ impl<P: ExportPort> ExportMethods<P> {
                 .is_some_and(|(d, s)| d.as_slice() == sha && *s == size)
         };
         if !listed(xp::HEADER_PATH, &m.header_sha256, m.header_size)
-            || u64::try_from(m.entries.len()).ok() != Some(m.count)
             || !m.entries.iter().all(|e| listed(&e.path, &e.sha256, e.size))
         {
+            return Err(integrity);
+        }
+        // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's rulings (b), (c)) every object container the kernel stored is
+        // listed, as its body names its part; the stored chain held (no part missing, duplicated, reordered or
+        // interleaved, meta on part 0 only, each object's lengths summing to its meta size and its whole payload its
+        // digest); and the manifest counts the chain's objects and payload bytes, never containers
+        let chained = h.chain.finish().map_err(|e| e.reason());
+        let parts = match (h.chain_refused, chained) {
+            (Some(why), _) | (None, Err(why)) => Err(why),
+            (None, Ok((objects, payload))) => {
+                if u64::try_from(m.entries.len()).ok() != Some(h.next_object)
+                    || !m
+                        .entries
+                        .iter()
+                        .all(|e| h.parts.get(&e.path) == Some(&(e.part, e.parts.max(1))))
+                {
+                    Err("the manifest entries are not the stored containers' parts")
+                } else if m.count != objects || m.payload_bytes != payload {
+                    Err("the manifest counts are not the stored objects'")
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(why) = parts {
+            tracing::warn!(
+                export = %export.to_text(),
+                reason = why,
+                "recovery: an export package's object parts do not verify"
+            );
             return Err(integrity);
         }
         // SEAM-24 INV-BAK-20: (the owner's follow-up (2)) the manifest's omitted delete markers are the kernel's own

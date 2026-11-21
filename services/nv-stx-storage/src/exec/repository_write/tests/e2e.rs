@@ -1001,9 +1001,10 @@ fn s4_a_stored_rec_part_is_never_deleted_or_overwritten_by_the_backup_writer() {
 }
 
 /// S4.18 T5-1b, the SEAM-24 owner's ruling (e), the repository writer half: a package object at exactly the export's
-/// effective bound (the worst-case object of `export_payload_max(effective)` payload bytes) is written through the REAL
-/// writer path (the derived ingest under the engine's B4 and the publication) and read back byte-equal, its payload
-/// whole; one byte more is over the bound and refused before any write, nothing published. Once with a non-zero
+/// effective bound (the worst-case part-0 container of `export_payload_max(effective)` payload bytes, the worst
+/// case of a part 0, T5-1d folded) is written through the REAL writer path (the derived ingest under the engine's
+/// B4 and the publication) and read back byte-equal, its frames whole; one byte more is over the bound and refused
+/// before any write, nothing published. Once with a non-zero
 /// `object_max` (`ticket_object_max` of the engine's default B4, as the BeginExport answer names it) and once with the 0
 /// fallback (`effective_object_max(0)`, the writer at the largest B4 a namespace may have, which holds it).
 #[test]

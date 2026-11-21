@@ -4,7 +4,8 @@
 //! signature as a backup manifest (the owner's ruling Q5); another key, a flipped signature, a changed entry, a wrong
 //! Merkle root, a short count and a tampered payload are `BAK_REPOSITORY_INTEGRITY`; an unknown body field, kind,
 //! content mode or encryption is `BAK_SCHEMA_UNSUPPORTED`. CT-BAK-15/CT-BAK-29 (codec half): the package bytes carry
-//! nothing but the logical fields.
+//! nothing but the logical fields. S4.18 T5-1b (T5-1d folded): multi-container objects (`t51d_*`): a three-part round
+//! trip through an importer's chain, a T5-1-shape package, and the DENY cases of the part rules at verify and import.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use aws_lc_rs::rand::SystemRandom;
@@ -89,6 +90,8 @@ fn object(key: &str, payload: &[u8]) -> ExportObject {
             ..ExportObjectMeta::default()
         }),
         frames: frames_of(payload),
+        part: 0,
+        parts: 0,
     }
 }
 
@@ -516,6 +519,8 @@ fn ct_bak_29_package_bodies_hold_only_logical_fields() {
             retention_info: m.retention_info,
         }),
         frames: o.frames.clone(),
+        part: o.part,
+        parts: o.parts,
     };
     assert_eq!(rebuilt, o);
     // the container header names the export, never a repository's encryption envelope
@@ -561,4 +566,388 @@ fn t51b_manifest_field_11_round_trips_and_zero_is_not_encoded() {
     assert_eq!(back.skipped_delete_markers, 3);
     // the field is tag 11, varint: key byte 0x58 then the count
     assert!(c.body.ends_with(&[0x58, 3]));
+}
+
+// ---- S4.18 T5-1b, T5-1d folded (the SEAM-24 owner's ruling of 22 November 2026 (a)-(f)) ----
+
+/// The product's default engine inline bound B4 (`nv-stx-object-io` `DEFAULT_INLINE_MAX`, 16 KiB), the export bound
+/// `min(960 KiB, B4)` of a product host.
+const PRODUCT_OBJECT_MAX: usize = 16 * 1024;
+
+/// A package signed by `kp` of `objects` (whole objects as [`object`] gives them), each cut under `object_max`: every
+/// container its own `obj/<n>` and manifest entry.
+fn cut_package(kp: &EcdsaKeyPair, objects: &[ExportObject], object_max: usize) -> Package {
+    let s = scope();
+    let header = encode_header(&s, &header_body()).unwrap();
+    let (mut stored, mut entries, mut payload) = (Vec::new(), Vec::new(), 0u64);
+    for o in objects {
+        let meta = o.meta.clone().unwrap();
+        payload += meta.size;
+        let parts = cut_parts(meta.clone(), &o.frames.concat(), object_max).unwrap();
+        assert_eq!(
+            u32::try_from(parts.len()).unwrap(),
+            part_count(&meta, object_max).unwrap()
+        );
+        for p in parts {
+            let bytes = encode_object(&s, &p).unwrap();
+            assert!(bytes.len() <= object_max, "{} > {object_max}", bytes.len());
+            entries.push(PackageEntry {
+                bucket_name: meta.bucket_name.clone(),
+                size: u64::try_from(bytes.len()).unwrap(),
+                sha256: sha256(&bytes),
+                part: p.part,
+                parts: p.parts,
+            });
+            stored.push(bytes);
+        }
+    }
+    let body = manifest_body_of(&s, &header, &entries, payload)
+        .unwrap()
+        .encode_to_vec();
+    let t = trailer(kp, &manifest_signing_input(&sha256(&body)));
+    let manifest = encode_manifest(&s, body.clone(), t).unwrap();
+    Package {
+        header,
+        objects: stored,
+        manifest,
+        body,
+    }
+}
+
+/// An importer's read of `p` (the T5-2 flow): verify under the anchor, then every listed container checked, decoded and
+/// fed to one [`PartChain`] in manifest order; each object's meta and its payload reassembled from its parts' frames.
+fn import(
+    p: &Package,
+    manifest: &[u8],
+    kp: &EcdsaKeyPair,
+) -> Result<Vec<(ExportObjectMeta, Vec<u8>)>, BakError> {
+    let v = verify_package(manifest, &p.header, &spki(kp))?;
+    let (mut chain, mut out, mut open) = (PartChain::new(), Vec::new(), None);
+    for (e, raw) in v.manifest.entries.iter().zip(&p.objects) {
+        check_listed(&v.manifest, &e.path, raw)?;
+        let o = decode_object(raw)?;
+        if let Some(m) = &o.meta {
+            open = Some((m.clone(), Vec::new()));
+        }
+        if let Some((_, buf)) = open.as_mut() {
+            buf.extend(o.frames.concat());
+        }
+        if chain.push_listed(e, &o)? {
+            out.push(open.take().unwrap());
+        }
+    }
+    let (objects, bytes) = chain.finish()?;
+    assert_eq!(
+        (objects, bytes),
+        (v.manifest.count, v.manifest.payload_bytes)
+    );
+    Ok(out)
+}
+
+/// (f) ALLOW: an object cut into exactly three parts beside a whole one round-trips: every container is within the
+/// bound, part 0 alone carries the meta, the manifest lists four containers and counts two objects (and their payload
+/// bytes, never the containers'), and the importer's reassembled payloads are byte-equal under the whole-object digest.
+#[test]
+fn t51d_allow_a_three_part_object_round_trips() {
+    let kp = key();
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let three = object("three.bin", &big);
+    assert_eq!(
+        part_count(three.meta.as_ref().unwrap(), PRODUCT_OBJECT_MAX),
+        Some(3)
+    );
+    let p = cut_package(&kp, &[three, object("a.png", b"hello")], PRODUCT_OBJECT_MAX);
+    let m = ExportManifest::decode(p.body.as_slice()).unwrap();
+    assert_eq!(m.entries.len(), 4);
+    assert_eq!((m.count, m.payload_bytes), (2, 40_005));
+    let shape: Vec<(u32, u32)> = m.entries.iter().map(|e| (e.part, e.parts)).collect();
+    assert_eq!(shape, [(0, 3), (1, 3), (2, 3), (0, 0)]);
+    let parts: Vec<ExportObject> = p
+        .objects
+        .iter()
+        .map(|b| decode_object(b).unwrap())
+        .collect();
+    assert!(parts[0].meta.is_some() && parts[1].meta.is_none() && parts[2].meta.is_none());
+    let got = import(&p, &p.manifest, &kp).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].1, big);
+    assert_eq!(got[1].1, b"hello");
+    // the Merkle root covers every container entry
+    assert_eq!(
+        merkle_root(&m.entries).unwrap().to_vec(),
+        m.merkle_root,
+        "root over the four entries"
+    );
+}
+
+/// (f) ALLOW: a T5-1-shape package (no `part`/`parts` anywhere) still verifies and imports: every entry reads as part 0
+/// of 1, the count is its entries, and its bodies are the T5-1 bytes (the absent fields add none).
+#[test]
+fn t51d_allow_a_t51_shape_package_verifies_and_imports() {
+    let kp = key();
+    let p = package(&kp);
+    let m = ExportManifest::decode(p.body.as_slice()).unwrap();
+    assert!(m.entries.iter().all(|e| e.part == 0 && e.parts == 0));
+    let v = verify_package(&p.manifest, &p.header, &spki(&kp)).unwrap();
+    assert!(
+        v.manifest
+            .entries
+            .iter()
+            .all(|e| (e.part, e.parts) == (0, 1))
+    );
+    assert_eq!(v.manifest.count, 2);
+    let got = import(&p, &p.manifest, &kp).unwrap();
+    assert_eq!(got[1].1, vec![0xA5; FRAME_MAX + 17]);
+    // a T5-1 body re-encodes to its own bytes: parts 0 is absent on the wire
+    let o = decode_object(&p.objects[0]).unwrap();
+    let c = container::decode(&p.objects[0], &sha256).unwrap();
+    assert_eq!(o.encode_to_vec(), c.body);
+}
+
+/// One change to a manifest's entries.
+type EntriesChange = Box<dyn FnOnce(&mut Vec<ExportManifestEntry>)>;
+
+/// A three-part package and its manifest re-signed with `f` applied to the entries and the Merkle root recomputed, so
+/// only the part rule can refuse it.
+fn reparted(
+    kp: &EcdsaKeyPair,
+    p: &Package,
+    f: impl FnOnce(&mut Vec<ExportManifestEntry>),
+) -> Vec<u8> {
+    resigned(kp, p, |m| {
+        f(&mut m.entries);
+        for (n, e) in m.entries.iter_mut().enumerate() {
+            e.path = object_path(u64::try_from(n).unwrap());
+        }
+        m.merkle_root = merkle_root(&m.entries).unwrap().to_vec();
+    })
+}
+
+/// (b), (f) DENY at verify (the manifest's entries, `entry_objects`): a missing, reordered or duplicated part, a part
+/// of one object interleaved with another's, a missing last part, and a `parts` above the derived bound are each
+/// `BAK_REPOSITORY_INTEGRITY` (paths renumbered and the root recomputed, so only the part rule decides). PRESERVE: the
+/// unchanged entries verify.
+#[test]
+fn t51d_deny_missing_reordered_duplicated_or_interleaved_parts_at_verify() {
+    let kp = key();
+    let a: Vec<u8> = vec![0x3A; 40_000];
+    let b: Vec<u8> = vec![0x3B; 20_000];
+    let p = cut_package(
+        &kp,
+        &[object("a.bin", &a), object("b.bin", &b)],
+        PRODUCT_OBJECT_MAX,
+    );
+    let m = ExportManifest::decode(p.body.as_slice()).unwrap();
+    let shape: Vec<(u32, u32)> = m.entries.iter().map(|e| (e.part, e.parts)).collect();
+    assert_eq!(shape, [(0, 3), (1, 3), (2, 3), (0, 2), (1, 2)]);
+    let cases: Vec<EntriesChange> = vec![
+        // missing: part 1 of a
+        Box::new(|e| {
+            e.remove(1);
+        }),
+        // reordered: parts 1 and 2 of a
+        Box::new(|e| e.swap(1, 2)),
+        // duplicated: part 1 of a twice
+        Box::new(|e| {
+            let d = e[1].clone();
+            e.insert(2, d);
+        }),
+        // interleaved: b's part 0 between a's parts
+        Box::new(|e| {
+            let b0 = e.remove(3);
+            e.insert(1, b0);
+        }),
+        // b's last part missing
+        Box::new(|e| {
+            e.pop();
+        }),
+        // a part count above the derived bound
+        Box::new(|e| e[4].parts = PARTS_MAX + 1),
+    ];
+    for f in cases {
+        assert_eq!(
+            code(verify_package(&reparted(&kp, &p, f), &p.header, &spki(&kp))),
+            bak::BAK_REPOSITORY_INTEGRITY
+        );
+    }
+    verify_package(&reparted(&kp, &p, |_| {}), &p.header, &spki(&kp)).unwrap();
+    // the count is the objects: naming the containers is refused
+    let containers = resigned(&kp, &p, |m| m.count = 5);
+    assert_eq!(
+        code(verify_package(&containers, &p.header, &spki(&kp))),
+        bak::BAK_REPOSITORY_INTEGRITY
+    );
+}
+
+/// (b), (f) DENY at import (the containers through [`PartChain`], whatever the entries say): bodies fed missing,
+/// reordered, duplicated or interleaved, and a chain that ends inside an object, are `BAK_REPOSITORY_INTEGRITY`.
+#[test]
+fn t51d_deny_a_part_chain_out_of_order() {
+    let s = PRODUCT_OBJECT_MAX;
+    let cut = |key: &str, n: usize| {
+        let o = object(key, &vec![0x4C; n]);
+        cut_parts(o.meta.clone().unwrap(), &o.frames.concat(), s).unwrap()
+    };
+    let a = cut("a", 40_000);
+    let b = cut("b", 20_000);
+    assert_eq!((a.len(), b.len()), (3, 2));
+    let run = |seq: Vec<&ExportObject>| {
+        let mut c = PartChain::new();
+        for o in seq {
+            c.push(o)?;
+        }
+        c.finish()
+    };
+    let denied = [
+        vec![&a[0], &a[2]],               // missing
+        vec![&a[0], &a[2], &a[1]],        // reordered
+        vec![&a[0], &a[1], &a[1], &a[2]], // duplicated
+        vec![&a[0], &b[0], &a[1], &a[2]], // interleaved
+        vec![&a[1], &a[2]],               // no part 0
+        vec![&a[0], &a[1]],               // the last part missing
+    ];
+    for seq in denied {
+        assert_eq!(code(run(seq)), bak::BAK_REPOSITORY_INTEGRITY);
+    }
+    // ALLOW: in order
+    assert_eq!(
+        run(vec![&a[0], &a[1], &a[2], &b[0], &b[1]]).unwrap(),
+        (2, 60_000)
+    );
+}
+
+/// (b), (f) DENY: meta on part 1, and a part 0 without meta, are `BAK_REPOSITORY_INTEGRITY` at decode (a container the
+/// codec wrote directly, so only the body rule refuses it), and at the encoder.
+#[test]
+fn t51d_deny_meta_on_part_1_or_part_0_without_meta() {
+    let o = object("a", &vec![0x4D; 40_000]);
+    let mut parts = cut_parts(
+        o.meta.clone().unwrap(),
+        &o.frames.concat(),
+        PRODUCT_OBJECT_MAX,
+    )
+    .unwrap();
+    let mut meta_on_1 = parts[1].clone();
+    meta_on_1.meta.clone_from(&parts[0].meta);
+    let mut no_meta = parts.remove(0);
+    no_meta.meta = None;
+    for bad in [meta_on_1, no_meta] {
+        let stored = raw(ObjectKind::ExportObject, bad.encode_to_vec(), None);
+        assert_eq!(code(decode_object(&stored)), bak::BAK_REPOSITORY_INTEGRITY);
+        assert_eq!(
+            code(encode_object(&scope(), &bad)),
+            bak::BAK_REPOSITORY_INTEGRITY
+        );
+    }
+}
+
+/// (b), (f) DENY: parts whose lengths do not sum to part 0's meta size (one byte short in the last part, one byte more
+/// in a middle part), and parts of the right length whose reassembled payload is not the meta's digest.
+#[test]
+fn t51d_deny_a_part_length_sum_not_the_meta_size_or_a_bad_whole_digest() {
+    let o = object("a", &vec![0x4E; 40_000]);
+    let parts = cut_parts(
+        o.meta.clone().unwrap(),
+        &o.frames.concat(),
+        PRODUCT_OBJECT_MAX,
+    )
+    .unwrap();
+    let chain = |ps: &[ExportObject]| {
+        let mut c = PartChain::new();
+        for p in ps {
+            c.push(p)?;
+        }
+        c.finish()
+    };
+    let mut short = parts.clone();
+    short[2].frames.last_mut().unwrap().pop();
+    let mut long = parts.clone();
+    long[1].frames.last_mut().unwrap().push(0x4E);
+    let mut flipped = parts.clone();
+    flipped[1].frames[0][0] ^= 1;
+    for bad in [short, long, flipped] {
+        assert_eq!(code(chain(&bad)), bak::BAK_REPOSITORY_INTEGRITY);
+    }
+    chain(&parts).unwrap();
+}
+
+/// (d): the parts bound is derived (`1 + ceil(OBJECT_PAYLOAD_MAX / PART_PAYLOAD_MIN)`, the minimum part payload being a
+/// frames-only part's at the smallest bound an export runs at) and holds: the worst-case meta's object of exactly
+/// `OBJECT_PAYLOAD_MAX` bytes at the smallest bound part 0 can carry a byte at is cut within it, every container within
+/// that bound; a body or entry naming more is refused, and an object over the cap is not cut.
+#[test]
+fn t51d_parts_bound_is_derived_and_refused_above() {
+    assert_eq!(
+        PARTS_MAX as usize,
+        1 + OBJECT_PAYLOAD_MAX.div_ceil(PART_PAYLOAD_MIN)
+    );
+    // the smallest bound an export runs at: part 0 of the worst-case meta carries one byte
+    let mut floor = 1;
+    while part0_payload_max(floor) == 0 {
+        floor += 1;
+    }
+    assert_eq!(part0_payload_max(floor - 1), 0);
+    let worst = ExportObjectMeta {
+        bucket_name: "b".repeat(R3_BUCKET_NAME_MAX),
+        key: vec![b'k'; ObjectKey::MAX_BYTES],
+        version_id: format!("1{}", "7".repeat(26)),
+        size: u64::try_from(OBJECT_PAYLOAD_MAX).unwrap(),
+        sha256: vec![0; 32],
+        content_type: "c".repeat(R3_CONTENT_TYPE_MAX),
+        user_metadata: (0..R3_USER_METADATA_MAX)
+            .map(|_| ExportMetaPair {
+                name: "n".into(),
+                value: String::new(),
+            })
+            .collect(),
+        ..ExportObjectMeta::default()
+    };
+    assert!(worst.encoded_len() <= META_MAX);
+    let payload = vec![0x5A; OBJECT_PAYLOAD_MAX];
+    let parts = cut_parts(worst.clone(), &payload, floor).unwrap();
+    assert!(parts.len() <= PARTS_MAX as usize, "{} parts", parts.len());
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.encoded_len() + CONTAINER_OVERHEAD <= floor)
+    );
+    // over the cap: never cut
+    let mut over = worst;
+    over.size += 1;
+    assert_eq!(
+        cut_parts(over, &vec![0x5A; OBJECT_PAYLOAD_MAX + 1], floor),
+        None
+    );
+    // a body naming more parts than the bound
+    let mut body = parts[1].clone();
+    body.parts = PARTS_MAX + 1;
+    let stored = raw(ObjectKind::ExportObject, body.encode_to_vec(), None);
+    assert_eq!(code(decode_object(&stored)), bak::BAK_REPOSITORY_INTEGRITY);
+}
+
+/// (b), (d): across bounds (the product's 16 KiB, the fallback, the repository object bound and the floor's
+/// neighbourhood), every cut container is within the bound, an object that fits one container keeps the T5-1 shape,
+/// and the cut is exactly `part_count` containers. Regression (f): at the product bound an object of 3.8 to 16 KiB is
+/// 1 or 2 containers.
+#[test]
+fn t51d_cut_parts_holds_every_container_to_the_bound() {
+    let s = scope();
+    for x in [PRODUCT_OBJECT_MAX, OBJECT_MAX_FALLBACK, 960 * 1024, 20_000] {
+        for n in [0, 1, 3_841, 3_842, 16_383, 16_384, 70_000, 300_000] {
+            let o = object("k", &vec![0x6E; n]);
+            let meta = o.meta.clone().unwrap();
+            let parts = cut_parts(meta.clone(), &o.frames.concat(), x).unwrap();
+            assert_eq!(parts.len(), part_count(&meta, x).unwrap() as usize);
+            for p in &parts {
+                let stored = encode_object(&s, p).unwrap();
+                assert!(stored.len() <= x, "{x}/{n}: {} > {x}", stored.len());
+            }
+            if parts.len() == 1 {
+                assert_eq!((parts[0].part, parts[0].parts), (0, 0), "{x}/{n}");
+            }
+            if x == PRODUCT_OBJECT_MAX && (3_800..=16_384).contains(&n) {
+                assert!((1..=2).contains(&parts.len()), "{n}: {} parts", parts.len());
+            }
+        }
+    }
 }

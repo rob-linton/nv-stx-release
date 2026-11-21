@@ -11,6 +11,9 @@
 //! - S4.18 T5-1b: the manifest carries the pages' summed `skipped_delete_markers` (field 11); the kernel's
 //!   `ERR_LIMIT_EXCEEDED` at `BeginExport` puts nothing, and a page refused for an over-limit object or a fenced
 //!   snapshot puts no manifest.
+//! - S4.18 T5-1b (T5-1d folded): the kernel's parts of one object, over two pages, are each their own container and
+//!   manifest entry, the manifest counts objects, and an importer's chain reassembles the object; parts out of chain,
+//!   or pages that end inside an object, are malformed with no manifest.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -71,6 +74,8 @@ fn object(bucket: &str, key: &str, payload: &[u8]) -> ExportObject {
             ..ExportObjectMeta::default()
         }),
         frames: export::frames_of(payload),
+        part: 0,
+        parts: 0,
     }
 }
 
@@ -531,5 +536,89 @@ fn t51b_deny_an_over_limit_or_fenced_export_puts_no_manifest() {
         assert_eq!(host.paths(), vec![export::object_path(0)], "{status}");
         assert!(host.stored(export::MANIFEST_PATH).is_none(), "{status}");
         assert!(!host.methods().contains(&SIGN_EXPORT_MANIFEST), "{status}");
+    }
+}
+
+/// The product's export bound on a host of the default B4 (16 KiB).
+const PRODUCT_OBJECT_MAX: u32 = 16 * 1024;
+
+/// The kernel's cut of `object(bucket, key, payload)` under the product bound.
+fn parts_of(bucket: &str, key: &str, payload: &[u8]) -> Vec<ExportObject> {
+    let o = object(bucket, key, payload);
+    export::cut_parts(o.meta.unwrap(), payload, PRODUCT_OBJECT_MAX as usize).unwrap()
+}
+
+/// S4.18 T5-1b (T5-1d folded), (f) ALLOW: a three-part object whose parts the kernel answered over two pages, then a
+/// whole one: four containers `obj/0..3`, each within the bound and its own manifest entry (`part`/`parts` as its body),
+/// a manifest and report counting two objects and their payload bytes, and an importer's chain over the verified
+/// entries reassembling both byte-equal.
+#[test]
+fn t51d_allow_an_objects_parts_over_two_pages_are_its_containers() {
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 249) as u8).collect();
+    let a = parts_of("logs", "big.bin", &big);
+    assert_eq!(a.len(), 3);
+    let mut host = Host::new();
+    host.ticket.object_max = PRODUCT_OBJECT_MAX;
+    host.pages[0].objects = a[..2].to_vec();
+    host.pages[1].objects = vec![a[2].clone(), object("photos", "a.txt", b"hello")];
+    let r = ExportReport::decode(run(&host).unwrap().as_slice()).unwrap();
+    assert_eq!((r.objects, r.bytes), (2, 40_005));
+    let paths: Vec<String> = (0..4).map(export::object_path).collect();
+    assert_eq!(host.paths()[..4], paths[..]);
+    let manifest = host.stored(export::MANIFEST_PATH).unwrap();
+    let header = host.stored(export::HEADER_PATH).unwrap();
+    let v = export::verify_package(&manifest, &header, &host.leaf_spki()).unwrap();
+    assert_eq!((v.manifest.count, v.manifest.payload_bytes), (2, 40_005));
+    let shape: Vec<(u32, u32, &str)> = v
+        .manifest
+        .entries
+        .iter()
+        .map(|e| (e.part, e.parts, e.bucket_name.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (0, 3, "logs"),
+            (1, 3, "logs"),
+            (2, 3, "logs"),
+            (0, 1, "photos")
+        ]
+    );
+    let mut chain = PartChain::new();
+    let mut payloads = vec![Vec::new()];
+    for e in &v.manifest.entries {
+        let stored = host.stored(&e.path).unwrap();
+        assert!(stored.len() <= PRODUCT_OBJECT_MAX as usize);
+        export::check_listed(&v.manifest, &e.path, &stored).unwrap();
+        let o = export::decode_object(&stored).unwrap();
+        payloads.last_mut().unwrap().extend(o.frames.concat());
+        if chain.push_listed(e, &o).unwrap() {
+            payloads.push(Vec::new());
+        }
+    }
+    assert_eq!(chain.finish().unwrap(), (2, 40_005));
+    assert_eq!(payloads[..2], [big, b"hello".to_vec()]);
+}
+
+/// S4.18 T5-1b, (b) DENY: parts the host gave out of chain (part 2 after part 0), meta on part 1, or pages that end
+/// inside an object (its last part never came) are malformed: no manifest is put.
+#[test]
+fn t51d_deny_host_parts_out_of_chain_or_pages_ending_inside_an_object() {
+    let a = parts_of("logs", "big.bin", &vec![0x7A; 40_000]);
+    let mut meta_on_1 = a[1].clone();
+    meta_on_1.meta.clone_from(&a[0].meta);
+    let cases = [
+        (vec![a[0].clone(), a[2].clone()], Vec::new()),
+        (vec![a[0].clone(), meta_on_1], vec![a[2].clone()]),
+        (vec![a[0].clone()], vec![a[1].clone()]),
+    ];
+    for (first, second) in cases {
+        let mut host = Host::new();
+        host.ticket.object_max = PRODUCT_OBJECT_MAX;
+        host.pages[0].objects = first;
+        host.pages[1].objects = second;
+        assert_eq!(run(&host), Err("ERR_MALFORMED_MESSAGE"));
+        assert!(host.stored(export::MANIFEST_PATH).is_none());
+        assert!(host.stored(export::HEADER_PATH).is_none());
     }
 }

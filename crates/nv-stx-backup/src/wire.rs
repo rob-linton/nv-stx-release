@@ -1098,6 +1098,8 @@ pub struct ExportReadRequest {
 /// `ExportRead` page: decoded logical objects only (INV-BAK-20).
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportPage {
+    /// (S4.18 T5-1b) One package container body each (a whole object or one part of one); a page fits the session's
+    /// `max_body`, so it may end inside a multi-part object, whose next parts open the next page.
     #[prost(message, repeated, tag = "1")]
     pub objects: Vec<crate::export::ExportObject>,
     #[prost(bytes = "vec", tag = "2")]

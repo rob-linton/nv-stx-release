@@ -218,10 +218,19 @@ fn get_view(ops: &Ops, ck: &str, xp_text: &str) -> serde_json::Value {
     serde_json::from_slice(&a.body).unwrap()
 }
 
-#[test]
-fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
+/// What one export over CP-005's real provider left: the closed export's view, the stored package (by bucket key), the
+/// leaf's certificate and the export.
+struct Ran {
+    view: serde_json::Value,
+    stored: std::collections::HashMap<String, Vec<u8>>,
+    cert: Vec<u8>,
+    export: ExportId,
+}
+
+/// Runs the owner's export of `port`'s namespace end to end (module docs) on a session socket tagged `tag`.
+fn export_over_cp005(port: Port, tag: &str) -> Ran {
     // storage's real export methods (the scripted port) in front of the checkpoint methods, with storage's leaf
-    let (methods, cert) = xt::methods(Port::new());
+    let (methods, cert) = xt::methods(port);
     let ExportMethods { port, sealer, .. } = methods;
     let registry = Arc::new(OpenExports::default());
     let methods = Arc::new(WithExports {
@@ -234,7 +243,7 @@ fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
     });
 
     // CP-005's real provider on a temp socket; storage's session to it, attached to the runs as the start does
-    let d = tmp("e2e");
+    let d = tmp(tag);
     let uid = own_uid(&d);
     let sock = d.join("nvpv.sock");
     let l = UnixListener::bind(&sock).unwrap();
@@ -305,17 +314,36 @@ fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
         assert!(Instant::now() < until, "the export never closed");
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(view["state"], "completed", "{view}");
-    assert_eq!(view["objects"], "2");
-    assert_eq!(view["bytes"], (5 + xp::FRAME_MAX + 9).to_string().as_str());
     assert!(
         registry.get(&export).is_none(),
         "a closed export is forgotten"
     );
+    let stored = methods.export.port.stored.lock().unwrap().clone();
+    drop(host);
+    provider.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    Ran {
+        view,
+        stored,
+        cert,
+        export,
+    }
+}
+
+#[test]
+fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
+    let Ran {
+        view,
+        stored,
+        cert,
+        export,
+    } = export_over_cp005(Port::new(), "e2e");
+    assert_eq!(view["state"], "completed", "{view}");
+    assert_eq!(view["objects"], "2");
+    assert_eq!(view["bytes"], (5 + xp::FRAME_MAX + 9).to_string().as_str());
 
     // 3. the stored package verifies under storage's leaf, as an importer verifies it
     let root = format!("nvstx-exp/v1/{export}/");
-    let stored = methods.export.port.stored.lock().unwrap().clone();
     let pkg = xp::verify_package(
         &stored[&format!("{root}{}", xp::MANIFEST_PATH)],
         &stored[&format!("{root}{}", xp::HEADER_PATH)],
@@ -363,10 +391,66 @@ fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
             assert!(!bytes.windows(mark.len()).any(|w| w == mark));
         }
     }
+}
 
-    drop(host);
-    provider.join().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
+/// S4.18 T5-1b (T5-1d folded, the SEAM-24 owner's ruling (f)) ALLOW over the REAL session socket: a pool object of
+/// exactly the 4 MiB cap (at the widest B4's 128 KiB bound; at a product host's 16 KiB the manifest of so many parts is
+/// over the bound itself, `export::tests::s418_t51b_limit_a_4_mib_object_at_16_kib_overflows_the_manifest_bound`)
+/// crosses CP-005's `nvpv` session in parts over several `ExportRead` answers, each within the session's `max_body`
+/// (256 KiB; an answer over it would be the channel's `ERR_LIMIT_EXCEEDED`), and every put of a part too; the export
+/// completes with one object and its bytes, every stored container is within the bound, and an importer's chain over
+/// the verified package reassembles the object byte-equal.
+#[test]
+fn s418_t51b_e2e_a_4_mib_pool_object_crosses_the_session_in_parts() {
+    use nv_stx_metadata::records::publication::PublicVersionKind;
+    let big: Vec<u8> = (0..xp::OBJECT_PAYLOAD_MAX)
+        .map(|i| (i % 253) as u8)
+        .collect();
+    let mut port = xt::one_page(
+        vec![(
+            xt::pool_row("photos", "big.bin", &big, PublicVersionKind::Null, 0x71),
+            big.clone(),
+        )],
+        0,
+    );
+    port.object_max = xt::wide_object_max();
+    let bound = xp::effective_object_max(port.object_max);
+    let Ran {
+        view,
+        stored,
+        cert,
+        export,
+    } = export_over_cp005(port, "e2e-4m");
+    assert_eq!(view["state"], "completed", "{view}");
+    assert_eq!(view["objects"], "1");
+    assert_eq!(view["bytes"], xp::OBJECT_PAYLOAD_MAX.to_string().as_str());
+    let root = format!("nvstx-exp/v1/{export}/");
+    let pkg = xp::verify_package(
+        &stored[&format!("{root}{}", xp::MANIFEST_PATH)],
+        &stored[&format!("{root}{}", xp::HEADER_PATH)],
+        &leaf_spki(&cert).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg.manifest.count, 1);
+    assert!(
+        pkg.manifest.entries.len() > 20,
+        "{} parts",
+        pkg.manifest.entries.len()
+    );
+    let (mut chain, mut payload) = (xp::PartChain::new(), Vec::new());
+    for e in &pkg.manifest.entries {
+        let raw = &stored[&format!("{root}{}", e.path)];
+        assert!(raw.len() <= bound);
+        xp::check_listed(&pkg.manifest, &e.path, raw).unwrap();
+        let o = xp::decode_object(raw).unwrap();
+        payload.extend(o.frames.concat());
+        chain.push_listed(e, &o).unwrap();
+    }
+    assert_eq!(chain.finish().unwrap(), (1, xp::OBJECT_PAYLOAD_MAX as u64));
+    assert!(
+        payload == big,
+        "the reassembled object is not the namespace's"
+    );
 }
 
 fn hex(b: &[u8]) -> String {
