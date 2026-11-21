@@ -36,6 +36,12 @@ nv-stx-package = { workspace = true }
 # (`kat.rs` through `#[path]`); the artifact digest and JSON writer use aws-lc-rs and serde_json above (test only)
 serde = { workspace = true }
 
+# S4.13 task 5: the card-ffi example's unit tests (the open_claimed deny/allow pair) run under `cargo test -p`
+[[example]]
+name = "card-ffi"
+path = "examples/card-ffi/main.rs"
+test = true
+
 [lints]
 workspace = true
 
