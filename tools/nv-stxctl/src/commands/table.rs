@@ -711,6 +711,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         "The package trust policy the node verifies under.",
     ),
     node(
+        "trust.get",
+        &["trust", "get"],
+        &[R("system.trust.get")],
+        &[],
+        "The declarative read: the trust policy view with its generation (the If-Match `trust apply` sends).",
+    ),
+    node(
+        "trust.apply",
+        &["trust", "apply"],
+        &[R("system.trust.get"), R("system.trust.update")],
+        &[
+            Arg::req("--file", "path"),
+            Arg::switch("--dry-run"),
+            KEY,
+            Arg::opt("--timestamp", "path"),
+        ],
+        "Replaces the trust policy declaratively: reads it first and compares the canonical policy (keys by their \
+         proven fingerprints); nothing is sent when it is unchanged (result.changed false); else a PUT of the file's \
+         exact bytes with If-Match = the generation read and an Idempotency-Key (the caller's or generated, echoed). \
+         --dry-run: no write; the RFC 6902 diff with validated_by none (the node has no trust validate route). \
+         --timestamp: the root-signed envelope a changed freshness needs.",
+    )
+    .exits(&[
+        (0, "written, or unchanged with nothing sent (result.changed); a dry run's diff"),
+        (2, "the node refused the policy, or a file is unreadable or too large"),
+        (4, "the session may not read or replace the trust policy"),
+        (6, "the generation read is stale (412): re-run apply, which reads again; or the node has no policy to replace"),
+        (12, "the write's answer was lost: replay with the same key (error.replay)"),
+        (13, "no connection, or the read got no answer: nothing was written"),
+    ]),
+    node(
         "trust.update",
         &["trust", "update"],
         &[R("system.trust.update")],
@@ -1808,6 +1839,33 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Replaces a card's whole desired state.",
     ),
+    console(
+        "console.devices.desired-state.apply",
+        &["console", "devices", "desired-state", "apply"],
+        &[
+            C("GET /v1/system/registered-devices/{node_id}/desired-state"),
+            C("PUT /v1/system/registered-devices/{node_id}/desired-state"),
+        ],
+        &[
+            Arg::pos("node_id"),
+            Arg::req("--file", "path"),
+            Arg::switch("--dry-run"),
+            Arg::opt("--idempotency-key", "idempotency_key"),
+        ],
+        "Replaces a card's desired state declaratively: reads it first and compares the canonical documents; nothing \
+         is sent when they are equal (result.changed false); else one PUT with If-Match = the revision read and an \
+         Idempotency-Key (the caller's or generated, echoed). --dry-run: no write; the RFC 6902 diff with \
+         validated_by none (the console has no validate route).",
+    )
+    .exits(&[
+        (0, "written, or unchanged with nothing sent (result.changed); a dry run's diff"),
+        (2, "the console refused the document, or the file is not one JSON object of at most 64 KiB"),
+        (4, "the session may not read or replace the card's desired state"),
+        (5, "no such registered card"),
+        (6, "the revision read is stale (412): re-run apply, which reads again"),
+        (12, "the write's answer was lost: re-run apply, which reads first"),
+        (13, "no connection, or the read got no answer: nothing was written"),
+    ]),
     console(
         "console.devices.revoke",
         &["console", "devices", "revoke"],
