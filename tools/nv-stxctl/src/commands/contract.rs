@@ -294,19 +294,7 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "the supervision profile's readiness probe (SEAM-19 §3.7 core.readiness), read by supervision tooling as root; \
          an operator reads readiness with `readiness show`",
     ),
-    // S3-served admin and configuration: 22
-    s3_admin("ListBuckets", "slice 4"),
-    s3_admin("CreateBucket", "slice 4"),
-    s3_admin("DeleteBucket", "slice 4"),
-    s3_admin("PutBucketPolicy", "slice 4"),
-    s3_admin("GetBucketPolicy", "slice 4"),
-    s3_admin("DeleteBucketPolicy", "slice 4"),
-    s3_admin("GetBucketVersioning", "slice 4"),
-    s3_admin("PutBucketVersioning", "slice 4"),
-    s3_admin("PutObjectLockConfiguration", "slice 4"),
-    s3_admin("GetObjectLockConfiguration", "slice 4"),
-    s3_admin("GetBucketLimits", "slice 4"),
-    s3_admin("PutBucketLimits", "slice 4"),
+    // S3-served admin and configuration: 10 (slice 4 typed the 12 bucket operations as `s3 bucket …`)
     s3_admin("CreateTenantPrincipal", "slice 5"),
     s3_admin("WriterLockAcquire", "slice 5"),
     s3_admin("WriterLockHeartbeat", "slice 5"),
