@@ -59,7 +59,7 @@ use crate::destroy::{ClearanceAnswer, DestroyReason};
 use crate::state::EntryContext;
 use crate::state::codec::Code;
 use crate::state::records::RevocationReason;
-use crate::state::store::{AdmittedNonce, SecurityDomainRegistration};
+use crate::state::store::{AdminDedup, AdmittedNonce, SecurityDomainRegistration};
 
 /// The SEAM-14 role op 0x0225 needs (§3.19 op table "key-admin"; §3.20.1 "Roles": `namespace.key-admin`).
 pub const KEY_ADMIN_ROLE: &str = "namespace.key-admin";
@@ -240,6 +240,7 @@ pub fn verify_admin_request(
         expires_ms: expires,
         high_water_ms: replay.high_water_ms(),
     };
+    let dedup = admin_dedup(&req.request_id, req.op_code(), &req.op_body)?;
     // Step 5: the body the assertion bound (the decoder carries ops 0x0225, 0x0222, 0x0223, 0x0220 and 0x0228 only)
     let op: AdminAction = match req.op_code() {
         OP_KEY_DESTRUCTION => destroy_op(&req.op_body)?.into(),
@@ -327,7 +328,28 @@ pub fn verify_admin_request(
     // SEAM-13 INV-ID-49: what the assertion authorizes ends with it, and never outlives its signer's leaf or CA
     // (check_lifetime above already refused an expiry past them; the minimum keeps the bound explicit)
     let expires_ms = expires.min(verified.not_after_ms());
-    Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms, nonce))
+    Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms, nonce).with_dedup(dedup))
+}
+
+/// SEAM-22 §3.10 `RequestDedup` for the admin path: the request's `request_id` (16 bytes, never all zero: the decoder
+/// refused anything else) and SHA-256(op u16 big-endian ‖ op_body exactly as received), so the same ID with another op
+/// or body never matches.
+pub(crate) fn admin_dedup(
+    request_id: &[u8],
+    op: u16,
+    op_body: &[u8],
+) -> Result<AdminDedup, AdminRefusal> {
+    let request_id =
+        <[u8; 16]>::try_from(request_id).map_err(|_| request(FrameError::Field("request_id")))?;
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(&op.to_be_bytes());
+    ctx.update(op_body);
+    let mut body_digest = [0u8; 32];
+    body_digest.copy_from_slice(ctx.finish().as_ref());
+    Ok(AdminDedup {
+        request_id,
+        body_digest,
+    })
 }
 
 /// Op 0x0225's body, decoded after its bytes were bound (step 5).

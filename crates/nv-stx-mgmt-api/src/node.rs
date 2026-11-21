@@ -173,7 +173,7 @@ pub struct NodeCapabilities {
     /// The development-mode projection (`production`/`1` without a development state machine).
     pub development: DevelopmentSummary,
     /// The production re-entry requirements with their states, exactly the local development view's
-    /// `reentry_requirements`: the four SEAM-17 §3.18.3 requirements once the node has entered development, empty
+    /// `reentry_requirements`: the five SEAM-17 §3.18.3 requirements once the node has entered development, empty
     /// for a node that never did.
     pub production_reentry: Vec<ReentryState>,
     /// SEAM-26 §3.12's `integrations[]`: one entry per installed NVIDIA integration (S4.28 slice 1: `nvi-06-dts`), in
@@ -576,7 +576,8 @@ mod tests {
                         {"requirement": "verified_core_restored", "state": "pending"},
                         {"requirement": "unsigned_artifacts_removed", "state": "pending"},
                         {"requirement": "credentials_rotated", "state": "pending"},
-                        {"requirement": "fresh_admission", "state": "pending"}
+                        {"requirement": "fresh_admission", "state": "pending"},
+                        {"requirement": "test_clock_frontiers_discarded", "state": "pending"}
                     ],
                     "integrations": []
                 }),

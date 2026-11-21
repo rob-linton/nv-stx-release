@@ -5,15 +5,17 @@
 //!
 //! What the double assumes of the card (the agent's code, read, not measured):
 //! - **`POST /v1/system/service-upgrades`** (group `core_upgrade`, `Idempotency-Key` required): the strict
-//!   `ServiceUpgradePlanRequest` (unknown members refused), `artifact_kind` `native-dependency` (another kind
-//!   `MGT_FIELD_INVALID`), a staged native-dependency of that digest (here: a verified upload of that kind, else
+//!   `ServiceUpgradePlanRequest` (unknown members refused), `artifact_kind` `native-dependency`, `data-service` or
+//!   `third-party-runtime` (the agent's `kind_refusal` from OQ-D0-17 (B) slice 3; another kind `MGT_FIELD_INVALID`;
+//!   the card's quorum gate is not modelled: a 3+3 roll the gate admits), a staged artifact of that kind and digest (here: a verified upload of that kind, else
 //!   `MGT_FIELD_INVALID`); `201` with a `ServiceUpgradeView` in `planned` whose `upgrade_id` is an `op_…`. The same key and
 //!   body replay the first answer; another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`. The card's view carries
 //!   no `warnings` member; the double adds the plugin-change warning only when scripted to.
 //! - **`POST …/{upgrade_id}/start`** (bodiless, `Idempotency-Key` required): `planned` → `installing`, `202` with the
 //!   view, replayed by key.
 //! - **`GET …/{upgrade_id}`**: the view; the double's helper finishes after [`SvcCard::installing_reads`] reads that
-//!   still answer `installing`, then the record is `installed` (with its `installed_path`) or, when scripted, `failed`.
+//!   still answer `installing`, then the record is `installed` (a native dependency, with its `installed_path`),
+//!   `activated` (a data service or a third-party runtime member roll) or, when scripted, `failed`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // a test module; SEAM-01 §3.11
 
@@ -44,6 +46,9 @@ pub(super) fn is_route(path: &str) -> bool {
 #[derive(Debug)]
 struct Upgrade {
     id: String,
+    /// `native-dependency` (ends `installed`), `data-service` or `third-party-runtime` (end `activated`), as the card
+    /// serves them.
+    kind: ArtifactKind,
     state: &'static str,
     digest: String,
     revision: u64,
@@ -79,7 +84,7 @@ impl SvcCard {
             "updated_at": "2026-11-13T10:00:01.000Z",
             "links": [{"rel": "self", "href": format!("{SERVICE_UPGRADES_PATH}/{}", u.id)}], "permitted_actions": [],
             "upgrade_id": u.id,
-            "request": {"artifact_kind": "native-dependency", "staged_artifact_digest": u.digest},
+            "request": {"artifact_kind": u.kind.as_str(), "staged_artifact_digest": u.digest},
             "state": u.state,
             "release": {"name": RELEASE_NAME, "release_id": RELEASE_ID, "artifact_digest": u.digest},
             "signature_status": "not_required_development", "provenance_status": "unverified",
@@ -137,16 +142,25 @@ impl Card {
                     return rx;
                 };
                 let digest = req.staged_artifact_digest.to_string();
+                let kind = req.artifact_kind;
                 let staged = self.sessions.lock().unwrap().values().any(|s| {
-                    s.state == "verified" && s.kind == "native-dependency" && s.digest == digest
+                    s.state == "verified" && s.kind == kind.as_str() && s.digest == digest
                 });
-                if req.artifact_kind != ArtifactKind::NativeDependency || !staged {
+                // the agent's `kind_refusal`: only these three kinds are served here; any other is refused
+                let served = matches!(
+                    kind,
+                    ArtifactKind::NativeDependency
+                        | ArtifactKind::DataService
+                        | ArtifactKind::ThirdPartyRuntime
+                );
+                if !served || !staged {
                     let _ = tx.send(refusal(mgt::MGT_FIELD_INVALID));
                     return rx;
                 }
                 let n = u8::try_from(svc.upgrades.len() + 1).unwrap();
                 let u = Upgrade {
                     id: OperationId::from_bytes([0x50 + n; 16]).unwrap().to_text(),
+                    kind,
                     state: "planned",
                     digest,
                     revision: 1,
@@ -213,6 +227,13 @@ impl Card {
                         // the helper's outcome is one more rev
                         svc.upgrades[i].state = if svc.fails_with.is_some() {
                             "failed"
+                        } else if matches!(
+                            svc.upgrades[i].kind,
+                            ArtifactKind::DataService | ArtifactKind::ThirdPartyRuntime
+                        ) {
+                            // the release installed and the role's activation recorded (SEAM-19 INV-DEP-21); for a
+                            // third-party runtime, the member rolled, healthy and resumed
+                            "activated"
                         } else {
                             "installed"
                         };
@@ -261,6 +282,14 @@ const SVC_GROUPS: [&str; 3] = ["observe", "packages", "core_upgrade"];
 
 /// A created `service_upgrade` job's ID.
 fn svc_job(c: &Console, admin: &str, artifact: &str, nd: &str, key: &str) -> String {
+    svc_job_of(c, admin, artifact, nd, key, "native-dependency")
+}
+
+/// A created `service_upgrade` job's ID for an artifact cached as `kind`. A native dependency affects no active role
+/// (no offline-safety verdict); a data service activates the storage role and a third-party runtime restarts a TiKV or
+/// PD member, so the job records `not_applicable` (INV-CON-27, §3.18.3: this console has no cluster association). None
+/// has a `drain`.
+fn svc_job_of(c: &Console, admin: &str, artifact: &str, nd: &str, key: &str, kind: &str) -> String {
     let v = ok(
         create(c, admin, key, &action_body(artifact, nd, "service_upgrade")),
         201,
@@ -271,15 +300,15 @@ fn svc_job(c: &Console, admin: &str, artifact: &str, nd: &str, key: &str) -> Str
             v["artifact_kind"].as_str(),
             v["state"].as_str()
         ),
-        (
-            Some("service_upgrade"),
-            Some("native-dependency"),
-            Some("created")
-        )
+        (Some("service_upgrade"), Some(kind), Some("created"))
     );
-    // no member of another action: no drain, no offline-safety verdict (it affects no active role)
-    assert!(
-        v.get("drain").is_none() && v.get("offline_safety").is_none(),
+    assert!(v.get("drain").is_none(), "{v}");
+    let safety = ["data-service", "third-party-runtime"]
+        .contains(&kind)
+        .then_some("not_applicable");
+    assert_eq!(
+        v.get("offline_safety").and_then(|s| s.as_str()),
+        safety,
         "{v}"
     );
     v["deployment_job_id"].as_str().unwrap().to_owned()
@@ -412,11 +441,184 @@ fn a_service_upgrade_job_plans_starts_and_reads_the_card_until_installed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// OQ-D0-17 (DEV-0 plan §10; WP-D1-02 follow-up, S2.2 anchor). ALLOW: a console job applies a `data-service`, not
+/// only stages it. It is uploaded with its own `artifact_kind`, then the card sees exactly one plan with exactly
+/// `{"artifact_kind": "data-service", "staged_artifact_digest": <digest>}` under `service-upgrade-create` and one
+/// bodiless start. The rollout is `active` (the job `completed`) only once a read returns the card's `activated`
+/// record, never on the accepted start. DENY (INV-CON-27): it activates a role, so a `group_size` above 1 is
+/// `MGT_FIELD_INVALID`, rejected and never reduced, with nothing recorded, and the job records `offline_safety:
+/// not_applicable` ([`svc_job_of`]).
+#[test]
+fn a_data_service_job_is_applied_through_the_card_until_activated() {
+    let (d, c, admin) = served("svc-data");
+    let nd = svc_device(&c, 0xD6, &SVC_GROUPS);
+    let e = native_cache_as(&c, 61, "data-service");
+    let grouped = serde_json::to_vec(&serde_json::json!({
+        "artifact": e.artifact, "targets": {"devices": [nd]}, "action": "service_upgrade",
+        "rollout": {"group_size": 2},
+    }))
+    .unwrap();
+    // the field-naming MGT_FIELD_INVALID problem (as a core upgrade's), not ERR_UNSUPPORTED (a stage's larger group)
+    match create(&c, &admin, "ik_svc_ds_group_0000001", &grouped) {
+        Answer::ProblemBody(_, b) => {
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["field_errors"][0]["code"], "MGT_FIELD_INVALID", "{v}");
+            assert_eq!(
+                v["field_errors"][0]["field_id"], "rollout.group_size",
+                "{v}"
+            );
+        }
+        _ => panic!("a data-service group_size of 2 must be refused naming the field"),
+    }
+    assert_eq!(jobs(&c), 0, "the refused create records nothing");
+
+    let card = Card::default();
+    let dj = svc_job_of(
+        &c,
+        &admin,
+        &e.artifact,
+        &nd,
+        "ik_svc_ds_00000000001",
+        "data-service",
+    );
+
+    // pass 1: staged as data-service, planned and started; the accepted start is not success
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.upgrade_started, r.error_code.as_deref()),
+        ("installing", true, None),
+        "{r:?}"
+    );
+    let kinds: Vec<String> = card
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .map(|s| s.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["data-service".to_owned()],
+        "uploaded as artifact_kind=data-service"
+    );
+    {
+        let svc = card.svc.lock().unwrap();
+        assert_eq!(
+            svc.plans,
+            vec![(
+                serde_json::json!({"artifact_kind": "data-service", "staged_artifact_digest": e.artifact}),
+                key(&dj, &nd, 1, "service-upgrade-create"),
+            )],
+            "exactly one plan, the data-service body, the derived key"
+        );
+        assert_eq!(
+            svc.start_keys,
+            vec![key(&dj, &nd, 1, "service-upgrade-start")]
+        );
+    }
+
+    // pass 2: the card's record says activated: the one way to active
+    pass(&c, &card);
+    assert_eq!(where_is(&c, &dj), st("active", None, None));
+    assert_eq!(job_state(&c, &dj), "completed");
+    assert_eq!(card.svc.lock().unwrap().upgrades[0].state, "activated");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// OQ-D0-17 (B) slice 4. ALLOW: a console job applies a `third-party-runtime` (one TiKV or PD member roll, which the
+/// card serves on `S/service-upgrades` from slice 3), as it does a `data-service`. It is uploaded with its own
+/// `artifact_kind`, then the card sees exactly one plan with exactly
+/// `{"artifact_kind": "third-party-runtime", "staged_artifact_digest": <digest>}` under `service-upgrade-create` and one
+/// bodiless start. The rollout is `active` (the job `completed`) only once a read returns the card's `activated`
+/// record, never on the accepted start. DENY (INV-CON-27): it restarts a metadata member, so it affects active roles
+/// and a `group_size` above 1 is `MGT_FIELD_INVALID`, rejected and never reduced, with nothing recorded; the job
+/// records `offline_safety: not_applicable` ([`svc_job_of`]).
+#[test]
+fn a_third_party_runtime_job_is_applied_through_the_card_until_activated() {
+    let (d, c, admin) = served("svc-tpr");
+    let nd = svc_device(&c, 0xD7, &SVC_GROUPS);
+    let e = native_cache_as(&c, 62, "third-party-runtime");
+    let grouped = serde_json::to_vec(&serde_json::json!({
+        "artifact": e.artifact, "targets": {"devices": [nd]}, "action": "service_upgrade",
+        "rollout": {"group_size": 2},
+    }))
+    .unwrap();
+    // the field-naming MGT_FIELD_INVALID problem, as the data-service's
+    match create(&c, &admin, "ik_svc_tpr_group_000001", &grouped) {
+        Answer::ProblemBody(_, b) => {
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["field_errors"][0]["code"], "MGT_FIELD_INVALID", "{v}");
+            assert_eq!(
+                v["field_errors"][0]["field_id"], "rollout.group_size",
+                "{v}"
+            );
+        }
+        _ => panic!("a third-party-runtime group_size of 2 must be refused naming the field"),
+    }
+    assert_eq!(jobs(&c), 0, "the refused create records nothing");
+
+    let card = Card::default();
+    let dj = svc_job_of(
+        &c,
+        &admin,
+        &e.artifact,
+        &nd,
+        "ik_svc_tpr_0000000001",
+        "third-party-runtime",
+    );
+
+    // pass 1: staged as third-party-runtime, planned and started; the accepted start is not success
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.upgrade_started, r.error_code.as_deref()),
+        ("installing", true, None),
+        "{r:?}"
+    );
+    let kinds: Vec<String> = card
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .map(|s| s.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["third-party-runtime".to_owned()],
+        "uploaded as artifact_kind=third-party-runtime"
+    );
+    {
+        let svc = card.svc.lock().unwrap();
+        assert_eq!(
+            svc.plans,
+            vec![(
+                serde_json::json!({"artifact_kind": "third-party-runtime", "staged_artifact_digest": e.artifact}),
+                key(&dj, &nd, 1, "service-upgrade-create"),
+            )],
+            "exactly one plan, the third-party-runtime body, the derived key"
+        );
+        assert_eq!(
+            svc.start_keys,
+            vec![key(&dj, &nd, 1, "service-upgrade-start")]
+        );
+    }
+
+    // pass 2: the card's record says activated: the one way to active
+    pass(&c, &card);
+    assert_eq!(where_is(&c, &dj), st("active", None, None));
+    assert_eq!(job_state(&c, &dj), "completed");
+    assert_eq!(card.svc.lock().unwrap().upgrades[0].state, "activated");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// DENY at create (INV-CON-31, the same code and shape as `install`'s refusal of a non-installable kind): a cached
-/// `core`, `plugin`, `provider` or `data-service` artifact under `service_upgrade` is `MGT_FIELD_INVALID` with no
-/// job recorded and nothing sent; so is a `drain` member. Several devices are `ERR_UNSUPPORTED` and a binding without
+/// `core`, `plugin` or `provider` artifact under `service_upgrade` is `MGT_FIELD_INVALID` with no job recorded and
+/// nothing sent, and so is every service kind the card does not serve on `S/service-upgrades`: `kms-service`,
+/// `management-service`, `profile`. So is a `drain` member. Several devices are `ERR_UNSUPPORTED` and a binding without
 /// `core_upgrade` delegated `CON_ACTION_NOT_DELEGATED`, each with nothing recorded. ALLOW: the same card and request
-/// with a `native-dependency` artifact is created.
+/// with a `native-dependency` artifact is created (and a `data-service` and a `third-party-runtime` one, their tests:
+/// OQ-D0-17 (B) slice 4 moved `third-party-runtime` from this refusal to an ALLOW).
 #[test]
 fn a_service_upgrade_of_another_kind_is_refused_at_create_with_nothing_recorded() {
     let (d, c, admin) = served("svc-kinds");
@@ -426,7 +628,9 @@ fn a_service_upgrade_of_another_kind_is_refused_at_create_with_nothing_recorded(
         (41u8, "core"),
         (42, "plugin"),
         (43, "provider"),
-        (44, "data-service"),
+        (46, "kms-service"),
+        (47, "management-service"),
+        (48, "profile"),
     ] {
         let e = native_cache_as(&c, tag, kind);
         let a = create(

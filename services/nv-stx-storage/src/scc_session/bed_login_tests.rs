@@ -442,6 +442,7 @@ fn s58_j_a_seeded_system_principal_logs_in_and_is_allowed_the_ingress_read() {
         SystemAnswer::Allow {
             snapshot_ts: 1,
             facts_digest: facts_digest(&[(&BINDING[..], 1)], Some(1)),
+            binding: Some(BINDING),
         }
     );
     // DENY: a tenant's namespace target, where it holds no binding

@@ -91,6 +91,8 @@ pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
 mod writer_lock;
+// q143 PR 3: a PutObject's permit digest under its bucket's "requires whole SHA-256" setting
+mod whole_sha;
 
 #[cfg(test)]
 pub(crate) mod double;
@@ -294,9 +296,10 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) exec: Option<exec::ExecPool>,
     /// WP-D0-11 PR-2b: the PUT ingest and GET emit meters, and their spool writer when one is configured.
     pub(crate) stage: stage::LbStage,
-    /// WP-D3-20 task 1: the `LbRelay` producer; `None` without an installed `ProducerId` (SEAM-25 owner ruling B2), and
-    /// then nothing is counted.
-    pub(crate) metering: Option<std::sync::Arc<metering::LbMetering>>,
+    /// WP-D3-20 task 1: the `LbRelay` producer; empty without an installed `ProducerId` (SEAM-25 owner ruling B2), and
+    /// then nothing is counted. S4.21 5b-2b: a product build's is filled once storage answers `OwnMeterProducer`
+    /// (`metering::own`); nothing waits on it.
+    pub(crate) metering: metering::MeterSlot,
     /// S4.22 task 2 slice 1a: the per-namespace S3 request metric (SEAM-18 P3); always on, unlike `metering`.
     pub(crate) s3_metrics: std::sync::Arc<s3_metrics::S3RequestMetrics>,
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
@@ -571,7 +574,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         .await;
         // SEAM-25 INV-BIL-24: the one counting point of an external request, at its terminal response, once per
         // RequestId whatever internal calls answering it took
-        if let Some(m) = &self.metering {
+        // S4.21 5b-2b: no producer yet (a product lb before OwnMeterProducer is answered): not counted, never waited for
+        if let Some(m) = self.metering.get() {
             m.count(&facts, answer.op, answer.stage, answer.response.status);
         }
         // S4.22 slice 1a (SEAM-18 §3.11): the same counting point records the request's duration under its verified
@@ -1521,12 +1525,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .authorities
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): multipart into an encrypted bucket is not served (its parts
-                // are not sealed), so its upload is refused at create, before any storage call, not only at its parts
+                // are not sealed), so its upload is refused at create, before any storage call, not only at its parts.
+                // S4.8 task 3: likewise into a compressed bucket (its parts are not compressed)
                 if p.op() == S3OperationId::CreateMultipartUpload
-                    && !matches!(
+                    && (!matches!(
                         decided.bucket.encryption.mode,
                         nv_stx_types::context::EncryptionSummary::None
-                    )
+                    ) || !matches!(
+                        decided.bucket.compression,
+                        nv_stx_types::profile::Selection::None
+                    ))
                 {
                     return fail(S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay);
                 }

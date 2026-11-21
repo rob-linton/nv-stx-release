@@ -47,8 +47,8 @@ use crate::state::records::{
     DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
 };
 use crate::state::store::{
-    AdmittedNonce, DestroyRead, DestroyStep, FirstKeyMaterial, NonceWriteFailed,
-    RUNTIME_ROOTS_REFUSAL, Registered, SecurityDomainRegistration, VersionCreate,
+    AdminDedup, AdmittedNonce, DEDUP_MISMATCH, DestroyRead, DestroyStep, FirstKeyMaterial,
+    NonceWriteFailed, RUNTIME_ROOTS_REFUSAL, Registered, SecurityDomainRegistration, VersionCreate,
 };
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
@@ -185,6 +185,7 @@ pub struct VerifiedAdminRequest {
     op: AdminAction,
     expires_ms: u64,
     nonce: AdmittedNonce,
+    dedup: Option<AdminDedup>,
 }
 
 impl VerifiedAdminRequest {
@@ -200,7 +201,15 @@ impl VerifiedAdminRequest {
             op: op.into(),
             expires_ms,
             nonce,
+            dedup: None,
         }
+    }
+
+    /// Binds the request's `request_id` and op-body digest (SEAM-22 §3.10 `RequestDedup`, family 0x22): a rotate or
+    /// revoke retried with both answers what it committed and changes nothing (crate-private, like [`Self::seal`]).
+    pub(crate) fn with_dedup(mut self, dedup: AdminDedup) -> Self {
+        self.dedup = Some(dedup);
+        self
     }
 
     /// The verified caller.
@@ -850,6 +859,7 @@ pub fn handle_register_security_domain(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -914,6 +924,7 @@ pub fn handle_list_keys(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -981,6 +992,7 @@ pub fn handle_get_key(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1056,6 +1068,7 @@ pub fn handle_rotate(
         op,
         expires_ms,
         nonce,
+        dedup,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1088,11 +1101,15 @@ pub fn handle_rotate(
         &ctx.scope,
         &op.key_id,
         &nonce,
+        dedup.as_ref(),
         |cur, next| rotation(cur, next).ok_or(StoreError::Unsupported(NO_SUCCESSOR)),
     ) {
         Ok((key, previous)) => Ok((key, previous)),
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
+            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+        }
         Err(AdminRefusal::Store(StoreError::Conflict(_))) => Err(refuse(
             AdminRefusal::StateConflict("the lineage has no Active version"),
         )),
@@ -1125,6 +1142,7 @@ pub fn handle_revoke(
         op,
         expires_ms,
         nonce,
+        dedup,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1159,11 +1177,15 @@ pub fn handle_revoke(
         op.key.version,
         op.reason,
         &nonce,
+        dedup.as_ref(),
     ) {
         Ok(seq) => Ok(seq),
         // the op's own transaction failed on its nonce: nothing committed, and nothing more is written
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
         Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(DEDUP_MISMATCH))) => {
+            Err(refuse(AdminRefusal::StateConflict(DEDUP_MISMATCH)))
+        }
         Err(AdminRefusal::Store(
             StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
         )) => Err(refuse(AdminRefusal::StateConflict(
@@ -1193,6 +1215,7 @@ pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<()
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
     let refuse = |r: AdminRefusal| -> AdminRefusal {
@@ -1263,6 +1286,7 @@ pub fn handle_destroy(
         op,
         expires_ms,
         nonce,
+        dedup: _,
     } = verified;
     // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) a refused op's nonce is persisted in one separate write,
     // the same for every refusal (module docs "The admitted nonce"); if that write fails the answer is

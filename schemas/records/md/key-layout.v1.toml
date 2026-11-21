@@ -116,6 +116,7 @@ family = [
   { domain = "infrastructure", tag = 0x1E, name = "PowerDomain", tuple = ["power_domain_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x1F, name = "Dependency", tuple = ["dependency_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x20, name = "Instance", tuple = ["instance_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "infrastructure", tag = 0x25, name = "MetaRollLease", tuple = [], shape = "plain", optional = false, schemas = [{ id = 0x034E, version = 1, file = "meta-roll-lease.v1.proto", message = "MetaRollLease" }] },
   { domain = "administrative", tag = 0x01, name = "TenantRecord", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x02, name = "TenantNameIndex", tuple = ["name:esc"], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x03, name = "ProductRealm", tuple = ["realm_id:id128"], shape = "plain", optional = false, schemas = [] },
@@ -158,5 +159,8 @@ family = [
   { domain = "infrastructure", tag = 0x23, name = "NodeMdCapabilities", tuple = ["node_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x1C, name = "UnstampedDeleteMark", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x24, name = "DeleteMarkFloor", tuple = [], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x1D, name = "HeldKeyMarker", tuple = ["bucket_id:id128", "key:esc"], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x2C, name = "SystemFirstGrant", tuple = [], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x64, name = "UsageDelta", tuple = ["scope_kind:u8", "scope_id:id128", "dimension:u16", "commit_id:id128"], shape = "quota-scope", optional = false, schemas = [] },
+  { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
 ]

@@ -780,6 +780,10 @@ pub struct BucketSeed {
     /// The namespace's `S`, which the bucket's own stripes share; the namespace's stored stripes must be exactly
     /// `0..S`.
     pub policy_stripes: PolicyStripes,
+    /// The bucket's compression: explicit `none`, or a selection SEAM-02 admits (the bench's compressed bucket, S6.21
+    /// T1). The product takes it from the namespace default at CreateBucket (`compression_for_new_bucket`); the bed
+    /// seed, which writes no namespace default, writes it on the bucket directly. Encryption stays explicit `none`.
+    pub compression: nv_stx_types::Selection<nv_stx_types::profile::CodecSelection>,
 }
 
 /// What the bucket seed did. Only `Written` wrote anything.
@@ -822,6 +826,9 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         security_domain: seed.security_domain,
         // the bed seed writes explicit-`none` buckets only (OD-S3-28 (a): the namespace default it seeds is `none`)
         encryption: nv_stx_types::profile::EncryptionMode::None,
+        // SEAM-03 INV-MD-38: the seed's own compression, explicit (`none` unless the seed asks for the codec); never
+        // with encryption, which the seed never selects (SEAM-05 INV-IO-09)
+        compression: seed.compression.clone(),
         created_at_ns: seed.created_at_ns,
     })?;
     let k02 = BucketNameKey {
@@ -1001,6 +1008,9 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        output: None,
+        // a bed seed is written by the operator's tool, not by a verified session: no creator
+        created_by: None,
         settings: seed.settings.clone(),
     };
     let head = BindingSetHead {

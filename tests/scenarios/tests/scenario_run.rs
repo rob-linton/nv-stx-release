@@ -116,6 +116,14 @@ struct Faults {
     cross_binding_refusal: Option<(&'static str, &'static str)>,
     /// Two-host double: every host shares one object store (a leaking double).
     shared_namespace: bool,
+    /// A required put gate (S3.3): a PUT without the user metadata `x-amz-meta-<this>` is refused `403 AccessDenied`
+    /// with `x-nv-stx-error-code: EXT_HOOK_DENIED` and stores nothing, as the required CP-007 `put.admit` binding does.
+    require_meta: Option<&'static str>,
+    /// The in-flight double (S5.10): a fake fault controller's directory. Its `state` file reading `stopped` means
+    /// the service behind the double is down: a PUT body that crossed the stop is dropped with no answer (its bytes
+    /// read while up are recorded in `put_progress`), and a GET of an object while `stall-get` exists (removed on
+    /// use) sends half the body, waits for the stop, then drops the connection.
+    ctl_dir: Option<&'static str>,
 }
 
 struct Double {
@@ -124,6 +132,10 @@ struct Double {
     tls: Arc<rustls::ServerConfig>,
     /// Every request line served, in order.
     log: Mutex<Vec<String>>,
+    /// Every request head served, in order, its headers as received.
+    heads: Mutex<Vec<http1::RequestHead>>,
+    /// The in-flight double's PUTs: (key, body bytes read while the service was up, body bytes read in all).
+    put_progress: Mutex<Vec<(String, u64, u64)>>,
     /// Two-host double: host (the namespace's endpoint name) -> the access key bound to its namespace. Empty: the
     /// single-namespace double. Non-empty: each host is its own namespace, its objects keyed `<host>/<key>`.
     tenants: BTreeMap<String, String>,
@@ -150,6 +162,13 @@ fn s3_error(code: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The in-flight double's service is down: its fake controller's state reads `stopped`.
+fn service_down(d: &Double) -> bool {
+    d.faults.ctl_dir.is_some_and(|dir| {
+        std::fs::read_to_string(Path::new(dir).join("state")).is_ok_and(|s| s.trim() == "stopped")
+    })
+}
+
 async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
     mut c: BufStream<S>,
     d: &Double,
@@ -161,9 +180,32 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             .lock()
             .unwrap()
             .push(format!("{} {}", req.method, req.target));
+        d.heads.lock().unwrap().push(req.clone());
         let mut body = Vec::new();
         let fr = http1::framing(&req.headers, false)?;
-        http1::read_body(&mut c, fr, 8 << 20, |b| body.extend_from_slice(b)).await?;
+        // the in-flight double: the body bytes read while the service was up, and whether the stop crossed the body
+        let (mut up_bytes, mut crossed) = (0u64, false);
+        http1::read_body(&mut c, fr, 8 << 20, |b| {
+            body.extend_from_slice(b);
+            if d.faults.ctl_dir.is_some() && !crossed {
+                if service_down(d) {
+                    crossed = true;
+                } else {
+                    up_bytes += b.len() as u64;
+                }
+            }
+        })
+        .await?;
+        if req.method == "PUT" && d.faults.ctl_dir.is_some() {
+            d.put_progress
+                .lock()
+                .unwrap()
+                .push((req.target.clone(), up_bytes, body.len() as u64));
+            if crossed {
+                // the service died under the body: the connection goes with it, unanswered
+                return Ok(());
+            }
+        }
         let access_key = http1::header(&req.headers, "authorization")
             .and_then(|a| a.strip_prefix("AWS4-HMAC-SHA256 Credential="))
             .and_then(|a| a.split_once('/'))
@@ -228,6 +270,23 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             respond(&mut c, status, e.len(), &e).await?;
             continue;
         }
+        if let (Some(m), "PUT") = (d.faults.require_meta, req.method.as_str())
+            && http1::header(&req.headers, &format!("x-amz-meta-{m}")).is_none()
+        {
+            let e = s3_error("AccessDenied");
+            http1::write_head(
+                &mut c,
+                "HTTP/1.1 403 Forbidden",
+                &[
+                    ("x-nv-stx-error-code".into(), "EXT_HOOK_DENIED".into()),
+                    ("content-length".into(), e.len().to_string()),
+                ],
+            )
+            .await?;
+            c.write_all(&e).await?;
+            c.flush().await?;
+            continue;
+        }
         let found = key
             .as_ref()
             .and_then(|k| d.objects.lock().unwrap().get(k).cloned());
@@ -249,6 +308,29 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                 if d.faults.flip_get && !obj.is_empty() {
                     let mid = obj.len() / 2;
                     obj[mid] ^= 0xff;
+                }
+                if let Some(dir) = d.faults.ctl_dir
+                    && std::fs::remove_file(Path::new(dir).join("stall-get")).is_ok()
+                {
+                    // half the body, then the service dies under it
+                    let half = obj.len() / 2;
+                    http1::write_head(
+                        &mut c,
+                        "HTTP/1.1 200 OK",
+                        &[("content-length".into(), obj.len().to_string())],
+                    )
+                    .await?;
+                    c.write_all(&obj[..half]).await?;
+                    c.flush().await?;
+                    for _ in 0..1000 {
+                        if service_down(d) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    c.write_all(&obj[half..]).await?;
+                    c.flush().await?;
+                    continue;
                 }
                 respond(&mut c, "200 OK", obj.len(), &obj).await?;
             }
@@ -318,6 +400,8 @@ fn serve(
         faults,
         tls: tls::server(chain, key).unwrap(),
         log: Mutex::new(Vec::new()),
+        heads: Mutex::new(Vec::new()),
+        put_progress: Mutex::new(Vec::new()),
         tenants,
     });
     let l = rt
@@ -353,6 +437,7 @@ fn serve(
 fn opts() -> Options {
     Options {
         level: Level::Unit,
+        target: None,
         source_revision: REVISION.into(),
         dev_limitations: Vec::new(),
         step_timeout: Duration::from_secs(20),
@@ -976,6 +1061,113 @@ fn the_cli_writes_the_record_and_never_prints_the_secret() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S1.21 EX-D0-09: `scenario run --level generic-host` on an EC2 bed. DENY: no `--instance-type`, and a cloud instance
+/// type without `crash-consistency-only` (D35.4, run-host's words), exit 2 with no request sent and no record written.
+/// ALLOW: with the label the run writes a generic-host record, its instance type in `target`, that the evidence
+/// validator accepts (that a generic-host record never satisfies a card CT is `evidence::satisfies`', unchanged).
+#[test]
+fn the_cli_writes_a_generic_host_record_only_with_crash_consistency_only() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let dir = scratch("cli-generic-host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pem("CERTIFICATE", &b.ca)).unwrap();
+    let creds = dir.join("creds");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&creds)
+        .unwrap()
+        .write_all(format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n").as_bytes())
+        .unwrap();
+    let out = dir.join("out");
+    let cli = |extra: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"));
+        c.args(["scenario", "run", SHIPPED, "--endpoint"])
+            .arg(b.ep.addr.to_string())
+            .args(["--host", "localhost", "--ca"])
+            .arg(&ca)
+            .arg("--creds")
+            .arg(&creds)
+            .args([
+                "--bucket",
+                "scen",
+                "--level",
+                "generic-host",
+                "--host-class",
+                "generic-x86_64-nvme",
+                "--virtualization",
+                "virtual",
+                "--write-cache",
+                "not-exposed",
+                "--dev-limitation",
+                "virtualized-host",
+                "--source-revision",
+                REVISION,
+                "--out",
+            ])
+            .arg(&out)
+            .args(extra);
+        c.output().unwrap()
+    };
+    // DENY: no instance type stated
+    let o = cli(&["--dev-limitation", "crash-consistency-only"]);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--level generic-host needs --instance-type"),
+        "{stderr}"
+    );
+    // DENY: a cloud instance type without crash-consistency-only
+    let o = cli(&["--instance-type", "i7ie.2xlarge"]);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "a refused run sent no request"
+    );
+    assert!(!out.exists(), "a refused run wrote no record");
+    // ALLOW
+    let o = cli(&[
+        "--instance-type",
+        "i7ie.2xlarge",
+        "--dev-limitation",
+        "crash-consistency-only",
+    ]);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join(run::RECORD_FILE)).unwrap()).unwrap();
+    schema_check(&v);
+    let r = evidence::parse(&v).unwrap();
+    let verdict = evidence::validate(&r);
+    assert!(verdict.is_valid(), "invalid record: {:?}", verdict.errors);
+    assert_eq!(v["level"], "generic-host");
+    assert_eq!(r.level, Level::GenericHost);
+    assert_eq!(r.outcome, Outcome::Pass);
+    let t = r.target.as_ref().unwrap();
+    assert_eq!(t.instance_type.as_deref(), Some("i7ie.2xlarge"));
+    assert_eq!(t.host_class.as_deref(), Some("generic-x86_64-nvme"));
+    assert_eq!(t.virtualization.as_deref(), Some("virtual"));
+    assert_eq!(t.write_cache.as_deref(), Some("not-exposed"));
+    assert!(
+        r.dev_limitations
+            .iter()
+            .any(|d| d == "crash-consistency-only")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Two tenants x two namespaces (WP-D3-01 task 3; `s3/two-namespace-isolation`). The two-host double serves each
 // tenant's namespace on its own name (SNI == Host) and binds each namespace to its tenant's access key; the leaking
 // doubles break that on purpose. PRESERVE: the isolating double gives `Pass`. DENY: a shared store gives
@@ -1416,6 +1608,9 @@ struct MgmtFaults {
     code_override: Option<&'static str>,
     /// Serve another tenant's route to `t1`'s token (a leaking stub).
     foreign_allowed: bool,
+    /// S3.3's bind answers `"effective_state": <this>` (nv-stx's effective_state PR); `None` answers #2581's body
+    /// without it.
+    effective_state: Option<&'static str>,
 }
 
 /// One request the stub served.
@@ -1468,6 +1663,30 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
         return (200, Some(json!({ "management_ready": true })));
     }
     let parts: Vec<&str> = q.target.split('/').collect();
+    // S3.3's bind (#2581 shape: no If-Match, an Idempotency-Key, an installation this stub made, `{"binding_id",
+    // "generation":"1"}`, plus `effective_state` when the stub has one: nv-stx's effective_state PR)
+    if let ["", "v1", "namespaces", _, "buckets", _, "plugin-bindings"] = parts[..] {
+        let installation = q
+            .body
+            .as_ref()
+            .and_then(|b| b.get("installation_id"))
+            .and_then(Value::as_str);
+        let mut created = json!({ "binding_id": "pb_1", "generation": "1" });
+        if let Some(st) = d.faults.effective_state {
+            created["effective_state"] = json!(st);
+        }
+        return match q.method.as_str() {
+            "POST" if q.if_match.is_some() => problem(412, "ERR_REVISION_CONFLICT", None),
+            "POST" if q.idempotency_key.is_none() => {
+                problem(428, "ERR_IDEMPOTENCY_KEY_REQUIRED", None)
+            }
+            "POST" if installation.is_some_and(|i| d.installs.lock().unwrap().contains_key(i)) => {
+                (201, Some(created))
+            }
+            "POST" => problem(422, "MGT_FIELD_INVALID", Some("/installation_id")),
+            _ => problem(404, "not_found", None),
+        };
+    }
     let [
         "",
         "v1",
@@ -1485,6 +1704,24 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     let view = |id: &str, (plugin, settings, version): &(String, Value, u64)| json!({ "id": id, "plugin": plugin, "settings": settings, "version": version });
     let mut m = d.installs.lock().unwrap();
     match (q.method.as_str(), rest) {
+        // S3.3's install (#2581 shape: a `release_digest`, `{"installation_id","generation":"1"}`)
+        ("POST", [])
+            if q.body
+                .as_ref()
+                .and_then(|b| b.get("release_digest"))
+                .is_some() =>
+        {
+            let id = format!("in_{}", m.len() + 1);
+            let release = q.body.as_ref().map(|b| b["release_digest"].clone());
+            m.insert(
+                id.clone(),
+                ("cp-007".to_owned(), release.unwrap_or_default(), 1),
+            );
+            (
+                201,
+                Some(json!({ "installation_id": id, "generation": "1" })),
+            )
+        }
         ("POST", []) => {
             let Some(plugin) = q
                 .body
@@ -2008,12 +2245,14 @@ const TIER_B_EXAMPLE: &str = concat!(
 const SERVICE: &str = "nv-stx-storage.service";
 
 /// The fake controller: `status` prints the state file; `stop`/`start` rewrite it unless `lie` exists; `hang` makes
-/// every run sleep; `probe` (the test's own readiness check) exits 0 unlogged.
+/// every run sleep; `slow-stop` makes `stop` wait 0.3 s before it acts; `probe` (the test's own readiness check) exits
+/// 0 unlogged.
 const FAKE_CONTROLLER: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 [ "$1" = probe ] && exit 0
 printf '%s\n' "$*" >> "$d/log"
 [ -e "$d/hang" ] && exec sleep 30
+[ "$1" = stop ] && [ -e "$d/slow-stop" ] && sleep 0.3
 case "$1" in
   status) cat "$d/state" ;;
   stop) [ -e "$d/lie" ] || echo stopped > "$d/state" ;;
@@ -3351,4 +3590,704 @@ fn the_mgmt_only_example_loads_and_dry_runs_through_the_cli() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// S3.3: a put's `meta` and the shipped required-gate scenario `ext/receipts-required-gates`, against the double with a
+// required put gate (`Faults::require_meta`) and the management stub's #2581-shaped install and bind.
+
+const GATE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/ext/receipts-required-gates/scenario.toml"
+);
+const RELEASE: &str = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const GATE_VARS: [(&str, &str); 4] = [
+    ("tenant_id", "t1"),
+    ("namespace_id", "ns_01h00000000000000000000035"),
+    ("bucket_id", "bk_01h00000000000000000000035"),
+    ("release_digest", RELEASE),
+];
+const ALLOWED: &str = "scenarios/ext/receipts-required-gates/allowed-1";
+const DENIED: &str = "scenarios/ext/receipts-required-gates/denied-1";
+
+fn gate_double() -> Faults {
+    Faults {
+        require_meta: Some("dataset-id"),
+        ..Faults::default()
+    }
+}
+
+/// The management stub whose bind answers `effective_state` = `state` (`None`: #2581's body without it).
+fn bind_state(state: Option<&'static str>) -> MgmtFaults {
+    MgmtFaults {
+        effective_state: state,
+        ..MgmtFaults::default()
+    }
+}
+
+/// The independent check of the wire: the request's `Authorization` is re-derived from the headers the double
+/// RECEIVED, the ones its `SignedHeaders` names, with the AWS-vector-checked signer and the shared secret. A header
+/// sent but not signed, or signed with another value than sent, does not reproduce it.
+fn wire_signature_holds(method: &str, target: &str, h: &[(String, String)]) -> bool {
+    use nv_stx_scenarios::sigv4::{Payload, Request, SigningParams, UriMode, sign};
+    let (Some(auth), Some(date)) = (
+        http1::header(h, "authorization"),
+        http1::header(h, "x-amz-date"),
+    ) else {
+        return false;
+    };
+    if http1::header(h, "x-amz-content-sha256") != Some("UNSIGNED-PAYLOAD") {
+        return false;
+    }
+    let names: Vec<&str> = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+        .unwrap_or_default()
+        .split(';')
+        .collect();
+    // `sign` adds and signs x-amz-date and x-amz-content-sha256 itself
+    let signed: Vec<(String, String)> = h
+        .iter()
+        .filter(|(k, _)| {
+            names.contains(&k.as_str()) && k != "x-amz-date" && k != "x-amz-content-sha256"
+        })
+        .cloned()
+        .collect();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let s = sign(
+        &Request {
+            method,
+            path,
+            query,
+            headers: &signed,
+            payload: Payload::Unsigned,
+        },
+        &SigningParams {
+            region: "us-east-1",
+            service: "s3",
+            amz_date: date,
+            uri_mode: UriMode::S3,
+            content_sha256_header: true,
+            omit_session_token: false,
+        },
+        &Credentials::new(ACCESS_KEY, SECRET),
+    )
+    .unwrap();
+    s.authorization_header == auth
+}
+
+/// The double's received PUT of `key`: its headers.
+fn received_put(b: &Bed, key: &str) -> Vec<(String, String)> {
+    let target = format!("/scen/{key}");
+    b.double
+        .heads
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.method == "PUT" && r.target == target)
+        .map(|r| r.headers.clone())
+        .unwrap()
+}
+
+/// ALLOW: a put's `meta` reaches the server as signed `x-amz-meta-*` headers (the wire signature reproduces from the
+/// received headers), the body is the seeded bytes (the GET is `same-as-put`), and `steps.json.raw` names the keys,
+/// never a value. DENY: the same request with a meta header changed on the wire no longer verifies.
+#[test]
+fn put_meta_is_sent_signed_and_recorded_by_name_only() {
+    let sc = Scenario::parse(
+        r#"
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "meta"
+seed    = 7
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+op   = "put"
+key  = "m/object-1"
+size = 70000
+meta = { dataset-id = "{ds}", classification = "internal-value-x" }
+
+[[step]]
+op     = "get"
+key    = "m/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+op     = "delete"
+key    = "m/object-1"
+"#,
+    )
+    .unwrap();
+    let b = bed(Faults::default());
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            vars: [("ds".to_owned(), "dataset-value-y".to_owned())].into(),
+            ..opts()
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    let h = received_put(&b, "m/object-1");
+    assert_eq!(
+        http1::header(&h, "x-amz-meta-dataset-id"),
+        Some("dataset-value-y")
+    );
+    assert_eq!(
+        http1::header(&h, "x-amz-meta-classification"),
+        Some("internal-value-x")
+    );
+    let auth = http1::header(&h, "authorization").unwrap();
+    let signed: Vec<&str> = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+        .unwrap()
+        .split(';')
+        .collect();
+    for name in ["x-amz-meta-classification", "x-amz-meta-dataset-id"] {
+        assert!(signed.contains(&name), "{name} not signed: {auth}");
+    }
+    assert!(wire_signature_holds("PUT", "/scen/m/object-1", &h));
+    let mut tampered = h.clone();
+    for (k, v) in &mut tampered {
+        if k == "x-amz-meta-dataset-id" {
+            *v = "ds-other".to_owned();
+        }
+    }
+    assert!(!wire_signature_holds("PUT", "/scen/m/object-1", &tampered));
+    assert_eq!(o.steps[0].meta, ["classification", "dataset-id"]);
+    let raw: serde_json::Value = serde_json::from_slice(&o.steps_raw).unwrap();
+    assert_eq!(
+        raw["steps"][0]["meta"],
+        serde_json::json!(["classification", "dataset-id"])
+    );
+    let text = String::from_utf8(o.steps_raw.clone()).unwrap();
+    for v in ["dataset-value-y", "internal-value-x"] {
+        assert!(!text.contains(v), "a meta value reached steps.json.raw");
+    }
+    // PRESERVE: a step without meta records no `meta` and sends no x-amz-meta-*
+    assert!(raw["steps"][1].get("meta").is_none(), "{raw}");
+    let heads = b.double.heads.lock().unwrap().clone();
+    let get = heads.iter().find(|r| r.method == "GET").unwrap();
+    assert!(
+        !get.headers
+            .iter()
+            .any(|(k, _)| k.starts_with("x-amz-meta-"))
+    );
+    let (v, _) = validated(&o, "meta");
+    assert!(
+        !serde_json::to_string(&v)
+            .unwrap()
+            .contains("dataset-value-y")
+    );
+}
+
+/// The shipped scenario: ALLOW (PRESERVE) against a gate that refuses a PUT without `dataset-id` and a bind answering
+/// `effective_state` "active": Pass, the install's and bind's #2581 shapes sent, the allowed PUT signed with its three
+/// meta headers, the denied one refused by `AccessDenied` and never stored, and nothing left behind.
+#[test]
+fn the_required_gate_scenario_passes_against_a_required_gate() {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(gate_double());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    let observed: Vec<Option<u16>> = o.steps.iter().map(|s| s.observed_status).collect();
+    assert_eq!(observed, [201, 201, 200, 200, 403, 404, 204].map(Some));
+    let log = stub.log.lock().unwrap().clone();
+    assert_eq!(
+        log.iter()
+            .map(|q| format!("{} {}", q.method, q.target))
+            .collect::<Vec<_>>(),
+        [
+            "POST /v1/tenants/t1/plugin-installations",
+            "POST /v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings",
+        ]
+    );
+    assert_eq!(
+        log[0].body,
+        Some(serde_json::json!({
+            "release_digest": RELEASE,
+            "allowed_hooks": ["put.admit", "object.pre-publish"],
+            "automatic_bucket_activation": false,
+        }))
+    );
+    assert_eq!(
+        log[1].body,
+        Some(serde_json::json!({
+            "installation_id": "in_1",
+            "release_digest": RELEASE,
+            "subscriptions": [{ "hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 2000 }],
+        }))
+    );
+    assert!(log.iter().all(|q| q.if_match.is_none()));
+    for (q, prefix) in log.iter().zip(["s33-install-", "s33-bind-"]) {
+        let k = q.idempotency_key.as_deref().unwrap();
+        // SEAM-20 INV-ERR-24: §3.16 key is 16-128 of [A-Za-z0-9._~-]
+        assert!(
+            k.starts_with(prefix) && (16..=128).contains(&k.len()),
+            "{k}"
+        );
+        assert!(
+            k.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+        );
+    }
+    assert_eq!(o.steps[0].saved, ["installation_id"]);
+    assert_eq!(o.steps[1].saved, ["binding_id"]);
+    assert!(o.record.harness_failure.is_none());
+    let allowed = received_put(&b, ALLOWED);
+    for (k, v) in [
+        ("x-amz-meta-dataset-id", "ds-7"),
+        ("x-amz-meta-classification", "internal"),
+        ("x-amz-meta-record-count", "42"),
+    ] {
+        assert_eq!(http1::header(&allowed, k), Some(v));
+    }
+    assert!(wire_signature_holds(
+        "PUT",
+        &format!("/scen/{ALLOWED}"),
+        &allowed
+    ));
+    let denied = received_put(&b, DENIED);
+    assert_eq!(http1::header(&denied, "x-amz-meta-dataset-id"), None);
+    assert_eq!(
+        http1::header(&denied, "x-amz-meta-classification"),
+        Some("public")
+    );
+    assert!(wire_signature_holds(
+        "PUT",
+        &format!("/scen/{DENIED}"),
+        &denied
+    ));
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "put-denied")
+        .unwrap();
+    assert_eq!(neg.polarity, evidence::Polarity::Negative);
+    assert_eq!(
+        (neg.expected_guard.as_deref(), neg.observed_guard.as_deref()),
+        (Some("AccessDenied"), Some("AccessDenied"))
+    );
+    assert_eq!(neg.paired_positive.as_deref(), Some("put-allowed"));
+    assert_eq!(
+        neg.falsified_by,
+        Some(evidence::Falsification::DeliberateOmission)
+    );
+    assert!(neg.passed);
+    assert!(b.double.objects.lock().unwrap().is_empty());
+    assert!(o.cleanup.is_empty(), "{:?}", o.cleanup);
+    let raw = String::from_utf8(o.steps_raw.clone()).unwrap();
+    assert!(!raw.contains("ds-7") && !raw.contains(RELEASE) && !raw.contains("in_1"));
+    let (_, verdict) = validated(&o, "gate-pass");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// DENY: with no gate (the binding not enforced), the shipped scenario's denied PUT is accepted: a failed negative
+/// assertion observed accepted, `ProductFailure` (never NO DATA), stopped there; cleanup deletes both keys this run
+/// wrote.
+#[test]
+fn the_required_gate_scenario_fails_when_the_gate_admits_the_omission() {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, bind_state(Some("active")));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:#?}", o.steps);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.result, d.observed_status),
+        (Some("put-denied"), StepResult::Mismatch, Some(200))
+    );
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "put-denied")
+        .unwrap();
+    assert_eq!(
+        neg.observed_guard.as_deref(),
+        Some(evidence::OBSERVED_ACCEPTED)
+    );
+    assert!(!neg.passed);
+    let mut cleaned: Vec<&str> = o.cleanup.iter().map(|c| c.key.as_str()).collect();
+    cleaned.sort_unstable();
+    assert_eq!(cleaned, [ALLOWED, DENIED]);
+    assert!(o.cleanup.iter().all(|c| c.deleted));
+    let (_, verdict) = validated(&o, "gate-accepted");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// The shipped scenario against a bind answering `state` (`None`: no `effective_state`): the run stops at the bind
+/// (step 2) as HarnessFailure naming `reason`, every later step not run, and the S3 double served ZERO requests (its
+/// probes only connect); nothing to clean up. Returns the record's `harness_failure`.
+fn gate_stops_at_the_bind(state: Option<&'static str>, tag: &str) -> String {
+    let sc = Scenario::load(Path::new(GATE)).unwrap();
+    let b = bed(gate_double());
+    let (stub, _, binding, _) = mgmt_stub(&b, bind_state(state));
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &GATE_VARS)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:#?}", o.steps);
+    assert_eq!(
+        results(&o),
+        [
+            StepResult::AsExpected,
+            StepResult::PreconditionFailed,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+            StepResult::NotRun,
+        ]
+    );
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.observed_status),
+        (Some("bind"), Some(201))
+    );
+    assert!(
+        b.double.log.lock().unwrap().is_empty(),
+        "an S3 request was sent after the precondition failed"
+    );
+    assert!(b.double.heads.lock().unwrap().is_empty());
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "install and bind only");
+    assert!(o.cleanup.is_empty());
+    // the install's assertion only: the bind records none, the rest never ran
+    let ids: Vec<&str> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["install"]);
+    let why = o.record.harness_failure.clone().unwrap();
+    assert!(
+        why.starts_with("step 2 (mgmt /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings): precondition not met"),
+        "{why}"
+    );
+    let (_, verdict) = validated(&o, tag);
+    assert!(verdict.is_valid());
+    why
+}
+
+/// DENY: a Pending binding (its release not staged) is a setup problem, never a product failure: HarnessFailure with
+/// the scenario's reason, and no S3 request.
+#[test]
+fn a_pending_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("pending"), "gate-pending");
+    assert!(
+        why.contains(
+            "binding not active (pending: staged release != CP-007 digest): precondition `/effective_state` is \
+             not the required value"
+        ),
+        "{why}"
+    );
+}
+
+/// DENY: any state but active stops the run the same way (a suspended binding).
+#[test]
+fn a_suspended_binding_stops_the_gate_scenario_as_a_harness_failure() {
+    let why = gate_stops_at_the_bind(Some("suspended"), "gate-suspended");
+    assert!(why.contains("binding not active"), "{why}");
+    assert!(
+        !why.contains("suspended"),
+        "the observed value reached the record: {why}"
+    );
+}
+
+/// DENY: a server without nv-stx's effective_state PR (#2581's body, no `effective_state`) never counts as active:
+/// HarnessFailure with the `absent` reason, and no S3 request.
+#[test]
+fn an_absent_effective_state_stops_the_gate_scenario_with_the_absent_reason() {
+    let why = gate_stops_at_the_bind(None, "gate-absent");
+    assert!(
+        why.contains(
+            "effective_state absent: server lacks the effective_state PR (#2919): precondition `/effective_state` \
+             is absent"
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("binding not active"), "{why}");
+}
+
+// A fault step's in-flight request (S5.10; `io/storage-restart-mid-io`): the driver holds an S3 request in flight
+// across the fault. DENY: a put or get the double completes across the stop fails its `-inflight` assertion and the run
+// is ProductFailure (the run still goes on and restores the target). PRESERVE: a put or get the double's stop breaks
+// passes. The fault fires only at `fire_after_bytes`, with the body paused there until it fired; a dry run never
+// starts the request; a request that ends before its mark fires nothing.
+
+const MID_IO_TEMPLATE: &str = r#"schema = "nv-stx.scenario.v1"
+class = "tier-b"
+code = "io"
+name = "t"
+seed = 7
+purpose = "p"
+[health]
+probes = ["s3-endpoint-reachable"]
+[[step]]
+id = "put-large"
+op = "put"
+key = "large"
+size = 262144
+[[step]]
+id = "head-large"
+op = "head"
+key = "large"
+[[step]]
+id = "stop-mid"
+op = "fault"
+controller = "os-service"
+target = "nv-stx-storage.service"
+action = "stop"
+positive_precheck = { step = "head-large", state = "running" }
+inflight = INFLIGHT
+[[step]]
+id = "start"
+op = "fault"
+controller = "os-service"
+target = "nv-stx-storage.service"
+action = "start"
+positive_precheck = { step = "head-large", state = "stopped" }
+[[step]]
+id = "get-large-after"
+op = "get"
+key = "large"
+expect = { status = 200, body = "same-as-put" }
+[[step]]
+op = "delete"
+key = "large"
+expect = { status = 204 }
+"#;
+const MID_PUT: &str = r#"{ op = "put", key = "mid", size = 262144, fire_after_bytes = 65536 }"#;
+const MID_GET: &str = r#"{ op = "get", key = "large", fire_after_bytes = 65536 }"#;
+
+fn mid_io(inflight: &str) -> Scenario {
+    Scenario::parse(&MID_IO_TEMPLATE.replace("INFLIGHT", inflight)).unwrap()
+}
+
+fn mid_io_opts(ctl: &Ctl, dry_run: bool) -> Options {
+    Options {
+        fault_controller: Some(ctl.path.clone()),
+        dry_run_faults: dry_run,
+        ..opts()
+    }
+}
+
+/// The in-flight double bound to `ctl`'s state.
+fn mid_io_bed(ctl: &Ctl) -> Bed {
+    let dir: &'static str = Box::leak(ctl.dir.to_str().unwrap().to_owned().into_boxed_str());
+    bed(Faults {
+        ctl_dir: Some(dir),
+        ..Faults::default()
+    })
+}
+
+fn inflight_assertion(o: &RunOutput) -> Option<bool> {
+    o.record
+        .assertions
+        .iter()
+        .find(|a| a.id == "stop-mid-inflight")
+        .map(|a| a.passed)
+}
+
+#[test]
+fn an_inflight_put_the_double_completes_fails_its_assertion() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-put-done", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.observed_status, f.result),
+        (true, Some(65536), Some(200), StepResult::Mismatch)
+    );
+    // the run went on after the failed in-flight assertion and restored the target
+    assert_eq!(ctl.state(), "running");
+    assert!(results(&o).iter().all(|r| *r == StepResult::AsExpected));
+    // the acknowledged in-flight put is this run's: cleanup deletes it
+    assert!(
+        o.cleanup.iter().any(|c| c.key == "mid" && c.deleted),
+        "{:?}",
+        o.cleanup
+    );
+    let (_, verdict) = validated(&o, "inflight-put-done");
+    assert!(verdict.no_data_reasons.is_empty());
+}
+
+#[test]
+fn an_inflight_put_broken_by_the_stop_passes_and_fires_only_at_its_mark() {
+    let ctl = Ctl::new("inflight-put-cut", "running");
+    ctl.flag("slow-stop");
+    let b = mid_io_bed(&ctl);
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(true));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.observed_status, f.result),
+        (true, Some(65536), None, StepResult::AsExpected),
+        "{:?}",
+        f.detail
+    );
+    // the double's side: exactly the mark's bytes arrived while the service was up (the body waited for the fault
+    // past the controller's 0.3 s stop), the rest only after it, and nothing was stored
+    let progress = b.double.put_progress.lock().unwrap().clone();
+    let mid: Vec<_> = progress.iter().filter(|p| p.0 == "/scen/mid").collect();
+    assert_eq!(
+        mid,
+        [&("/scen/mid".to_owned(), 65536, 262144)],
+        "{progress:?}"
+    );
+    assert!(!b.double.objects.lock().unwrap().contains_key("mid"));
+    assert_eq!(
+        ctl.log(),
+        [
+            line("status"),
+            line("stop"),
+            line("status"),
+            line("status"),
+            line("start"),
+            line("status")
+        ]
+    );
+    // an unanswered put may have written something: recorded as left, unverified, never deleted
+    assert!(
+        o.cleanup
+            .iter()
+            .any(|c| c.key == "mid" && c.unverified && !c.deleted),
+        "{:?}",
+        o.cleanup
+    );
+    let raw = raw_steps(&o);
+    assert_eq!(raw["steps"][2]["inflight"]["bytes_at_fire"], 65536);
+    assert!(raw["steps"][0].get("inflight").is_none(), "additive only");
+    validated(&o, "inflight-put-cut");
+}
+
+#[test]
+fn an_inflight_get_the_double_completes_fails_its_assertion() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-get-done", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.bytes_at_fire, f.observed_status, f.observed_body_bytes),
+        (Some(65536), Some(200), Some(262144))
+    );
+    validated(&o, "inflight-get-done");
+}
+
+#[test]
+fn an_inflight_get_answered_200_with_the_wrong_bytes_fails_its_assertion() {
+    // pilot HIGH-1: a complete 200 across the fault with a flipped byte is the wrong object (CT-TR-12: no early reuse
+    // of a retired buffer), never a pass
+    let b = bed(Faults {
+        flip_get: true,
+        ..Faults::default()
+    });
+    let ctl = Ctl::new("inflight-get-wrong", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(false));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.observed_status, f.observed_body_bytes, f.result),
+        (Some(200), Some(262144), StepResult::Mismatch)
+    );
+    assert!(
+        f.detail.as_deref().unwrap_or("").contains("WRONG object"),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "inflight-get-wrong");
+}
+
+#[test]
+fn an_inflight_get_broken_by_the_stop_passes() {
+    let ctl = Ctl::new("inflight-get-cut", "running");
+    ctl.flag("stall-get");
+    let b = mid_io_bed(&ctl);
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_GET), &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(inflight_assertion(&o), Some(true));
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.bytes_at_fire, f.result),
+        (Some(65536), StepResult::AsExpected)
+    );
+    assert!(
+        f.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("transport error"),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "inflight-get-cut");
+}
+
+#[test]
+fn a_dry_run_never_starts_the_inflight_request() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-dry", "running");
+    let o =
+        b.rt.block_on(run::run(&mid_io(MID_PUT), &b.ep, &mid_io_opts(&ctl, true)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:?}", o.steps);
+    let f = o.steps[2].inflight.clone().unwrap();
+    assert_eq!(
+        (f.started, f.bytes_at_fire, f.result),
+        (false, None, StepResult::NotRun)
+    );
+    assert!(
+        !b.double
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("/mid")),
+        "the in-flight put was sent in a dry run"
+    );
+    assert_eq!(inflight_assertion(&o), None);
+    assert!(
+        ctl.log().iter().all(|l| l.starts_with("status")),
+        "a dry run fired an action"
+    );
+    validated(&o, "inflight-dry");
+}
+
+#[test]
+fn an_inflight_request_that_ends_before_its_mark_fires_nothing() {
+    let b = bed(Faults::default());
+    let ctl = Ctl::new("inflight-early", "running");
+    let mut sc = mid_io(MID_GET);
+    // a key the double does not hold: answered 404 before any body byte
+    sc.steps[2].inflight.as_mut().unwrap().key = "absent".to_owned();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &mid_io_opts(&ctl, false)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:?}", o.steps);
+    assert_eq!(o.steps[2].result, StepResult::InflightEnded);
+    assert!(ctl.log().is_empty(), "the controller ran: {:?}", ctl.log());
+    assert_eq!(ctl.state(), "running");
+    assert_eq!(inflight_assertion(&o), None);
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("never in flight"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    validated(&o, "inflight-early");
 }

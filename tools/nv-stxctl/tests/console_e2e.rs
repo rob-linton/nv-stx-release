@@ -420,6 +420,8 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "ZZZZ-ZZZZ",
         "--fingerprint",
         &fp,
+        "--request-nonce-sha256",
+        &"0".repeat(64),
     ]);
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
@@ -1043,7 +1045,7 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     // delegates `dev`, which this test cannot enroll without a card (the double tests pin the 403's exit, 4)
     let ds = "ds_00000000000000000000000007";
     let fault_body = format!(
-        r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{nd}","service":"nv-stx-storage","instance":"w1"}},"action":{{"error":{{"code":"ERR_INJECTED"}}}},"trigger":{{"probability":{{"p":"0.5","seed":"7"}}}},"lifetime":{{"max_hits":3,"expires_ms":60000}},"cleanup":"on_session_stop"}}"#
+        r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{nd}","service":"nv-stx-storage","instance":"w1"}},"action":{{"error":{{"code":"ERR_INJECTED"}}}},"trigger":{{"probability":{{"p":"0.5","seed":"7"}}}},"lifetime":{{"max_hits":3,"expires_ms":60000}},"cleanup":"on_session_stop","selector":{{"namespace_id":"ns_00000000000000000000000001","bucket_id":"bk_00000000000000000000000001","key_prefix":"fp-"}}}}"#
     );
     let faults_create = [
         "console",
@@ -1069,6 +1071,12 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "60000",
         "--fault-cleanup",
         "on_session_stop",
+        "--fault-selector-namespace",
+        "ns_00000000000000000000000001",
+        "--fault-selector-bucket",
+        "bk_00000000000000000000000001",
+        "--fault-selector-key-prefix",
+        "fp-",
     ];
     let faults_list = ["console", "dev", "faults", "list", ds];
     let faults_show = ["console", "dev", "faults", "show", ds, "1"];
@@ -1209,62 +1217,121 @@ fn b64(b: &[u8]) -> String {
     out
 }
 
+/// The console's device-authorization collection.
+const AUTHS: &str = "/v1/system/device-authorizations";
+
+/// A card that has sent its create (SEAM-23 §3.4.2) to the real console: its `MK` (a key store of its own), its node,
+/// request nonce and fingerprint, and the console's 201 (dz, user code, `device_code`).
+struct CreatedCard {
+    keys: nv_stx_identity::keystore::FileKeyStore,
+    node: nv_stx_types::id::NodeId,
+    nonce: [u8; 32],
+    fingerprint: String,
+    dz: String,
+    user_code: String,
+    device_code: String,
+}
+
+/// An anonymous `POST` of `body` to `console`: status and body.
+fn post_anon(console: &RealConsole, path: &str, body: &str) -> (u16, String) {
+    console.ask(&format!(
+        "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        console.port,
+        body.len()
+    ))
+}
+
+impl CreatedCard {
+    /// Card `b` (node 16 bytes of `b`, nonce 32 bytes of `b`, keys under `card-keys-<b>`) sends its create.
+    fn create(console: &RealConsole, b: u8) -> Self {
+        use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
+        use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+        use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
+        use nv_stx_types::id::NodeId;
+
+        let keys = FileKeyStore::create(console.dir.join(format!("card-keys-{b:02x}"))).unwrap();
+        let spki = keys.generate(MK_KEY_NAME).unwrap();
+        let node = NodeId::from_bytes([b; 16]).unwrap();
+        let nonce = [b; 32];
+        let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
+            .unwrap()
+            .display();
+        let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
+        let create = serde_json::json!({
+            "schema": "nv-stx.device-authorization-request.v1",
+            "request_id": "rq-card-1",
+            "node_id": node.to_text(),
+            "key_epoch": 1,
+            "csr_der_b64": b64(&csr),
+            "request_nonce_b64": b64(&nonce),
+            "binding_floor": 0,
+            "fingerprint": fingerprint,
+            "expected_console_identity": NAME,
+            "requested_actions": ["observe"],
+        })
+        .to_string();
+        let (st, body) = post_anon(console, AUTHS, &create);
+        assert_eq!(st, 201, "the card's create: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let field = |k: &str| created[k].as_str().unwrap().to_owned();
+        Self {
+            keys,
+            node,
+            nonce,
+            fingerprint,
+            dz: field("device_authorization_id"),
+            user_code: field("user_code"),
+            device_code: field("device_code"),
+        }
+    }
+
+    /// The SHA-256 of the card's request nonce, lowercase hex: what the card's register answer shows the operator.
+    fn nonce_sha256(&self) -> String {
+        to_hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.nonce).as_ref())
+    }
+
+    /// The card's MK-signed redeem at `poll_seq`: status and body.
+    fn redeem(&self, console: &RealConsole, poll_seq: u64) -> (u16, String) {
+        use nv_stx_identity::cert::redeem_digest;
+        use nv_stx_identity::keystore::ServiceKeyStore;
+        use nv_stx_identity::node::MK_KEY_NAME;
+        use nv_stx_types::id::DeviceAuthorizationId;
+
+        let dz_id = DeviceAuthorizationId::parse_text(&self.dz).unwrap();
+        let sig = self
+            .keys
+            .sign(
+                MK_KEY_NAME,
+                &redeem_digest(dz_id.as_bytes(), &self.nonce, poll_seq),
+            )
+            .unwrap();
+        let redeem = serde_json::json!({
+            "device_code": self.device_code,
+            "poll_seq": poll_seq,
+            "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
+        })
+        .to_string();
+        post_anon(console, &format!("{AUTHS}/{}/redeem", self.dz), &redeem)
+    }
+}
+
 /// Registers a card with `console` through its real ceremony (SEAM-23 §3.4): the card's create (its `MK` in a key
 /// store of its own, a CSR over the request digest), `nv-stxctl console authorizations approve` by the administrator,
 /// and the card's MK-signed redeem. Returns the card's node ID.
 fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> String {
-    use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr, redeem_digest};
-    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
-    use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
-    use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
-
-    let keys = FileKeyStore::create(console.dir.join("card-keys")).unwrap();
-    let spki = keys.generate(MK_KEY_NAME).unwrap();
-    let node = NodeId::from_bytes([0x31; 16]).unwrap();
-    let nonce = [7u8; 32];
-    let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
-        .unwrap()
-        .display();
-    let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
-    let create = serde_json::json!({
-        "schema": "nv-stx.device-authorization-request.v1",
-        "request_id": "rq-card-1",
-        "node_id": node.to_text(),
-        "key_epoch": 1,
-        "csr_der_b64": b64(&csr),
-        "request_nonce_b64": b64(&nonce),
-        "binding_floor": 0,
-        "fingerprint": fingerprint,
-        "expected_console_identity": NAME,
-        "requested_actions": ["observe"],
-    })
-    .to_string();
-    let post = |path: &str, body: &str| {
-        console.ask(&format!(
-            "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
-             content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            console.port,
-            body.len()
-        ))
-    };
-    let auths = "/v1/system/device-authorizations";
-    let (st, body) = post(auths, &create);
-    assert_eq!(st, 201, "the card's create: {body}");
-    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let dz = created["device_authorization_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let user_code = created["user_code"].as_str().unwrap().to_owned();
-    let device_code = created["device_code"].as_str().unwrap().to_owned();
-    // the administrator approves it with the CLI, by the user code and the fingerprint the card shows
+    let card = CreatedCard::create(console, 0x31);
+    // the administrator approves it with the CLI, by the user code, the fingerprint and the request nonce digest the
+    // card shows
     let o = auth(&[
         "console",
         "authorizations",
         "approve",
-        &user_code,
+        &card.user_code,
         "--fingerprint",
-        &fingerprint,
+        &card.fingerprint,
+        "--request-nonce-sha256",
+        &card.nonce_sha256(),
     ]);
     assert_eq!(
         o.status.code(),
@@ -1272,19 +1339,157 @@ fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> Str
         "approve: {}",
         String::from_utf8_lossy(&o.stderr)
     );
-    let dz_id = DeviceAuthorizationId::parse_text(&dz).unwrap();
-    let sig = keys
-        .sign(MK_KEY_NAME, &redeem_digest(dz_id.as_bytes(), &nonce, 1))
-        .unwrap();
-    let redeem = serde_json::json!({
-        "device_code": device_code,
-        "poll_seq": 1,
-        "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
-    })
-    .to_string();
-    let (st, body) = post(&format!("{auths}/{dz}/redeem"), &redeem);
+    let (st, body) = card.redeem(console, 1);
     assert_eq!(st, 200, "the card's redeem: {body}");
-    node.to_text()
+    card.node.to_text()
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026): `nv-stxctl console authorizations approve` against
+/// the REAL console checks the card's request nonce digest as well as its fingerprint.
+///
+/// - DENY (CLI): without `--request-nonce-sha256` the CLI exits 2 and sends nothing: the console still lists the
+///   authorization pending.
+/// - DENY (wrong digest): the right fingerprint with another nonce's digest is the console's `CON_FINGERPRINT_MISMATCH`
+///   (exit 4, the same answer a wrong fingerprint gets), nothing approved, and the card's redeem stays
+///   `CON_AUTHORIZATION_PENDING`.
+/// - DENY (malformed, on the wire): an approve without the member, or with an uppercase digest, is the console's 400
+///   `ERR_MALFORMED_MESSAGE` and is not counted: after two counted mismatches and three malformed bodies the right
+///   approval still succeeds (a third counted mismatch would have expired it).
+/// - ALLOW: the right digest approves (exit 0) and the card's redeem succeeds end to end.
+/// - DENY (expiry): on a second card, the third wrong digest expires the authorization: the CLI then finds no pending
+///   authorization (5) and the card's redeem is 410 `CON_AUTHORIZATION_EXPIRED`.
+#[test]
+fn apn_approve_needs_the_cards_request_nonce_digest_on_the_real_console() {
+    let console = RealConsole::start_in("apn");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = token.trim_end().to_owned();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    // the oracle: the console's own view of the card's authorization, over this test's client
+    let state_of = |dz: &str| {
+        let (st, body) = console.ask(&format!(
+            "GET {AUTHS}/{dz} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             connection: close\r\n\r\n",
+            console.port
+        ));
+        assert_eq!(st, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let approve = |card: &CreatedCard, digest: Option<&str>| {
+        let mut v = vec![
+            "console",
+            "authorizations",
+            "approve",
+            card.user_code.as_str(),
+            "--fingerprint",
+            card.fingerprint.as_str(),
+            "--actions",
+            "observe",
+        ];
+        if let Some(d) = digest {
+            v.extend(["--request-nonce-sha256", d]);
+        }
+        auth(&v)
+    };
+    let other_digest =
+        to_hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &[0u8; 32]).as_ref());
+
+    let card = CreatedCard::create(&console, 0x41);
+    // DENY (CLI): no digest, nothing sent
+    let o = approve(&card, None);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--request-nonce-sha256"), "{stderr}");
+    assert!(o.stdout.is_empty());
+    assert_eq!(state_of(&card.dz), "pending");
+    // DENY (wrong digest): counted, nothing approved, the redeem stays pending
+    for _ in 0..2 {
+        let o = approve(&card, Some(&other_digest));
+        let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(
+            o.status.code(),
+            Some(4),
+            "{stdout}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(stdout.contains("CON_FINGERPRINT_MISMATCH"), "{stdout}");
+        assert_eq!(state_of(&card.dz), "pending");
+    }
+    let (st, body) = card.redeem(&console, 1);
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("CON_AUTHORIZATION_PENDING"), "{body}");
+    // DENY (malformed on the wire): 400, not counted
+    let approve_path = format!("{AUTHS}/{}/approve", card.dz);
+    let right = card.nonce_sha256();
+    for member in [
+        None,
+        Some(right.to_ascii_uppercase()),
+        Some(right[..63].to_owned()),
+    ] {
+        let mut body = serde_json::json!({
+            "expected_fingerprint": card.fingerprint,
+            "delegated_actions": ["observe"],
+            "reason": "e2e",
+        });
+        if let Some(m) = &member {
+            body["expected_request_nonce_sha256"] = serde_json::json!(m);
+        }
+        let body = body.to_string();
+        let (st, answer) = console.ask(&format!(
+            "POST {approve_path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ));
+        assert_eq!(st, 400, "{member:?}: {answer}");
+        assert!(answer.contains("ERR_MALFORMED_MESSAGE"), "{answer}");
+        assert_eq!(state_of(&card.dz), "pending");
+    }
+    // ALLOW: the right digest approves, and the redeem succeeds end to end
+    let o = approve(&card, Some(&right));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "approve: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(state_of(&card.dz), "approved");
+    let (st, body) = card.redeem(&console, 2);
+    assert_eq!(st, 200, "the card's redeem: {body}");
+
+    // DENY (expiry): the third wrong digest expires a second card's authorization
+    let second = CreatedCard::create(&console, 0x42);
+    for _ in 0..3 {
+        let o = approve(&second, Some(&other_digest));
+        assert_eq!(o.status.code(), Some(4));
+    }
+    assert_eq!(state_of(&second.dz), "expired");
+    let o = approve(&second, Some(&second.nonce_sha256()));
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("nothing approved"), "{stderr}");
+    let (st, body) = second.redeem(&console, 1);
+    assert_eq!(st, 410, "{body}");
+    assert!(body.contains("CON_AUTHORIZATION_EXPIRED"), "{body}");
 }
 
 /// S2.1 task 5, end to end: `console devices desired-state get|put` against the REAL console's §3.15.2 routes, for a

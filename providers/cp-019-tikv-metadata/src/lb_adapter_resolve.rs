@@ -21,9 +21,11 @@
 
 use core::num::NonZeroU64;
 
+use crate::held_marker::{NotFound, held_refusal, not_found_answer};
 use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, ext, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
+use nv_stx_metadata::authority::HeldKeyMarkerKey;
 use nv_stx_metadata::authority::{
     BucketRecordKey, DerivedArtifactKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey,
     ObjectTagsKey, ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
@@ -37,6 +39,7 @@ use nv_stx_metadata::lb_adapter::{
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
+use nv_stx_metadata::records::held_key_marker::HeldKeyMarker;
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -477,6 +480,81 @@ pub const LAYOUT_V1: u8 = 0x01;
 /// At most this many candidates per page (§3.16 `PageSummary`).
 const CANDIDATES_MAX: usize = 4;
 
+/// S6.23 MAJOR-B: what a not-found read of `(bucket, key)` answers from the key's HeldKeyMarker `0x1D` and (only when
+/// one is present) the ClusterMembership `0x22` record, both read in `snap` ([`crate::held_marker::not_found_answer`]).
+/// A held key is counted and WARNed (bucket and key); a Removed holder's marker WARNs at most once a minute.
+///
+/// # Errors
+/// The retryable `MD_AUTHORITY_UNAVAILABLE` when either read fails (never the not found).
+pub(super) async fn held_answer<Q: PolicySnapshot>(
+    snap: &mut Q,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+) -> Result<NotFound, NvStxError> {
+    use nv_stx_metadata::records::cluster_membership::{
+        cluster_membership_key, decode_cluster_membership,
+    };
+    let marker = match (HeldKeyMarkerKey {
+        bucket,
+        key: key.clone(),
+    })
+    .encode_in(scope)
+    {
+        Ok(k) => read_record::<HeldKeyMarker, _>(snap, k).await,
+        Err(e) => Err(e),
+    };
+    let membership = if matches!(marker, Ok(Some(_))) {
+        match cluster_membership_key().map_err(MdError::from) {
+            Ok(k) => match PolicySnapshot::get(snap, k.clone()).await {
+                Ok(None) => Ok(None),
+                Ok(Some(v)) => decode_cluster_membership(&k, &v)
+                    .map(|(r, _)| Some(r))
+                    .map_err(MdError::from),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(None)
+    };
+    let answer = not_found_answer(marker, membership)?;
+    match answer {
+        NotFound::Held => {
+            let n = HELD_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::warn!(
+                held_reads = n,
+                namespace = %scope.namespace,
+                bucket = %bucket,
+                key = %String::from_utf8_lossy(key.as_bytes()),
+                "S6.23 MAJOR-B: a read that would answer not found is answered retryable (503): a returning node \
+                 still holds an acked PUT of the key (its HeldKeyMarker)"
+            );
+        }
+        NotFound::RemovedHolder => {
+            if REMOVED_WARN
+                .note("removed holder", std::time::Instant::now())
+                .is_some()
+            {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    bucket = %bucket,
+                    key = %String::from_utf8_lossy(key.as_bytes()),
+                    "S6.23 MAJOR-B: a key's HeldKeyMarker names a Removed node; answered not found (the marker waits \
+                     for the GC sweep)"
+                );
+            }
+        }
+        NotFound::Absent => {}
+    }
+    Ok(answer)
+}
+
+/// S6.23 MAJOR-B: not-found reads answered retryable because of a HeldKeyMarker, since this process started.
+pub(super) static HELD_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// S6.23 MAJOR-B: the rate limit of the Removed-holder WARN.
+static REMOVED_WARN: LineageWarn = LineageWarn::new();
+
 fn policy_changed() -> NvStxError {
     error(auz::AUZ_POLICY_CHANGED)
 }
@@ -588,6 +666,30 @@ where
         let built = match prime_resolve(&mut snap, &scope, &req, &key).await {
             Ok(()) => self.build_plan(&mut snap, &scope, &req, &key, now).await,
             Err(e) => Err(e),
+        };
+        // S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes, item 4): the not-found path only (the concealed answer, or a
+        // current delete marker the lb answers 404 NoSuchKey) reads the key's HeldKeyMarker in this same snapshot. The
+        // context was checked above (`check_context`, after the lb's accepted decision), so the 503 is answered only
+        // to a caller authorized on this key
+        let built = match built {
+            Err(e) if e.code() == err::ERR_CONCEALED_NOT_FOUND => {
+                match held_answer(&mut snap, &scope, req.bucket, &key).await {
+                    Ok(NotFound::Held) => Err(held_refusal()),
+                    Ok(NotFound::Absent | NotFound::RemovedHolder) => Err(e),
+                    Err(unavailable) => Err(unavailable),
+                }
+            }
+            Ok(p)
+                if p.kind == VersionKind::DeleteMarker
+                    && !matches!(req.version, PublicVersionSelector::Id(_)) =>
+            {
+                match held_answer(&mut snap, &scope, req.bucket, &key).await {
+                    Ok(NotFound::Held) => Err(held_refusal()),
+                    Ok(NotFound::Absent | NotFound::RemovedHolder) => Ok(p),
+                    Err(unavailable) => Err(unavailable),
+                }
+            }
+            other => other,
         };
         // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived version's sources, vouched in this same snapshot
         let built = match built {

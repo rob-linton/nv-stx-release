@@ -486,8 +486,8 @@ fn only_the_producers_unit_types_are_installed() {
 #[test]
 fn the_core_unit_set_is_the_one_an_older_helper_accepts() {
     // S2.11 slice 2 adds nvstx-dev-dump@.service: a `.service` an older helper's unit rule already accepts (this test's
-    // own check below runs it through that rule)
-    const SHIPPED: [&str; 17] = [
+    // own check below runs it through that rule); S2.11 slice 3 adds nvstx-dev-profile@.service, the same kind of unit
+    const SHIPPED: [&str; 18] = [
         "nv-stx-agent.service",
         "nv-stx-helper.path",
         "nv-stx-helper.service",
@@ -499,6 +499,7 @@ fn the_core_unit_set_is_the_one_an_older_helper_accepts() {
         "nvstx-data-workers.slice",
         "nvstx-data.slice",
         "nvstx-dev-dump@.service",
+        "nvstx-dev-profile@.service",
         "nvstx-dev.slice",
         "nvstx-kms.slice",
         "nvstx-meta.slice",

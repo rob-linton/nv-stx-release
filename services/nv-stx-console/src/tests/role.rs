@@ -391,7 +391,7 @@ async fn create(bed: &Bed, card: &Card) -> (String, String, serde_json::Value) {
 }
 
 fn approval(card: &Card, actions: &[&str]) -> serde_json::Value {
-    serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": actions, "reason": "lab"})
+    serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": actions, "reason": "lab"})
 }
 
 #[test]

@@ -1647,14 +1647,17 @@ fn ct_s3_49_signed_processing_state_on_a_get_is_501() {
     );
 }
 
-/// S4.6 slice 3 (SEAM-07 §3.17 L1315, SEAM-06 §3.8 step 1). ALLOW: a signed `x-nv-stx-lock-token` on a whole PutObject
-/// classifies as PutObject, normalizes, and `put_lock_token` hands the lb its text. PRESERVE: the PUT without one
-/// carries none. DENY: the same signed token on every other mutation is `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`)
-/// until it is served there, never ignored (INV-S3-22): UploadPart, CreateMultipartUpload, CompleteMultipartUpload,
+/// S4.6 slice 3 and S5.12 step 2b (SEAM-07 §3.17 L1315, SEAM-06 §3.8 step 1, §3.9 "Multipart on a held object").
+/// ALLOW: a signed `x-nv-stx-lock-token` on a whole PutObject, a CreateMultipartUpload, an UploadPart and a
+/// CompleteMultipartUpload classifies as that operation, normalizes, and `put_lock_token` hands the lb its text.
+/// PRESERVE: each without one carries none. DENY: on those four, the token unsigned is `400 InvalidRequest`
+/// (`S3_AUTHORITY_HEADER_UNSIGNED`) at `parse_head` (INV-S3-25), and two tokens are `400 InvalidArgument`
+/// (`LK_TOKEN_INVALID`) at `normalize` (INV-LK-17). DENY: the signed token on every other mutation is
+/// `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`) until it is served there, never ignored (INV-S3-22):
 /// AbortMultipartUpload and DeleteObject through `normalize`; CopyObject, UploadPartCopy, PutObjectTagging and
 /// DeleteObjectTagging through their head checks. Each DENY is paired with the same request without the token.
 #[test]
-fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
+fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_and_the_multipart_steps() {
     use nv_stx_cp_021_s3::adapter::{
         copy_object_args, delete_object_tagging_args, put_lock_token, put_object_tagging_args,
         upload_part_copy_args,
@@ -1664,47 +1667,33 @@ fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
     let a = adapter();
     let conn = Conn::new("ep", "ep");
     let ev = evidence(PayloadMode::Unsigned);
-    let head = |method: &'static str, query: &str, extra: &[(&str, &str)]| {
-        wire(
-            &signed_with(
-                method,
-                "ep",
-                "/bk1/k",
-                query,
-                extra,
-                Payload::Unsigned,
-                "s3",
-                "us-east-1",
-            )
-            .0,
+    let signed_req = |method: &'static str, query: &str, extra: &[(&str, &str)]| {
+        signed_with(
+            method,
+            "ep",
+            "/bk1/k",
+            query,
+            extra,
+            Payload::Unsigned,
+            "s3",
+            "us-east-1",
         )
+        .0
+    };
+    let head = |method: &'static str, query: &str, extra: &[(&str, &str)]| {
+        wire(&signed_req(method, query, extra))
     };
     let without = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
         extra.iter().copied().filter(|h| *h != TOKEN).collect()
     };
-    // ALLOW
-    let w = head("PUT", "", &[("content-length", "5"), TOKEN]);
-    let p = a.parse_head(&conn.ctx(), &w).unwrap();
-    assert_eq!(p.op(), S3OperationId::PutObject);
-    assert!(matches!(
-        a.normalize(&p, &ev).unwrap().args,
-        OperationArgs::PutObject(_)
-    ));
-    assert_eq!(put_lock_token(&p).unwrap().as_deref(), Some("opaque-token"));
-    // PRESERVE
-    let w = head("PUT", "", &[("content-length", "5")]);
-    let p = a.parse_head(&conn.ctx(), &w).unwrap();
-    assert!(a.normalize(&p, &ev).is_ok());
-    assert_eq!(put_lock_token(&p).unwrap(), None);
-    // DENY through normalize
     let part = format!("partNumber=7&{UP}");
     type Headers<'h> = &'h [(&'static str, &'static str)];
-    let normalized_ops: [(&'static str, &str, Headers<'_>, S3OperationId); 5] = [
+    let served: [(&'static str, &str, Headers<'_>, S3OperationId); 4] = [
         (
             "PUT",
-            part.as_str(),
+            "",
             &[("content-length", "5"), TOKEN],
-            S3OperationId::UploadPart,
+            S3OperationId::PutObject,
         ),
         (
             "POST",
@@ -1713,11 +1702,53 @@ fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
             S3OperationId::CreateMultipartUpload,
         ),
         (
+            "PUT",
+            part.as_str(),
+            &[("content-length", "5"), TOKEN],
+            S3OperationId::UploadPart,
+        ),
+        (
             "POST",
             UP,
             &[("content-length", "100"), TOKEN],
             S3OperationId::CompleteMultipartUpload,
         ),
+    ];
+    for (method, query, extra, op) in served {
+        // ALLOW
+        let w = head(method, query, extra);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert_eq!(p.op(), op);
+        assert!(a.normalize(&p, &ev).is_ok(), "{op:?} with the token");
+        assert_eq!(
+            put_lock_token(&p).unwrap().as_deref(),
+            Some("opaque-token"),
+            "{op:?}"
+        );
+        // PRESERVE
+        let w = head(method, query, &without(extra));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(a.normalize(&p, &ev).is_ok(), "{op:?} without the token");
+        assert_eq!(put_lock_token(&p).unwrap(), None, "{op:?}");
+        // DENY: the token unsigned
+        let mut unsigned = signed_req(method, query, &without(extra));
+        unsigned
+            .headers
+            .push((TOKEN.0.as_bytes().to_vec(), TOKEN.1.as_bytes().to_vec()));
+        let e = a.parse_head(&conn.ctx(), &wire(&unsigned)).unwrap_err();
+        assert_eq!(code(&e), "S3_AUTHORITY_HEADER_UNSIGNED", "{op:?}");
+        assert_eq!(rendered(&e), (400, "InvalidRequest".into()), "{op:?}");
+        // DENY: two tokens
+        let mut two = extra.to_vec();
+        two.push(TOKEN);
+        let w = head(method, query, &two);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        let e = a.normalize(&p, &ev).unwrap_err();
+        assert_eq!(code(&e), "LK_TOKEN_INVALID", "{op:?}");
+        assert_eq!(rendered(&e), (400, "InvalidArgument".into()), "{op:?}");
+    }
+    // DENY through normalize
+    let normalized_ops: [(&'static str, &str, Headers<'_>, S3OperationId); 2] = [
         ("DELETE", UP, &[TOKEN], S3OperationId::AbortMultipartUpload),
         ("DELETE", "", &[TOKEN], S3OperationId::DeleteObject),
     ];
@@ -3595,4 +3626,178 @@ fn ct_s3_49_adapter_reports_its_digest_and_generation() {
     assert_eq!(a.instance_generation().get(), 3);
     let boxed: Box<dyn S3ProtocolAdapter> = Box::new(adapter());
     assert_eq!(boxed.instance_generation().get(), 3);
+}
+
+// ---------------------------------------------------------------- S4.3 row 45: x-amz-checksum-crc32c on UploadPart
+
+/// CRC-32C("hello") 0x9A71BB4C and CRC-32C("hellp") 0xD43C4007, standard base64 of the big-endian bytes (a bitwise
+/// Python CRC-32C, reflected 0x82F63B78, independent of crc_fast).
+const HELLO_PART_CRC32C: &str = "mnG7TA==";
+const HELLP_PART_CRC32C: &str = "1DxABw==";
+/// An UploadPart's query on the example endpoint.
+const PART_QUERY: &str = "partNumber=7&uploadId=up_0123456789abcdefghjkmnpqrs";
+
+/// The checksum algorithm the lb hands storage for `req` (`part_checksum_algorithm`, after `verify`).
+fn part_alg(req: &Owned) -> Option<nv_stx_cp_021_s3::checksum::Algorithm> {
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let head = wire(req);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let ev = a
+        .verify(
+            &p,
+            &conn.ctx(),
+            &keys,
+            &now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS),
+        )
+        .unwrap();
+    nv_stx_cp_021_s3::adapter::part_checksum_algorithm(&p, &ev).unwrap()
+}
+
+/// S4.3 row 45 (the pinned mc RELEASE.2025-08-13T08-35-41Z signs `x-amz-checksum-crc32c` on every UploadPart, with
+/// `UNSIGNED-PAYLOAD`), SEAM-07 INV-S3-20 and INV-S3-22. ALLOW (red on main: `501 S3_HEADER_UNSUPPORTED` at
+/// `normalize`): the signed header matching the part normalizes as UploadPart, its CRC-32C is compared at `finish`, and
+/// the matched value is the part's checksum (CRC32C, the header's 4 bytes) for storage to keep, under both the SHA-256
+/// validator and the bit-18 CRC-32C one (whose own digest is the compared value); the lb names CRC32C to storage, which
+/// refuses it on an upload that requested another algorithm. An `x-amz-sdk-checksum-algorithm: CRC32C` beside it is
+/// accepted. DENY: a part whose CRC-32C differs is `400 BadDigest` (`S3_CHECKSUM_MISMATCH`) at `finish`, under both
+/// validators: no final validation, so no permit and nothing stored. PRESERVE: the same part without the header carries
+/// no checksum and no algorithm.
+#[test]
+fn ct_s3_49_upload_part_checksum_crc32c_is_compared_and_kept() {
+    let req = sha_req(
+        PART_QUERY,
+        Payload::Unsigned,
+        &[("x-amz-checksum-crc32c", HELLO_PART_CRC32C)],
+    );
+    let fin = sha_put_through(&req, b"hello").unwrap();
+    assert_eq!(fin.decoded_length, 5);
+    assert_eq!(fin.received_digest.as_sha256(), Some(&sha256(b"hello")));
+    let kept = fin.checksum.expect("the part's checksum");
+    assert_eq!(kept.algorithm, "CRC32C");
+    assert_eq!(kept.value(), &[0x9A, 0x71, 0xBB, 0x4C]);
+    assert_eq!(
+        part_alg(&req),
+        Some(nv_stx_cp_021_s3::checksum::Algorithm::Crc32c)
+    );
+    // the bit-18 validator compares its own CRC-32C
+    let mut v = crc_validator(&req).unwrap();
+    drain(&mut v, b"hello", 2, 3).unwrap();
+    let fin = v.finish().unwrap();
+    assert_eq!(fin.received_digest.as_crc32c(), Some(0x9A71_BB4C));
+    assert_eq!(
+        fin.checksum.expect("kept").value(),
+        &[0x9A, 0x71, 0xBB, 0x4C]
+    );
+    // the SDK's statement of the algorithm beside it
+    let sdk = sha_req(
+        PART_QUERY,
+        Payload::Unsigned,
+        &[
+            ("x-amz-checksum-crc32c", HELLO_PART_CRC32C),
+            ("x-amz-sdk-checksum-algorithm", "CRC32C"),
+        ],
+    );
+    assert!(sha_put_through(&sdk, b"hello").unwrap().checksum.is_some());
+    // DENY: a mismatch stores nothing, under either validator
+    let (step, e) = sha_put_through(&req, b"hellp").unwrap_err();
+    assert_eq!((step, code(&e)), ("finish", "S3_CHECKSUM_MISMATCH"));
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+    let mut v = crc_validator(&req).unwrap();
+    drain(&mut v, b"hellp", 2, 3).unwrap();
+    assert_eq!(code(&v.finish().unwrap_err()), "S3_CHECKSUM_MISMATCH");
+    let other = sha_req(
+        PART_QUERY,
+        Payload::Unsigned,
+        &[("x-amz-checksum-crc32c", HELLP_PART_CRC32C)],
+    );
+    let (step, e) = sha_put_through(&other, b"hello").unwrap_err();
+    assert_eq!((step, code(&e)), ("finish", "S3_CHECKSUM_MISMATCH"));
+    // PRESERVE
+    let plain = sha_req(PART_QUERY, Payload::Unsigned, &[]);
+    assert!(
+        sha_put_through(&plain, b"hello")
+            .unwrap()
+            .checksum
+            .is_none()
+    );
+    assert_eq!(part_alg(&plain), None);
+}
+
+/// S4.3 row 45, the deny half (SEAM-07 INV-S3-02, INV-S3-22). DENY, each before any body byte: the header outside
+/// SignedHeaders is `403 SignatureDoesNotMatch`; a value that is not base64 of exactly 4 bytes, or the header twice, is
+/// `400 InvalidDigest`; every other algorithm's header form on UploadPart (SHA1, CRC32, CRC64NVME, SHA256) stays `501`,
+/// as does an `x-amz-sdk-checksum-algorithm` naming another algorithm beside the CRC32C header, and the CRC32C header
+/// on a PutObject (served on UploadPart only). ALLOW: the signed, well-formed header on the same part (previous test).
+#[test]
+fn ct_s3_49_upload_part_checksum_crc32c_refusals() {
+    let mut unsigned = sha_req(PART_QUERY, Payload::Unsigned, &[]);
+    unsigned.headers.push((
+        b"x-amz-checksum-crc32c".to_vec(),
+        HELLO_PART_CRC32C.as_bytes().to_vec(),
+    ));
+    let (step, e) = sha_put_through(&unsigned, b"hello").unwrap_err();
+    assert_eq!((step, code(&e)), ("normalize", "S3_SIGNATURE_MISMATCH"));
+    assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
+    for (what, extra) in [
+        ("bad base64", vec![("x-amz-checksum-crc32c", "not base64!")]),
+        ("3 bytes", vec![("x-amz-checksum-crc32c", "AAAA")]),
+        ("5 bytes", vec![("x-amz-checksum-crc32c", "AAAAAAA=")]),
+        (
+            "two headers",
+            vec![
+                ("x-amz-checksum-crc32c", HELLO_PART_CRC32C),
+                ("x-amz-checksum-crc32c", HELLO_PART_CRC32C),
+            ],
+        ),
+    ] {
+        let req = sha_req(PART_QUERY, Payload::Unsigned, &extra);
+        let (step, e) = sha_put_through(&req, b"hello").unwrap_err();
+        assert_eq!(
+            (step, code(&e)),
+            ("normalize", "S3_DIGEST_MALFORMED"),
+            "{what}"
+        );
+        assert_eq!(rendered(&e), (400, "InvalidDigest".into()), "{what}");
+    }
+    let not_implemented = |what: &str, query: &str, extra: &[(&str, &str)]| {
+        let req = sha_req(query, Payload::Unsigned, extra);
+        let (step, e) = sha_put_through(&req, b"hello").unwrap_err();
+        assert_eq!(
+            (step, code(&e)),
+            ("normalize", "S3_HEADER_UNSUPPORTED"),
+            "{what}"
+        );
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{what}");
+    };
+    not_implemented(
+        "sha1",
+        PART_QUERY,
+        &[("x-amz-checksum-sha1", "qvTGHdzF6KLavt4PO0gs2a6pQ00=")],
+    );
+    not_implemented("crc32", PART_QUERY, &[("x-amz-checksum-crc32", "NhCmhg==")]);
+    not_implemented(
+        "crc64nvme",
+        PART_QUERY,
+        &[("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")],
+    );
+    not_implemented(
+        "sha256",
+        PART_QUERY,
+        &[("x-amz-checksum-sha256", HELLO_B64)],
+    );
+    not_implemented(
+        "sdk CRC32 beside",
+        PART_QUERY,
+        &[
+            ("x-amz-checksum-crc32c", HELLO_PART_CRC32C),
+            ("x-amz-sdk-checksum-algorithm", "CRC32"),
+        ],
+    );
+    not_implemented(
+        "PutObject",
+        "",
+        &[("x-amz-checksum-crc32c", HELLO_PART_CRC32C)],
+    );
 }

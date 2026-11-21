@@ -144,8 +144,9 @@ allowed-literals = [
 # acceptor tests and nv-stx-lb's bed session and admission tests (#584, P5-3c-2: `admission/fixtures.rs` and
 # `session/tests.rs`, both #[cfg(test)]). Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way).
 # WP-M0-20 task 4c slice 2d: and nv-stx-agent's #[cfg(test)] KMS relay tests (`mgmt/kms_relay/tests.rs`: CP-023's and
-# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1)
-"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent"]
+# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1). S5.4 slice 3: and nv-stx-verifier's
+# integration test of the production serve (`tests/verifier_prod_serve_e2e.rs`: the operator-provisioned leaf files)
+"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent", "nv-stx-verifier"]
 # 0.58: PlatformProber::bed_probe_root, the agent's prober under an injected root plus the test-only card-facts file
 # (SEAM-19 §3.12, §3.27; WP-D0-04 tasks 1-2). No grantee: the agent is a binary, so the feature is enabled only from
 # the cargo command line for its own tests; `xtask dist` refuses it and the agent refuses it without debug_assertions
@@ -197,7 +198,8 @@ allowed-literals = [
                    "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
                    "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
                    "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-journal",                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-locks"]                      # SEAM-06 test-clock slice (c), code first: Script::new's bounds only
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
                    "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
@@ -222,6 +224,7 @@ allowed-literals = [
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cp-011-crypto-at-rest",   # feature provider-cp-011, in default and generic since S4.12b C3 (rlib until OD-EXT-03)
+                   "nv-stx-cp-010-compression",   # feature provider-cp-010, in default and generic since S4.8 task 3 (rlib until OD-EXT-03)
                    "nv-stx-dev-gate",           # only under the bed feature dev-gate, never a release graph (check-layers)
                    "nv-stx-journal",            # 0.77: linked through the kernel's audit-spool only, never a direct edge (INV-WS-61)
                    "nv-stx-version-lifecycle-reference"]   # under the feature provider-version-lifecycle, in default and generic since 15 Nov 2026 (XO)
@@ -239,7 +242,8 @@ allowed-literals = [
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
 "nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-telemetry",   # WP-D1-10 (S2.10 a1): `development explain`'s pure causal-explanation builder (L1, already linked through mgmt-api)
-                   "nv-stx-backup"]   # S4.18: `backup verify-object` decodes one NXBK object with the pure SEAM-24 codec (L2, no I/O)
+                   "nv-stx-backup",   # S4.18: `backup verify-object` decodes one NXBK object with the pure SEAM-24 codec (L2, no I/O)
+                   "nv-stx-package"]  # S5.3 T2: `package verify` runs the pure SEAM-19 verifier offline (L2, no features, no I/O)
 "nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
                    "nv-stx-build",   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
                    "nv-stx-extension"]   # `dev --invoke`: sandbox::local_dev only (SEAM-01 §3.6, 1.0)
@@ -252,10 +256,11 @@ allowed-literals = [
 "nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint",
                     "audit-spool", "namespace-profile-mint", "cluster-session-mint", "bucket-binding-mint",
                     "installation-admin-mint", "backup-policy-mint",
-                    "backup-read-mint", "scrub-open-mint", "retire-census-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+                    "backup-read-mint", "audit-seal-mint", "scrub-open-mint", "retire-census-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+# audit-seal-mint (B5-18 M1, design S1; SEAM-14 owner nv-stx7's yes of 17 November 2026, condition 4): mint_audit_seal_context, the context the storage T1 audit sealer re-mints for each pass over a namespace this node serves (operation AUDIT_SEAL, scope NamespaceAuditSeal); enabled only by storage's `data-path` feature
 # scrub-open-mint (S4.12b part (b); SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1): mint_scrub_open_context, the per-stripe context the storage parity scrub opens one sealed member under to verify it before repair (operation SCRUB_OPEN, scope ParityScrub); enabled only by storage's `data-path` feature
 # nv-stx-storage's other kernel features: recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
-# namespace-profile-mint (KMS slice 2e (ii-a1), SEAM-03 owner nv-stx5's ruling of 13 November 2026): the sealed NamespaceProfileGrant one CP-023-forwarded NamespaceSecurityProfile 0xC0 update writes under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
+# namespace-profile-mint (KMS slice 2e (ii-a1), SEAM-03 owner nv-stx5's ruling of 13 November 2026): the sealed NamespaceProfileGrant one CP-023-forwarded NamespaceSecurityProfile 0xC0 update writes under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata); it also gates mint_limits_admin_grant (WP-D3-19 task 2) and (S4.19 T1 slice 3, SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5) mint_tenant_inventory_read_grant, the sealed read-only TenantInventoryReadGrant one CP-023-forwarded metadata.tenant_users.* read takes its tenant's TenantRecord 0x01 and tenant-homed Principal 0x04 rows under, and (S4.19 T1 slice 5, purpose 44) mint_system_inventory_read_grant, the sealed read-only SystemInventoryReadGrant one CP-023-forwarded metadata.system_tenants.* read takes the System TenantNameIndex 0x02 and the TenantRecord 0x01 rows under
 # bucket-binding-mint (S2.7 task 3, SEAM-02 owner nv-stx's and SEAM-03 owner nv-stx5's rulings of 14 November 2026): the sealed BucketBindingGrant one CP-023-forwarded metadata.plugin_bindings.* dispatch writes its bucket's PluginBinding 0x80 rows under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 # installation-admin-mint (S2.7 task 3 slice 1, SEAM-03 owner nv-stx5's ruling of 14 November 2026): the sealed TenantInstallationGrant one CP-023-forwarded metadata.tenant_plugin_installations.create dispatch writes its tenant's TenantInstallation 0x07 row under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 # cluster-session-mint (S1.18 cluster session verifier step 3, SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4): the sealed read-only ClusterSessionReadGrant one agent-origin internal.auz.session_resolve dispatch reads 0x29, 0x28 and 0x04 under; granted here ahead of its one enabler, storage's supervisor endpoint (step 4)
