@@ -1842,6 +1842,60 @@ fn cli_calls_resolve_to_their_operations() {
                 )
                 .unwrap()
         }),
+        // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query
+        ("tenant create", slice9(&client, key, "tenant create acme")),
+        (
+            "namespace restores create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace restores create --namespace {} bp_00000000000000000000000001 --target-mode replace \
+                     --trust-anchor {}==",
+                    namespace_text(),
+                    "A".repeat(122)
+                ),
+            ),
+        ),
+        (
+            "namespace restores show",
+            get(Command::RestoreShow {
+                namespace: namespace_text(),
+                restore: "rd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "namespace restores abort",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace restores abort --namespace {} rd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        ("bucket plugin-bindings config options", {
+            let c = Command::PluginBindingConfigOptions {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+                field: "mode".to_owned(),
+                search: None,
+                cursor: None,
+                page_size: None,
+            };
+            let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+            client
+                .route_head_tagged(
+                    method,
+                    &path,
+                    if_match.as_deref(),
+                    None,
+                    body.as_ref().map(Vec::len),
+                )
+                .unwrap()
+        }),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
@@ -9757,3 +9811,8 @@ fn s219_slice10b_upgrades_show_wait_ends_on_done_failure_cancel_and_the_bounded_
 /// S2.19 plan slice 9: `--wait[=<seconds>]` on `plugins install`, `installations set-state` and `revoke`.
 #[path = "plan9_wait_tests.rs"]
 mod plan9_wait_tests;
+
+/// S2.19 slice C19: `tenant create`, `namespace restores create|show|abort` and `bucket plugin-bindings config options`
+/// (their own file, with this module's TLS card and helpers).
+#[path = "c19_tests.rs"]
+mod c19_tests;

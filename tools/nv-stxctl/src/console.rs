@@ -61,10 +61,10 @@
 //! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|
 //!   start|stop|reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
-//! - `console administrators create <login> --role <role> --password-file <path>` and
+//! - `console administrators create <login> --role <role> --password-file <path>|--password-ssm <name>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
-//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
-//!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
+//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file, or (S2.19 slice
+//!   C19) from the profile's `ssm_helper` over a pipe; it is never on argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
 //!   answer to either write is 12.
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
@@ -84,7 +84,8 @@
 //!   ([`profiles`]); `console profile list` reads them all.
 //! - S2.19 plan slice 14 (the console routes the D6 (b) hand list lacked): `console me show` (`GET /v1/me`) and
 //!   `console me login-credentials set --current-password-file <path> --new-password-file <path>`
-//!   (`POST /v1/me/login-credentials`; both passwords only from 0600 files, held in zeroizing buffers, [`me`]);
+//!   (`POST /v1/me/login-credentials`; both passwords only from 0600 files, or (S2.19 slice C19) their
+//!   `--current-password-ssm` / `--new-password-ssm` twins, held in zeroizing buffers, [`me`]);
 //!   `console audit lookup <rq_…>` (`GET /v1/system/audit?request_id=…`) and `console metrics`
 //!   (`GET /v1/system/metrics`, the exposition byte for byte) ([`system`]); `console authorizations show <dz_…>`
 //!   (`GET /v1/system/device-authorizations/{dz}`, one authorization by ID, `console:devices.approve`: an unknown one
@@ -497,6 +498,8 @@ pub(crate) fn parse_argv_with(
     let (mut password_ssm, mut password_prompt) = (None, false);
     // S2.19 plan slice 14: `me login-credentials set`'s two password files (the passwords themselves never on argv)
     let (mut current_password_file, mut new_password_file) = (None, None);
+    // S2.19 slice C19: their `-ssm` twins, each the operator host's SSM helper (the parameter name, never a value)
+    let (mut current_password_ssm, mut new_password_ssm) = (None, None);
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
@@ -568,6 +571,8 @@ pub(crate) fn parse_argv_with(
             "--password-ssm" => &mut password_ssm,
             "--current-password-file" => &mut current_password_file,
             "--new-password-file" => &mut new_password_file,
+            "--current-password-ssm" => &mut current_password_ssm,
+            "--new-password-ssm" => &mut new_password_ssm,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             "--current-password" | "--new-password" => {
@@ -785,6 +790,8 @@ pub(crate) fn parse_argv_with(
             rest,
             role_flag.take(),
             password_file.take(),
+            password_ssm.take(),
+            fb.ssm_helper.as_deref(),
         )?),
         ["console", "sources", rest @ ..] => {
             ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
@@ -813,8 +820,13 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "me", rest @ ..] => ConsoleCommand::Me(me::parse(
             rest,
-            current_password_file.take(),
-            new_password_file.take(),
+            me::Sources {
+                current_file: current_password_file.take(),
+                current_ssm: current_password_ssm.take(),
+                new_file: new_password_file.take(),
+                new_ssm: new_password_ssm.take(),
+            },
+            fb.ssm_helper.as_deref(),
         )?),
         ["console", "audit", "lookup", rq] => {
             ConsoleCommand::System(system::SystemCommand::AuditLookup(system::request_id(rq)?))
@@ -927,7 +939,8 @@ pub(crate) fn parse_argv_with(
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
                  --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`, `console profile show \
                  <dj_…>`, `console profile list`, `console authorizations show <dz_…>`, `console me show`, `console \
-                 me login-credentials set --current-password-file <path> --new-password-file <path>`, `console audit \
+                 me login-credentials set --current-password-file <path>|--current-password-ssm <parameter> \
+                 --new-password-file <path>|--new-password-ssm <parameter>`, `console audit \
                  lookup <rq_…>`, `console metrics`, `console packages uploads delete <pu_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
@@ -999,14 +1012,24 @@ pub(crate) fn parse_argv_with(
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
     }
-    // S2.19 slice 2: `login` took both; one left was given to another verb
+    // S2.19 slice 2: `login` took both (S2.19 slice C19: `administrators create` takes --password-ssm too); one left
+    // was given to another verb
     if password_ssm.is_some() || password_prompt {
-        return Err("--password-ssm and --password-prompt belong to `login` only".to_owned());
-    }
-    // `me login-credentials set` took both; one left was given to another verb
-    if current_password_file.is_some() || new_password_file.is_some() {
         return Err(
-            "--current-password-file and --new-password-file belong to `console me login-credentials set` only"
+            "--password-ssm belongs to `login` and `console administrators create` only, --password-prompt to \
+             `login` only"
+                .to_owned(),
+        );
+    }
+    // `me login-credentials set` took all four; one left was given to another verb
+    if current_password_file.is_some()
+        || new_password_file.is_some()
+        || current_password_ssm.is_some()
+        || new_password_ssm.is_some()
+    {
+        return Err(
+            "--current-password-file and --new-password-file (and their -ssm twins) belong to `console me \
+             login-credentials set` only"
                 .to_owned(),
         );
     }

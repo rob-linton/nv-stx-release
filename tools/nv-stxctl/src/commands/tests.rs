@@ -161,7 +161,11 @@ fn parse(c: &Command, argv: &[&str], profiles: &ProfileDir) -> Result<(), String
             }
             let console = c.transport == Transport::Console;
             // S2.19 slice 2: `--password-ssm` needs a profile's ssm_helper, so it parses under one
-            if argv.contains(&"--password-ssm") {
+            // (S2.19 slice C19: and so does every `-ssm` twin)
+            if argv
+                .iter()
+                .any(|a| a.starts_with("--") && a.ends_with("-ssm"))
+            {
                 let name = match (console, c.authority) {
                     (true, _) => "con",
                     (false, Authority::Cluster) => "clu",
