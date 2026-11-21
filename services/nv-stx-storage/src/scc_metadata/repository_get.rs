@@ -2,16 +2,17 @@
 //! relayed by the agent from CP-005 inside an open `namespaces.backup_policies.verify` dispatch. It reads one object of
 //! the namespace's own development-loopback repository on behalf of the verified dispatch owner, under the kernel's
 //! backup read mint (option (A), accepted by nv-stx for SEAM-02/05/01 and nv-stx7 for SEAM-14 on 15 November 2026).
-//! A `dev-gate` build only: the kernel feature `backup-read-mint` is enabled by storage's `dev-gate` alone, and
-//! check-layers pins the mint's one call site to this file.
+//! A `backup-loopback` build only (S4.18 F1; `dev-gate` implies it): the kernel feature `backup-read-mint` is enabled by
+//! storage's `backup-loopback` alone, and check-layers pins the mint's one call site to this file.
 //!
 //! In this order, each refusal before anything after it is read:
 //! 1. **Request.** `target_chain` is exactly `[tenant, namespace]`; field 4 is a SEAM-02 `PrincipalContext` and field 14
 //!    is not 0 (field 9 is absent on this non-mutating route); the body is `{dest_id, repository_id, key}` with unknown
 //!    fields refused, `dest_id` 32 lowercase hex, `repository_id` a `RepositoryId`, and `key` a SEAM-24 §3.10.1
 //!    repository-relative key (`nv_stx_backup::verify::key_kind`). Else `ERR_MALFORMED_MESSAGE`.
-//! 2. **Development** (nv-stx 4): storage's own switch ([`super::backup_policy::backup_development`]); off is the same
-//!    concealed `ERR_CONCEALED_NOT_FOUND` as a missing destination. Then the dispatch's deadline on the kernel clock.
+//! 2. **Development** (nv-stx 4): storage's own switch ([`super::backup_policy::BackupDevelopment`], F1: read for this
+//!    request from the current decision); off is the same concealed `ERR_CONCEALED_NOT_FOUND` as a missing destination,
+//!    before the snapshot and the mint. Then the dispatch's deadline on the kernel clock.
 //! 3. **One CP-019 snapshot** (D1, D2; `nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read`): the Destination in
 //!    this namespace (another namespace's `dest_id` is concealed), the policy naming the repository (bounded scan), the
 //!    #2308 owner check, the Destination's profile decoded here (a `DevelopmentLoopback` the card qualifies, else
@@ -85,7 +86,7 @@ struct GetBody {
 
 /// A read's request, checked before anything is read (module docs step 1).
 #[derive(Clone, Debug)]
-struct GetInput {
+pub(super) struct GetInput {
     scope: NamespaceScope,
     principal: PrincipalContext,
     principal_state_generation: u64,
@@ -93,6 +94,32 @@ struct GetInput {
     repository: RepositoryId,
     key: String,
     request_id: RequestId,
+}
+
+impl GetInput {
+    /// (S4.18 T4-1c) One of the three objects a restore's planning reads (`super::restores`), in the same form as a
+    /// verify's read: the policy's own Destination and repository (CP-019's owner-checked read, never the request's;
+    /// the SEAM-14 condition (1)), a key the planner built from `nv_stx_backup::verify`'s table, and the restore
+    /// dispatch's request ID, which the minted context carries (nv-stx's ruling R5b: the read is the restore's).
+    pub(super) fn for_restore(
+        scope: NamespaceScope,
+        principal: PrincipalContext,
+        principal_state_generation: u64,
+        dest_id: [u8; 16],
+        repository: RepositoryId,
+        key: String,
+        request_id: RequestId,
+    ) -> Self {
+        Self {
+            scope,
+            principal,
+            principal_state_generation,
+            dest_id,
+            repository,
+            key,
+            request_id,
+        }
+    }
 }
 
 fn hex16(s: &str) -> Option<[u8; 16]> {
@@ -240,11 +267,12 @@ fn loopback_target(
     Some((profile.bucket, full, profile.prefix))
 }
 
-/// Steps 2-4 of the module docs for an already parsed request.
+/// Steps 2-4 of the module docs for an already parsed request. (S4.18 T4-1c) Also the restore planner's one path to a
+/// repository object (`super::restores`): the backup read mint's call site stays here alone (check-layers).
 ///
 /// # Errors
 /// The registered code to answer.
-async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
+pub(super) async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
     deps: &Deps<'_, S, G>,
     input: &GetInput,
     deadline: Deadline,
@@ -415,7 +443,8 @@ impl ProductHandler {
             local: &self.local,
             // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the mint
             admission: self.own.admitted_now().ok(),
-            development: self.backup_development,
+            // SEAM-19 INV-DEP-14: the current decision, read for this request; off refuses before the mint
+            development: self.backup_development.on(),
         };
         let authorized = self
             .rt

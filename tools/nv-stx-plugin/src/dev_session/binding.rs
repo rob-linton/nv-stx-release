@@ -12,8 +12,11 @@
 //! - **Create** (`namespaces.buckets.plugin_bindings.create`, `PluginBindingCreate`): the installation from the rollout
 //!   row, the verified release digest, and one subscription per `extension.hooks[]` declaration of the package's
 //!   manifest (`hook`, `mode`, `required`), `deadline_ms` from `--deadline-ms` for a `sync` or `streaming` one and none
-//!   for any other mode (the manifest declares no deadline, and the catalogue's defaults are OD-EXT-14's, uncoded). The
-//!   body goes in a private 0600 file (`api call --file` reads bodies only from such a file), removed after the call.
+//!   for any other mode (the manifest declares no deadline, and the catalogue's defaults are OD-EXT-14's, uncoded), and
+//!   the binding's `settings` from `--config` when given (none otherwise: the card then checks `{}` against the
+//!   release's `bucket_binding` schema, so a release with required settings refuses the create `MGT_FIELD_INVALID`,
+//!   and the failure then names `--config`). The body goes in a private 0600 file (`api call --file` reads bodies only
+//!   from such a file), removed after the call.
 //! - **Enable** (`namespaces.buckets.plugin_bindings.enable`): no body.
 //! - **Read** (`namespaces.buckets.plugin_bindings.get`, ADMIN §5 L167's `GET /plugin-bindings/{binding_id}`): the
 //!   binding's `effective_state` (`PluginBindingView`), read until `active` or `--wait` has passed since the enable.
@@ -255,14 +258,35 @@ fn write_failed(what: &str, ans: &Answer, replay: &str) -> Failure {
     )
 }
 
-/// Creates, enables and reads back the binding of `installation` (release `release`) on `a.bucket`, with
-/// `subscriptions`; `key` is the run's key and `replay` the command that replays the run. The answer is the summary's
-/// binding members (`bucket`, `binding_id`, `binding_state`, `binding_generation`).
+/// What the binding create carries besides the installation and release: the manifest's subscriptions and the
+/// binding's settings (`--config`), if any.
+pub(super) struct Create<'a> {
+    pub(super) subscriptions: &'a [Value],
+    pub(super) settings: Option<&'a Value>,
+}
+
+/// The create body (`PluginBindingCreate`): `settings` only when given, so a release without required settings sees
+/// the same body as before `--config` existed.
+fn create_body(installation: &str, release: &str, c: &Create<'_>) -> Value {
+    let mut body = json!({
+        "installation_id": installation,
+        "release_digest": release,
+        "subscriptions": c.subscriptions,
+    });
+    if let Some(s) = c.settings {
+        body["settings"] = s.clone();
+    }
+    body
+}
+
+/// Creates, enables and reads back the binding of `installation` (release `release`) on `a.bucket`, with `create`'s
+/// subscriptions and settings; `key` is the run's key and `replay` the command that replays the run. The answer is the
+/// summary's binding members (`bucket`, `binding_id`, `binding_state`, `binding_generation`).
 pub(super) fn bind(
     a: &SessionArgs,
     installation: &str,
     release: &str,
-    subscriptions: &[Value],
+    create: &Create<'_>,
     key: &str,
     replay: &str,
 ) -> Result<Value, Failure> {
@@ -271,11 +295,7 @@ pub(super) fn bind(
     };
     let (ns, bk) = (b.namespace.as_str(), b.bucket.as_str());
     // 1. create
-    let body = json!({
-        "installation_id": installation,
-        "release_digest": release,
-        "subscriptions": subscriptions,
-    });
+    let body = create_body(installation, release, create);
     let file = BodyFile::new(body.to_string().as_bytes())?;
     let path = file.path.display().to_string();
     let create_key = derived_key(key, "bind-create");
@@ -297,11 +317,17 @@ pub(super) fn bind(
         let bd = text(v, "binding_id").filter(|s| prefixed_id(s, "bd_"))?;
         Some((bd.to_owned(), text(v, "generation")?.to_owned()))
     }) else {
-        return Err(write_failed(
-            &format!("binding create on bucket {b}"),
-            &ans,
-            replay,
-        ));
+        let mut f = write_failed(&format!("binding create on bucket {b}"), &ans, replay);
+        // the card checks absent settings as `{}`: a release whose binding schema has required fields refuses them
+        if create.settings.is_none()
+            && created.as_ref().and_then(|p| text(p, "detail_code")) == Some("MGT_FIELD_INVALID")
+        {
+            f.detail.push_str(
+                "; no binding settings were sent, and the release may require some: give them as a JSON object \
+                 file with --config <file.json>",
+            );
+        }
+        return Err(f);
     };
     // 2. enable
     let enable_key = derived_key(key, "bind-enable");

@@ -74,6 +74,8 @@ const BODIES: &[(&str, u16)] = bodies![
     member_lease::MemberLease,
     multipart::MultipartPart,
     multipart::MultipartUpload,
+    namespace_create::NamespaceNameIndex,
+    namespace_create::NamespaceOwnership,
     namespace_fence::NamespaceFence,
     namespace_security_profile::NamespaceSecurityProfile,
     node_md_capabilities::NodeMdCapabilities,
@@ -108,6 +110,8 @@ const BODIES: &[(&str, u16)] = bodies![
     record_directory::RecordOwner,
     record_directory::RecordPin,
     record_directory::SupersedingEnvelope,
+    restore::RestoreHead,
+    restore::RestoreRecord,
     tenant_installation::TenantInstallation,
     tenant_name_index::TenantNameIndex,
     tenant_record::TenantRecord,
@@ -218,6 +222,10 @@ fn every_schema_id_is_unique() {
     // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
     // MetaRollLease 0x25 body
     assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
+    // S4.18 T4-1b (nv-stx5's SEAM-24/SEAM-03 ruling R4 of 21 November 2026; checked free against main and every open
+    // branch): 0x034F the 0xB0 kind 0x06 RestoreRecord body, 0x0350 the 0xB0 kind 0x0D RestoreHead body
+    assert_eq!(by_id.get(&0x034F), Some(&vec!["RestoreRecord"]));
+    assert_eq!(by_id.get(&0x0350), Some(&vec!["RestoreHead"]));
     // S4.18 T5-2 (nv-stx's SEAM-03 S4.18 table, 21 November 2026; 0x034F/0x0350 are nv-stx5's restore rows): 0x0351
     // is the namespace BackupRecord 0xB0 kind 0x08 ImportRecord body
     assert_eq!(by_id.get(&0x0351), Some(&vec!["ImportRecord"]));

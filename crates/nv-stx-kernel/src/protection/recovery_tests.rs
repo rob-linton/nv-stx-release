@@ -245,6 +245,59 @@ fn t21b_ticket_ids_are_storage_minted_ck_and_bt() {
     );
 }
 
+/// S4.18 T4-1b (nv-stx's ruling R5a): a restore's rd is drawn under the storage marker, `rd_`, two draws differ, and a
+/// source of zeros never yields an all-zero ID.
+#[test]
+fn s418_t41_restore_ids_are_kernel_minted() {
+    let mut e = Counter(0);
+    let a = mint_restore_id(&mut e).unwrap();
+    let b = mint_restore_id(&mut e).unwrap();
+    assert!(a.to_text().starts_with("rd_"), "{}", a.to_text());
+    assert_ne!(a.as_bytes(), b.as_bytes());
+    assert_ne!(a.as_bytes(), &[0u8; 16]);
+    assert!(crate::ids::STORAGE_PILOT_ISSUED.contains(&0x0083));
+    assert_eq!(
+        mint_restore_id(&mut Zeros).unwrap_err(),
+        DomainError::InvalidId
+    );
+}
+
+/// S4.18 T4-1b (nv-stx's SEAM-20 ruling R6): each plan refusal maps to the registered code of the same name, with the
+/// §6.1 kind and retry `no` (the registry is the independent source; `PlanCode::as_str` is the backup crate's).
+#[test]
+fn s418_t41_plan_codes_are_the_registered_bak_codes() {
+    use nv_stx_errors::{ErrorKind, RetryClass, registry};
+    for (code, ordinal, kind) in [
+        (PlanCode::ScopeMismatch, 6, ErrorKind::PermissionDenied),
+        (
+            PlanCode::RepositoryIntegrity,
+            17,
+            ErrorKind::IntegrityFailure,
+        ),
+        (
+            PlanCode::SchemaUnsupported,
+            18,
+            ErrorKind::UnsupportedFeature,
+        ),
+    ] {
+        let c = plan_error_code(code);
+        let e = registry::lookup(c).expect("registered");
+        assert_eq!(e.name(), code.as_str());
+        assert_eq!((c.domain(), c.ordinal()), (0x18, ordinal));
+        assert_eq!(
+            (e.kind(), e.retry()),
+            (kind, RetryClass::No),
+            "{}",
+            e.name()
+        );
+    }
+    let conflict = registry::lookup(nv_stx_errors::bak::BAK_RESTORE_STATE_CONFLICT).unwrap();
+    assert_eq!(
+        (conflict.name(), conflict.kind(), conflict.code().ordinal()),
+        ("BAK_RESTORE_STATE_CONFLICT", ErrorKind::StateConflict, 24)
+    );
+}
+
 #[test]
 fn t21b_allow_the_all_good_full_is_accepted_and_answers_the_commitment() {
     let (p, md, read) = fx(0x5EED);

@@ -1,0 +1,1105 @@
+//! S4.32 slice S2: the TARGET side of the storage-to-storage write path, SEAM-08 §3.23 C4 `PEER` (the coordinator, the
+//! client side, is slice S4). A coordinator storage node sends `StageProtected` with the records of one commit and a
+//! SEAM-14 `ReplicaWrite` (kind 6) token its kernel minted; this target:
+//!
+//! 1. serves PEER only on a session whose verified peer role is `Storage` ([`nv_stx_rpc::peer::session_allowed`]); an
+//!    lb session's PEER request is `METHOD_UNSUPPORTED` before anything is parsed;
+//! 2. checks the envelope's structure ([`nv_stx_rpc::peer::validate_peer_envelope`]);
+//! 3. verifies the token at every step of SEAM-14 §3.15 against ITS OWN facts: the namespace of the envelope, the
+//!    commit, the allocation the stage names, this node, the placement generation, and the records
+//!    ([`nv_stx_auth::capability::verify_replica_write`]); step 6 compares the token's placement generation with this
+//!    node's current one, so an expired generation stages nothing;
+//! 4. resolves the allocation as this node's own WRITE scope of that namespace ([`StageHost::write_scope`]), never a
+//!    reference to the coordinator's: the records are a COPY written into this node's allocation;
+//! 5. checks each payload against the digest the coordinator sent, then writes the batch through the node's
+//!    [`DynDriveIo`] (the same `EncodedStore::write_records` path, on the drive's own threads, as a local PUT's copy);
+//! 6. answers `StageReceipt` only after `WriteDone` holds one SEAM-04 `DurabilityReceipt` per record, each issued after
+//!    the `fdatasync` that covers it (INV-PF-11) and each naming THIS node; each carries the SHA-256 of the payload
+//!    bytes the store wrote (the buffers `WriteDone` hands back, unchanged), so the coordinator can refuse a torn or
+//!    wrong write (SEAM-04 owner nv-stx5's LOW-c). A write that fails (a failed `fdatasync` included) answers the
+//!    store's error and no receipt, and the stage is `Abandoned`.
+//!
+//! **Windowed stages (S4.32 S2b; nv-stx8's grant, no INV-RPC-28 change).** A `StageProtected` whose records declare
+//! `payload_len` instead of carrying bytes ([`nv_stx_rpc::peer::is_windowed`]) passes steps 1-4 above, then:
+//!
+//! - **(b) memory.** It reserves its declared bytes, rounded up to the window ([`PEER_WINDOW`]), from this node's
+//!   peer-stage budget ([`NODE_STAGED_BYTES`]); over it the answer is `DECLINED_OVERLOAD` and no `StageAccepted` is
+//!   sent. Its buffers never exceed the declared lengths. The reservation is freed when the stage ends in any way: a
+//!   receipt, a refusal, `AbandonStage`, or the session's end ([`PeerTarget::end_session`]).
+//! - **(a) credits.** It holds the C4 session's own window credits: one `GrantLedger` of [`PEER_WINDOW_CREDITS`]
+//!   windows of [`PEER_WINDOW`] (SEAM-09 OD-TR-02) per C4 session, so one windowed stage per session is in flight (a
+//!   second is `DECLINED_OVERLOAD` before Accepted). No C1 structure (`WorkerCredits`, the lease pools, a C1 stream's
+//!   ledger) is read or touched.
+//! - **(c) class.** The budget is the peer-stage class's own: never `WorkerCredits` and never its reserved `Meta` share
+//!   (INV-RPC-36).
+//! - It answers the non-terminal `StageAccepted` with its first grants. Each `WindowPosted` on the same C4 stream
+//!   ([`PeerTarget::on_event`]) must be granted, at the stage's next offset, CRC-32C-correct and within one declared
+//!   record's range (**(d)**: the declared lengths and digests are the oracle); its bytes are copied into that record's
+//!   buffer, the window is released (`WindowReleased`) and the next one granted (`WindowGrant`). At `StreamEnd` every
+//!   declared byte must have arrived and every record's SHA-256 must equal its declared digest; only then is the batch
+//!   written, and `StageReceipt` follows the `fdatasync` exactly as for an inline stage. Any refusal on the stream
+//!   abandons the stage, sends no receipt and frees its buffers.
+//!
+//! `AbandonStage` and `StageStatus` act only on stages the same peer node opened. An abandoned stage's records are
+//! orphans for the reclaimer under the coordinator's expired staging lease (SEAM-05 §3.25; the reclaimer's handling of
+//! a foreign coordinator's lease is S4's test).
+//!
+//! Its first product caller is the acceptor's C4 arm (the Storage-role HELLO admission, a follow-up of S2); until then
+//! only its tests reach it.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S2: the acceptor's C4 arm (the Storage-role HELLO admission, a follow-up) is the first product caller"
+    )
+)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use aws_lc_rs::digest;
+use nv_stx_auth::capability::{
+    CapHeader, HolderContext, Refusal, ReplicaWriteBodyClaim, ReplicaWriteCurrencyCheck,
+    ReplicaWriteRequestFacts, SeenTable, SessionCapKey, verify_replica_write,
+};
+use nv_stx_auth::error::AuthError;
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{Representation, StoreScope, WriteIo};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, io};
+use nv_stx_format::desc::MediaClass;
+use nv_stx_format::locator::encode_locator;
+use nv_stx_format::record::{RecordKind, Tlv};
+use nv_stx_format::segment::LaneClass;
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo, OwnedRecord, WriteJob};
+use nv_stx_rpc::exec::ExecError;
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::peer::{
+    self, MAX_WINDOWED_PAYLOAD, PEER_WINDOW, PEER_WINDOW_CREDITS, PeerRequest, StageWindow, state,
+};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::proto::peer as pp;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_transport::window::GrantLedger;
+use nv_stx_types::context::AdmissionRef;
+use nv_stx_types::generation::PlacementGeneration;
+use nv_stx_types::id::{
+    AllocationId, CommitId, NamespaceId, NodeId, RecordId, ScopedCapabilityId, SecurityDomainId,
+    StagingLeaseId, TenantId,
+};
+use nv_stx_types::repr::ReprTag;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
+
+/// The most stages one target remembers (Reserved, Durable or Abandoned); a full table first forgets its terminal
+/// entries and then refuses a new stage (`DECLINED_OVERLOAD`), never a live one.
+pub(crate) const MAX_STAGES: usize = 4096;
+/// The per-session first-seen table of capability step 4.
+const SEEN_PER_SESSION: usize = 1024;
+/// S2b PILOT [PROPOSED]: the most windowed peer-stage bytes this node holds at once (each stage's declared bytes rounded
+/// up to [`PEER_WINDOW`]): four 16 MiB records. A constant until SEAM-21 (the budget type) and SEAM-19 (the preset)
+/// own it, as `windows::DEFAULT_WINDOW`; not a measured value.
+pub(crate) const NODE_STAGED_BYTES: u64 = 64 << 20;
+
+// the windowed record bound is SEAM-04's record bound: a declared length the store would refuse is refused at the wire
+const _: () = assert!(MAX_WINDOWED_PAYLOAD == nv_stx_format::record::MAX_RECORD_PAYLOAD);
+
+/// The node's peer-stage memory budget (S2b (b), (c)): its own class, apart from `WorkerCredits` and its `Meta` share.
+#[derive(Debug)]
+struct StageBudget {
+    cap: u64,
+    used: Mutex<u64>,
+}
+
+/// Bytes held from the [`StageBudget`]; dropping it frees them.
+#[derive(Debug)]
+struct Reservation {
+    budget: Arc<StageBudget>,
+    bytes: u64,
+}
+
+impl StageBudget {
+    /// Holds `bytes`, or `None` when that would pass the cap (nothing held).
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        let after = used.checked_add(bytes).filter(|a| *a <= self.cap)?;
+        *used = after;
+        Some(Reservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|p| p.into_inner());
+        *used = used.saturating_sub(self.bytes);
+    }
+}
+
+/// One windowed stage in flight on its C4 session and stream (S2b).
+struct WindowedStage {
+    /// The stream whose REQUEST opened it: its windows ride only this stream of this session.
+    stream: u64,
+    commit: [u8; 16],
+    stage: [u8; 16],
+    pool: DriveId,
+    store_scope: StoreScope,
+    /// The request's records, each `payload` filled from its windows up to its declared `payload_len`.
+    records: Vec<pp::StagedRecord>,
+    record_ids: Vec<RecordId>,
+    /// Where each record's range ends in the stage's payload (the records in request order).
+    ends: Vec<u64>,
+    /// The declared total.
+    total: u64,
+    /// Bytes received so far.
+    received: u64,
+    /// The C4 session's window credits.
+    ledger: GrantLedger,
+    placement_generation: u64,
+    topology_generation: u64,
+    /// Freed with the stage.
+    reserved: Reservation,
+}
+
+/// An opened stage's write: what `write_stage` needs, inline or windowed.
+struct StageWrite {
+    commit: [u8; 16],
+    stage: [u8; 16],
+    pool: DriveId,
+    store_scope: StoreScope,
+    records: Vec<OwnedRecord>,
+    record_ids: Vec<RecordId>,
+    placement_generation: u64,
+    topology_generation: u64,
+}
+
+/// What the target answers one `StreamEvent` of a windowed stage.
+#[derive(Debug)]
+pub(crate) enum StageStep {
+    /// Send these EVENTs on the stream (the released window and the next grant); the stage goes on.
+    Events(Vec<px::StreamEvent>),
+    /// Send this terminal RESPONSE (a `StageReceipt`, or a refusal with no receipt); the stage is over.
+    Done(Box<proto::ResponseEnvelope>),
+}
+
+/// What a peer stage needs of this node's data path.
+pub(crate) trait StageHost: Send + Sync {
+    /// This node's pool holding `allocation`, which must be an allocation of `scope`'s namespace that takes writes
+    /// (its placement verdict valid), and its kernel WRITE store scope under `capability`; `None` otherwise.
+    fn write_scope(
+        &self,
+        scope: &NamespaceScope,
+        allocation: AllocationId,
+        capability: ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)>;
+    /// This node's current placement generation (SEAM-11 §3.20); `None` when it cannot be read (fail closed).
+    fn placement_generation(&self) -> Option<PlacementGeneration>;
+    /// This node's drives.
+    fn drives(&self) -> &dyn DynDriveIo;
+}
+
+/// One C4 session's state at the target: the verified peer, the session capability key, the first-seen and
+/// revocation tables.
+pub(crate) struct PeerSession {
+    /// The peer's role from its verified admission decision (never a HELLO field).
+    peer_role: ServiceRole,
+    /// The peer's node from its verified admission decision.
+    peer_node: NodeId,
+    cap_key: SessionCapKey,
+    negotiated: FeatureSet,
+    seen: SeenTable,
+    started: Instant,
+    /// S2b: the session's one windowed stage in flight, holding the session's window credits.
+    windowed: Option<WindowedStage>,
+}
+
+impl PeerSession {
+    /// A Ready session's state. `peer_role` and `peer_node` come from the peer's verified decision.
+    pub(crate) fn new(
+        peer_role: ServiceRole,
+        peer_node: NodeId,
+        cap_key: SessionCapKey,
+        negotiated: FeatureSet,
+    ) -> Self {
+        Self {
+            peer_role,
+            peer_node,
+            cap_key,
+            negotiated,
+            seen: SeenTable::new(SEEN_PER_SESSION),
+            started: Instant::now(),
+            windowed: None,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StageEntry {
+    /// The peer node that opened it.
+    owner: NodeId,
+    state: u32,
+    /// Insertion order, to forget the oldest terminal entries first.
+    seq: u64,
+}
+
+/// The stages this target holds, by (commit, stage).
+#[derive(Default)]
+struct Stages {
+    map: HashMap<([u8; 16], [u8; 16]), StageEntry>,
+    next: u64,
+}
+
+/// This node as a C4 target.
+pub(crate) struct PeerTarget<H> {
+    /// This node, from its own identity.
+    node: NodeId,
+    /// This storage instance and its current generation.
+    instance: InstanceRef,
+    /// `device_context_digest` over this node's own verified admission decision.
+    device_context_digest: [u8; 16],
+    /// This node's current admission (capability step 6).
+    admission: AdmissionRef,
+    host: H,
+    stages: Mutex<Stages>,
+    /// S2b: the node's windowed peer-stage budget.
+    budget: Arc<StageBudget>,
+}
+
+/// A refusal: its status and code.
+type Refused = (RpcStatus, ErrorCode);
+
+fn answer(status: RpcStatus, code: ErrorCode) -> proto::ResponseEnvelope {
+    let e = NvStxError::builder(code).build();
+    proto::ResponseEnvelope {
+        status: status.to_wire(),
+        error: Some(e.to_status().into()),
+        required: None,
+        body: None,
+    }
+}
+
+fn ok(body: proto::response_envelope::Body) -> proto::ResponseEnvelope {
+    proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: Some(FeatureSet::EMPTY.with(Feature::PEER_PROTECT_V1).into()),
+        body: Some(body),
+    }
+}
+
+/// An envelope refusal keeps its `ExecError` status (§3.28); the code says why.
+fn envelope_refusal(e: ExecError) -> Refused {
+    let status = e.status();
+    let code = match status {
+        RpcStatus::MethodUnsupported | RpcStatus::RequiredFeatureUnknown => err::ERR_UNSUPPORTED,
+        _ => err::ERR_MALFORMED_MESSAGE,
+    };
+    (status, code)
+}
+
+/// SEAM-14 §3.15 refusals, as the exec admission maps them.
+fn capability_refusal(r: Refusal) -> Refused {
+    if r.security_event {
+        // SEAM-14 INV-AUZ-32: step 3a, a token for another holder or device; the caller audits every refusal
+        tracing::warn!(
+            "SEAM-14 ReplicaWrite token presented to another holder or device (security event)"
+        );
+    }
+    match r.error {
+        AuthError::StaleGeneration => (RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION),
+        AuthError::DependencyUnavailable => (
+            RpcStatus::AuthorityUnavailable,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        ),
+        _ => (RpcStatus::CapabilityInvalid, auz::AUZ_CAPABILITY_INVALID),
+    }
+}
+
+fn id16(b: &[u8]) -> Option<[u8; 16]> {
+    <[u8; 16]>::try_from(b).ok()
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, b);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn u16_of(v: u32) -> Option<u16> {
+    u16::try_from(v).ok()
+}
+
+fn representation_of(r: &pp::Representation) -> Option<Representation> {
+    Some(Representation {
+        representation_version: u16_of(r.representation_version)?,
+        chunking: ReprTag {
+            code: u16_of(r.chunking_code)?,
+            version: u16_of(r.chunking_version)?,
+        },
+        checksum_code: u16_of(r.checksum_code)?,
+        compression: ReprTag {
+            code: u16_of(r.compression_code)?,
+            version: u16_of(r.compression_version)?,
+        },
+        encryption: ReprTag {
+            code: u16_of(r.encryption_code)?,
+            version: u16_of(r.encryption_version)?,
+        },
+    })
+}
+
+fn representation_wire(r: &Representation) -> pp::Representation {
+    pp::Representation {
+        representation_version: u32::from(r.representation_version),
+        chunking_code: u32::from(r.chunking.code),
+        chunking_version: u32::from(r.chunking.version),
+        checksum_code: u32::from(r.checksum_code),
+        compression_code: u32::from(r.compression.code),
+        compression_version: u32::from(r.compression.version),
+        encryption_code: u32::from(r.encryption.code),
+        encryption_version: u32::from(r.encryption.version),
+    }
+}
+
+fn kind_of(code: u32) -> Option<RecordKind> {
+    match code {
+        1 => Some(RecordKind::DataChunk),
+        2 => Some(RecordKind::ManifestPage),
+        3 => Some(RecordKind::EcFragment),
+        _ => None,
+    }
+}
+
+/// One staged record as the drive job's owned record (its payload moved, never copied).
+fn owned_record(r: pp::StagedRecord) -> Option<OwnedRecord> {
+    Some(OwnedRecord {
+        record_id: RecordId::from_bytes(id16(&r.record_id)?).ok()?,
+        kind: kind_of(r.kind)?,
+        security_domain: SecurityDomainId::from_bytes(id16(&r.security_domain)?).ok()?,
+        representation: representation_of(r.representation.as_ref()?)?,
+        logical_length: r.logical_length,
+        payload: r.payload,
+        parts: Vec::new(),
+        tlvs: r
+            .tlvs
+            .into_iter()
+            .map(|t| {
+                Some(Tlv {
+                    typ: u16_of(t.typ)?,
+                    flags: u16_of(t.flags)?,
+                    value: t.value,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?,
+        staging_lease: StagingLeaseId::from_bytes(id16(&r.staging_lease)?).ok()?,
+    })
+}
+
+/// The SEAM-04 receipt's wire form, with the digest of the bytes written.
+fn receipt_wire(d: &DurabilityReceipt, payload_sha256: [u8; 32]) -> Option<pp::DurabilityReceipt> {
+    Some(pp::DurabilityReceipt {
+        receipt_version: u32::from(d.receipt_version),
+        record_id: d.record_id.as_bytes().to_vec(),
+        tenant: d.tenant.as_bytes().to_vec(),
+        namespace: d.namespace.as_bytes().to_vec(),
+        security_domain: d.security_domain.as_bytes().to_vec(),
+        node: d.node.as_bytes().to_vec(),
+        locator: encode_locator(&d.locator).ok()?.to_vec(),
+        allocation_generation: d.allocation_generation,
+        logical_length: d.logical_length,
+        stored_length: d.stored_length,
+        prefix_crc32c: d.prefix_crc32c,
+        payload_crc32c: d.payload_crc32c,
+        representation: Some(representation_wire(&d.representation)),
+        flush_profile: u32::from(d.flush_profile.code()),
+        qualification: u32::from(d.qualification.code()),
+        sync_seq: d.sync_seq,
+        writer_epoch: d.writer_epoch,
+        staging_lease_id: d.staging_lease_id.as_bytes().to_vec(),
+        provider_digest: d.provider_digest.to_cbe().to_vec(),
+        scope_capability: d.scope_capability.as_bytes().to_vec(),
+        payload_sha256: payload_sha256.to_vec(),
+    })
+}
+
+/// Capability steps 6 and 7 at this target: its own admission and placement generation; no per-capability revoke
+/// crosses the wire yet (SEAM-08 owes `CapRevoke`), so the revocation list is empty and never fails.
+struct TargetCurrency<'a> {
+    admission: &'a AdmissionRef,
+    placement: Option<PlacementGeneration>,
+}
+
+impl ReplicaWriteCurrencyCheck for TargetCurrency<'_> {
+    fn is_current(&self, _: &CapHeader, body: &ReplicaWriteBodyClaim) -> Result<bool, AuthError> {
+        // SEAM-14 INV-AUZ-31: the holder admission the token names is this node's current one, and the placement
+        // generation the coordinator validated this target under is this node's current one; an unreadable
+        // generation refuses (fail closed)
+        let placement = self.placement.ok_or(AuthError::DependencyUnavailable)?;
+        Ok(body.admission == *self.admission && body.binding.placement == placement)
+    }
+
+    fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+}
+
+impl<H: StageHost> PeerTarget<H> {
+    /// This node as a C4 target: its node, instance, device digest and current admission come from its own identity.
+    pub(crate) fn new(
+        node: NodeId,
+        instance: InstanceRef,
+        device_context_digest: [u8; 16],
+        admission: AdmissionRef,
+        host: H,
+    ) -> Self {
+        Self {
+            node,
+            instance,
+            device_context_digest,
+            admission,
+            host,
+            stages: Mutex::new(Stages::default()),
+            budget: Arc::new(StageBudget {
+                cap: NODE_STAGED_BYTES,
+                used: Mutex::new(0),
+            }),
+        }
+    }
+
+    /// The node's peer-stage budget set to `cap` bytes (a test's small node bound).
+    #[cfg(test)]
+    pub(crate) fn with_node_staged_bytes(mut self, cap: u64) -> Self {
+        self.budget = Arc::new(StageBudget {
+            cap,
+            used: Mutex::new(0),
+        });
+        self
+    }
+
+    /// Windowed peer-stage bytes this node holds now.
+    #[cfg(test)]
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.budget.used()
+    }
+
+    /// [`PeerTarget::serve_on`] on stream 1 (S2's tests: one REQUEST per stream, every one inline).
+    #[cfg(test)]
+    pub(crate) async fn serve(
+        &self,
+        session: &mut PeerSession,
+        env: &proto::Envelope,
+    ) -> proto::ResponseEnvelope {
+        self.serve_on(session, 1, env).await
+    }
+
+    /// Answers one PEER `REQUEST` that opened `stream` on `session`. Every refusal carries its SEAM-20 code and no body.
+    /// Every answer is terminal (END_STREAM) except a windowed stage's `StageAccepted` (S2b): that stage's EVENTs on
+    /// `stream` then go to [`PeerTarget::on_event`].
+    pub(crate) async fn serve_on(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        env: &proto::Envelope,
+    ) -> proto::ResponseEnvelope {
+        match self.serve_inner(session, stream, env).await {
+            Ok(r) => r,
+            Err((status, code)) => answer(status, code),
+        }
+    }
+
+    async fn serve_inner(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        env: &proto::Envelope,
+    ) -> Result<proto::ResponseEnvelope, Refused> {
+        // SEAM-08 INV-RPC-05: an lb (or any non-storage) session never reaches the peer service, whatever it sends
+        if !peer::session_allowed(ServiceRole::Storage, session.peer_role) {
+            tracing::warn!(
+                peer_role = ?session.peer_role,
+                "C4 PEER request refused: the session's verified peer is not a storage instance"
+            );
+            return Err((RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED));
+        }
+        let req =
+            peer::validate_peer_envelope(env, session.negotiated).map_err(envelope_refusal)?;
+        let scope =
+            scope_of(env).ok_or((RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE))?;
+        match req {
+            PeerRequest::StageProtected { commit_id, body } => {
+                self.stage(session, stream, &scope, commit_id, body).await
+            }
+            PeerRequest::AbandonStage {
+                commit_id,
+                stage_id,
+            } => Ok(self.abandon(session, commit_id, stage_id)),
+            PeerRequest::StageStatus { commit_id } => Ok(self.status(session, commit_id)),
+        }
+    }
+
+    async fn stage(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        scope: &NamespaceScope,
+        commit: [u8; 16],
+        body: &pp::StageProtected,
+    ) -> Result<proto::ResponseEnvelope, Refused> {
+        let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        let stage_id = id16(&body.stage_id).ok_or(malformed)?;
+        let commit_id = CommitId::from_bytes(commit).map_err(|_| malformed)?;
+        let allocation = id16(&body.allocation)
+            .and_then(|a| AllocationId::from_bytes(a).ok())
+            .ok_or(malformed)?;
+        let placement = PlacementGeneration::new(body.placement_generation).ok_or(malformed)?;
+        let record_ids = body
+            .records
+            .iter()
+            .map(|r| {
+                id16(&r.record_id)
+                    .and_then(|b| RecordId::from_bytes(b).ok())
+                    .ok_or(malformed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let me = ServiceInstanceRef {
+            node: self.node,
+            role: ServiceRole::Storage,
+        };
+        // steps 1-7 of SEAM-14 §3.15, against this target's own reading of the request and of itself
+        let now_ns = session.now_ns();
+        let holder = HolderContext {
+            key: &session.cap_key,
+            instance: self.instance,
+            device_context_digest: self.device_context_digest,
+            now_ns,
+            trusted_now_ms: None,
+        };
+        let facts = ReplicaWriteRequestFacts {
+            scope,
+            commit_id: &commit_id,
+            allocation: &allocation,
+            target: &me,
+            placement,
+            record_ids: &record_ids,
+        };
+        let currency = TargetCurrency {
+            admission: &self.admission,
+            placement: self.host.placement_generation(),
+        };
+        // SEAM-14 INV-AUZ-32: verified at the target, in the fixed step order, before any byte is written
+        let cap = verify_replica_write(
+            &body.capability,
+            &holder,
+            &facts,
+            &currency,
+            &mut session.seen,
+        )
+        .map_err(capability_refusal)?;
+        // SEAM-11 INV-TOP-12: the target's own allocation of the namespace, with a valid placement verdict; never a
+        // reference to the coordinator's allocation
+        let (pool, store_scope) = self
+            .host
+            .write_scope(scope, allocation, cap.header().capability_id)
+            .ok_or((RpcStatus::Failed, io::IO_ADMISSION_REJECTED))?;
+        // S4.32 S2b: a windowed stage reserves its memory, opens and answers StageAccepted; its bytes follow as EVENTs
+        if peer::is_windowed(body) {
+            return self.accept_windowed(
+                session,
+                stream,
+                StageWrite {
+                    commit,
+                    stage: stage_id,
+                    pool,
+                    store_scope,
+                    records: Vec::new(),
+                    record_ids,
+                    placement_generation: body.placement_generation,
+                    topology_generation: body.topology_generation,
+                },
+                body,
+            );
+        }
+        // SEAM-05 INV-IO-12: a payload that does not match the coordinator's digest is never written
+        for r in &body.records {
+            if sha256(&r.payload).as_slice() != r.payload_sha256.as_slice() {
+                return Err((RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE));
+            }
+        }
+        self.open_stage(commit, stage_id, session.peer_node)?;
+        let records = body
+            .records
+            .iter()
+            .cloned()
+            .map(owned_record)
+            .collect::<Option<Vec<_>>>();
+        let Some(records) = records else {
+            self.set_state(commit, stage_id, state::ABANDONED);
+            return Err(malformed);
+        };
+        self.write_stage(StageWrite {
+            commit,
+            stage: stage_id,
+            pool,
+            store_scope,
+            records,
+            record_ids,
+            placement_generation: body.placement_generation,
+            topology_generation: body.topology_generation,
+        })
+        .await
+    }
+
+    /// Writes an opened stage's records (their digests already matched) and answers `StageReceipt` after the
+    /// `fdatasync`; any failure abandons the stage and answers no receipt. The inline and windowed forms share it.
+    async fn write_stage(&self, w: StageWrite) -> Result<proto::ResponseEnvelope, Refused> {
+        let StageWrite {
+            commit,
+            stage: stage_id,
+            pool,
+            store_scope,
+            records,
+            record_ids,
+            placement_generation,
+            topology_generation,
+        } = w;
+        let tenant: TenantId = store_scope.tenant;
+        let namespace: NamespaceId = store_scope.namespace;
+        let n = records.len();
+        let job = WriteJob {
+            scope: store_scope,
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records,
+            stream: None,
+            io: WriteIo::Pool,
+        };
+        let done = self.host.drives().write_job(pool, job).await;
+        let receipts = match done.receipts {
+            Ok(r) => r,
+            Err(e) => {
+                // SEAM-04 INV-PF-11: no fdatasync, no receipt: the stage fails with the store's own code
+                self.set_state(commit, stage_id, state::ABANDONED);
+                tracing::warn!(
+                    code = e.code().get(),
+                    "C4 stage write failed; no receipt is sent"
+                );
+                return Err((RpcStatus::Failed, e.code()));
+            }
+        };
+        // SEAM-04 INV-PF-11: one receipt per record, in order, each this node's own and for this namespace
+        let consistent = receipts.len() == n
+            && done.payloads.len() == n
+            && receipts.iter().zip(&record_ids).all(|(d, id)| {
+                d.record_id == *id
+                    && d.node == self.node
+                    && d.tenant == tenant
+                    && d.namespace == namespace
+            });
+        if !consistent {
+            self.set_state(commit, stage_id, state::ABANDONED);
+            tracing::error!(
+                receipts = receipts.len(),
+                records = n,
+                "C4 stage: the store's receipts do not answer the staged records on this node; no receipt is sent"
+            );
+            return Err((RpcStatus::Failed, err::ERR_INTERNAL));
+        }
+        // the digest of the bytes the store wrote and synced: the buffers the drive job hands back, unchanged
+        let wire = receipts
+            .iter()
+            .zip(&done.payloads)
+            .map(|(d, p)| receipt_wire(d, sha256(p)))
+            .collect::<Option<Vec<_>>>();
+        let Some(wire) = wire else {
+            self.set_state(commit, stage_id, state::ABANDONED);
+            return Err((RpcStatus::Failed, err::ERR_INTERNAL));
+        };
+        self.set_state(commit, stage_id, state::DURABLE);
+        Ok(ok(proto::response_envelope::Body::StageReceipt(
+            pp::StageReceipt {
+                stage_id: stage_id.to_vec(),
+                target: Some(proto::InstanceRef {
+                    instance_id: self.instance.id.as_bytes().to_vec(),
+                    generation: self.instance.generation.get(),
+                }),
+                placement_generation,
+                topology_generation,
+                receipts: wire,
+                target_node: self.node.as_bytes().to_vec(),
+            },
+        )))
+    }
+
+    /// S2b: a windowed stage whose capability and allocation passed. One windowed stage per C4 session holds its
+    /// window credits, and the node's peer-stage budget must hold its declared bytes rounded up to the window; either
+    /// refusal is `DECLINED_OVERLOAD` before any `StageAccepted` and opens nothing. Then the stage opens and the answer
+    /// is `StageAccepted` with the first grants.
+    fn accept_windowed(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        w: StageWrite,
+        body: &pp::StageProtected,
+    ) -> Result<proto::ResponseEnvelope, Refused> {
+        let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        let overload = (RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED);
+        let mut ends = Vec::with_capacity(body.records.len());
+        let mut total = 0u64;
+        for r in &body.records {
+            total = total.checked_add(r.payload_len).ok_or(malformed)?;
+            ends.push(total);
+        }
+        let window = u64::from(PEER_WINDOW);
+        let charge = total
+            .div_ceil(window)
+            .checked_mul(window)
+            .ok_or(malformed)?;
+        // SEAM-09 INV-TR-15: (S2b (a)) the C4 session's credits are held by one windowed stage at a time; never a C1
+        // credit, never a second ledger
+        if session.windowed.is_some() {
+            tracing::warn!(
+                "C4 windowed stage declined: this session's window credits are held by a stage in flight"
+            );
+            return Err(overload);
+        }
+        // SEAM-08 INV-RPC-36: the peer-stage budget is its own class, never WorkerCredits' reserved Meta share; over the
+        // node bound the stage is declined BEFORE StageAccepted, so no window is ever accepted and then refused
+        let Some(reserved) = self.budget.reserve(charge) else {
+            tracing::warn!(
+                charge,
+                held = self.budget.used(),
+                cap = self.budget.cap,
+                "C4 windowed stage declined: over the node's staged peer bytes"
+            );
+            return Err(overload);
+        };
+        let mut ledger = GrantLedger::new(PEER_WINDOW, PEER_WINDOW_CREDITS)
+            .map_err(|_| (RpcStatus::Failed, err::ERR_INTERNAL))?;
+        self.open_stage(w.commit, w.stage, session.peer_node)?;
+        let mut windows = Vec::with_capacity(usize::from(PEER_WINDOW_CREDITS));
+        // grant no more windows than there are bytes left: each window carries at least one
+        while u64::try_from(windows.len()).unwrap_or(u64::MAX) < total {
+            let Ok(window_seq) = ledger.grant() else {
+                break;
+            };
+            windows.push(px::WindowGrantEntry {
+                window_seq,
+                remote_window: Vec::new(),
+            });
+        }
+        session.windowed = Some(WindowedStage {
+            stream,
+            commit: w.commit,
+            stage: w.stage,
+            pool: w.pool,
+            store_scope: w.store_scope,
+            records: body.records.clone(),
+            record_ids: w.record_ids,
+            ends,
+            total,
+            received: 0,
+            ledger,
+            placement_generation: w.placement_generation,
+            topology_generation: w.topology_generation,
+            reserved,
+        });
+        Ok(ok(proto::response_envelope::Body::StageAccepted(
+            pp::StageAccepted {
+                windows,
+                payload_bind: None,
+            },
+        )))
+    }
+
+    /// S2b: one `StreamEvent` the coordinator sent on `stream` of `session`. A window binds only to the windowed stage
+    /// that stream of this session opened (SEAM-09 INV-TR-28): an event on any other stream, or of another session, is
+    /// refused and never touches a stage. On the stage's own stream every refusal abandons the stage, frees its buffers
+    /// and reservation, and sends no receipt.
+    pub(crate) async fn on_event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &px::StreamEvent,
+    ) -> StageStep {
+        let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        // SEAM-09 INV-TR-28: the window's stage is the one this session's stream opened, never one it names
+        let Some(mut st) = session.windowed.take_if(|s| s.stream == stream) else {
+            tracing::warn!(
+                stream,
+                "C4 window refused: no windowed stage of this session on this stream"
+            );
+            return StageStep::Done(Box::new(answer(malformed.0, malformed.1)));
+        };
+        match self.step(&mut st, ev) {
+            Ok(Some(events)) => {
+                session.windowed = Some(st);
+                StageStep::Events(events)
+            }
+            Ok(None) => {
+                let (commit, stage) = (st.commit, st.stage);
+                match self.finish(st).await {
+                    Ok(r) => StageStep::Done(Box::new(r)),
+                    Err((status, code)) => {
+                        self.set_state(commit, stage, state::ABANDONED);
+                        StageStep::Done(Box::new(answer(status, code)))
+                    }
+                }
+            }
+            Err((status, code)) => {
+                // the stage, its buffers and its reservation go here: no receipt
+                self.set_state(st.commit, st.stage, state::ABANDONED);
+                tracing::warn!(
+                    stream,
+                    received = st.received,
+                    declared = st.total,
+                    "C4 windowed stage refused on its own stream; no receipt is sent"
+                );
+                StageStep::Done(Box::new(answer(status, code)))
+            }
+        }
+    }
+
+    /// One event of a stage in flight: `Some(events)` to send after a window, `None` at a complete `StreamEnd`.
+    fn step(
+        &self,
+        st: &mut WindowedStage,
+        ev: &px::StreamEvent,
+    ) -> Result<Option<Vec<px::StreamEvent>>, Refused> {
+        let malformed = (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        let short = (RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE);
+        // an AbandonStage on another session of the same coordinator, or a stage table that forgot it: no more bytes
+        if self.stage_state(st.commit, st.stage) != Some(state::RESERVED) {
+            return Err((RpcStatus::Conflict, io::IO_CANDIDATE_ABANDONED));
+        }
+        match peer::stage_window(ev).map_err(envelope_refusal)? {
+            StageWindow::Posted {
+                seq,
+                offset,
+                bytes,
+                crc32c,
+            } => {
+                // SEAM-09 INV-TR-12: every window's CRC-32C matches before its bytes are used
+                if nv_stx_format::crc32c::crc32c(bytes) != crc32c {
+                    return Err(short);
+                }
+                let len = u32::try_from(bytes.len()).map_err(|_| malformed)?;
+                // SEAM-09 INV-TR-15: only a granted window, posted once, at the stage's next offset, within the window
+                st.ledger.posted(seq, offset, len).map_err(|_| malformed)?;
+                // S2b (d): the declared lengths are the oracle: the window lies inside one record's range
+                let i = st.ends.iter().position(|e| *e > offset).ok_or(short)?;
+                let end = offset.checked_add(u64::from(len)).ok_or(malformed)?;
+                let (Some(&record_end), Some(r)) = (st.ends.get(i), st.records.get_mut(i)) else {
+                    return Err(short);
+                };
+                let start = record_end.saturating_sub(r.payload_len);
+                if end > record_end
+                    || u64::try_from(r.payload.len()).ok() != offset.checked_sub(start)
+                {
+                    return Err(short);
+                }
+                if r.payload.is_empty() {
+                    // the record's buffer is its declared length, never more (S2b (b))
+                    r.payload
+                        .reserve_exact(usize::try_from(r.payload_len).map_err(|_| malformed)?);
+                }
+                r.payload.extend_from_slice(bytes);
+                st.received = st.received.saturating_add(u64::from(len));
+                st.ledger.released(seq).map_err(|_| malformed)?;
+                let mut out = vec![px::StreamEvent {
+                    event: Some(px::stream_event::Event::WindowReleased(
+                        px::WindowReleased { seq },
+                    )),
+                }];
+                // the next grant while bytes remain beyond the windows already granted (one byte each at least)
+                let outstanding = u64::try_from(st.ledger.outstanding()).unwrap_or(u64::MAX);
+                if st.received.saturating_add(outstanding) < st.total
+                    && let Ok(window_seq) = st.ledger.grant()
+                {
+                    out.push(px::StreamEvent {
+                        event: Some(px::stream_event::Event::WindowGrant(px::WindowGrant {
+                            grants: vec![px::WindowGrantEntry {
+                                window_seq,
+                                remote_window: Vec::new(),
+                            }],
+                        })),
+                    });
+                }
+                Ok(Some(out))
+            }
+            // S2b (d): a short stream at FIN gives no receipt
+            StageWindow::End { total_len } => {
+                if total_len != st.total || st.received != st.total {
+                    return Err(short);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// A windowed stage whose every declared byte arrived: each record's digest must be the declared one, then the
+    /// batch is written exactly as an inline stage's.
+    async fn finish(&self, st: WindowedStage) -> Result<proto::ResponseEnvelope, Refused> {
+        let WindowedStage {
+            commit,
+            stage,
+            pool,
+            store_scope,
+            records,
+            record_ids,
+            placement_generation,
+            topology_generation,
+            reserved,
+            ..
+        } = st;
+        // SEAM-05 INV-IO-12: a payload that does not match the coordinator's digest is never written
+        for r in &records {
+            if sha256(&r.payload).as_slice() != r.payload_sha256.as_slice() {
+                return Err((RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE));
+            }
+        }
+        let records = records
+            .into_iter()
+            .map(owned_record)
+            .collect::<Option<Vec<_>>>()
+            .ok_or((RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE))?;
+        // the reservation stays held until the write returns (the buffers live until then)
+        let r = self
+            .write_stage(StageWrite {
+                commit,
+                stage,
+                pool,
+                store_scope,
+                records,
+                record_ids,
+                placement_generation,
+                topology_generation,
+            })
+            .await;
+        drop(reserved);
+        r
+    }
+
+    /// The C4 session ended (closed, or its peer gone): its windowed stage in flight, if any, is abandoned and its
+    /// buffers and reservation freed. The acceptor's C4 arm (a follow-up) calls it at teardown.
+    pub(crate) fn end_session(&self, session: &mut PeerSession) {
+        if let Some(st) = session.windowed.take() {
+            self.set_state(st.commit, st.stage, state::ABANDONED);
+        }
+    }
+
+    fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {
+        let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        s.map.get(&(commit, stage)).map(|e| e.state)
+    }
+
+    /// Opens (commit, stage) for `owner`. A stage ID is used once: a stage in flight, durable, abandoned or of
+    /// another node is never opened again (a coordinator retries under a fresh `StageNonce`).
+    fn open_stage(&self, commit: [u8; 16], stage: [u8; 16], owner: NodeId) -> Result<(), Refused> {
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        if s.map.contains_key(&(commit, stage)) {
+            return Err((RpcStatus::Conflict, io::IO_CANDIDATE_ABANDONED));
+        }
+        if s.map.len() >= MAX_STAGES {
+            // forget the oldest terminal entry; never a Reserved one
+            let oldest = s
+                .map
+                .iter()
+                .filter(|(_, e)| e.state != state::RESERVED)
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => {
+                    s.map.remove(&k);
+                }
+                None => return Err((RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)),
+            }
+        }
+        let seq = s.next;
+        s.next = s.next.wrapping_add(1);
+        s.map.insert(
+            (commit, stage),
+            StageEntry {
+                owner,
+                state: state::RESERVED,
+                seq,
+            },
+        );
+        Ok(())
+    }
+
+    fn set_state(&self, commit: [u8; 16], stage: [u8; 16], to: u32) {
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = s.map.get_mut(&(commit, stage)) {
+            e.state = to;
+        }
+    }
+
+    fn abandon(
+        &self,
+        session: &mut PeerSession,
+        commit: [u8; 16],
+        stage: Option<[u8; 16]>,
+    ) -> proto::ResponseEnvelope {
+        // S2b: this session's windowed stage of the commit stops here: its buffers and reservation are freed now, and a
+        // later window on its stream finds no stage (no receipt); one on another session finds it Abandoned
+        drop(
+            session
+                .windowed
+                .take_if(|w| w.commit == commit && stage.is_none_or(|x| x == w.stage)),
+        );
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = 0u32;
+        for ((c, st), e) in &mut s.map {
+            // only the stages this peer node opened: one coordinator never abandons another's
+            if *c == commit
+                && stage.is_none_or(|x| x == *st)
+                && e.owner == session.peer_node
+                && e.state != state::ABANDONED
+            {
+                e.state = state::ABANDONED;
+                n = n.saturating_add(1);
+            }
+        }
+        ok(proto::response_envelope::Body::StageAbandoned(
+            pp::StageAbandoned { abandoned: n },
+        ))
+    }
+
+    fn status(&self, session: &PeerSession, commit: [u8; 16]) -> proto::ResponseEnvelope {
+        let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stages: Vec<_> = s
+            .map
+            .iter()
+            .filter(|((c, _), e)| *c == commit && e.owner == session.peer_node)
+            .map(|((_, st), e)| pp::StageState {
+                stage_id: st.to_vec(),
+                state: e.state,
+            })
+            .collect();
+        stages.sort_by(|a, b| a.stage_id.cmp(&b.stage_id));
+        ok(proto::response_envelope::Body::StageStatusAnswer(
+            pp::StageStatusAnswer { stages },
+        ))
+    }
+}
+
+/// The envelope's (tenant, namespace), after `validate_peer_envelope` checked it.
+fn scope_of(env: &proto::Envelope) -> Option<NamespaceScope> {
+    let s = env.scope.as_ref()?;
+    Some(NamespaceScope {
+        tenant: TenantId::from_bytes(id16(&s.tenant)?).ok()?,
+        namespace: NamespaceId::from_bytes(id16(&s.namespace)?).ok()?,
+    })
+}

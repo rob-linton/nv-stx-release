@@ -444,7 +444,7 @@ fn t52_deny_header_data_is_never_authority() {
 
 /// nv-stx5 (a) and nv-stx7 conditions 2 and 7: the package root is SEAM-24's `export_root_in` over the live Destination's
 /// prefix only, under a qualified development loopback only.
-#[cfg(feature = "dev-gate")]
+#[cfg(feature = "backup-loopback")]
 #[test]
 fn t52_the_package_root_is_the_loopback_destinations_export_root_only() {
     use nv_stx_backup::destination::DestinationProfile;
@@ -483,7 +483,7 @@ fn t52_the_package_root_is_the_loopback_destinations_export_root_only() {
 /// export mint) with a recording reader. ALLOW: this namespace's own development-loopback Destination reads the header
 /// and the manifest, each capped, and nothing else. DENY: a Destination that is not a development loopback (a remote
 /// nv-stx cluster: a cross-cluster source) and another namespace's Destination are concealed before anything is read.
-#[cfg(feature = "dev-gate")]
+#[cfg(feature = "backup-loopback")]
 mod package_read {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};

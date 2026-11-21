@@ -2,6 +2,9 @@
 # A path-activated root oneshot that drains typed HelperRequests the agent journaled first (OD-DEP-04).
 [Unit]
 Description=nv-stx privileged helper (typed requests from the agent)
+# row 43r8c R3: systemd refused a start with start-limit-hit and the queue was never drained; a typed one-shot
+# queue drainer gains nothing from a start rate limit
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

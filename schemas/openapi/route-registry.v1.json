@@ -19,13 +19,16 @@
     "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
     "plugin_binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+    "field_id": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
     "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
     "ingress_group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
     "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+    "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
     "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
     "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+    "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
@@ -2512,6 +2515,32 @@
       }
     },
     {
+      "operation": "tenants.namespaces.create",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/namespaces",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.namespaces.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 142,
+      "request_schema": "TenantNamespaceCreate",
+      "response_schema": "TenantNamespaceCreated",
+      "openapi": {
+        "summary": "Create a namespace in a tenant (S3.6 slice 1b, EN-D2-07; SEAM-03 NamespaceOwnership 0x02, NamespaceNameIndex 0x2E; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.namespaces.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create. The tenant comes from the path only: a body naming a tenant is refused 422, and an unknown tenant is the concealed 404. The namespace ID is drawn by the storage kernel, never taken from the request; the body names only the namespace's name (SEAM-02 NamespaceName), which is unique within the tenant (a taken name is 409); the same name may exist in another tenant. NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 administrative audit event (mgt.tenant.namespace_created) commit together, or nothing does. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The namespace as created: its ID, its tenant's ID and its name" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
@@ -2656,6 +2685,88 @@
         "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key envelopes (0x26) is refused until their codec exists. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
         "success": { "status": 200, "description": "The checkpoint's state, sequence, kind and barrier" },
         "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 149,
+      "request_schema": "RestoreCreate",
+      "response_schema": "RestoreCreated",
+      "openapi": {
+        "summary": "Plan a restore of one of the namespace's sealed Full checkpoints into the same namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.14.3 V1/V2/V4, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace, an unknown policy and a latest selector with no accepted checkpoint are the same 404, and nothing is read or written. The body names the policy, the selector (latest or seq), the target mode (replace or rollback), scope namespace and the operator's trust anchor (base64 DER P-256 SubjectPublicKeyInfo; never trust-on-first-use); at_or_before and allow_unsealed true are not served. Storage reads exactly three objects of the policy's own repository (the seal, the manifest it seals and the repository descriptor), the kernel checks the plan, and one transaction writes the restore planned or failed (the failure's registered code) with its T1 audit row and idempotency record. A read the repository could not answer writes nothing (503). Another non-terminal restore of the namespace refuses the request (409 BAK_RESTORE_STATE_CONFLICT). Idempotency-Key is required; a replay answers the first 202, another body under the same key is 409",
+        "success": {
+          "status": 202,
+          "description": "The restore is planned or failed: its ID and state",
+          "headers": [
+            { "name": "Location", "description": "the restore's URL, `/v1/namespaces/{namespace_id}/restores/{restore_id}`" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "One restore of the namespace as the kernel holds it (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. Read-only, not audited. The trust anchor is shown only as its SHA-256 fingerprint",
+        "success": { "status": 200, "description": "The restore's state, source, mode, plan digest, failure and dependencies" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.abort",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}/abort",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.abort" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 150,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "Abort a planned restore of the namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.abort). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves the restore to aborted, frees the namespace's restore slot and writes its T1 audit row and idempotency record; a restore already failed, aborted or completed is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 200",
+        "success": { "status": 200, "description": "The restore, aborted" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 501, 503]
       }
     },
     {
@@ -2927,6 +3038,32 @@
       }
     },
     {
+      "operation": "tenants.users.s3_credentials.revoke",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.s3_credentials.revoke" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 148,
+      "request_schema": "TenantUserS3CredentialRevoke",
+      "response_schema": "TenantUserS3CredentialRevoked",
+      "openapi": {
+        "summary": "Revoke one S3 credential of an existing user of the path's tenant, in the namespace the body names (S3.6 slice 4, EN-D2-07; SEAM-14 owner rulings Q1-Q6 of 20 November 2026 with Q1 as amended; SEAM-03 owner rulings 14a and 14d; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.revoke). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.revoke through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the credential is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the credential's index, the credential it names and the user's membership (another tenant's namespace, another user's credential, a credential not in the namespace, a user absent from it or not an Active member are the concealed 404, nothing written), moves the credential to revoked (never out of revoked), and writes the namespace's T1 audit event (auz.s3_credential.revoked) and the actor's idempotency record. A credential already revoked under a new Idempotency-Key writes no credential record and is audited once with already_revoked; the same key replays the original answer. New SigV4 requests with the key are refused within 5 s (the lb grant cache bound). Idempotency-Key is required",
+        "success": { "status": 200, "description": "The credential's ID, its access key ID and state revoked; the same for a credential already revoked" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.limits.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/limits",
@@ -3024,6 +3161,32 @@
       "openapi": {
         "summary": "Change a namespace's configured limits (WP-D3-19 task 2; SEAM-21 §3.5, INV-ADM-17/-18/-19; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_limits.update). A super administrator or an administrator of the namespace's tenant; any other caller, an unknown namespace and another tenant's are the concealed 404. The change, its idempotency record and its T1 audit row commit in one transaction (INV-MGT-12). A Max above the tenant's current ceiling is 409 ADM_PARENT_LIMIT; a dimension this release does not enforce is ADM_DIMENSION_UNSUPPORTED; a guarantee is 501. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key. Nothing admits against it yet: enforced_generation \"0\", apply_state \"pending\" (SEAM-21 OD-ADM-10)",
         "success": { "status": 200, "description": "The namespace's new configured generation" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.ownership.transfer",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.ownership.transfer" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 120,
+      "request_schema": "BucketOwnershipTransfer",
+      "response_schema": "BucketOwnershipTransferred",
+      "openapi": {
+        "summary": "Transfer a bucket to another owner within its namespace (S4.19 T3; SEAM-21 §3.10 owner-only slice, SEAM-14 §3.9; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_ownership.transfer). The bucket's current owner or a namespace.admin of its namespace; tenant.admin alone and bucket.admin are 403 AUZ_DENIED. Another tenant's bucket, an unknown one and a deleting one are the same concealed 404; an ineligible new owner (absent, another tenant's, not Active, no membership in the namespace) is one 404 AUZ_NOT_FOUND. The owner in the bucket record and its name entry, the bucket's policy generation, the idempotency record and the T1 audit row commit in one transaction (INV-MGT-12); no role binding is created or removed. If-Match (the bucket's policy generation, \"r<generation>\") and Idempotency-Key are required (428 missing, 412 stale). (S4.19 PR-B) An owner's usage is the sum of its buckets' counters, so the bucket's usage moves with the owner; while the node meters, the same transaction writes the SEAM-25 AttributionTransfer metering evidence, and a bucket with no counted history (created before metering) is 501 ERR_FEATURE_PLANNED. A new owner with a finite allowance that cannot take the bucket's usage is 409 ADM_TRANSFER_TARGET_CAPACITY, nothing written; the SEAM-21 §3.10 drain is owed",
+        "success": { "status": 200, "description": "The bucket's new owner and policy generation" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
       }
     },
@@ -3556,6 +3719,39 @@
       }
     },
     {
+      "operation": "namespaces.buckets.plugin_bindings.config_options.query",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.config_options.query" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 32768 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "non_mutating": true,
+      "request_schema": "PluginBindingConfigOptionsQuery",
+      "response_schema": "PluginBindingConfigOptionsPage",
+      "openapi": {
+        "summary": "Query one page of a plugin binding field's dynamic choices (S2.9 G3, SEAM-17 §3.16.5 POST P/config-options/{field_id}/queries, PCFG §3 L72; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then storage). Cluster authority only; the binding and the field are path parameters beside the [tenant, namespace, bucket] chain, as on the config GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404. The field must be a top-level field of the bucket_binding scope of the descriptor the binding pins, which must declare an options callback for that scope, else 422 MGT_FIELD_INVALID (as is a configless binding). The body is optional draft (field values as JSON, 16 KiB in all; only the callback's declared dependencies are sent, and the admitted descriptor profile declares none yet), search (at most 128 characters), cursor (a next_cursor this route answered) and page_size (1-200, default 100); anything else is 422 MGT_FIELD_INVALID. The pinned release's options callback runs on its preview worker under the broker's scope (the verified chain, the binding's bucket, the pinned schema digest and the namespace's policy generation, never the plugin's), within the 2 s callback budget. A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; no runner in this build, or a callback that fails, times out or answers out of bounds, is 503 MGT_VALIDATION_UNAVAILABLE, never an empty page. Non-mutating: no Idempotency-Key and no If-Match are read, nothing is written and nothing is audited, Cache-Control: no-store",
+        "success": {
+          "status": 200,
+          "description": "One page of the field's choices and the next cursor",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the page is a private scoped answer, never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.buckets.plugin_bindings.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
@@ -3604,6 +3800,56 @@
         "summary": "Install an admitted release for a tenant (S2.7 task 3 slice 1; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The tenant's Active root principal only: any other caller, another tenant and a system principal are the concealed 404, with nothing written. The release must be the one staged on the storage node, else 503 EXT_PROVIDER_MISSING. automatic_bucket_activation true and config are refused 422 MGT_FIELD_INVALID in slice 1. If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
         "success": { "status": 201, "description": "The tenant installation as created at generation 1" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.plugin_installations.enable",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.plugin_installations.enable" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 137,
+      "response_schema": "TenantInstallationChanged",
+      "openapi": {
+        "summary": "Enable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-51; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller (another tenant's principal, a non-root principal of the tenant, a system principal) and an installation the tenant does not have are the concealed 404, with nothing written. An installation with a revocation floor is 422 MGT_FIELD_INVALID, nothing written: an enable never revives a revoked installation. Otherwise the installation is desired Enabled, effective Active when its release is staged on the storage node, else Pending: a new generation and its T2 ext.tenant_installation.enabled event in the same transaction. Its bindings are not written. An installation already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "success": { "status": 200, "description": "The installation's generation after the enable (unchanged when it was already enabled)" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.plugin_installations.disable",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.plugin_installations.disable" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 138,
+      "response_schema": "TenantInstallationChanged",
+      "openapi": {
+        "summary": "Disable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-18 and INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller and an installation the tenant does not have are the concealed 404, with nothing written. Needs no release, staged provider or worker (never EXT_PROVIDER_MISSING), and a revoked installation is disabled too: desired Disabled, effective Disabled, a new generation and its T2 ext.tenant_installation.disabled event in the same transaction. Its bindings are not written: the host suspends them. An installation already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "success": { "status": 200, "description": "The installation's generation after the disable (unchanged when it was already disabled)" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
       }
     },
     {
@@ -3916,6 +4162,57 @@
         "summary": "One key lineage of the namespace and its versions (S4.14; SEAM-22 §3.19 op 0x0228 GetKey; SEAM-17 §3.21.3 N/keys item GET). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.list: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.get on the path's namespace with the op and the SHA-256 of its body (GetKeyBody {key_id, sub_op GET, after_version 0}); on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a lineage the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; another KMS refusal is 503. No query parameters or body are read. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
         "success": { "status": 200, "description": "The lineage's KeyDetail" },
         "problems": [400, 401, 403, 404, 409, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.rotate",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/rotate",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.rotate" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 153,
+      "response_schema": "KeyChanged",
+      "openapi": {
+        "summary": "Rotate a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0220 RotateKey, §3.7 \"Generate / Rotate\"; SEAM-17 §3.21.3 N/keys/{key_id}/rotate): the lineage's next version becomes Active and the previous one DecryptOnly. No body is read. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The rotation committed: the key and the KMS audit index" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.revoke",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/revoke",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.revoke" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 256 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 154,
+      "request_schema": "KeyRevoke",
+      "response_schema": "KeyChanged",
+      "openapi": {
+        "summary": "Revoke one version of a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0222 RevokeKey, §3.7 \"Revoke\", INV-KMS-06: never delayed, no approval; every later lease is refused). The body names the version (a decimal string) and a §3.11 reason (security_incident, key_compromised, admission_revoked, namespace_suspended, member_removed, policy_change, operator_request: codes 1..7; billing and licensing are no reason, INV-KMS-21); anything else is 422. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The revocation committed: the key and the KMS audit index" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
       }
     }
   ]

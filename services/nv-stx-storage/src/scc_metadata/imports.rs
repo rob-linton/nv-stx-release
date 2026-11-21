@@ -11,8 +11,9 @@
 //!    the anchor standard base64 of 1..=[`MAX_ANCHOR_DER`] DER bytes and 1..=64 mapping entries of valid bucket names.
 //!    Else `ERR_MALFORMED_MESSAGE`.
 //! 2. **Audit boot epoch, admission, deadline** (`ERR_DEPENDENCY_UNAVAILABLE`, `ERR_DEADLINE_EXCEEDED`).
-//! 3. **Package read** (a `dev-gate` build only: the kernel feature `backup-read-mint` is storage's development feature's
-//!    alone, so elsewhere the route is `ERR_FEATURE_PLANNED` and nothing is read). For the header (`export`, kind 10)
+//! 3. **Package read** (a `backup-loopback` build only, F1, which `dev-gate` implies: the kernel feature
+//!    `backup-read-mint` is enabled by storage's `backup-loopback` alone, so elsewhere the route is
+//!    `ERR_FEATURE_PLANNED` and nothing is read). For the header (`export`, kind 10)
 //!    and then the manifest (`manifest`, kind 12), and nothing else: CP-019's `read_import_source` in one snapshot (this
 //!    namespace's cp-005 E-11 development-loopback Destination `dest_id`, the #2308 owner check, the Active bucket, the
 //!    owner's `s3:GetObject` decision over the R4 guards), the kernel's `accept_owner_read_decision`, then
@@ -64,10 +65,10 @@ const OPERATION: &str = dispatch::OPERATION_IMPORTS_CREATE;
 /// The route's registry `audit_code` (SEAM-17; xtask audit_codes CODES): the event's `action`.
 pub(crate) const ACTION_IMPORTS_CREATE: u32 = 152;
 /// The most header container bytes read (from the head, before any body byte).
-#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))] // the package read is a dev-gate build's only
+#[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))] // the package read is a backup-loopback build's only
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// The most manifest container bytes read (from the head, before any body byte).
-#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))] // the package read is a dev-gate build's only
+#[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))] // the package read is a backup-loopback build's only
 pub(crate) const MAX_MANIFEST_BYTES: usize = dispatch::REPOSITORY_GET_MAX_REPLY_BYTES;
 /// The longest operator anchor (DER SubjectPublicKeyInfo) accepted; the route caps its base64 text at 2048 characters.
 pub(crate) const MAX_ANCHOR_DER: usize = 1536;
@@ -106,11 +107,11 @@ struct GetBody {
 pub(crate) struct AdmitInput {
     pub(crate) scope: NamespaceScope,
     caller: Caller,
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
-    // the package read is a dev-gate build's only
+    #[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))]
+    // the package read is a backup-loopback build's only
     pub(crate) principal: PrincipalContext,
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
-    // the package read is a dev-gate build's only
+    #[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))]
+    // the package read is a backup-loopback build's only
     pub(crate) request_id: RequestId,
     pub(crate) dest_id: [u8; 16],
     pub(crate) export: ExportId,
@@ -379,7 +380,7 @@ impl AdmitEvent {
 }
 
 /// The package's two containers as read (module docs step 3), or why not.
-#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))] // the package read is a dev-gate build's only
+#[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))] // the package read is a backup-loopback build's only
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PackageRead {
     /// The header (kind 10) and manifest (kind 12) container bytes.
@@ -757,8 +758,8 @@ pub(crate) fn get<O: ImportOps>(
     }
 }
 
-/// The package read (module docs step 3): a `dev-gate` build only.
-#[cfg(feature = "dev-gate")]
+/// The package read (module docs step 3): a `backup-loopback` build only (`dev-gate` implies it).
+#[cfg(feature = "backup-loopback")]
 mod package {
     use nv_stx_auth::action::ActionId;
     use nv_stx_auth::decision::AuthzTarget;
@@ -968,7 +969,7 @@ impl ImportOps for super::ProductHandler {
     fn node(&self) -> [u8; 16] {
         *self.local.issuer.node.as_bytes()
     }
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     fn read_package(&self, input: &AdmitInput, deadline: Deadline) -> PackageRead {
         let Some(reader) = self.repository.as_ref() else {
             tracing::warn!("SCC import admit: no data path here; refused");
@@ -981,12 +982,13 @@ impl ImportOps for super::ProductHandler {
             local: &self.local,
             // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the mint
             admission: self.own.admitted_now().ok(),
-            development: self.backup_development,
+            // SEAM-19 INV-DEP-14 (S4.18 F1): the current decision, read for this request; off refuses before the mint
+            development: self.backup_development.on(),
         };
         self.rt
             .block_on(package::read(&deps, reader.as_ref(), input, deadline))
     }
-    #[cfg(not(feature = "dev-gate"))]
+    #[cfg(not(feature = "backup-loopback"))]
     fn read_package(&self, _input: &AdmitInput, _deadline: Deadline) -> PackageRead {
         // nv-stx's kernel condition 1: the package read mint is a development build's only; honestly unavailable here
         PackageRead::Refused(err::ERR_FEATURE_PLANNED)

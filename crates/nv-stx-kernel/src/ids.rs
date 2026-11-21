@@ -235,7 +235,8 @@ pub enum Kms {}
 /// 0x0002 (in every build without the kernel feature `bootstrap-mint`, which admits exactly that pair for the
 /// first-tenant funnel [`crate::bootstrap`]; P9 9b-2, nv-stx's SEAM-02 ruling). (S3.6 slice 1a, nv-stx's Q1 ruling) The
 /// tenant's 0x0001 is also admitted under the kernel feature `tenant-create-mint`, for the tenant-create funnel
-/// [`crate::tenant_create`] alone; the namespace's 0x0002 is not:
+/// [`crate::tenant_create`] alone; (S3.6 slice 1b, nv-stx's Q1 YES) and so is the namespace's 0x0002, for that funnel's
+/// namespace-create draw alone (never the tenant draw's, never the bootstrap funnel's):
 ///
 #[cfg_attr(
     not(any(feature = "bootstrap-mint", feature = "tenant-create-mint")),
@@ -271,7 +272,7 @@ assert!(ids::mint::<Storage, TenantKind>(&mut E).is_ok());
 )]
 ///
 #[cfg_attr(
-    not(feature = "bootstrap-mint"),
+    not(any(feature = "bootstrap-mint", feature = "tenant-create-mint")),
     doc = "```compile_fail,E0277
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_types::DomainError;
@@ -281,6 +282,24 @@ impl IdEntropy for E {
     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
 }
 let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
+```
+"
+)]
+///
+/// ALLOW, the twin that differs only in the feature: under `tenant-create-mint` the namespace's 0x0002 mints (S3.6
+/// slice 1b; check-layers still lets only [`crate::tenant_create`]'s namespace draw take it):
+///
+#[cfg_attr(
+    feature = "tenant-create-mint",
+    doc = "```
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, NamespaceKind};
+struct E;
+impl IdEntropy for E {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+}
+assert!(ids::mint::<Storage, NamespaceKind>(&mut E).is_ok());
 ```
 "
 )]
@@ -524,6 +543,10 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// `BackupAttemptId`, a checkpoint ticket's `ck` and `bt`, which the storage kernel alone issues
 /// ([`crate::protection::recovery::mint_ticket_ids`]); CP-005 only echoes them. The BAK range row's cell says
 /// "Management host / kernel"; the row naming storage's kernel is owed in the same docs PR.
+/// (S4.18 T4-1b, pilot allocation, nv-stx's SEAM-02 ruling R5a of 21 November 2026) And 0x0083 `RestoreId`, a restore's
+/// `rd`, which the storage kernel alone issues ([`crate::protection::recovery::mint_restore_id`]) before the restore's
+/// one planning transaction; never taken from the request (a replay answers the stored ID). The BAK range row naming
+/// storage's kernel is owed in the daily docs PR.
 /// (S4.18 T5-1, pilot allocation) And 0x0084 `ExportId`, which the storage kernel issues at export creation (SEAM-24
 /// §3.3: "Kernel at export creation"; `POST N/backups/{ck}/export`); CP-005 only echoes it. Same BAK range row.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
@@ -546,6 +569,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::RestoreKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ExportKind as IdKind>::KIND_CODE,
     // S4.18 T5-2: an import's im, minted by the destination's storage kernel before its admission
     <nv_stx_types::id::ImportKind as IdKind>::KIND_CODE,
@@ -628,6 +652,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::RestoreKind {}
 // SEAM-02 INV-DM-32: (S4.18 T5-1, pilot) an export's ExportId 0x0084, the storage marker only
 #[cfg(feature = "object")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
@@ -653,9 +681,10 @@ pub const STORAGE_BOOTSTRAP_ISSUED: &[u16] = &[
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
 #[cfg(any(feature = "bootstrap-mint", feature = "tenant-create-mint"))]
 impl IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
-#[cfg(feature = "bootstrap-mint")]
+// (S3.6 slice 1b, nv-stx's Q1 YES) and under `tenant-create-mint`, for the funnel's namespace-create draw alone
+#[cfg(any(feature = "bootstrap-mint", feature = "tenant-create-mint"))]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::NamespaceKind {}
-#[cfg(feature = "bootstrap-mint")]
+#[cfg(any(feature = "bootstrap-mint", feature = "tenant-create-mint"))]
 impl IssuedBy<Storage> for nv_stx_types::id::NamespaceKind {}
 
 /// A fresh ID of kind `K`, drawn from `entropy` for issuer `I`, which must be allowed to issue `K`.
@@ -912,8 +941,8 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3 and S4.21 5b-2: exactly the nineteen
-        // pilot kinds beyond them
+        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3, S4.21 5b-2 and S4.18 T4-1b: exactly the
+        // twenty pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -934,6 +963,7 @@ mod tests {
             admits::<nv_stx_types::id::ShardKind>(),
             admits::<nv_stx_types::id::CheckpointKind>(),
             admits::<nv_stx_types::id::BackupAttemptKind>(),
+            admits::<nv_stx_types::id::RestoreKind>(),
             admits::<nv_stx_types::id::ExportKind>(),
             admits::<nv_stx_types::id::ImportKind>(),
         ]
@@ -943,8 +973,8 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0084,
-                0x0085,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
+                0x0084, 0x0085,
             ]
             .into()
         );
@@ -1057,6 +1087,9 @@ mod tests {
         assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
         let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
         assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
+        // S4.18 T4-1b: a restore's rd
+        let rd = mint::<Storage, nv_stx_types::id::RestoreKind>(&mut e).unwrap();
+        assert!(rd.to_text().starts_with("rd_"), "{}", rd.to_text());
         // S4.18 T5-1: an export's xp
         let xp = mint::<Storage, nv_stx_types::id::ExportKind>(&mut e).unwrap();
         assert!(xp.to_text().starts_with("xp_"), "{}", xp.to_text());
@@ -1067,8 +1100,8 @@ mod tests {
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0084,
-                0x0085,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0083,
+                0x0084, 0x0085,
             ]
         );
     }

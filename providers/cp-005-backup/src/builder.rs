@@ -41,6 +41,14 @@
 //! refusal's code; a `ProposeCheckpoint` whose answer never came is `ERR_OUTCOME_UNKNOWN` and abandons nothing (the
 //! acceptance may have committed).
 //!
+//! Retries (S4.18 T6-1b, the SEAM-24 owner's ruling D-2, CP-005's documented local policy): a put the host refuses as
+//! transient (SEAM-20 class `backoff`) is retried byte-identical, at most [`PUT_RETRIES`] times with doubling waits
+//! ([`retry_wait`]); a proposal whose answer is lost on a standing session is resent identical, at most
+//! [`PROPOSE_RESENDS`] times, and the kernel answers the resend from its committed state. The waits are bounded by
+//! count only (at most 750 ms per put), not by the open `DISPATCH`'s remaining budget, which the SDK does not expose:
+//! a spent budget shows as a call with no answer, and a put with no answer is never retried. A non-transient refusal
+//! or an exhausted put budget abandons the attempt with nothing proposed.
+//!
 //! Scope (S4.18 T2-1e-2b, XO R5 and the narrowed R6): backups cover every namespace as a Full; encrypted objects are
 //! copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not
 //! offered (policies are explicit none: a ticket of another kind or backup encryption is `ERR_FEATURE_PLANNED`); a
@@ -93,6 +101,39 @@ pub const INLINE_MAX_DEFAULT: usize = 128 * 1024;
 /// How long one host method waits for its `RESPONSE`; the SDK bounds it by the open `DISPATCH`'s remaining budget
 /// (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 3), so this is only the ceiling.
 const NESTED_WAIT: Duration = Duration::from_secs(30);
+
+/// (S4.18 T6-1b, the SEAM-24 owner's ruling D-2; §6.2 "Destination down or slow: CP-005 retries with backoff inside the
+/// ticket deadline") CP-005's local retry policy, part 1: a `PutRepositoryObject` the host refuses with a code whose
+/// registered SEAM-20 retry class is `backoff` is sent again, byte-identical (a repository object is write-once: an
+/// identical put replays, INV-BAK-22), at most this many times, after [`retry_wait`]. Any other refusal, and a put that
+/// got no `RESPONSE` at all (the SDK's wait is bounded by the open `DISPATCH`'s remaining budget, so a spent budget is
+/// such a put), is never retried: the attempt is abandoned with that code, and nothing is proposed.
+pub const PUT_RETRIES: u32 = 4;
+
+/// (S4.18 T6-1b, ruling D-2; §6.2 "Ambiguous acceptance: CP-005 re-reads `BackupState`; acceptance is idempotent by
+/// `(checkpoint_id, manifest_digest)`") Part 2: a `ProposeCheckpoint` whose `RESPONSE` never came while the session
+/// still stands (`RequestError::Timeout`) is resolved by identity: the identical proposal is sent again, at most this
+/// many times, after [`retry_wait`]. The kernel answers it from its committed state (the signed acceptance it kept, or
+/// CP-019's `Replayed` from the stored `BackupState` and Checkpoint row), so a resend never accepts twice. After a lost
+/// answer nothing is abandoned: a refused or unanswered resend is still `ERR_OUTCOME_UNKNOWN`.
+pub const PROPOSE_RESENDS: u32 = 2;
+
+/// The first retry's wait; each later one doubles it.
+const RETRY_BASE: Duration = Duration::from_millis(50);
+
+/// The wait before retry `n` (from 0): 50, 100, 200, 400 ms. Every retry of one put waits 750 ms in all and the
+/// proposal's resends 150 ms, far inside storage's `BuildCheckpoint` budget and a ticket's 60 s snapshot lease; each
+/// retried call is itself bounded by the `DISPATCH`'s remaining budget.
+#[must_use]
+pub fn retry_wait(n: u32) -> Duration {
+    RETRY_BASE.saturating_mul(1u32 << n.min(8))
+}
+
+/// Whether a host refusal `code` (a registered name) is transient (SEAM-20 retry class `backoff`).
+fn transient(code: &str) -> bool {
+    nv_stx_errors::registry::lookup_name(code)
+        .is_some_and(|e| e.retry() == nv_stx_errors::RetryClass::Backoff)
+}
 
 /// A §3.10.3 row frame's bytes besides its tuple and value: type, family, `tuple_len` u16, `value_len` u32.
 const FRAME_FIXED: usize = 1 + 1 + 2 + 4;
@@ -179,6 +220,34 @@ fn transport(e: &RequestError) -> &'static str {
         | RequestError::UnknownFamily
         | RequestError::SessionEnded
         | RequestError::Io(_) => UNAVAILABLE,
+    }
+}
+
+/// (S4.18 T6-1b) One `PutRepositoryObject` of `body` with the transient-refusal retries of [`PUT_RETRIES`]: its
+/// answer's body; any other refusal, an exhausted retry budget or no answer is [`Fail::Refused`] with the code.
+fn put_retrying(
+    host: &dyn RecoveryCalls,
+    t: &CheckpointTicket,
+    body: &[u8],
+) -> Result<Vec<u8>, Fail> {
+    let mut retried = 0u32;
+    loop {
+        match host.call(PUT_REPOSITORY_OBJECT, body) {
+            Ok(r) if r.status.is_empty() => return Ok(r.body),
+            Ok(r) => {
+                let code = registered(&r.status);
+                // SEAM-24 INV-BAK-01: (T6-1b, ruling D-2, §6.2) a destination down or slow is retried with backoff,
+                // the same bytes (write-once, INV-BAK-22), bounded; an exhausted budget abandons and proposes nothing
+                if retried >= PUT_RETRIES || !transient(code) {
+                    return Err(Fail::Refused(code));
+                }
+                let wait = retry_wait(retried);
+                retried += 1;
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, code, retried, of = PUT_RETRIES, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "recovery: a repository put is refused as transient; the same put is retried after backoff");
+                std::thread::sleep(wait);
+            }
+            Err(e) => return Err(Fail::Refused(transport(&e))),
+        }
     }
 }
 
@@ -365,34 +434,60 @@ fn run(
     #[cfg(feature = "failpoints")]
     point(&t, crate::failpoints::Failpoint::AfterManifest)?;
     let body = Proposal::from(&p).encode_to_vec();
-    let reply = host.call(PROPOSE_CHECKPOINT, &body);
-    // SEAM-24 INV-BAK-04: (T6-1 failpoint, CT-BAK-06) the proposal went out and its answer is lost: the acceptance
-    // may have committed, so nothing is abandoned (an unknown outcome) and a resend is idempotent
-    #[cfg(feature = "failpoints")]
-    if let Some(a) = crate::failpoints::hit(
-        t.attempt.as_bytes(),
-        crate::failpoints::Failpoint::AfterPropose,
-    ) {
-        match a {
-            crate::failpoints::Action::Continue(h) => h(),
-            crate::failpoints::Action::Stop(h) => {
+    propose(host, &t, &body)
+}
+
+/// `ProposeCheckpoint` of `body`, with the lost-answer resends of [`PROPOSE_RESENDS`].
+fn propose(host: &dyn RecoveryCalls, t: &CheckpointTicket, body: &[u8]) -> Result<Vec<u8>, Fail> {
+    let mut resent = 0u32;
+    loop {
+        let reply = host.call(PROPOSE_CHECKPOINT, body);
+        // SEAM-24 INV-BAK-04: (T6-1 failpoint, CT-BAK-06) the proposal went out and its answer is lost: the acceptance
+        // may have committed, so nothing is abandoned, and the identical resend below is idempotent
+        #[cfg(feature = "failpoints")]
+        let reply = match crate::failpoints::hit(
+            t.attempt.as_bytes(),
+            crate::failpoints::Failpoint::AfterPropose,
+        ) {
+            Some(crate::failpoints::Action::Continue(h)) => {
+                h();
+                reply
+            }
+            Some(crate::failpoints::Action::Stop(h)) => {
                 h();
                 return Err(Fail::Unknown(UNAVAILABLE));
             }
-            crate::failpoints::Action::DropReply => {
-                crate::failpoints::keep_dropped(*t.attempt.as_bytes(), body);
+            Some(crate::failpoints::Action::DropReply) => {
+                crate::failpoints::keep_dropped(*t.attempt.as_bytes(), body.to_vec());
+                // as a RESPONSE that never arrives on a standing session
+                Err(RequestError::Timeout)
+            }
+            None => reply,
+        };
+        match reply {
+            Ok(r) if r.status.is_empty() => return Ok(r.body),
+            Ok(r) if resent == 0 => return Err(Fail::Refused(registered(&r.status))),
+            Ok(r) => {
+                // SEAM-24 INV-BAK-04: after a lost answer a refusal proves nothing about the first send (it may have
+                // been accepted and forgotten since): the outcome stays unknown and nothing is abandoned
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, code = registered(&r.status), resent, "recovery: a resent proposal is refused after a lost answer; the outcome stays unknown");
                 return Err(Fail::Unknown(UNKNOWN));
             }
+            // nothing left this process: nothing can have been accepted
+            Err(
+                e
+                @ (RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge),
+            ) if resent == 0 => return Err(Fail::Refused(transport(&e))),
+            // SEAM-24 INV-BAK-04: (T6-1b, ruling D-2) the answer is lost on a standing session: resolve by identity,
+            // resending the identical proposal (idempotent by checkpoint_id and manifest digest), bounded
+            Err(RequestError::Timeout) if resent < PROPOSE_RESENDS => {
+                let wait = retry_wait(resent);
+                resent += 1;
+                tracing::warn!(provider = "cp-005", attempt = ?t.attempt, resent, of = PROPOSE_RESENDS, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "recovery: no answer to a checkpoint proposal; resending the identical proposal");
+                std::thread::sleep(wait);
+            }
+            Err(_) => return Err(Fail::Unknown(UNKNOWN)),
         }
-    }
-    match reply {
-        Ok(r) if r.status.is_empty() => Ok(r.body),
-        Ok(r) => Err(Fail::Refused(registered(&r.status))),
-        // nothing left this process: nothing can have been accepted
-        Err(
-            e @ (RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge),
-        ) => Err(Fail::Refused(transport(&e))),
-        Err(_) => Err(Fail::Unknown(UNKNOWN)),
     }
 }
 
@@ -765,7 +860,7 @@ fn put(
         sha256: sha256(&bytes).to_vec(),
         bytes,
     };
-    let answer = call_ok(host, PUT_REPOSITORY_OBJECT, &req.encode_to_vec())?;
+    let answer = put_retrying(host, t, &req.encode_to_vec())?;
     let r = Receipt::decode(answer.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
     let r = ObjectReceipt::try_from(&r).map_err(|_| Fail::Refused(MALFORMED))?;
     // the receipt is for the object just put, or the proposal would carry another object's

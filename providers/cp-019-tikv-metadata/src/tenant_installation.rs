@@ -27,6 +27,24 @@
 //!   (`nv_stx_auth::catalogue::tenant_root_holds`). Every refusal of the caller, an absent ID and another tenant's ID
 //!   are the same `ERR_CONCEALED_NOT_FOUND`. The list is one range read of the scope tenant's own `0x07` prefix, whole
 //!   up to [`MAX_LISTED_INSTALLATIONS`] and `MD_BOUND_EXCEEDED` past it (no paging, no continuation).
+//!
+//! S2.7 task 3 lend: the tenant root's enable and disable of an existing installation ([`change_tenant_installation`],
+//! the inner `metadata.tenant_plugin_installations.enable` and `.disable`), under the same scope, owner check and
+//! replay, in one transaction:
+//! - **The row.** The one `0x07` row of the scope's tenant, read with a lock; absent or unreadable is
+//!   `ERR_CONCEALED_NOT_FOUND`, the answer a non-root gets (the owner check runs first).
+//! - **Enable** of an installation with a revocation floor is refused `MGT_FIELD_INVALID` with nothing written (SEAM-17
+//!   INV-MGT-51; SEAM-16 INV-EXT-13: an enable never revives a revoked installation), the code a binding's enable gives
+//!   for a parent that can no longer be pinned. Otherwise desired `Enabled`, effective `Active` when the release is staged
+//!   on this node, else `Pending` (the create's staging check).
+//! - **Disable** needs no release, staging or worker (SEAM-17 INV-MGT-18; SEAM-16 INV-EXT-12), a revoked installation
+//!   included: desired `Disabled`, effective `Disabled`. It never writes a binding (the host suspends them).
+//! - **A change** replaces the row by compare-and-set at its locked revision with the generation one up, appends its T2
+//!   event (`ext.tenant_installation.enabled` or `.disabled`) and records the outcome (status 200, ETag the generation),
+//!   all or nothing.
+//! - **No change** (an enable of an installation already enabled at the state the staging check gives, a disable of a
+//!   disabled one) writes no row and no new generation: only its T2 event (old and new desired state equal) and its
+//!   idempotency record, so the 200 carries its audit reference (SEAM-17 INV-MGT-12) and a replay answers it.
 
 use nv_stx_errors::{NvStxError, err, ext, md};
 use nv_stx_metadata::authority::GuardedTxn;
@@ -474,6 +492,282 @@ where
     Ok(InstallationCreated {
         install: req.install,
         generation: 1,
+        audit_seq: seq,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+/// The tenant root's change of one installation's desired state (S2.7 task 3 lend; SEAM-16 §3.7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationVerb {
+    /// Desired `Enabled`: effective `Active` when the release is staged here, else `Pending`.
+    Enable,
+    /// Desired `Disabled`, effective `Disabled`.
+    Disable,
+}
+
+/// The change request: the installation (from the route's path) and the verb.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallationChange {
+    pub install: InstallationId,
+    pub verb: InstallationVerb,
+}
+
+/// What the audit closure of a change is given: the installation as it stands after (its new generation, or the
+/// unchanged row) and its desired state before.
+pub struct InstallationChangeAudit<'a> {
+    pub installation: &'a TenantInstallation,
+    pub old_desired: DesiredState,
+}
+
+/// A change's committed outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallationChanged {
+    pub install: InstallationId,
+    /// The installation's generation after: one above the current one when it changed, else the current one; on a
+    /// replay, the first commit's.
+    pub generation: u64,
+    /// `true`: a new generation was written.
+    pub changed: bool,
+    /// The T2 event's position (partition 0, its seq); on a replay the first commit's.
+    pub audit_seq: u64,
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
+    pub replayed: bool,
+}
+
+/// `current`'s next generation for `verb`, or `None` when `current` already is there (module docs). `staged`: the
+/// installation's release is staged on this node.
+///
+/// # Errors
+/// - `MGT_FIELD_INVALID`: an enable of an installation with a revocation floor.
+/// - `MD_VALUE_MALFORMED`: the generation is exhausted.
+pub fn next_installation(
+    current: &TenantInstallation,
+    verb: InstallationVerb,
+    staged: bool,
+) -> Result<Option<TenantInstallation>, MdError> {
+    let (desired, effective) = match verb {
+        InstallationVerb::Enable => {
+            // SEAM-16 INV-EXT-13: (SEAM-17 INV-MGT-51) a revoked installation is never revived by an enable; refused
+            // before the no-op, so a revoked installation that still reads Enabled is refused too
+            if current.revocation_floor != 0 {
+                tracing::info!("tenant installation enable refused: the installation is revoked");
+                return Err(NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID).build());
+            }
+            // DEV-1 reconciler (S3.6 replaces it): Active only when the pinned release is staged on this node
+            let effective = if staged {
+                EffectiveState::Active
+            } else {
+                EffectiveState::Pending
+            };
+            (DesiredState::Enabled, effective)
+        }
+        // SEAM-16 INV-EXT-12: a disable needs no release, staging or worker
+        InstallationVerb::Disable => (DesiredState::Disabled, EffectiveState::Disabled),
+    };
+    let same_effective = match verb {
+        InstallationVerb::Enable => current.effective_state == effective as u32,
+        // a disabled installation stays as it is, whatever its summary reads
+        InstallationVerb::Disable => true,
+    };
+    if current.desired_state == desired as u32 && same_effective {
+        return Ok(None);
+    }
+    let generation = current
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| malformed("the installation generation is exhausted"))?;
+    Ok(Some(TenantInstallation {
+        generation,
+        desired_state: desired as u32,
+        effective_state: effective as u32,
+        ..current.clone()
+    }))
+}
+
+/// Enables or disables `req.install` of the scope's tenant (module docs), or answers the first outcome of a replay.
+/// `audit` builds the encoded SEAM-18 event of the change, and its 16-byte event ID.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `InstallationAdmin` scope whose actor is `idem.actor`.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0.
+/// - `ERR_CONCEALED_NOT_FOUND`: the owner check fails, or the tenant has no such installation (absent or unreadable).
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`; (enable) `MGT_FIELD_INVALID` from [`next_installation`]; nothing is written.
+/// - `TEL_AUDIT_RESERVE_FULL` and the append's other refusals (`audit_t2::append_admin_audit`).
+/// - `MD_VALUE_MALFORMED` (the audit closure, an exhausted generation), `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT`, the
+///   store's class.
+pub async fn change_tenant_installation<A, F>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: InstallationChange,
+    idem: &InstallationIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    audit: F,
+) -> Result<InstallationChanged, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+    F: FnOnce(&InstallationChangeAudit<'_>) -> Result<(Vec<u8>, [u8; 16]), MdError> + Send,
+{
+    // SEAM-03 INV-MD-02: only the grant's scope, with its own reconcile identity and the dispatch's actor
+    if scope.purpose() != ScopePurpose::InstallationAdmin
+        || scope.self_marked_commit().is_none()
+        || scope.profile_actor() != Some(&idem.actor)
+    {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    if idem.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match stage_change(&mut txn, scope, req, idem, staging, audit).await {
+        // the commit is self-marked (the scope's CommitId): no marker row
+        Ok(c) if !c.replayed => txn.commit(None).await.map(|_| c),
+        Ok(c) => {
+            let _ = txn.rollback().await;
+            Ok(c)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn stage_change<T: GuardedTxn + Send, F>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    req: InstallationChange,
+    idem: &InstallationIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    audit: F,
+) -> Result<InstallationChanged, MdError>
+where
+    F: FnOnce(&InstallationChangeAudit<'_>) -> Result<(Vec<u8>, [u8; 16]), MdError> + Send,
+{
+    let op = match req.verb {
+        InstallationVerb::Enable => "enable",
+        InstallationVerb::Disable => "disable",
+    };
+    // SEAM-14 INV-AUZ-62: the tenant root only, first, before the installation is read
+    owner_check(txn, scope, idem).await?;
+    let key = AdminIdempotencyKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request (the binding
+    // digest covers the operation and the path, so a create's key never answers an enable)
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        let r = prior.record.0;
+        if r.binding_digest.as_slice() != idem.binding_digest {
+            return Err(NvStxError::builder(err::ERR_IDEMPOTENCY_KEY_REUSED).build());
+        }
+        let (Some(install), Some(generation), Ok(audit_event_id)) = (
+            <[u8; 16]>::try_from(r.resource_id.as_slice())
+                .ok()
+                .and_then(|b| InstallationId::from_bytes(b).ok()),
+            r.etag_revision.filter(|g| *g >= 1),
+            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+        ) else {
+            return Err(malformed(
+                "idempotency record names no installation and generation",
+            ));
+        };
+        return Ok(InstallationChanged {
+            install,
+            generation,
+            changed: false,
+            audit_seq: r.audit_commit_order,
+            audit_event_id,
+            replayed: true,
+        });
+    }
+    let fault = |e: MdError| {
+        if crate::plugin_binding::record_fault(&e) {
+            concealed()
+        } else {
+            e
+        }
+    };
+    let ik = TenantInstallationKey {
+        install: req.install,
+    };
+    // SEAM-03 INV-MD-02: the one row of the scope's own tenant, locked: a concurrent change conflicts with this commit
+    let Some(current) = txn
+        .get_for_update::<TenantInstallation>(&ik)
+        .await
+        .map_err(fault)?
+    else {
+        tracing::info!(
+            op,
+            "tenant installation change refused: no such installation"
+        );
+        return Err(concealed());
+    };
+    let release = current
+        .record
+        .release()
+        .ok_or_else(|| malformed("tenant installation release_digest is not 32 bytes"))?;
+    let old_desired =
+        DesiredState::try_from(i32::try_from(current.record.desired_state).unwrap_or(-1))
+            .map_err(|_| malformed("tenant installation desired_state is malformed"))?;
+    let next = next_installation(&current.record, req.verb, staging.staged_here(&release))?;
+    let changed = next.is_some();
+    let after = match next {
+        None => current.record,
+        Some(n) => {
+            // SEAM-03 INV-MD-02: replaced only by compare-and-set at the revision read above
+            txn.put_if_revision(&ik, &n, Some(current.revision))?;
+            n
+        }
+    };
+    // SEAM-18 INV-TEL-02: the change's T2 event commits with it or not at all, a request that changed nothing too
+    let (event, audit_event_id) = audit(&InstallationChangeAudit {
+        installation: &after,
+        old_desired,
+    })?;
+    let AdminAuditPosition { seq, .. } =
+        append_admin_audit(txn, scope, AdminAuditDraft::new(event)).await?;
+    let commit = scope
+        .self_marked_commit()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    // SEAM-20 INV-ERR-24: the outcome's idempotency record, same transaction, insert-if-absent
+    txn.put_if_revision(
+        &key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 200,
+            etag_revision: Some(after.generation),
+            commit_id: commit.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: 0,
+            // the T2 stream has no outbox position: the event's seq is its position
+            audit_commit_order: seq,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.install.as_bytes().to_vec(),
+            // a single-phase route: no stored answer body, a replay rebuilds it from the row
+            answer: Vec::new(),
+        }),
+        None,
+    )?;
+    tracing::info!(
+        op,
+        changed,
+        generation = after.generation,
+        audit.seq = seq,
+        "tenant installation change staged"
+    );
+    Ok(InstallationChanged {
+        install: req.install,
+        generation: after.generation,
+        changed,
         audit_seq: seq,
         audit_event_id,
         replayed: false,

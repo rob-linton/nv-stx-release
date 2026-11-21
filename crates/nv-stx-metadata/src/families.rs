@@ -138,7 +138,8 @@ mod table;
 /// NodeMdCapabilities `0x23`; 144 with S6.23 (b2)'s namespace UnstampedDeleteMark `0x1C` and infrastructure
 /// DeleteMarkFloor `0x24`; 145 with S4.2-C's administrative SystemFirstGrant `0x2C`; 146 with S4.19's UsageDelta
 /// `0x64`; 147 with S4.2-D's administrative SystemRoot `0x2D`; 148 with S6.23 MAJOR-B's namespace HeldKeyMarker `0x1D`;
-/// 149 with OQ-D0-17 (B) slice 3's infrastructure MetaRollLease `0x25`).
+/// 149 with OQ-D0-17 (B) slice 3's infrastructure MetaRollLease `0x25`; 150 with S3.6 slice 1b's administrative
+/// NamespaceNameIndex `0x2E`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -386,7 +387,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 149);
+        assert_eq!(all().len(), 150);
         assert_eq!(
             lookup(Domain::Namespace, 0x1D).unwrap().name,
             "HeldKeyMarker"
@@ -394,6 +395,10 @@ mod tests {
         assert_eq!(
             lookup(Domain::Infrastructure, 0x25).unwrap().name,
             "MetaRollLease"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2E).unwrap().name,
+            "NamespaceNameIndex"
         );
         assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(

@@ -146,9 +146,14 @@ struct DocaDevice {
 
 // ---------------------------------------------------------------- task 2b-ii: the EC engine (plan E2-E5)
 
-// The raw-matrix byte order DOCA expects is a vendor fact to qualify on the card (2b-card); RowMajorByRedundancy is
-// the assumption, and the card run switches it here if DOCA's output does not match codec::ec_encode.
-constexpr doca_ec::MatrixLayout kMatrixLayout = doca_ec::MatrixLayout::RowMajorByRedundancy;
+// The raw-matrix byte order doca_ec_matrix_create_from_raw reads is column-major by data (out[c * m + r] = P[r][c]).
+// Observed on one BF3 development card, DOCA 3.5.0098 only (card row 50s09-r2, 21 November 2026, EC VERDICT
+// TRANSPOSED): with the matrix sent RowMajorByRedundancy, the device's parity equalled the parity under the transposed
+// reading in 4 of 4 m >= 2 encode cases, and the 2 m = 1 cases (where both orders coincide) matched codec::ec_encode.
+// Decode builds its recover matrix from this same coding matrix (doca_ec_matrix_create_recover), so this one constant
+// serves both directions; that row ran recover only at m = 1, so decode at m >= 2 is still to qualify on the card.
+// Another DOCA release must be re-qualified, not assumed.
+constexpr doca_ec::MatrixLayout kMatrixLayout = doca_ec::MatrixLayout::ColumnMajorByData;
 
 // One submitted task's DOCA objects. Created in submit (allocation is allowed there), released in progress after
 // the completion, never in a callback (INV-FFI-19).

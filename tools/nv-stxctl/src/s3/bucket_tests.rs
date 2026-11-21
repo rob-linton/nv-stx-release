@@ -92,7 +92,7 @@ fn call(op: BucketOp, bucket: Option<&str>, port: u16, ca: PathBuf, creds: PathB
         port,
         sni: NAME.to_owned(),
         ca,
-        credentials: creds,
+        credentials: creds.into(),
         bucket: bucket.map(str::to_owned),
         op,
         json: false,

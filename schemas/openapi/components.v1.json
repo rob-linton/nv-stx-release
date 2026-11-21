@@ -2520,6 +2520,26 @@
           "secret_status": { "type": "string", "enum": ["already_delivered"] }
         }
       },
+      "TenantUserS3CredentialRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke (S3.6 slice 4, API-B03; SEAM-03 owner ruling 14a Q2): the namespace of the path's tenant the credential is for. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialRevoked": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The revoked S3 credential of a tenant user (S3.6 slice 4, API-B03; SEAM-14 owner rulings Q1 as amended and Q4). The same answer for a credential that was already revoked; no secret is ever returned",
+        "required": ["credential_id", "access_key_id", "state"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "state": { "type": "string", "enum": ["revoked"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -2549,6 +2569,26 @@
           "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
           "name": { "type": "string", "minLength": 1, "maxLength": 63 },
           "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantNamespaceCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/namespaces (S3.6 slice 1b, API-B14; SEAM-03 NamespaceOwnership 0x02 and NamespaceNameIndex 0x2E): the new namespace's name, the SEAM-02 §3.3 NamespaceName (the TenantName rule: lowercase, never folded), unique within the tenant. The tenant is the path's only (a body naming a tenant is refused); the namespace ID is drawn by the storage kernel, never by the client",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      },
+      "TenantNamespaceCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace as created (S3.6 slice 1b, API-B14): its ID, the ID of the tenant that owns it (the path's) and its name",
+        "required": ["namespace_id", "tenant_id", "name"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 }
         }
       },
       "KeyRewrapStep": {
@@ -2722,6 +2762,42 @@
           "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
         }
       },
+      "PluginBindingConfigOptionsQuery": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries (S2.9 G3, API-B29; SEAM-17 §3.16.7 bounds, as nv_stx_extension::rpc::callback::OptionsQuery builds them): every member is optional and an empty body is {}. draft maps field IDs (1-128 bytes, no control character) to draft values, at most 16 KiB of field IDs and compact JSON text in all; only the options callback's declared dependencies are sent to it (the admitted descriptor profile declares none yet). search is at most 128 characters with no control character; cursor is a next_cursor an earlier page answered (1-512 printable ASCII bytes); page_size is 1-200, default 100. Anything else, or an unknown member, is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "draft": { "type": "object" },
+          "search": { "type": "string", "maxLength": 128 },
+          "cursor": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[ -~]+$" },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 }
+        }
+      },
+      "PluginBindingConfigOptionsPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One page of a plugin binding field's dynamic choices (S2.9 G3, API-B29; SEAM-17 §3.16.7, PCFG §3 L72), as the pinned release's options callback answered it and the broker accepted it: options in the callback's order, at most the query's page_size, each value distinct (value and label 1-256 bytes without control characters; available says whether the caller may choose it now, and reason, at most 256 bytes, why not, present only when stated); next_cursor the cursor of the next page, null on the last; options_revision the option set's revision as a JSON decimal string, present only when the callback stated one",
+        "required": ["options", "next_cursor"],
+        "properties": {
+          "options": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label", "available"],
+              "properties": {
+                "value": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "available": { "type": "boolean" },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+              }
+            }
+          },
+          "next_cursor": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+          "options_revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "PluginBindingView": {
         "type": "object",
         "additionalProperties": false,
@@ -2771,6 +2847,16 @@
         "type": "object",
         "additionalProperties": false,
         "description": "A tenant installation as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["installation_id", "generation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantInstallationChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant installation after an enable or disable (S2.7 task 3 lend, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the installation already was in the asked state. A replay of the same request answers the same body",
         "required": ["installation_id", "generation"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3069,6 +3155,26 @@
           "etag": { "type": "string" }
         }
       },
+      "BucketOwnershipTransfer": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A bucket ownership transfer within the bucket's namespace (S4.19 T3, API-B05; SEAM-21 §3.10, owner-only slice): the principal that becomes the bucket's owner, an Active principal of the caller's tenant with membership in the namespace. Any other member is malformed",
+        "required": ["new_owner_principal_id"],
+        "properties": {
+          "new_owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BucketOwnershipTransferred": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed (or replayed) bucket ownership transfer (S4.19 T3, API-B05): the bucket, its new owner and the ETag of the bucket's new policy generation. A replay under the same Idempotency-Key answers the same bytes",
+        "required": ["bucket_id", "owner_principal_id", "etag"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "owner_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "etag": { "type": "string" }
+        }
+      },
       "UserLimitsPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -3278,6 +3384,27 @@
             }
           },
           "more": { "type": "boolean" }
+        }
+      },
+      "KeyChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (S4.14; SEAM-22 §3.19 ops 0x0220 RotateKey and 0x0222 RevokeKey): the change nv-stx-kms committed for this request, or committed earlier for the same Idempotency-Key (SEAM-22 RequestDedup), with the KMS audit index of that entry as a decimal string. The lineage's versions after the change are what GET /v1/namespaces/{namespace_id}/keys/{key_id} answers",
+        "required": ["key_id", "change", "audit_index"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "change": { "type": "string", "enum": ["rotated", "revoked"] },
+          "audit_index": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "KeyRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke (S4.14; SEAM-22 §3.19 op 0x0222, RevokeKeyBody): the version to revoke, a u64 decimal string, and a SEAM-22 §3.11 reason (codes 1..7; billing and licensing are no reason to revoke, INV-KMS-21)",
+        "required": ["version", "reason"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "reason": { "type": "string", "enum": ["security_incident", "key_compromised", "admission_revoked", "namespace_suspended", "member_removed", "policy_change", "operator_request"] }
         }
       },
       "IngressGroupView": {
@@ -3608,6 +3735,81 @@
           "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
           "objects_published": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "objects_total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "RestoreCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/restores (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): the backup policy of this namespace whose checkpoint is restored; selector {\"latest\": {}} (the latest accepted checkpoint) or {\"seq\": \"N\"} (decimal string, >= 1); target_mode replace or rollback; scope namespace (the only scope served); the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material); allow_unsealed false or absent (true is not served). At most 1024 bytes; unknown members are refused",
+        "required": ["policy_id", "selector", "target_mode", "scope", "trust_anchor"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "selector": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "latest": { "type": "object", "additionalProperties": false, "properties": {} },
+              "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+            }
+          },
+          "target_mode": { "type": "string", "enum": ["replace", "rollback"] },
+          "scope": { "type": "string", "enum": ["namespace"] },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" },
+          "allow_unsealed": { "type": "boolean" }
+        }
+      },
+      "RestoreCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A restore just planned (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): its ID and state, planned or failed (a failed plan's code is in the restore's view)",
+        "required": ["restore_id", "state"],
+        "properties": {
+          "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["planned", "failed"] }
+        }
+      },
+      "RestoreView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint"],
+        "properties": {
+          "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["planning", "planned", "validated", "staging", "staged", "verified", "promoting", "completed", "failed", "aborted"] },
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["policy_id", "seq"],
+            "properties": {
+              "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+              "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+              "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+              "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          },
+          "mode": { "type": "string", "enum": ["replace", "rollback"] },
+          "plan_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "failure": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {
+              "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
+            }
+          },
+          "dependencies": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["missing_plugins", "missing_keys", "unsupported_schemas"],
+            "properties": {
+              "missing_plugins": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "missing_keys": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "unsupported_schemas": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } }
+            }
+          },
+          "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
         }
       },
       "BackupPolicyVerify": {

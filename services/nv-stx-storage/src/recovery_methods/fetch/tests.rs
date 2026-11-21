@@ -492,11 +492,16 @@ fn c8_deny_out_of_order_offsets_caps_oversize_a_fence_and_development_off() {
     let r2 = record_ref(&*mac, &ATTEMPT, T, &[0x78; 16], &row_key([0x78; 16], 2));
     assert_eq!(fetch(&m, &r2, 0, CHUNK), Err(err::ERR_LIMIT_EXCEEDED));
     assert_eq!(served(&m).0, 1);
-    // a lease fenced at the read: ERR_SNAPSHOT_EXPIRED and the attempt ends (never a newer snapshot)
+    // a lease fenced at the read: BAK_SNAPSHOT_FENCED (S4.18 T6-1b), the kernel abandons the attempt with that code
+    // (D-3a) and it ends (never a newer snapshot)
     let (m, r) = opened(port(|_| {}));
     *m.writer.fenced.lock().unwrap() = true;
-    assert_eq!(fetch(&m, &r, 0, CHUNK), Err(err::ERR_SNAPSHOT_EXPIRED));
+    assert_eq!(fetch(&m, &r, 0, CHUNK), Err(bak::BAK_SNAPSHOT_FENCED));
     assert!(m.attempts.get(&attempt()).is_none());
+    assert_eq!(
+        m.writer.writes(),
+        vec!["abandon BAK_SNAPSHOT_FENCED".to_string()]
+    );
     // V1: without the development switch, a distinct refusal before anything
     let (m, r) = opened(port(|f| f.no_development = true));
     assert_eq!(

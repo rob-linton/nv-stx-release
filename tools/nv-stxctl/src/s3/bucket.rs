@@ -68,10 +68,11 @@ use rustls::pki_types::ServerName;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange_capped, load_credentials, refused_exit, s3_code, sha256_hex,
-    sign_v4, uri_encode,
+    client_config, endpoint, exchange_capped, load_credentials_from, refused_exit, s3_code,
+    sha256_hex, sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, transport_exit};
+use crate::secrets::SecretSource;
 
 /// The usage lines.
 pub(crate) const USAGE: &str = "usage: nv-stxctl s3 bucket list <connection>\n       \
@@ -91,7 +92,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl s3 bucket list <connection>\n  
      Idempotency-Key: CP-021 reads none)\n       \
      <connection>: --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> [--output json]\n       \
      (a policy file holds 1 to 20480 bytes, a limits file 1 to 4096; --credentials: a 0600 file of access_key_id= and \
-     secret_access_key= lines)";
+     secret_access_key= lines; --credentials-ssm <parameter> for --credentials: the same lines through \
+     the default profile's ssm_helper on the operator host)";
 
 /// The largest bucket policy CP-021 accepts (`bucket::POLICY_BODY_MAX`, SEAM-14 §3.13: 20 KiB).
 pub(crate) const POLICY_MAX: usize = 20 * 1024;
@@ -244,7 +246,8 @@ pub(crate) struct BucketCall {
     pub(crate) port: u16,
     pub(crate) sni: String,
     pub(crate) ca: PathBuf,
-    pub(crate) credentials: PathBuf,
+    /// `--credentials <file>` or `--credentials-ssm <name>` (S2.19 slice 2).
+    pub(crate) credentials: SecretSource,
     /// The bucket; `None` for `list` only.
     pub(crate) bucket: Option<String>,
     pub(crate) op: BucketOp,
@@ -315,7 +318,14 @@ impl Verb {
     }
 }
 
-const COMMON: [&str; 5] = ["--endpoint", "--sni", "--ca", "--credentials", "--output"];
+const COMMON: [&str; 6] = [
+    "--endpoint",
+    "--sni",
+    "--ca",
+    "--credentials",
+    "--credentials-ssm",
+    "--output",
+];
 
 /// A canonical decimal (no sign, no leading zero but `0` itself) that fits a `u64`.
 fn canonical_u64(s: &str) -> Option<u64> {
@@ -335,11 +345,20 @@ fn count(s: &str, max: u32) -> Option<u32> {
         .filter(|n| (1..=max).contains(n))
 }
 
+/// [`parse_argv_with`] with no SSM helper.
+///
+/// # Errors
+/// A usage message; nothing is read or sent.
+#[cfg(test)]
+pub(crate) fn parse_argv(argv: &[&str]) -> Result<BucketCall, String> {
+    parse_argv_with(argv, None)
+}
+
 /// Parses `s3 bucket …`. No file is read: [`run`] reads a body file before any connection.
 ///
 /// # Errors
 /// A usage message; nothing is read or sent.
-pub(crate) fn parse_argv(argv: &[&str]) -> Result<BucketCall, String> {
+pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<BucketCall, String> {
     let (verb, rest) = match argv {
         ["s3", "bucket", "list", rest @ ..] => (Verb::List, rest),
         ["s3", "bucket", "create", rest @ ..] => (Verb::Create, rest),
@@ -496,7 +515,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<BucketCall, String> {
         port,
         sni: sni.to_owned(),
         ca: PathBuf::from(get("--ca")?),
-        credentials: PathBuf::from(get("--credentials")?),
+        credentials: super::credentials_source(
+            label,
+            find("--credentials"),
+            find("--credentials-ssm"),
+            helper,
+        )?,
         bucket,
         op,
         json,
@@ -1273,7 +1297,7 @@ pub(crate) fn run(
             return EXIT_USAGE;
         }
     };
-    let creds = match load_credentials(&c.credentials, owned) {
+    let creds = match load_credentials_from(&c.credentials, owned) {
         Ok(creds) => creds,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -1319,9 +1343,14 @@ pub(crate) fn run(
     }
 }
 
-/// `main`'s entry: parse, then run.
-pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match parse_argv(argv) {
+/// `main`'s entry: parse, then run; `helper` is the default profile's `ssm_helper` (S2.19 slice 2).
+pub(crate) fn cli(
+    argv: &[&str],
+    helper: Option<&Path>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match parse_argv_with(argv, helper) {
         Ok(c) => run(&c, &crate::remote::process_owns, out, err),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}\n{USAGE}");

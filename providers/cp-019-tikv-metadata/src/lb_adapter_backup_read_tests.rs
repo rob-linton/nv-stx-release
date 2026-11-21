@@ -301,6 +301,112 @@ fn s418_t21d3b_the_root_reads_its_own_checkpoint_and_nothing_else() {
     );
 }
 
+/// The RestoreRecord row `rd` (`[rd; 16]`) of policy [`POLICY`] in `s`, `Planned` at seq 1.
+fn put_restore(m: &mut MemPolicyStore, s: &NamespaceScope, rd: u8) {
+    use nv_stx_metadata::records::restore::{
+        RestoreDependenciesBody, RestoreRecordState, RestoreSelectorBody, SCOPE_NAMESPACE,
+        SELECTOR_LATEST, TARGET_REPLACE,
+    };
+    let restore = RestoreId::from_bytes([rd; 16]).unwrap();
+    let k = RestoreRecordKey { restore }.encode_in(s).unwrap();
+    let r = RestoreRecord {
+        restore_id: vec![rd; 16],
+        policy_id: vec![POLICY; 16],
+        dest_id: DEST.to_vec(),
+        repository_id: vec![0xB2; 16],
+        selector: Some(RestoreSelectorBody {
+            kind: SELECTOR_LATEST,
+            requested_seq: 0,
+        }),
+        resolved_seq: 1,
+        target_mode: TARGET_REPLACE,
+        scope: SCOPE_NAMESPACE,
+        trust_anchor_spki: vec![0x30; 91],
+        trust_anchor_sha256: vec![0xA5; 32],
+        checkpoint_id: vec![0xC1; 16],
+        manifest_digest: vec![0xD9; 32],
+        base_seq: 1,
+        plan_digest: vec![0x9D; 32],
+        state: RestoreRecordState::Planned as i32,
+        dependencies: Some(RestoreDependenciesBody::default()),
+        requested_by: vec![OWNER; 16],
+        ..RestoreRecord::default()
+    };
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(s, &k, &r).unwrap(),
+    );
+}
+
+fn restore_ask(who: u8, rd: u8) -> RestoreAsk {
+    RestoreAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        principal_state_generation: PSG,
+        restore: RestoreId::from_bytes([rd; 16]).unwrap(),
+    }
+}
+
+fn get_restore(m: &MemPolicyStore, a: &RestoreAsk) -> Result<Option<RestoreRecord>, MdError> {
+    let fx = fixture(None, true);
+    run(read_restore(m, &&fx, a))
+}
+
+/// S4.18 T4-1b (`metadata.restore.get`, SEAM-14 condition (3)). ALLOW: the tenant's root reads its namespace's restore
+/// as stored. DENY, each the one concealed `None`: a member who is not the root, a stale session generation, a restore
+/// of namespace B asked in A, an unknown restore ID. A foreign tenant's namespace (no stand-in here) reads nothing and
+/// fails closed `AUZ_DEPENDENCY_UNAVAILABLE`; quorum loss is `MD_QUORUM_UNAVAILABLE`.
+#[test]
+fn t41_read_restore_deny_non_owner_foreign_unknown() {
+    let mut m = world();
+    put_restore(&mut m, &ns_a(), 0xD1);
+    put_restore(&mut m, &crate::test_doubles::backup_read::ns_b(), 0xD2);
+    // ALLOW: the owner reads its own restore
+    let r = get_restore(&m, &restore_ask(OWNER, 0xD1)).unwrap().unwrap();
+    assert_eq!((r.restore_id, r.resolved_seq), (vec![0xD1; 16], 1));
+    // DENY: a non-owner and a stale session, concealed
+    assert!(
+        get_restore(&m, &restore_ask(OTHER, 0xD1))
+            .unwrap()
+            .is_none()
+    );
+    let stale = RestoreAsk {
+        principal_state_generation: PSG + 1,
+        ..restore_ask(OWNER, 0xD1)
+    };
+    assert!(get_restore(&m, &stale).unwrap().is_none());
+    // DENY: another namespace's restore and an unknown ID, concealed alike
+    assert!(
+        get_restore(&m, &restore_ask(OWNER, 0xD2))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        get_restore(&m, &restore_ask(OWNER, 0xD3))
+            .unwrap()
+            .is_none()
+    );
+    // DENY: a foreign tenant's namespace (this card holds no authority for it) reads nothing
+    let foreign = RestoreAsk {
+        scope: NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x77; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..restore_ask(OWNER, 0xD1)
+    };
+    assert_eq!(
+        get_restore(&m, &foreign).unwrap_err().code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    m.set_down(true);
+    assert_eq!(
+        get_restore(&m, &restore_ask(OWNER, 0xD1))
+            .unwrap_err()
+            .code(),
+        md::MD_QUORUM_UNAVAILABLE
+    );
+}
+
 fn source_ask(who: u8) -> ImportSourceAsk {
     ImportSourceAsk {
         scope: ns_a(),
@@ -615,5 +721,80 @@ fn a_backup_write_target_is_the_namespaces_own_loopback_bucket_only() {
         |_| BucketName::new(BUCKET_NAME).ok(),
     ))
     .unwrap_err();
+    assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+}
+
+/// The BackupState row of policy `policy` in `s`, accepted at `seq` (`None`: no accepted checkpoint yet).
+fn put_state(m: &mut MemPolicyStore, s: &NamespaceScope, policy: u8, seq: Option<u64>) {
+    use nv_stx_metadata::records::backup_state::{AcceptedRefBody, BarrierBody};
+    let k = BackupStateKey {
+        policy: crate::test_doubles::backup_read::policy_id(policy),
+    }
+    .encode_in(s)
+    .unwrap();
+    let st = BackupState {
+        policy_id: vec![policy; 16],
+        accepted: seq.map(|seq| AcceptedRefBody {
+            seq,
+            barrier: Some(BarrierBody {
+                barrier_ts: 77,
+                partitions: 1,
+                last_order: vec![0],
+            }),
+            manifest_digest: vec![0x4D; 32],
+            accepted_commit_ts: 9,
+        }),
+        ..BackupState::default()
+    };
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(s, &k, &st).unwrap(),
+    );
+}
+
+fn get_source(m: &MemPolicyStore, a: &PolicyAsk) -> Result<Option<RestoreSourceView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_restore_source(m, &&fx, a))
+}
+
+/// S4.18 T4-1c (`metadata.restore.create`, the SEAM-14 condition (1)). ALLOW: the tenant's root reads its own policy's
+/// repository and destination and its latest accepted sequence (none before the first acceptance). DENY, each the one
+/// concealed `None` with no BackupState read for the caller: another namespace's policy asked in A, an unknown policy,
+/// a member who is not the root, a stale session. FAIL CLOSED: no stand-in is `AUZ_DEPENDENCY_UNAVAILABLE`.
+#[test]
+fn s418_t41_the_restore_source_is_the_owners_own_policy_and_accepted_seq() {
+    let mut m = world();
+    let v = get_source(&m, &policy_ask(OWNER, POLICY)).unwrap().unwrap();
+    assert_eq!(
+        (v.policy.dest_id, v.policy.repository),
+        (DEST, repository())
+    );
+    assert_eq!(v.accepted_seq, None);
+    put_state(&mut m, &ns_a(), POLICY, Some(5));
+    let v = get_source(&m, &policy_ask(OWNER, POLICY)).unwrap().unwrap();
+    assert_eq!(v.accepted_seq, Some(5));
+    let b = crate::test_doubles::backup_read::ns_b();
+    crate::test_doubles::backup_read::put_policy(&mut m, &b, 0xB3, DEST_B, 0xB2);
+    put_state(&mut m, &b, 0xB3, Some(8));
+    assert!(get_source(&m, &policy_ask(OWNER, 0xB3)).unwrap().is_none());
+    assert!(get_source(&m, &policy_ask(OWNER, 0xB4)).unwrap().is_none());
+    assert!(
+        get_source(&m, &policy_ask(OTHER, POLICY))
+            .unwrap()
+            .is_none()
+    );
+    let stale = PolicyAsk {
+        principal_state_generation: PSG + 1,
+        ..policy_ask(OWNER, POLICY)
+    };
+    assert!(get_source(&m, &stale).unwrap().is_none());
+    let unknown_ns = PolicyAsk {
+        scope: NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x24; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..policy_ask(OWNER, POLICY)
+    };
+    let e = get_source(&m, &unknown_ns).unwrap_err();
     assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
 }

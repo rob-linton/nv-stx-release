@@ -3,9 +3,12 @@
 // and computes EC and decompress results with the shim's reference codec.
 //
 // What it proves: the engine's control flow (setup, buffers, submit, completion, reap, fence, teardown, error paths)
-// through the real backend glue. What it does NOT prove: anything about DOCA's arithmetic, matrix layout or recover
-// rule. It interprets the raw matrix as RowMajorByRedundancy and assumes the surviving parity blocks are the
-// lowest-numbered ones, which are the shim's own assumptions (plan §1), so byte equality here is not vendor evidence.
+// through the real backend glue, and that the backend hands DOCA the raw matrix in the byte order the card showed.
+// It interprets the raw matrix as DOCA 3.5.0098 was observed to (ColumnMajorByData, P[r][c] = raw[c * m + r]: card
+// row 50s09-r2, 21 November 2026, EC VERDICT TRANSPOSED), so an encode through the backend equals codec::ec_encode
+// only when the backend sends that layout. What it does NOT prove: anything about DOCA's arithmetic or recover rule.
+// It assumes the surviving parity blocks are the lowest-numbered ones, the shim's own assumption (plan §1), and a
+// recover computes with codec::ec_decode, so byte equality there is not vendor evidence.
 // Decompress (S0.9 PR B) decodes LZ4 block and raw DEFLATE with codec::, so it says nothing about DOCA's framing
 // (OD-FFI-15) or its output-length reporting: those are the card KATs' to prove.
 // Linked only into test executables (CMake target nvstx_doca_engine_tests); never into libnvstx_nvidia_shim.so.
@@ -33,6 +36,7 @@
 namespace {
 fake_doca::Controls g_controls;
 int g_live_buffers = 0, g_live_tasks = 0, g_devices_opened = 0, g_live_mmaps = 0, g_live_contexts = 0;
+std::vector<uint8_t> g_last_raw;  // the bytes of the last doca_ec_matrix_create_from_raw call
 }  // namespace
 
 namespace fake_doca {
@@ -43,6 +47,7 @@ int live_tasks() noexcept { return g_live_tasks; }
 int devices_opened() noexcept { return g_devices_opened; }
 int live_mmaps() noexcept { return g_live_mmaps; }
 int live_contexts() noexcept { return g_live_contexts; }
+const std::vector<uint8_t> &last_raw_matrix() noexcept { return g_last_raw; }
 }  // namespace fake_doca
 
 struct doca_devinfo {
@@ -94,7 +99,7 @@ struct doca_ctx {
 };
 struct doca_ec_matrix {
   uint32_t k = 0, m = 0;
-  std::vector<uint8_t> raw;           // coding: m x k, row-major by redundancy (the fake's assumption)
+  std::vector<uint8_t> raw;           // coding: k x m, column-major by data (P[r][c] = raw[c * m + r], as on the card)
   std::vector<uint32_t> missing;      // recover: the missing data indices, ascending
   const doca_ec_matrix *coding = nullptr;
 };
@@ -186,7 +191,7 @@ bool run(doca_task *t) {
       auto *o = const_cast<doca_buf *>(out[r]);
       for (size_t b = 0; b < block; ++b) {
         uint8_t acc = 0;
-        for (uint32_t c = 0; c < k; ++c) acc ^= nvstx::codec::gf_mul(coding->raw[r * k + c], in[c]->data[b]);
+        for (uint32_t c = 0; c < k; ++c) acc ^= nvstx::codec::gf_mul(coding->raw[c * m + r], in[c]->data[b]);
         o->data[b] = acc;
       }
       o->data_len = block;
@@ -472,6 +477,7 @@ doca_error_t doca_ec_matrix_create_from_raw(struct doca_ec *, uint8_t *data, siz
   (*matrix)->k = static_cast<uint32_t>(k);
   (*matrix)->m = static_cast<uint32_t>(m);
   (*matrix)->raw.assign(data, data + k * m);
+  g_last_raw = (*matrix)->raw;
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ec_matrix_create_recover(struct doca_ec *, const struct doca_ec_matrix *coding,

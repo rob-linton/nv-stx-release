@@ -1650,6 +1650,163 @@ fn s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal() {
     );
 }
 
+/// `POST /v1/tenants/{tenant}/namespaces` (S3.6 slice 1b) with `bearer` and the body `{"name":"photos"}`.
+fn namespace_post(tenant: [u8; 16], bearer: Option<&str>) -> Vec<u8> {
+    let body = r#"{"name":"photos"}"#;
+    let tenant = nv_stx_types::id::TenantId::from_bytes(tenant)
+        .unwrap()
+        .to_text();
+    let auth = bearer.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "POST /v1/tenants/{tenant}/namespaces HTTP/1.1\r\nhost: node\r\n{auth}idempotency-key: {KEY}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Storage's Metadata role for the namespace create: 201, the new NamespaceOwnership (namespace `0x52..`, the chain's
+/// tenant), revision 1 and the System stream's T2 audit reference.
+fn namespace_storage() -> Answer {
+    Arc::new(|req: &DispatchRequest| {
+        use nv_stx_metadata::records::namespace_create::{
+            NAMESPACE_OWNERSHIP_ACTIVE, NamespaceOwnership,
+        };
+        use nv_stx_telemetry::audit::proto::{
+            AuditRef, AuditStreamRef, HeadPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+            audit_ref::Position,
+        };
+        let body = NamespaceOwnership {
+            namespace_id: vec![0x52; 16],
+            tenant_id: req
+                .target_chain
+                .first()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+            created_unix_ms: 1_800_000_000_000,
+            state: NAMESPACE_OWNERSHIP_ACTIVE,
+        };
+        DispatchResponse {
+            status: 201,
+            body: body.encode_to_vec(),
+            etag_revision: Some(1),
+            audit_ref: AuditRef {
+                stream: Some(AuditStreamRef {
+                    scope: Some(TelemetryScope {
+                        kind: Tel::System as i32,
+                        ..TelemetryScope::default()
+                    }),
+                    stream_kind: StreamKind::T2 as i32,
+                    partition: vec![0, 0],
+                }),
+                event_id: vec![0xae; 16],
+                position: Some(Position::Head(HeadPosition { seq: 1 })),
+            }
+            .encode_to_vec(),
+        }
+    })
+}
+
+/// S3.6 slice 1b: `POST /v1/tenants/{tenant_id}/namespaces` through the real listener and a real CP-023 session. DENY
+/// (unauthenticated): no token and a refresh token are each the 401 `AUZ_TOKEN_INVALID` before any SCC session is
+/// opened. DENY: a valid cluster session of a tenant-home principal naming its own tenant is 403 `AUZ_DENIED` with only
+/// the resolve dispatched. ALLOW: a system principal's session reaches CP-023, which relays
+/// `metadata.tenant.namespace.create` on the chain `[Tenant(the path's tenant)]` carrying the name only, and storage's
+/// 201 becomes `{namespace_id, tenant_id, name}`.
+#[test]
+fn s36b_the_namespace_create_needs_a_cluster_token_and_a_system_principal() {
+    use nv_stx_types::principal::PrincipalHome;
+    const PATH_TENANT: [u8; 16] = [0x63; 16];
+    let tok = access();
+    // DENY: unauthenticated
+    let d = tmp("cluster-ns-unauth");
+    let (h, seen) = routed_host_on(
+        &d.0,
+        56,
+        resolve_homed(&tok, PrincipalHome::System),
+        namespace_storage(),
+    );
+    let refresh = token::issue(TokenKind::Refresh).unwrap();
+    for auth in [None, Some(format!("Bearer {}", refresh.text()))] {
+        let (status, _, body) = ask_on(
+            &h,
+            Authority::Cluster,
+            &namespace_post(PATH_TENANT, auth.as_deref()),
+        );
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (401, "AUZ_TOKEN_INVALID"),
+            "{auth:?}: {body}"
+        );
+    }
+    assert_eq!((seen.dials(), seen.packets()), (0, 0));
+    // DENY: a tenant-home principal, on its own tenant
+    let d = tmp("cluster-ns-home");
+    let home = nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap();
+    let (h, seen) = routed_host_on(
+        &d.0,
+        57,
+        resolve_homed(&tok, PrincipalHome::Tenant(home)),
+        namespace_storage(),
+    );
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &namespace_post(HOME_TENANT, Some(&bearer)),
+    );
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (403, "AUZ_DENIED"),
+        "{body}"
+    );
+    {
+        let d = seen.dispatches.lock().unwrap();
+        assert_eq!(d.len(), 1, "only the resolve");
+        assert_eq!(d[0].2.operation, OP_SESSION_RESOLVE);
+    }
+    // ALLOW: a system principal
+    let d = tmp("cluster-ns-system");
+    let (h, seen) = routed_host_on(
+        &d.0,
+        58,
+        resolve_homed(&tok, PrincipalHome::System),
+        namespace_storage(),
+    );
+    let (status, _, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &namespace_post(PATH_TENANT, Some(&bearer)),
+    );
+    assert_eq!(status, 201, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        v["namespace_id"],
+        nv_stx_types::id::NamespaceId::from_bytes([0x52; 16])
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(
+        v["tenant_id"],
+        nv_stx_types::id::TenantId::from_bytes(PATH_TENANT)
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(v["name"], "photos");
+    let d = seen.dispatches.lock().unwrap();
+    let inner = d
+        .iter()
+        .find(|(_, _, r)| r.operation == "metadata.tenant.namespace.create")
+        .expect("the inner create reached storage");
+    assert_eq!(inner.2.target_chain.len(), 1);
+    assert_eq!(inner.2.target_chain[0].id, PATH_TENANT.to_vec());
+    let sent = nv_stx_metadata::records::namespace_create::NamespaceCreateRequest::decode(
+        inner.2.body.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(sent.name, "photos");
+}
+
 // S4.21: the racks snapshot route through the real listeners
 #[path = "racks.rs"]
 mod racks;

@@ -1138,6 +1138,11 @@ unavailable\",\"status\":503,\"code\":\"dependency_unavailable\",\"detail_code\"
     }
 }
 
+/// S2.19 slice C18: `user create`, `namespace keys list|show` and `racks sessions create` (their own file, with this
+/// module's TLS fixture and helpers).
+#[path = "../c18_tests.rs"]
+mod c18_tests;
+
 const PR: &str = "pr_0000000000000000000000000z";
 const RB: &str = "rb_00000000000000000000000001";
 
@@ -2578,3 +2583,8 @@ mod limits_tests;
 /// fixture and helpers).
 #[path = "../settings_tests.rs"]
 mod settings_tests;
+
+/// S2.19 slice C17: `plugins installations list`, `tenant plugin-installations create|list|show` and `namespace backups
+/// create|show` (their own file, with this module's TLS fixture and helpers).
+#[path = "../c17_tests.rs"]
+mod c17_tests;
