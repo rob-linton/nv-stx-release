@@ -819,6 +819,10 @@ pub enum HelperAction {
     ResetDevWorkspace { workspace: WorkspaceId },
     /// `launch_debugger`: retired by operator ruling q78 (9 November 2026); refused with `ERR_UNSUPPORTED`; never reused (`RETIRED_VERBS`).
     RemoveRelease { artifact: ArtifactDigest }, // refused while any process maps it (§3.17)
+    /// Plugin release withdraw (§3.17; ruling of 20 November 2026): bound to the `removed` plugin `0x8032` record of the
+    /// last live installation of `artifact`; writes the marker `releases-withdrawn/<hex>` beside `releases/`, never
+    /// inside it (`nv_stx_config::helper`, `HelperAction::WithdrawRelease`).
+    WithdrawRelease { artifact: ArtifactDigest },
 }
 
 /// SEAM-26 §3.8 ownership claim: meaning SEAM-26, Rust declaration and JSON schema this seam. It is built only from L0
@@ -2093,6 +2097,34 @@ it, or any `active` link names it; then it is removed under the staging/cache ca
 never frees an active executable mapping or in-flight transfer [ARCH] (DIST §4 L119). The framework retains no
 obsolete versions for historical data [ARCH] (MKT §16 L718; MVP §20 L1448).
 
+Plugin release withdraw [PROPOSED] (ruling of 20 November 2026, (i)-(iv) with amendments A-C, nv-stx3; as built by
+#3432):
+
+- **The request.** When the agent removes the last live plugin installation of an artifact, it journals a
+  `WithdrawRelease` bound to the `removed` `0x8032` record, as `InstallRelease` is bound to an installed one
+  (`services/nv-stx-agent/src/mgmt/installations.rs:2060`, `:2211`). The helper accepts it only for a `removed`
+  plugin record whose artifact equals the request's (i) (`services/nv-stx-agent/src/bin/nv-stx-helper/withdraw.rs:76`).
+- **(A) The marker.** The helper writes the empty marker `releases-withdrawn/<hex>` beside `releases/`, under the
+  same state directory, and leaves `releases/<hex>/` in place (`withdraw.rs:46`, `:93`). Storage refuses a release
+  with a marker at tenant-installation create and binding (`installations.rs:135`).
+- **(B) Superseded.** The request is a no-op (`Superseded`) when an installed plugin record of the same artifact has a
+  journal seq above the removed record's (`withdraw.rs:87`). The helper drains its requests in journal order.
+- **(C) A reinstall.** A later `InstallRelease` of the artifact unlinks the marker once it has verified the release
+  tree (`services/nv-stx-agent/src/bin/nv-stx-helper/install.rs:61`; `withdraw.rs:141`).
+- **(β) No removal while a same-release install is pending** [PROPOSED] (ruling (β) of 21 November 2026, nv-stx3; as
+  built by #3452). The agent refuses the `DELETE` of a plugin installation with `ERR_FAILED_PREREQUISITE` (retry
+  `after_change`, once it settles) while any other installation of the same artifact digest is install-pending: its
+  record is `installed` and its create operation is still `running` or `awaiting_reconciliation`. After an agent
+  restart, `awaiting_reconciliation` stays pending until the start-time reconcile settles it. A refused `DELETE`
+  journals nothing and queues nothing for the helper (`installations.rs:2539`, `pending_sibling` at `:869`). So at
+  removal time a **live** installation is one that is installed with a settled `succeeded` create, and the agent's count
+  of live installations decides whether `WithdrawRelease` is queued; (B) and (C) are unchanged. Why: a successful plugin
+  `InstallRelease` journals only its operation's `succeeded` rev, and the record keeps the create's seq, while (B)
+  reads only the journal fold; a pending installation's `InstallRelease` drains before a later withdraw, so without (β)
+  a settled, installed installation would have its release withdrawn. The alternative (α), journalling a fresh
+  installed record when `InstallRelease` succeeds, was rejected: it keeps a race between the helper's drain and the
+  agent's journal write.
+
 ### 3.18 Core upgrade
 
 [ARCH] Node-scoped `/v1/system/upgrades` with `artifact_kind=core`, a staged artifact digest, the expected
@@ -2557,8 +2589,14 @@ job, SEAM-23 §3.18.1):
   The agent's refusals before the roll runs do not: no single member or a journal phase that is not this upgrade's
   (`ERR_FAILED_PREREQUISITE`), and no broker, no readable addresses or no single local member after the bounded wait
   (`DEP_ROLL_QUORUM_UNSAFE`) return without a resume (`services/nv-stx-agent/src/mgmt/package/meta_roll.rs:297-356`),
-  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start,
-  so nothing on main removes it yet (the agent's reconcile that does is #3430, in the queue). The
+  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start.
+  The agent's reconcile removes it with no operator step (#3430; q134): every 60 s for the agent's life
+  (`meta_roll.rs:160`, `:216`, started at `lifecycle/serve.rs:794`), while no roll of this agent runs (it only
+  try-locks the per-host roll guard every roll holds, `meta_roll.rs:175`) and no `third-party-runtime` upgrade is
+  unsettled, it takes the newest TiKV roll that ended `failed` (`service_upgrades.rs:1384`). It reads this node's store
+  through the broker and, when PD still lists it under the scheduler, resumes it as that roll, which also releases the
+  roll's lease (`meta_roll.rs:171`). A broker or PD failure leaves it for the next look, and a roll found clear is not
+  read again. The
   operation's final rev is one of these, with no outcome audit record, as for every service upgrade
   (`meta_roll.rs:370`; `service_upgrades.rs:1316`):
   - `succeeded`, shown `activated`, only after readiness and the resume (`service_upgrades.rs:512`);
@@ -2568,7 +2606,7 @@ job, SEAM-23 §3.18.1):
   - `awaiting_reconciliation` when the outcome of `InstallRelease` or the activation is unknown, or when the member is
     ready but the resume failed.
 - **After an agent restart.** Once the broker client is attached, every `third-party-runtime` upgrade left `running` or
-  `awaiting_reconciliation` resumes (`service_upgrades.rs:1377`, called from `lifecycle/serve.rs:794`). Its phase comes
+  `awaiting_reconciliation` resumes (`service_upgrades.rs:1377`, called from `lifecycle/serve.rs:792`). Its phase comes
   from the role's `RoleActivation` records journalled after the first `running` rev (`meta_roll.rs:85`, `phase_of`):
   - none: start again from step 1;
   - `activating`: `ActivateGeneration` is asked again under the same record;
@@ -4484,4 +4522,5 @@ When this seam changes, the following change together in one commit or pull requ
 | 1.0 | 19 November 2026 | Daily docs 20261119, recorded as built: (1) §3.9 (#2576): on cp-020's Start the helper writes `NVSTX_CP020_FAST_ADDR=<first [management] bind IP>:7446` into its `50-nv-stx.conf` service drop-in from the trusted node.toml; an invalid or untrusted node.toml writes no line and never refuses the Start (`crates/nv-stx-config/src/bootstrap.rs:622`). (2) §3.5 storage sketch gains `MemorySwapMax=0`; INV-DEP-46 and §3.5 as built under SEAM-15 OD-KEY-23 (a) (#2700, XO 15 November 2026): own secrets in the locked `DONTDUMP` arena, aws-lc's heap key state behind `PR_SET_DUMPABLE` = 0 (`kms::hold`), `LimitCORE=0` and no swap, no `mlockall` (`packaging/storage/systemd/nv-stx-storage.service:61`). (3) §3.14/§3.15 step 11 (#2742, R37): build type `.../build/native-cmake/v1`, admitted only for a `native-dependency` (else `DEP_PROVENANCE_INVALID`); `records` empty, `lockfile_sha256` = the vendor-pins SHA-256 (`crates/nv-stx-package/src/verify.rs:1999`). (4) §3.22 profile (#2756, XO 16 November 2026): `core.readiness` is `GET /local/v1/readiness`, `run_as: "root"` required, uid 0 only (`packaging/core/share/supervision-profile.json:7`). (5) §3.6 (#2815, XO q134): storage is activated, helper row `Required` with `adopts_link`; an unjournalled `roles/storage/active` naming a verified release is journalled `active` at agent start (generation from the file, else 1), accepted by the helper only with no generation file after `role_eligible`; never kms (`services/nv-stx-agent/src/bin/nv-stx-helper/unit_control.rs:1322`). (6) §3.19 interim (#2815 and its PR2): service-upgrades activates a data-service only as a first admission, `ERR_FAILED_PREREQUISITE` before any write if the unit is active; no live Drain/Resume (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:51`). (7) §3.6 (#2932, co-owner nv-stx (a)-(e), 17 November 2026): the lb is activated (`nv-stx-lb.service`, `Required`, `adopts_link`, `nvstx-lb`); a data-service goes to the one role its `units[]` names, neither or both refused; namespace metrics dial only an lb whose `HelloAck` returns its launch token (`crates/nv-stx-config/src/role_activation.rs:52`). (8) §3.10 (#2965): `[membership] release_after_ms` in every data-path build, default 600 000, minimum 60 000 (`services/nv-stx-storage/src/config.rs:442`). (9) §3.9 (#3048, R43, nv-stx3, 18 November 2026): `uploads/<upload-id>/progress`, 0600, ≤ 4138 B, durable ranges only, written via `progress.tmp`, fdatasync, rename, dir fsync before a growing chunk's 200 (`services/nv-stx-agent/src/mgmt/package.rs:154`). (10) §3.11 (#3071, XO 18 November 2026; stacked): advisory `audit_spool_unavailable` for an S1 audit spool that did not open, folded by `role_status` into `data.advisories`, never a reason (`crates/nv-stx-config/src/advisory.rs:24`, #3071 head cd53cf731e). No ID or code changed. [PROPOSED] |
 | 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 1 (#3336), recorded as built. (1) §3.19: a `third-party-runtime` plan on `/v1/system/service-upgrades` runs step (2)'s quorum gate (`services/nv-stx-agent/src/mgmt/package/service_upgrades.rs:278`). The member comes from the kept manifest: exactly one of `nv-stx-pd.service` and `nv-stx-tikv.service`, else 422 `MGT_FIELD_INVALID`. PD's view comes from the CP-019 broker's scope-free meta-health read (SEAM-03 §3.11); the agent holds no meta-plane credential (SEAM-13 INV-ID-25). The local member is matched by IP literal against this node's addresses. SEAM-11's pure verdict (`crates/nv-stx-topology/src/meta_quorum.rs:91`): PD is safe only if the healthy others are ≥ n/2+1; TiKV is safe only if PD has a healthy majority, `max-replicas` ≥ 3, every other store is Up and no region has a down or missing peer; no view or no single local member is `Unknown`. `Unsafe`/`Unknown` give 409 `DEP_ROLL_QUORUM_UNSAFE` and `Safe` gives 501 `unsupported_feature`, because the roll is not on main; nothing is journalled or started. Why a 1 PD + 1 TiKV node refuses every plan: 0 of 1 healthy other PD members < 1 needed, and `max-replicas` 1 < 3 leaves no Up replica. (2) §6 row `DEP_ROLL_QUORUM_UNSAFE` (DEP 29, `insufficient_capacity`, `after_change`, effect `none`). No ID changed. [PROPOSED] |
 | 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slices 2-4 (#3345, #3375, slice 4), recorded as built. (1) §3.19: the "not on main" and 501 text for a quorum-safe `third-party-runtime` plan goes. A safe plan is journalled `queued` (201), and the verdict also counts other rolls (`other_rolls` > 0 is `Unsafe`). (2) The release (slice 2): `cargo xtask package-runtime` packs one pinned TiKV/PD v8.5.8 binary offline with the interim OD-DEP-30 upstream build record. The units `nv-stx-tikv.service` and `nv-stx-pd.service` (`nvstx-tikv`, `nvstx-meta.slice`, no budget, no `[Install]`) come with their sysusers and tmpfiles fragments. The helper gains the `metadata-tikv`/`metadata-pd` `ROLE_UNITS` rows and `ACTIVATED_ROLES` entries. `InstallRelease` rules: one unit, its one entrypoint, the record bound to the binary, else `DEP_ARTIFACT_DIGEST_MISMATCH`/`DEP_HELPER_REFUSED`. A member's `Stop` needs the current `activating` record, and its `Start`/`Restart` the rendered preset drop-in. (3) The start refuses `ERR_FAILED_PREREQUISITE` before any write for no single member, or for another `third-party-runtime` upgrade `running` or `awaiting_reconciliation` on the node. (4) The roll goes through the CP-019 `MetaRoll` broker call: `InstallRelease`, the gate, the drain (evict-leader scheduler or PD leadership transfer, 120 s), the `activating` boundary, `ActivateGeneration`, `active`/`failed`, the gate again, the budget drop-in, the restart, readiness (300 s; for a store a new PD `start_ts`, then every store `up` with a heartbeat since its start, no down/miss peers) and the resume. (5) The gate runs before the drain and before every restart. It holds the cluster roll lease (SEAM-03 infra `0x25` MetaRollLease, schema `0x034E`, PD TSO expiry, 600 s TTL) and reads `other_rolls`. A refusal resumes and fails `DEP_ROLL_QUORUM_UNSAFE`. (6) The ends are `succeeded` (view `activated`), `failed` (`DEP_ROLL_QUORUM_UNSAFE`, `DEP_NOT_READY`, `DEP_HELPER_REFUSED`, `ERR_INTERNAL`, `ERR_FAILED_PREREQUISITE` or the helper's code) and `awaiting_reconciliation`. Every abort inside the roll resumes and nothing is rolled back; the agent's refusals before the roll runs (no single member, a phase not this upgrade's, no broker, addresses or local member) return without a resume. An agent restart resumes from the role's `RoleActivation` records. §6 `DEP_ROLL_QUORUM_UNSAFE` also names the roll's gate refusal. |
+| 1.0 | 21 November 2026 | Docs for the plugin release withdraw (#3432, #3452) and the failed-roll reconcile (#3430), recorded as built. (1) §3.6: the helper verb `WithdrawRelease { artifact }`. (2) §3.17 "Plugin release withdraw" [PROPOSED] (nv-stx3's ruling of 20 November 2026, (i)-(iv) with A-C): removing the last live plugin installation of an artifact journals a `WithdrawRelease` bound to the `removed` `0x8032` record; the helper accepts it only for that record's artifact, writes `releases-withdrawn/<hex>` beside `releases/` and leaves the tree (A), answers `Superseded` when a later installed record of the artifact exists (B), and a reinstall's verified `InstallRelease` unlinks the marker (C); storage refuses a withdrawn release at tenant-installation create and binding. (3) §3.17 (β) [PROPOSED] (ruling of 21 November 2026): a plugin installation's `DELETE` is refused `ERR_FAILED_PREREQUISITE` (retry `after_change`), journalling and queueing nothing, while another installation of the same digest is install-pending (`installed` with its create `running` or `awaiting_reconciliation`, the latter pending after a restart until the reconcile settles it), so "live" at removal is installed with a settled `succeeded` create; it supersedes the 20 November amendment "live = installed only", and (α) (a fresh installed record on `InstallRelease` success) was rejected. (4) §3.19 the ends: a failed roll's leftover PD evict-leader scheduler is removed by the agent's reconcile, every 60 s, while no roll of the agent runs and no `third-party-runtime` upgrade is unsettled, for the newest failed TiKV roll, resumed as that roll (its lease released). (5) Citations corrected to main: `installations.rs:2060`/`:2211`, `withdraw.rs:76`, the meta-roll resume called at `lifecycle/serve.rs:792`. |
 <!-- nv-stx:seam-changelog end -->

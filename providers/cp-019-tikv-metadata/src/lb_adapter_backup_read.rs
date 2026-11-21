@@ -36,17 +36,18 @@ use nv_stx_auth::decision::{
 };
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::{
-    BackupPolicyKey, BucketNameKey, DestinationKey, FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL,
-    FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
+    BackupPolicyKey, BucketNameKey, CheckpointKey, DestinationKey, FAMILY_BACKUP_RECORD,
+    FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
 };
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
+use nv_stx_metadata::records::backup_state::Checkpoint;
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE_E11_BACKUP};
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::context::BucketContext;
-use nv_stx_types::id::{BackupPolicyId, PrincipalId, RepositoryId};
+use nv_stx_types::id::{BackupPolicyId, CheckpointId, PrincipalId, RepositoryId};
 use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::{Cbe as _, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
@@ -370,6 +371,8 @@ pub struct PolicyView {
     pub repository: RepositoryId,
     /// The Destination row (cp-005's, E-11, of this namespace).
     pub destination: Destination,
+    /// (S4.18 T2-1d-3b) The policy's generation as read (the `BuildCheckpoint` request names it).
+    pub generation: u64,
 }
 
 /// Reads the policy `ask.policy` of `ask.scope` for its owner in **one** snapshot (S4.18 B3a, nv-stx's verify-ids
@@ -441,6 +444,169 @@ where
         dest_id,
         repository,
         destination,
+        generation: policy.generation,
+    }))
+}
+
+/// What one checkpoint read names (S4.18 T2-1d-3b, `metadata.backup.get`): the pinned namespace, the verified owner and
+/// the session's state generation, and the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointAsk {
+    /// The dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The Checkpoint `0xB0` kind `0x04` row's ID.
+    pub checkpoint: CheckpointId,
+}
+
+/// Reads the checkpoint `ask.checkpoint` of `ask.scope` for its owner in **one** snapshot, read-only, by
+/// [`read_backup_policy`]'s rules: the namespace stand-in (none: `AUZ_DEPENDENCY_UNAVAILABLE`, D2); the #2308 owner
+/// check first ([`is_owner`]); the Checkpoint row under the scope's own key (another namespace's checkpoint is not
+/// under it). `Ok(None)` is the one concealed answer: a missing checkpoint, another namespace's, a non-owner, a stale
+/// session generation.
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode; the
+/// store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_backup_checkpoint<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &CheckpointAsk,
+) -> Result<Option<Checkpoint>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: backup checkpoint get: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-14 INV-AUZ-62: the owner check first, so a non-owner reads no row of the namespace (concealed)
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
+        tracing::info!(
+            "md.broker: backup checkpoint get: the caller is not this tenant's active root; concealed"
+        );
+        return Ok(None);
+    }
+    // SEAM-03 INV-MD-05: another namespace's checkpoint is not under this key; the same answer as none
+    let key = CheckpointKey {
+        checkpoint: ask.checkpoint,
+    }
+    .encode_in(scope)?;
+    let Some(c) = read_record::<Checkpoint, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    if c.checkpoint_id.as_slice() != ask.checkpoint.as_bytes().as_slice() {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    }
+    Ok(Some(c))
+}
+
+/// What a backup writer's repository object (S4.18 T2-1c-1, recovery host method 0x0219) is published into, as one
+/// snapshot read it before the publication: the ticket's policy, the Destination it names, and that Destination's
+/// bucket in the ticket's own namespace with the namespace view. The publication re-reads the policy and the Destination
+/// locked in its own transaction; this read only names them.
+#[derive(Clone, Debug)]
+pub struct BackupWriteView {
+    /// The BackupPolicy row as read.
+    pub policy: BackupPolicy,
+    /// The Destination `0x0E` row the policy names (cp-005's, E-11, of this namespace).
+    pub destination: Destination,
+    /// The policy's one repository.
+    pub repository: RepositoryId,
+    /// The namespace view and the Destination bucket's Active context, by exec_reads' own rules, in this snapshot.
+    pub facts: super::exec_reads::ExecFacts,
+}
+
+/// Reads [`BackupWriteView`] for `policy` of `scope` in **one** snapshot, read-only (S4.18 T2-1c-1; SEAM-03 owner
+/// nv-stx5; the SEAM-14 YES of nv-stx7: the destination bucket is the namespace's own, its tenant and namespace checked
+/// in key and value). No principal: the authority is the kernel's open ticket, re-read in the publication. `bucket_of`
+/// names the bucket from the Destination's SEAM-24 profile (MD never parses it), or `None` to refuse. `Ok(None)` is the
+/// one concealed answer for a missing policy, another namespace's, a Destination missing or held by anyone but cp-005's
+/// E-11 grant, a profile `bucket_of` refuses, or a bucket name this namespace does not hold (another namespace's bucket
+/// is not under this namespace's key: SEAM-03 INV-MD-05).
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode; the
+/// store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_backup_write_target<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    policy: BackupPolicyId,
+    bucket_of: F,
+) -> Result<Option<BackupWriteView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<BucketName>,
+{
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: backup write: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-03 INV-MD-05: another namespace's policy is not under this key; the same answer as none
+    let key = BackupPolicyKey { policy }.encode_in(scope)?;
+    let Some(policy) = read_record::<BackupPolicy, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    let (Ok(dest_id), Ok(repository)) = (
+        <[u8; 16]>::try_from(policy.dest_id.as_slice()),
+        <[u8; 16]>::try_from(policy.repository_id.as_slice()),
+    ) else {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    };
+    let repository =
+        RepositoryId::from_bytes(repository).map_err(|_| code(md::MD_VALUE_MALFORMED))?;
+    let dest_key = DestinationKey { dest_id }.encode_in(scope)?;
+    let Some(destination) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
+        return Ok(None);
+    };
+    // the cp-005 provider's E-11 grant only (SEAM-24 §3.9)
+    if destination.owner_kind != OWNER_PROVIDER
+        || destination.owner_provider != BACKUP_PROVIDER
+        || destination.purpose != PURPOSE_E11_BACKUP
+        || destination.dest_id.as_slice() != dest_id.as_slice()
+    {
+        return Ok(None);
+    }
+    let Some(bucket_name) = bucket_of(&destination) else {
+        return Ok(None);
+    };
+    let name = bucket_name.as_str().as_bytes();
+    let name_key = BucketNameKey {
+        name: name.to_vec(),
+    }
+    .encode_in(scope)?;
+    // SEAM-03 INV-MD-05: a name another namespace holds is not under this namespace's key (concealed)
+    let Some((bucket, _policy, _versioning, _folders)) =
+        read_bucket(&mut snap, scope, name, name_key).await?
+    else {
+        return Ok(None);
+    };
+    let facts =
+        super::exec_reads::facts_in(&mut snap, stand_ins, scope, Some(bucket.context.bucket))
+            .await?;
+    Ok(Some(BackupWriteView {
+        policy,
+        destination,
+        repository,
+        facts,
     }))
 }
 

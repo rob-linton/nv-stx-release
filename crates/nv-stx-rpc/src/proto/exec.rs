@@ -638,8 +638,10 @@ pub const BUCKET_OP_PUT_LOCK_CONFIG: u32 = 10;
 /// answers the configuration.
 pub const BUCKET_OP_GET_LOCK_CONFIG: u32 = 11;
 
-/// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
+/// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026). `Debug` shows the lock
+/// token's length only (S5.12 step 2b).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct PartTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -662,6 +664,28 @@ pub struct PartTarget {
     /// The `CHECKSUM_ALG_*` code the part's checksum names (the lb verified it); [`CHECKSUM_ALG_NONE`] for none.
     #[prost(uint32, tag = "7")]
     pub checksum_alg: u32,
+    /// S5.12 step 2b: as [`PutTarget::lock_token`], the holder's SEAM-06 §3.8 writer-lock token, exactly
+    /// [`crate::exec::LOCK_TOKEN_LEN`] bytes, or empty for none (zero wire bytes). The capability's SEAM-05 `io` names
+    /// its `lock_token_fp`; storage compares the two before anything opens the token.
+    #[prost(bytes = "vec", tag = "8")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for PartTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PartTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("upload_id", &self.upload_id)
+            .field("part_number", &self.part_number)
+            .field("declared_len", &self.declared_len)
+            .field("generation", &self.generation)
+            .field("checksum_alg", &self.checksum_alg)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// `checksum_alg`: no checksum.
@@ -687,8 +711,9 @@ pub fn checksum_alg_code(algorithm: &[u8]) -> Option<u32> {
     }
 }
 
-/// A CompleteMultipartUpload target (pilot).
+/// A CompleteMultipartUpload target (pilot). `Debug` shows the lock token's length only (S5.12 step 2b).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct CompleteTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -718,6 +743,29 @@ pub struct CompleteTarget {
     /// 26 `exec.put-if-none-match`.
     #[prost(bool, tag = "9")]
     pub if_none_match_any: bool,
+    /// S5.12 step 2b: as [`PutTarget::lock_token`], the holder's SEAM-06 §3.8 writer-lock token, exactly
+    /// [`crate::exec::LOCK_TOKEN_LEN`] bytes, or empty for none (zero wire bytes). The capability's SEAM-05 `io` names
+    /// its `lock_token_fp`; storage compares the two before anything opens the token.
+    #[prost(bytes = "vec", tag = "10")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for CompleteTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompleteTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("upload_id", &self.upload_id)
+            .field("generation", &self.generation)
+            .field("parts", &self.parts)
+            .field("continued", &self.continued)
+            .field("expected_head", &self.expected_head)
+            .field("if_none_match_any", &self.if_none_match_any)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// Nested types of [`CompleteTarget`].
@@ -763,8 +811,10 @@ pub struct CompletedPart {
     pub checksum: Vec<u8>,
 }
 
-/// A CreateMultipartUpload or AbortMultipartUpload target (pilot).
+/// A CreateMultipartUpload or AbortMultipartUpload target (pilot). `Debug` shows the lock token's length only (S5.12
+/// step 2b).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct UploadTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -786,6 +836,27 @@ pub struct UploadTarget {
     /// [`CHECKSUM_ALG_NONE`] for none (and always on Abort).
     #[prost(uint32, tag = "6")]
     pub checksum_alg: u32,
+    /// S5.12 step 2b, Create only: as [`PutTarget::lock_token`], the holder's SEAM-06 §3.8 writer-lock token, exactly
+    /// [`crate::exec::LOCK_TOKEN_LEN`] bytes, or empty for none (zero wire bytes; always on Abort). The capability's
+    /// SEAM-05 `io` names its `lock_token_fp`; storage compares the two before anything opens the token.
+    #[prost(bytes = "vec", tag = "7")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for UploadTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UploadTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("upload_id", &self.upload_id)
+            .field("op", &self.op)
+            .field("generation", &self.generation)
+            .field("checksum_alg", &self.checksum_alg)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// `UploadTarget.op`: CreateMultipartUpload.

@@ -565,6 +565,116 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
     }
 }
 
+/// B5-18 M1 (SEAM-03 co-owner nv-stx's condition 1, 17 November 2026): the namespace audit sealer's reads check
+/// ownership in the VALUE as well as the key, at this crate's decode site (`decode` → `decode_record` → `decode_value`,
+/// which `outbox_scan` (the T1 rows of `outbox_after`), `last_audit_batch` (0x90) and every point read (the 0x72
+/// cursor) call on each row before it is released). DENY: a row stamped for another namespace of the same tenant, or
+/// for another tenant, placed under the sealer's own key prefix (a T1 OutboxEvent 0x70, a T1 AuditBatch 0x90, the
+/// audit-sealer cursor 0x72) is refused `MD_OWNERSHIP_MISMATCH`, never skipped (a refused row fails the whole read,
+/// since each read returns on the first refusal). ALLOW: the sealer's own rows decode. The scope is the real
+/// `NamespaceAuditSeal` one, paired with `OP_AUDIT_SEAL`.
+#[test]
+fn b518_the_audit_sealers_reads_refuse_a_foreign_stamped_row_under_its_own_prefix() {
+    use nv_stx_metadata::authority::{
+        AuditBatchKey, OP_AUDIT_SEAL, OutboxConsumerKey, OutboxEventKey, ScopePurpose,
+    };
+    use nv_stx_metadata::records::outbox::OutboxConsumer;
+    let sealer = |t: u8, n: u8| {
+        MetadataScope::for_test_paired(
+            ScopePurpose::NamespaceAuditSeal,
+            Some(OP_AUDIT_SEAL),
+            TenantId::from_bytes([t; 16]).unwrap(),
+            NamespaceId::from_bytes([n; 16]).unwrap(),
+            CommitId::from_bytes([0xC5; 16]).unwrap(),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    };
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([0x0E; 16]).unwrap();
+    let ev_key = |s: &MetadataScope| {
+        OutboxEventKey {
+            partition: 3,
+            commit_order: 7,
+            event: id,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let batch_key = |s: &MetadataScope| {
+        AuditBatchKey {
+            stream_kind: 1,
+            partition: 3,
+            batch_seq: 1,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let cursor_key = |s: &MetadataScope| {
+        OutboxConsumerKey {
+            consumer_id: "audit-sealer".into(),
+            partition: 3,
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let event = OutboxEvent {
+        id: id.as_bytes().to_vec(),
+        r#type: nv_stx_metadata::records::outbox::event_type(
+            nv_stx_metadata::outbox::EventClass::AuditRequired,
+        ),
+        time_ns: 1,
+        partition: 3,
+        commit_order: 7,
+        policy_generation: 1,
+        data: vec![0x5A; 40],
+        ..Default::default()
+    };
+    let batch = AuditBatchBody::new(vec![0x0A; 32]).unwrap();
+    let cursor = OutboxConsumer {
+        consumer_id: "audit-sealer".into(),
+        mandatory: true,
+        class_filter: vec!["audit.required".into()],
+        max_evidence_version: 0,
+        acked_order: 6,
+        consumer_fence: 1,
+        updated_ns: 1,
+        bytes_acked: None,
+    };
+    let own = sealer(1, 2);
+    let (ke, kb, kc) = (ev_key(&own), batch_key(&own), cursor_key(&own));
+    // ALLOW: the sealer's own rows decode under its own keys
+    assert_eq!(
+        decode::<OutboxEvent>(&own, &ke, &stored_record(&own, &ke, &event, 0))
+            .unwrap()
+            .record,
+        event
+    );
+    decode::<AuditBatchBody>(&own, &kb, &stored_record(&own, &kb, &batch, 0)).unwrap();
+    decode::<OutboxConsumer>(&own, &kc, &stored_record(&own, &kc, &cursor, 0)).unwrap();
+    // DENY: namespace 3 of the same tenant, and tenant 4's namespace 2 (the same namespace byte): each row as that
+    // owner's writer produced it, placed at the sealer's own key
+    for other in [sealer(1, 3), sealer(4, 2)] {
+        let what = format!("{:?}", other.namespace_id());
+        let foreign = stored_record(&other, &ev_key(&other), &event, 0);
+        assert_eq!(
+            code(&decode::<OutboxEvent>(&own, &ke, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x70 {what}"
+        );
+        let foreign = stored_record(&other, &batch_key(&other), &batch, 0);
+        assert_eq!(
+            code(&decode::<AuditBatchBody>(&own, &kb, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x90 {what}"
+        );
+        let foreign = stored_record(&other, &cursor_key(&other), &cursor, 0);
+        assert_eq!(
+            code(&decode::<OutboxConsumer>(&own, &kc, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH,
+            "0x72 {what}"
+        );
+    }
+}
+
 /// The value bytes of `body` (an `R`) stored under `key` for `owner`, with header `flags`.
 fn stored_record<R: Record>(owner: &MetadataScope, key: &[u8], body: &R, flags: u16) -> Vec<u8> {
     let mut header = header_of::<R>(owner).unwrap();
@@ -2153,17 +2263,25 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::node_window::NodeWindow;
     const X: [u8; 16] = [0x58; 16];
     const Y: [u8; 16] = [0x59; 16];
-    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2
+    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2,
+    // or at Y's protocol when higher (q163: floor 3 lets an entry list its pending buckets)
+    let floor = |y: &Member| {
+        if y.windowless_acks {
+            y.protocol.max(2)
+        } else {
+            1
+        }
+    };
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
-        protocol_floor: if y.windowless_acks { 2 } else { 1 },
+        protocol_floor: floor(&y),
         created_on_empty: empty,
         members: vec![
             Member {
                 node: X.to_vec(),
                 state: MemberState::Active as i32,
                 instance_generation: 1,
-                protocol: if y.windowless_acks { 2 } else { 1 },
+                protocol: floor(&y),
                 fenced_at_generation: 0,
                 windowless_acks: false,
                 pending_buckets: Vec::new(),
@@ -2311,6 +2429,40 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
             "a flagged member was released (created_on_empty {empty})"
         );
     }
+    // q163 (C2 implements B instead of the q162 A default, 20 Nov 2026), floor-mixed DENY: at floor 3 a flagged member
+    // that lists nothing (one flagged while the floor was 2 lists nothing for that flag period) is still NotAllowed
+    let unlisted_y = Member {
+        protocol: 3,
+        ..flagged_y.clone()
+    };
+    assert_eq!(
+        apply(false, unlisted_y.clone(), true, false),
+        (ReleaseOutcome::NotAllowed, Vec::new()),
+        "a flagged member with no list was released at floor 3"
+    );
+    // q163 ALLOW: the same member listing its bucket under floor 3 is released (its list keeps the bucket refused on the
+    // other members), and the released record keeps the list on its Fenced entry
+    let listing_y = Member {
+        pending_buckets: vec![vec![1; 16]],
+        ..unlisted_y
+    };
+    let (out, writes) = apply(false, listing_y, true, false);
+    assert!(
+        matches!(out, ReleaseOutcome::Released { .. }),
+        "a listing member was kept: {out:?}"
+    );
+    let (stored, _) = writes
+        .iter()
+        .find(|(k, _)| k.as_slice() == rkey.as_slice())
+        .map(|(_, v)| decode_cluster_membership(&rkey, v).unwrap())
+        .expect("the record is written");
+    let y = stored.member(&Y).expect("Y's entry");
+    assert_eq!(y.member_state(), MemberState::Fenced);
+    assert_eq!(
+        y.pending_buckets,
+        vec![vec![1; 16]],
+        "the list survives the release"
+    );
     let cleared_y = Member {
         windowless_acks: false,
         ..flagged_y

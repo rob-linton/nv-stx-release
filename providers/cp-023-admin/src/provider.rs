@@ -397,6 +397,26 @@ pub fn route_full(
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
         }
+        // S3.6 task 1: the tenant root's installation get and list (decided by CP-019, tenant_installation docs)
+        crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
+            crate::tenant_installation::read(&request, forward)
+        }
+        // S4.19 task 1: the tenant root's own tenant, get and list (decided by CP-019, tenants module docs)
+        crate::tenants::GET_OPERATION | crate::tenants::LIST_OPERATION => {
+            crate::tenants::read(&request, forward)
+        }
+        // S4.19 task 1 slice 2: a namespace's buckets, get and list (decided by CP-019, namespace_buckets module docs)
+        crate::namespace_buckets::GET_OPERATION | crate::namespace_buckets::LIST_OPERATION => {
+            crate::namespace_buckets::read(&request, forward)
+        }
+        // S4.19 task 1 slice 3: a tenant's users, get and list (decided by CP-019, tenant_users module docs)
+        crate::tenant_user_reads::GET_OPERATION | crate::tenant_user_reads::LIST_OPERATION => {
+            crate::tenant_user_reads::read(&request, forward)
+        }
+        // S4.19 task 1 slice 4: a tenant's namespaces, list and get (decided by CP-019, tenant_namespaces module docs)
+        crate::tenant_namespaces::LIST_OPERATION | crate::tenant_namespaces::GET_OPERATION => {
+            crate::tenant_namespaces::read(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))

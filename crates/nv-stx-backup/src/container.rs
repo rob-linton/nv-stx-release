@@ -23,7 +23,12 @@
 //! `sig_alg` u16 (1 = ECDSA P-256 with SHA-256, ASN.1 DER: SEAM-13's service-leaf ES256; OD-BAK-04 (a)) ‖
 //! `signer_spki_sha256` [32] (SHA-256 of the signer's DER SubjectPublicKeyInfo) ‖ `sig_len` u16 (1..=[`SIGNATURE_MAX`]) ‖
 //! `signature` ‖ `trailer_len` u32 (the trailer's own length, last, so a reader finds it from the end). The signature
-//! is over [`signing_input`]: [`SIGNING_CONTEXT`] ‖ the header bytes (bit 1 set, CRC included) ‖ the body. This crate
+//! is over [`signing_input`], which for a manifest and a seal is exactly nv-stx7's SEAM-13 domain-tagged input (S4.18
+//! T2-1d-3a): kind 2 [`crate::manifest::manifest_signing_input`] of the body's commitment, kind 8
+//! [`crate::manifest::seal_signing_input`] of the body's acceptance. The body must then be the one canonical protobuf
+//! form of a manifest (an acceptance) whose sequence (and, for a manifest, tenant, namespace and repository) are the
+//! header's, so the header stays bound through the signed body. Every other kind signs [`SIGNING_CONTEXT`] ‖ the header
+//! bytes (bit 1 set, CRC included) ‖ the body. This crate
 //! never verifies it (no crypto dependency): the caller checks the signer against an operator-supplied trust anchor and
 //! verifies the signature (SEAM-24 §3.14.1: never trust on first use). `object_sha256` also covers the trailer.
 //! - `required_caps`: no capability is registered yet, so any listed capability is unknown and refused
@@ -222,6 +227,9 @@ pub enum ContainerError {
     ObjectDigest,
     /// The object would exceed a length its fields can state.
     TooLarge,
+    /// A manifest (seal) body that is not the one canonical protobuf form of a manifest (an acceptance), or that names
+    /// another sequence, tenant, namespace or repository than the header: nothing is signed or verified over it.
+    BodyMismatch,
 }
 
 impl core::fmt::Display for ContainerError {
@@ -314,13 +322,52 @@ pub fn encode(
     Ok(out)
 }
 
-/// What a signed trailer's signature covers: [`SIGNING_CONTEXT`] ‖ the header bytes `encode` writes for `h` (its CRC
-/// included) ‖ `body`. The same bytes on the signer and on the verifier, because the header has one encoding.
+/// What a signed trailer's signature covers (module doc):
+/// - kind 2: [`crate::manifest::manifest_signing_input`] of the commitment of the body's manifest (SHA-256 by `sha256`
+///   of its bytes without the advisory fields, [`crate::manifest::strip`]), the manifest digest the acceptance carries;
+/// - kind 8: [`crate::manifest::seal_signing_input`] of the body's acceptance;
+/// - any other kind: [`SIGNING_CONTEXT`] ‖ the header bytes `encode` writes for `h` (its CRC included) ‖ `body`.
+///
+/// The same bytes on the signer and on the verifier, because the header and the bodies have one encoding.
 ///
 /// # Errors
-/// As [`encode`] for the header.
-pub fn signing_input(h: &ContainerHeader, body: &[u8]) -> Result<Vec<u8>, ContainerError> {
+/// As [`encode`] for the header; `BodyMismatch` for a kind-2 or kind-8 body that is not canonical or does not name the
+/// header's sequence (and, kind 2, its tenant, namespace and repository).
+pub fn signing_input(
+    h: &ContainerHeader,
+    body: &[u8],
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> Result<Vec<u8>, ContainerError> {
+    use prost::Message as _;
     let header = header_bytes(h)?;
+    match h.kind {
+        // SEAM-24 INV-BAK-09: (nv-stx7's SEAM-13 ruling) the leaf signs only the domain-tagged inputs, so a manifest
+        // signature never verifies as a seal or as another kind's trailer, nor the reverse
+        ObjectKind::Manifest => {
+            let m =
+                crate::wire::Manifest::decode(body).map_err(|_| ContainerError::BodyMismatch)?;
+            // SEAM-24 INV-BAK-07: the header is not signed itself; the signed body names the same scope and sequence
+            if m.encode_to_vec() != body
+                || m.tenant.as_slice() != h.tenant.as_bytes().as_slice()
+                || m.namespace.as_slice() != h.namespace.as_bytes().as_slice()
+                || m.repository.as_slice() != h.subject.as_bytes().as_slice()
+                || m.seq != h.checkpoint_seq
+            {
+                return Err(ContainerError::BodyMismatch);
+            }
+            let commitment = crate::manifest::commitment(&crate::manifest::strip(&m), sha256);
+            return Ok(crate::manifest::manifest_signing_input(&commitment));
+        }
+        ObjectKind::Seal => {
+            let a =
+                crate::wire::Acceptance::decode(body).map_err(|_| ContainerError::BodyMismatch)?;
+            if a.encode_to_vec() != body || a.seq != h.checkpoint_seq {
+                return Err(ContainerError::BodyMismatch);
+            }
+            return Ok(crate::manifest::seal_signing_input(&a));
+        }
+        _ => {}
+    }
     let mut out = Vec::with_capacity(SIGNING_CONTEXT.len() + header.len() + body.len());
     out.extend_from_slice(SIGNING_CONTEXT);
     out.extend_from_slice(&header);

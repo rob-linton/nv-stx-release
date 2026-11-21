@@ -46,6 +46,20 @@ pub enum PrincipalKind {
     /// the extension's release digest and binding, homed in the source namespace's tenant, never a node authority. Its
     /// shape is SEAM-14's to confirm (nv-stx7); the kernel mints it only through `mint_job_context`.
     ExtensionJob,
+    /// (Interim, S4.18 T2-1c; SEAM-02 ruling of 16 November 2026, nv-stx; SEAM-14 YES, nv-stx7) A backup writer: the
+    /// storage kernel's own system principal for one live checkpoint ticket's repository writes (recovery host method
+    /// 0x0219), keyed by the ticket's tenant, namespace and attempt, homed in the source tenant. In memory only: it has
+    /// no wire code ([`Cbe`] writes the reserved `0x0000`, which every decoder refuses, and no decoder yields it), and it
+    /// is never in a binding, policy, key or session. The kernel mints it only through `mint_backup_write_context`.
+    BackupWriter,
+}
+
+impl PrincipalKind {
+    /// Whether this kind may be carried on any wire (SEAM-02 §3.16). `false` for [`PrincipalKind::BackupWriter`] only.
+    #[must_use]
+    pub const fn has_wire_code(&self) -> bool {
+        !matches!(self, Self::BackupWriter)
+    }
 }
 
 /// Where a principal lives: the system, or one tenant; never a namespace (SEAM-02 INV-DM-30).
@@ -94,6 +108,9 @@ impl Cbe for PrincipalKind {
             Self::ServiceIdentity => 0x0004,
             Self::NodeMaintenance => 0x0005,
             Self::ExtensionJob => 0x0006,
+            // SEAM-02 INV-DM-42: (S4.18 T2-1c) the backup writer is in memory only: the reserved invalid code, which
+            // every decoder below refuses, so an encoded context naming it never decodes anywhere
+            Self::BackupWriter => 0x0000,
         });
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
@@ -179,5 +196,38 @@ impl Cbe for CredentialRef {
             id: CredentialId::decode(r)?,
             generation: CredentialGeneration::decode(r)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S4.18 T2-1c (SEAM-02 ruling, 16 November 2026), DENY: the backup writer cannot be carried. Its encoding is the
+    /// reserved `0x0000`, which decode refuses, and no `u16` decodes to it. ALLOW: every other kind round-trips.
+    #[test]
+    fn a_backup_writer_never_encodes_to_a_decodable_kind_and_no_code_decodes_to_one() {
+        let bytes = PrincipalKind::BackupWriter.to_cbe_vec();
+        assert_eq!(bytes, vec![0, 0]);
+        assert_eq!(
+            PrincipalKind::from_cbe_slice(&bytes),
+            Err(DomainError::MalformedEncoding)
+        );
+        assert!(!PrincipalKind::BackupWriter.has_wire_code());
+        for code in 0..=u16::MAX {
+            let got = PrincipalKind::from_cbe_slice(&code.to_be_bytes());
+            assert_ne!(got, Ok(PrincipalKind::BackupWriter), "{code:#06x}");
+        }
+        for k in [
+            PrincipalKind::LocalUser,
+            PrincipalKind::ServiceAccount,
+            PrincipalKind::MappedExternal,
+            PrincipalKind::ServiceIdentity,
+            PrincipalKind::NodeMaintenance,
+            PrincipalKind::ExtensionJob,
+        ] {
+            assert!(k.has_wire_code());
+            assert_eq!(PrincipalKind::from_cbe_slice(&k.to_cbe_vec()), Ok(k));
+        }
     }
 }

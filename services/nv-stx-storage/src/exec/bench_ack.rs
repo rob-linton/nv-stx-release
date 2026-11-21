@@ -370,6 +370,9 @@ pub(crate) struct BenchAck {
     windowless: std::sync::OnceLock<Arc<super::membership::Windowless>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
+    /// q162 C2: eligible PUTs and Completes of a windowless process that took two-sync because their bucket could not be
+    /// listed before the ack, or the flag period of their listing ended before it ([`Ticket::listed_still`]).
+    unlisted_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -1237,6 +1240,18 @@ pub(crate) struct Ticket {
     bucket: BucketId,
     key: Vec<u8>,
     seq: u64,
+    /// q162 C2: on a windowless process, its gate and the flag period the bucket's listing was made in (`None`: no
+    /// windowless gate, nothing to recheck).
+    listed: Option<(Arc<super::membership::Windowless>, u64)>,
+}
+
+impl Ticket {
+    /// SEAM-05 INV-IO-01: (q162 C2, the SEAM-05 owner's condition 2) whether this place's one-sync ack may still be sent:
+    /// on a windowless process, only while the flag period its bucket was listed in lasts (else the write takes the full
+    /// two-sync path, published before its answer). Always without a windowless gate.
+    pub(crate) fn listed_still(&self) -> bool {
+        self.listed.as_ref().is_none_or(|(w, p)| w.list.holds(*p))
+    }
 }
 
 impl BenchAck {
@@ -1280,7 +1295,57 @@ impl BenchAck {
             self.no_lease_two_sync();
             return None;
         }
-        self.place(&mut s, bucket, key)
+        let mut ticket = self.place(&mut s, bucket, key)?;
+        drop(s);
+        // SEAM-05 INV-IO-01: (q162 C2, the SEAM-05 owner's conditions 1, 3 and 5) a windowless process lists the bucket on
+        // its own membership entry before any one-sync ack in it, AFTER its place is taken (the post-reconcile shrink waits
+        // until no place is held, so it sees this one), waiting on the CAS commit; no listing, no one-sync: the full
+        // two-sync path
+        match self.list_before_ack(bucket) {
+            Some(listed) => {
+                ticket.listed = listed;
+                Some(ticket)
+            }
+            None => {
+                self.finish(&ticket);
+                self.unlisted_two_sync();
+                None
+            }
+        }
+    }
+
+    /// q162 C2: the listing of `bucket` before a one-sync ack ([`super::membership::PendingList::list`]): `Some(None)`
+    /// without a windowless gate (a bed: its window rows list the bucket) or without a writer lease (no membership: no
+    /// join, so no windowless flag; a product start without one takes two-sync for every PUT, `two_sync_process`),
+    /// `Some(Some(..))` with the flag period it was made in, `None` when it failed (the listing's reasons).
+    fn list_before_ack(
+        &self,
+        bucket: BucketId,
+    ) -> Option<Option<(Arc<super::membership::Windowless>, u64)>> {
+        let (Some(w), Some(lease)) = (self.windowless.get(), self.lease.get()) else {
+            return Some(None);
+        };
+        let node = lease.node();
+        let period = w.list.list(node, bucket)?;
+        Some(Some((Arc::clone(w), period)))
+    }
+
+    /// q162 C2: an eligible write took two-sync, its bucket not listed before its ack (counted, one DEBUG line).
+    pub(crate) fn unlisted_two_sync(&self) {
+        let n = self
+            .unlisted_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "q162 C2: the bucket was not listed before the ack (or its flag period ended); this write takes two-sync"
+        );
+    }
+
+    /// The count of [`Self::unlisted_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn unlisted_count(&self) -> u64 {
+        self.unlisted_two_sync.load(Ordering::Relaxed)
     }
 
     /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
@@ -1424,6 +1489,7 @@ impl BenchAck {
             bucket,
             key: key.to_vec(),
             seq,
+            listed: None,
         })
     }
 
@@ -1796,6 +1862,7 @@ impl BenchAck {
             answered_versioned_kept = self.answered_versioned_kept.load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
+            unlisted_two_sync = self.unlisted_two_sync.load(Ordering::Relaxed),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"
@@ -1839,6 +1906,16 @@ impl BenchAck {
     /// finished).
     pub(crate) fn replay_pending(&self) -> bool {
         self.object_meta() && !self.replayed.load(Ordering::Acquire)
+    }
+
+    /// SKEW-STALE-READ / q162 C2 (`membership::Windowless::settled`): every one-sync ack this process answered is
+    /// published or withdrawn: none in flight ([`Self::pending_all`] 0), the start replay done, and (q163 review M1)
+    /// no answered write kept unpublished for a later start ([`super::bench_replay::GivenUp`]): a kept ack's only copy
+    /// is on this node, so its bucket stays listed and its member is not released by silence.
+    pub(crate) fn windowless_settled(&self) -> bool {
+        self.pending_all() == 0
+            && !self.replay_pending()
+            && self.given_up.get().is_none_or(|g| g.is_empty())
     }
 
     /// Option (A): whether the start chose the 1-sync form.
@@ -3919,6 +3996,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         gate: None,
         // a client PUT, never a derived output (WP-D2-05)
         job: None,
+        backup: None,
         // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
@@ -3969,6 +4047,16 @@ impl Slot {
     /// it until the job is handed over or the slot is dropped, which releases it).
     pub(crate) fn issue(&self, order_ts: u64) -> i64 {
         self.place.ack.issue(&self.place.ticket, order_ts)
+    }
+
+    /// q162 C2: [`Ticket::listed_still`], right before the one-sync ack; `false` (counted) sends the write down the full
+    /// two-sync path ([`Self::hold`], then [`Unsent::publish_inline`] before the answer).
+    pub(crate) fn listed_still(&self) -> bool {
+        let still = self.place.ticket.listed_still();
+        if !still {
+            self.place.ack.unlisted_two_sync();
+        }
+        still
     }
 
     /// Hands `job` and the place to its thread.
