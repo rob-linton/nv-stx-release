@@ -1006,10 +1006,10 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
 # `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
 # 0x0007001A-1B are held by open PR branches, 0x0007001C is reserved for nv-stx6's `mgt.namespace.job_requested`,
-# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below); 0x0007001E-22 are taken or reserved (SEAM-18
-# ledger, nv-stx3, 20 November 2026), among them 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock
-# slice (a), below; nv-stx3, 19 November 2026); 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below);
-# 0x00070024 is the next free code.
+# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below), 0x0007001E = `mgt.namespace.key_rewrap_step`
+# (S4.3, below); 0x0007001F-22 are taken or reserved (SEAM-18 ledger, nv-stx3, 20 November 2026), among them
+# 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock slice (a), below; nv-stx3, 19 November 2026);
+# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1083,6 +1083,20 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
+# S4.3 slices (a)+(b): the admit of one key-rewrap step (`POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`, MGT
+# audit_code 139). Written by CP-019 as the `audit.required` outbox event of the step's admit transaction (T1, outbox
+# partition 0), BEFORE any rewrap work; never sampled. Actor the dispatch's principal, target the namespace's key
+# (`resource_kind` "key", resource_id the 16-byte KeyId); action 139; the request key's binding is field 15
+# `idempotency_digest` (never the key). Details: namespace_id, key_id and the version the step rewraps to (to_version);
+# never key or DEK bytes, never object keys or names. Code 0x0007001E: 0x0007001A-1D are held elsewhere (XO ledger).
+[[kind]]
+code           = 0x0007001E
+name           = "mgt.namespace.key_rewrap_step"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceKeyRewrapStep"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # Test-clock slice (a) (nv-stx3's SEAM-17/19/18 ruling of 19 November 2026, condition 4; nv-stx5's SEAM-03 condition 4,
 # the release_member form): a production re-entry discarded the stored test-clock TimeFrontier 0x16 (SEAM-06 §3.15.6).
