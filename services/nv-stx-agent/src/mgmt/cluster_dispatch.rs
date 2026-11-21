@@ -617,8 +617,9 @@ impl ClusterDispatch {
 }
 
 /// (S4.18 T2-1d-3b) The `POST N/backups` 202 with its `Location`, the opened checkpoint's URL under the request's own
-/// path; every other answer as it is. A 202 naming no `CheckpointId` committed something the caller cannot find:
-/// outcome unknown, reconciled by the key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
+/// path; (S4.18 T5-2) likewise the `POST N/imports` 202, the admitted import's URL. Every other answer as it is. A 202
+/// naming no `CheckpointId` (`ImportId`) committed something the caller cannot find: outcome unknown, reconciled by the
+/// key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
 fn located(
     input: &RouteInput<'_>,
     outer: &DispatchRequest,
@@ -628,20 +629,41 @@ fn located(
     struct Opened {
         checkpoint_id: String,
     }
+    #[derive(serde::Deserialize)]
+    struct Admitted {
+        import_id: String,
+    }
+    let op = input.row.operation.0;
     match routed {
-        Routed::Ok(202, body, _) if input.row.operation.0 == dispatch::OPERATION_BACKUPS_CREATE => {
-            let ck = serde_json::from_slice::<Opened>(&body)
-                .ok()
-                .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok());
-            match ck {
-                Some(ck) => Ok(Routed::Located(
+        Routed::Ok(202, body, _)
+            if op == dispatch::OPERATION_BACKUPS_CREATE
+                || op == dispatch::OPERATION_IMPORTS_CREATE =>
+        {
+            let id = if op == dispatch::OPERATION_BACKUPS_CREATE {
+                serde_json::from_slice::<Opened>(&body).ok().and_then(|o| {
+                    nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id)
+                        .ok()
+                        .map(|c| c.to_text())
+                })
+            } else {
+                serde_json::from_slice::<Admitted>(&body)
+                    .ok()
+                    .and_then(|a| {
+                        nv_stx_types::id::ImportId::parse_text(&a.import_id)
+                            .ok()
+                            .map(|i| i.to_text())
+                    })
+            };
+            match id {
+                Some(id) => Ok(Routed::Located(
                     202,
                     body,
-                    format!("{}/{}", input.path.trim_end_matches('/'), ck.to_text()),
+                    format!("{}/{}", input.path.trim_end_matches('/'), id),
                 )),
                 None => {
                     tracing::error!(
-                        "cluster dispatch: a backup 202 naming no checkpoint; answered outcome unknown"
+                        operation = op,
+                        "cluster dispatch: a 202 naming no created resource; answered outcome unknown"
                     );
                     match outer
                         .idempotency
@@ -1256,6 +1278,14 @@ fn tenant_target(
             let c = nv_stx_types::id::CheckpointId::parse_text(c)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("checkpoint_id", c.to_text())))
+        }
+        // (S4.18 T5-2) the import GET's `{import_id}` the same way: a text that is no ImportId is the concealed
+        // not-found, an import of another namespace is the handler's
+        [("namespace_id", ns), ("import_id", i)] => {
+            let chain = namespace_chain(ns)?;
+            let i = nv_stx_types::id::ImportId::parse_text(i)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("import_id", i.to_text())))
         }
         // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
         // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed

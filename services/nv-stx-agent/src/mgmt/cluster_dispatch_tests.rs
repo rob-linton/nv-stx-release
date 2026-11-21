@@ -3206,3 +3206,90 @@ fn s419_t1d_every_refused_namespace_read_is_byte_identical_to_a_missing_namespac
         );
     }
 }
+
+/// S4.18 T5-2. ALLOW: the import create's 202 is answered with `Location` = the request path + `/` + the admitted
+/// import's ID. DENY: a 202 naming no import is outcome unknown (the key fingerprint), never a 202 without its
+/// `Location`; the GET's import text that is no `ImportId` is the concealed not-found before any dispatch.
+#[test]
+fn s418_t52_the_import_202_names_the_import_in_location() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/imports";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let im = nv_stx_types::id::ImportId::from_bytes([0x1A; 16])
+        .unwrap()
+        .to_text();
+    let xp = nv_stx_types::id::ExportId::from_bytes([0xE7; 16])
+        .unwrap()
+        .to_text();
+    let request = format!(
+        r#"{{"source":{{"dest_id":"{}","export_id":"{xp}"}},"source_anchor_spki":"MFkwEwYHKoZIzj0CAQ==","bucket_mapping":[{{"source":"photos","destination":"photos-copy"}}]}}"#,
+        "0d".repeat(16)
+    );
+    let run = |body: String| {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(DispatchResponse {
+                status: 202,
+                body: body.into_bytes(),
+                etag_revision: None,
+                audit_ref: vec![0xA5; 40],
+            }),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(h as Arc<dyn RouteHandler>, s as Arc<dyn StorageScc>);
+        d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: request.as_bytes(),
+                query: None,
+            },
+            &rid(),
+        )
+    };
+    let body = format!(
+        r#"{{"import_id":"{im}","export_id":"{xp}","state":"admitted","objects_published":"0","objects_total":"3"}}"#
+    );
+    match run(body.clone()) {
+        Ok(Routed::Located(202, b, location)) => {
+            assert_eq!(b, body.into_bytes());
+            assert_eq!(location, format!("{path}/{im}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        run(r#"{"state":"admitted"}"#.into()),
+        Err(Refused::Unknown(_))
+    ));
+    let bad = "/v1/namespaces/ns_01h00000000000000000000035/imports/im_x";
+    let (g, gp) = nv_stx_mgmt_api::route::resolve("GET", bad).unwrap();
+    let refused = outer_request(
+        &session(),
+        &RouteInput {
+            row: g,
+            path: bad,
+            params: &gp,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))
+    );
+}
