@@ -683,6 +683,13 @@ impl ProductReady {
             .is_some_and(|e| e.host.s1_boot().is_none())
     }
 
+    /// S4.32 S6r: the exec server's lost-rows flag (the `protection_rows_lost` advisory); `None` without an exec
+    /// server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn protection_rows_lost(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.exec.as_ref().map(|e| e.host.protection_rows_lost())
+    }
+
     /// The pool opening's host inputs (P3b-2 S5): the shared authority the GET engine reads and the exec server as its
     /// data sink; `None` without an exec server.
     #[cfg(feature = "data-path")]
@@ -2109,6 +2116,16 @@ async fn start_and_serve(
         .is_some_and(ProductReady::audit_spool_unavailable);
     #[cfg(all(not(feature = "bed-config-source"), not(feature = "data-path")))]
     let audit_spool_unavailable = false;
+    // S4.32 S6r: the lost-rows census's flag (`exec::lost_rows`), read on every beat: the `protection_rows_lost`
+    // advisory while some namespace has a row no live node can serve. A process with no exec server runs no census
+    #[cfg(feature = "bed-config-source")]
+    let rows_lost = exec_host.as_ref().map(|e| e.protection_rows_lost());
+    #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
+    let rows_lost = product
+        .as_ref()
+        .and_then(ProductReady::protection_rows_lost);
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "data-path")))]
+    let rows_lost: Option<Arc<std::sync::atomic::AtomicBool>> = None;
     // S3.4: the product binding resolver and its producer, held for step 9's stop and final seal
     #[cfg(feature = "data-path")]
     let product_plugin_work = product.as_ref().and_then(ProductReady::plugin_work);
@@ -2381,7 +2398,15 @@ async fn start_and_serve(
     // the STATUS line is sent on each readiness change, and again on the next beat after the time part, (WP-D3-17
     // L2b) the revocation feed's advisories or (S6.24 V3 (c)) the kept-version part change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
-    let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
+    let feed_part = || {
+        crate::acceptor::advisory_status(
+            &feed,
+            audit_spool_unavailable,
+            rows_lost
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed)),
+        )
+    };
     let last_feed = std::sync::Mutex::new(feed_part());
     let feed_changed = || {
         let now = feed_part();
