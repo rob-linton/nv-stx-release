@@ -44,7 +44,7 @@ use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
 use nv_stx_types::context::TenantUserGrantOp;
 use nv_stx_types::context::TimePolicyWriteGrant;
-use nv_stx_types::context::{ProtectionCensusGrant, RetireCensusGrant};
+use nv_stx_types::context::{ProtectionAuditGrant, ProtectionCensusGrant, RetireCensusGrant};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -598,6 +598,15 @@ pub enum ScopePurpose {
     /// `0x26` or RecordOwner `0x2B`, never the census pin check, and every write, delete, marker, other family or domain
     /// is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). An in-process tag, not a wire value.
     ProtectionCensus = 57,
+    /// (S4.32 S6r PR C, the lost-rows census's per-transition audit record; XO ruling option 1 of 22 November 2026; 58:
+    /// 56 is held by an open branch, 57 is `ProtectionCensus`) The census owner's one audit write under a kernel-minted
+    /// [`ProtectionAuditGrant`] ([`MetadataScope::for_protection_audit`]; never from a [`ProtectionCensusGrant`]): in
+    /// its own namespace, exactly ONE OutboxEvent `0x70` insert into partition 0, which must be an `audit.required`
+    /// event of kind `top.protection.rows_lost` by the system actor `storage`, plus partition 0's head as `emit` reads it
+    /// and moves it by compare-and-set (once). Every other read, write, delete, range read, family, partition, second
+    /// event and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked (its commit writes no `0x16`
+    /// row). An in-process tag, not a wire value.
+    ProtectionAudit = 58,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -2463,6 +2472,51 @@ impl MetadataScope {
             None,
             deadline,
         )
+    }
+
+    /// (S4.32 S6r PR C; XO ruling option 1) The `ProtectionAudit` scope of a kernel-minted [`ProtectionAuditGrant`]
+    /// (consumed): the grant's tenant, namespace, epoch and policy generation, no principal, the grant's deadline, and
+    /// `commit` its reconcile identity (self-marked: no PublicationMarker, so no bucket is named). The store admits under
+    /// it one `top.protection.rows_lost` event in outbox partition 0 and nothing else ([`crate::scope_gate`]). Only this
+    /// grant builds it (never a [`ProtectionCensusGrant`], which reads only).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_protection_audit(grant: ProtectionAuditGrant, commit: CommitId) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::ProtectionAudit,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope
+    }
+
+    /// (S4.32 S6r PR C) A test `ProtectionAudit` scope that no kernel minted, as [`MetadataScope::for_protection_audit`]
+    /// builds one, at the first epoch and policy generation, self-marked with `commit`. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_protection_audit(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::for_grant_test(
+            tenant,
+            namespace,
+            ScopePurpose::ProtectionAudit,
+            None,
+            deadline,
+        );
+        s.self_marked = Some(commit);
+        s
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) The read-only `IngressGroups` scope of a

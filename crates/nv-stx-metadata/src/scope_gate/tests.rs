@@ -1683,6 +1683,7 @@ every_purpose! {
     TimePolicyWrite,
     NamespaceCreate,
     ProtectionCensus,
+    ProtectionAudit,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2171,6 +2172,10 @@ mod retire_census;
 // (S4.32 S6r, purpose 57, nv-stx-6e's P1-P5) the ProtectionCensus scope and its read snapshots
 #[path = "tests_protection_census.rs"]
 mod protection_census;
+
+// (S4.32 S6r PR C, purpose 58, XO ruling option 1) the ProtectionAudit scope's one audit event
+#[path = "tests_protection_audit.rs"]
+mod protection_audit;
 
 // (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
 #[path = "tests_inventory.rs"]
