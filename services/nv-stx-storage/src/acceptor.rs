@@ -618,8 +618,20 @@ impl FeedState {
 /// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
 /// SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back from this unit's
 /// `StatusText` into `GET /v1/readiness` `data.advisories` (`AdvisoryCode::status_part`/`from_status`).
+#[cfg(test)]
 pub(crate) fn feed_status(state: &FeedState) -> String {
-    let r = state.advisories();
+    advisory_status(state, false)
+}
+
+/// [`feed_status`] with storage's other advisory: `audit_spool_unavailable` when the exec server's S1 audit spool did
+/// not open (SEAM-18 §3.7 "Failure": storage readiness reports it; nv-stx2's MINOR, XO ruling of 18 November 2026). It
+/// is an alert, never a reason: the data path still serves, and only audited work is refused. Its one `advisories:`
+/// part keeps [`AdvisoryCode::ALL`] order.
+pub(crate) fn advisory_status(state: &FeedState, audit_spool_unavailable: bool) -> String {
+    let mut r = state.advisories();
+    if audit_spool_unavailable {
+        r.push(AdvisoryCode::AuditSpoolUnavailable);
+    }
     if r.is_empty() {
         String::new()
     } else {
