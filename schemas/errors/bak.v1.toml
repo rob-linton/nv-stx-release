@@ -5,6 +5,10 @@ x-nv-stx-seam-version = "1.0"
 # for BAK and names this file). PARTIAL DOMAIN. Meanings, kinds and retry classes: the SEAM-24 §6.1 table. Each code is
 # registered at its §6.1 code position (codes counted, not rows, the retired BAK_RPO_LAG_EXCEEDED included), so
 # completion is additive: no ordinal here moves.
+# - Ordinal 5, BAK_SNAPSHOT_FENCED, the fifth §6.1 code: nv-stx-storage's recovery host methods raise it when an open
+#   attempt's snapshot lease is found fenced or expired (ReadSnapshot, FetchRecords, ProposeCheckpoint's A4); the
+#   kernel abandons the attempt itself before forgetting it, and the attempt restarts only with a new ticket and barrier
+#   (S4.18 T6-1b; the SEAM-24 owner's rulings D-3a and the BAK_SNAPSHOT_FENCED row of 21 November 2026).
 # - Ordinal 17, BAK_REPOSITORY_INTEGRITY, the seventeenth §6.1 code: `nv-stxctl backup verify-object` raises it when a
 #   repository object's digest, header CRC, field rules or signed trailer do not verify (S4.18 task 3; the
 #   `nv_stx_backup::container` codec); CP-005's verify job, restore and import raise it from the same function later.
@@ -21,6 +25,22 @@ x-nv-stx-seam-version = "1.0"
 
 domain = 0x18
 prefix = "BAK"
+
+# - Ordinal 5, BAK_SNAPSHOT_FENCED, the fifth §6.1 code (kind `fenced`, retry `refresh`): the attempt's snapshot lease is
+#   over, so the attempt is abandoned and never continued from a newer snapshot; a retry is a new ticket at a new
+#   barrier. Effect `none`: the refused request wrote nothing (the kernel's abandon is its own audited transaction).
+[[code]]
+name           = "BAK_SNAPSHOT_FENCED"
+ordinal        = 5
+kind           = "fenced"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "bak.snapshot_fenced"
+message        = "The checkpoint's snapshot lease expired; the attempt must restart with a new barrier."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] snapshot lease fenced: attempt abandoned, never continued from a newer snapshot (MVP §6 L405); SEAM-24 §6.1 row 5 (fenced, refresh) and §6.2; SEAM-20 §3.5 domain 0x18"
 
 # - Ordinal 6, BAK_SCOPE_MISMATCH, the sixth §6.1 code: a restore plan's V2 refusal (S4.18 T4-1, SEAM-24 §3.14.3): a
 #   repository object of another tenant, namespace or repository. Uniform, no disclosure.
