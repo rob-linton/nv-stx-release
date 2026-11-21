@@ -9,41 +9,69 @@
 //! 2. `ReadSnapshot` (`0x0214`) from the empty cursor until `done`. The pages' §3.10.3 SnapshotPart frames are packed,
 //!    whole and in order, into parts whose stored `NXBK` kind-4 object is at most [`part_bound`]: a frame that does not
 //!    fit starts the next part, and a single frame over the bound is refused (`ERR_LIMIT_EXCEEDED`) before anything is
-//!    put. CP-005 reads only the frame lengths, never a row's bytes.
-//! 3. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_part_key`]), then the inventory part
-//!    ([`inventory_part_key`]), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the receipts
-//!    the host's put answers carried). Before the manifest put, `SignManifest` (`0x021A`, S4.18 T2-1d-3a) of its body:
-//!    storage's service leaf answers the trailer, and the manifest is stored as the signed `NXBK` kind-2 container.
-//! 4. `ProposeCheckpoint` (`0x0217`): the host's `CheckpointAcceptance` bytes are the `DISPATCH`'s answer, verbatim.
+//!    put. CP-005 reads only the frame lengths, never a row's bytes, and keeps each page's `records` (one per live
+//!    RecordDirectory `0x22` row, top level or grouped in an object group `0xE7`).
+//! 3. (S4.18 T2-1e-1b) For each named record, in record-ID order: `FetchRecords` (`0x0216`) of its image from offset 0,
+//!    in order, each chunk at most [`part_bound`] less a kind-6 object's overhead, and each chunk put as it comes as
+//!    `rec/` part `i` (`PutRepositoryObject`, [`data_record_key`]: the key derived from the served record, nv-stx7's S1),
+//!    an `NXBK` kind-6 object of sequence 0. The image's SHA-256 is CP-005's own over the chunks, equal to the one the
+//!    last answer carries. CP-005 never decodes the image (SEAM-24 INV-BAK-08). (S4.18 T2-1e-2b) Each answer also
+//!    names the record's envelope (its stored `WRAPPED_DEK`, verbatim) and key version, both or neither (a `none`
+//!    record); the first answer's values must repeat in every later chunk, else the attempt fails.
+//!
+//!    (T2-1e-2b, the SEAM-24 owner's rulings) Then the encrypted records' envelopes, sorted by record ID, are packed
+//!    into kind-13 EnvelopePart objects ([`envelope_part_key`], `env/` in the attempt's prefix), as many entries a part
+//!    as the host's bound holds; a plaintext checkpoint puts none. The proposal's and manifest's `key_dependencies` are
+//!    the fetched records' key versions, one per (key_id, version) (two different values of one version fail the
+//!    attempt), with their digest v2; `envelopes` commits to every entry's root, their count and the parts (`{empty
+//!    root, 0, none}` for a plaintext checkpoint). CP-005 holds envelopes only: never a key, never a KMS call (SEAM-15
+//!    P4, P5).
+//! 4. `PutRepositoryObject` (`0x0219`) for each snapshot part ([`snapshot_part_key`]), then each inventory part
+//!    ([`inventory_part_key`]: the fetched records' §3.10.3 entries sorted by record ID, as many a part as the host's bound holds, one
+//!    empty part when there is none), then the manifest ([`manifest_key`], `nv_stx_backup::manifest::body` over the
+//!    receipts the host's put answers carried). Before the manifest put, `SignManifest` (`0x021A`, S4.18 T2-1d-3a) of
+//!    its body: storage's service leaf answers the trailer, and the manifest is stored as the signed `NXBK` kind-2
+//!    container.
+//! 5. `ProposeCheckpoint` (`0x0217`): the host's `CheckpointAcceptance` bytes are the `DISPATCH`'s answer, verbatim. The
+//!    proposal's `inventory` commits to the entries and `data` to every `rec/` part put, new or found identical
+//!    (ruling R-e4); `segments` (and so A6) stay empty (R-e1).
 //!
 //! CP-005 never puts the `.seal`: the kernel stores it after acceptance. Any refusal after the ticket is open (the
 //! host's, or the builder's own) abandons the attempt (`AbandonCheckpoint`, `0x0218`, best effort) and answers the
 //! refusal's code; a `ProposeCheckpoint` whose answer never came is `ERR_OUTCOME_UNKNOWN` and abandons nothing (the
 //! acceptance may have committed).
 //!
-//! Scope (S4.18 T2-1, XO R5-R7): a `Full` of an inline, unencrypted namespace. A ticket of another kind or encryption,
-//! or a snapshot with a RecordDirectory (`0x22`) row, is `ERR_FEATURE_PLANNED`, so the inventory is always empty.
+//! Scope (S4.18 T2-1e-2b, XO R5 and the narrowed R6): backups cover every namespace as a Full; encrypted objects are
+//! copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not
+//! offered (policies are explicit none: a ticket of another kind or backup encryption is `ERR_FEATURE_PLANNED`); a
+//! namespace with superseding key envelopes (0x26) is refused until their codec exists (storage refuses the open), as is
+//! one with striped records.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nv_stx_backup::container::{
-    self, Container, ContainerHeader, ENCRYPTION_NONE, FLAG_SIGNED_TRAILER, MERKLE_EMPTY_PREIMAGE,
-    ObjectKind, SIG_ALG_ECDSA_P256_SHA256, SignedTrailer, TLV_PART_MODE, Tlv,
+    self, Container, ContainerHeader, ENCRYPTION_NONE, FLAG_SIGNED_TRAILER, ObjectKind,
+    SIG_ALG_ECDSA_P256_SHA256, SignedTrailer, TLV_PART_MODE, Tlv,
 };
+use nv_stx_backup::envelope::{self, EnvelopeCommitment, EnvelopeEntry};
+use nv_stx_backup::inventory::{self, Entry, OP_PRESENT, RecObject};
 use nv_stx_backup::proposal::{
     BackupEncryption, CheckpointKind, CheckpointProposal, CheckpointTicket, InventoryCommitment,
-    ManifestReadback, ProtectionCommitment, ReceiptCommitment, key_dependencies_digest,
+    KeyDependency, ManifestReadback, ProtectionCommitment, key_dependencies_digest, key_union,
 };
 use nv_stx_backup::receipt::ObjectReceipt;
 use nv_stx_backup::recovery_family::{
-    ABANDON_CHECKPOINT, BUILD_CHECKPOINT, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT,
+    ABANDON_CHECKPOINT, BUILD_CHECKPOINT, FETCH_RECORDS, OPEN_CHECKPOINT, PROPOSE_CHECKPOINT,
     PUT_REPOSITORY_OBJECT, READ_SNAPSHOT, SIGN_MANIFEST,
 };
-use nv_stx_backup::verify::{inventory_part_key, manifest_key, snapshot_part_key};
+use nv_stx_backup::verify::{
+    data_record_key, envelope_part_key, inventory_part_key, manifest_key, snapshot_part_key,
+};
 use nv_stx_backup::wire::{
-    AbandonCheckpointRequest, BuildCheckpointRequest, OpenCheckpointRequest, Proposal,
-    PutRepositoryObjectRequest, ReadSnapshotRequest, Receipt, SignManifestAnswer,
-    SignManifestRequest, SnapshotPage, Ticket,
+    AbandonCheckpointRequest, BuildCheckpointRequest, FetchRecordsAnswer, FetchRecordsRequest,
+    KeyDep, OpenCheckpointRequest, Proposal, PutRepositoryObjectRequest, ReadSnapshotRequest,
+    Receipt, SignManifestAnswer, SignManifestRequest, SnapshotPage, Ticket,
 };
 use nv_stx_backup::{manifest, snapshot};
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, Reply, RequestError, Requester};
@@ -57,17 +85,14 @@ use crate::provider::NO_METHOD_STATUS;
 /// condition), before the inline bound.
 pub const OBJECT_MAX: usize = 960 * 1024;
 
-/// The inline bound a part is also held to. TODO(S4.18 T2-1d): neither the `CheckpointTicket` nor a host answer
-/// carries storage's B4 inline bound (`namespace_profiles.inline_max_bytes`) yet, so this is the engine's default
-/// (128 KiB); a bed that lowers B4 refuses a part over it (`ERR_LIMIT_EXCEEDED`, never truncated).
+/// The inline bound a part is held to when the host's `OpenCheckpoint` answer names no object bound (`object_max` 0, a
+/// host before S4.18 T2-1e-1b). Storage's answer names `min(960 KiB, B4)` (`namespace_profiles.inline_max_bytes`,
+/// 16 KiB by default), which every part and `FetchRecords` chunk is then held to.
 pub const INLINE_MAX_DEFAULT: usize = 128 * 1024;
 
 /// How long one host method waits for its `RESPONSE`; the SDK bounds it by the open `DISPATCH`'s remaining budget
 /// (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 3), so this is only the ceiling.
 const NESTED_WAIT: Duration = Duration::from_secs(30);
-
-/// The MD RecordDirectory family: a T2-1 snapshot carries none (XO R6: the kernel opens no ticket while one is live).
-const FAMILY_RECORD_DIRECTORY: u8 = 0x22;
 
 /// A §3.10.3 row frame's bytes besides its tuple and value: type, family, `tuple_len` u16, `value_len` u32.
 const FRAME_FIXED: usize = 1 + 1 + 2 + 4;
@@ -250,10 +275,22 @@ fn run(
     if t.kind != CheckpointKind::Full || t.encryption != BackupEncryption::None {
         return Err(Fail::Refused(PLANNED));
     }
-    let bound = part_bound(inline_max);
+    // (T2-1e-1b) the host's own object bound when its answer names one: a part or chunk past it is refused there
+    let bound = match usize::try_from(wire.object_max) {
+        Ok(0) | Err(_) => part_bound(inline_max),
+        Ok(n) => part_bound(n),
+    };
     let overhead = encode(&object(&t, ObjectKind::SnapshotPart, Vec::new())?)?.len();
     let frames_max = bound.checked_sub(overhead).ok_or(Fail::Refused(LIMIT))?;
-    let parts = read_parts(&t, host, frames_max)?;
+    let (parts, named) = read_parts(&t, host, frames_max)?;
+    // (T2-1e-1b) each record's image, chunk by chunk, each chunk one rec/ part: a whole chunk fits one part
+    let rec_overhead = encode(&object(&t, ObjectKind::DataRecord, Vec::new())?)?.len();
+    let chunk_max = bound
+        .checked_sub(rec_overhead)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or(Fail::Refused(LIMIT))?;
+    let (entries, rec, sealed) = fetch_records(&t, host, &named, chunk_max, bound)?;
     let ck = &t.checkpoint_id;
     let mut snapshot_parts = Vec::with_capacity(parts.len());
     for (i, frames) in parts.into_iter().enumerate() {
@@ -267,16 +304,51 @@ fn run(
             bound,
         )?);
     }
-    // T2-1: no RecordDirectory row (checked while packing), so the inventory has no entry
-    let inv_bytes = encode(&object(&t, ObjectKind::InventoryPart, Vec::new())?)?;
-    let inv = put(host, &t, inventory_part_key(t.seq, ck, 0), inv_bytes, bound)?;
-    let mut p = proposal(&t, release, snapshot_parts, inv)?;
+    // SEAM-24 INV-BAK-01: (R-e3) the inventory is the fetched records' entries, sorted by record ID, in whole parts;
+    // (T2-1e review H1) as many entries a part as the host's own bound holds, as the snapshot parts are packed
+    let inv_overhead = encode(&object(&t, ObjectKind::InventoryPart, Vec::new())?)?.len();
+    let per_part = bound
+        .checked_sub(inv_overhead)
+        .map(|n| (n / inventory::ENTRY_LEN).min(inventory::PART_ENTRIES_MAX))
+        .filter(|n| *n > 0)
+        .ok_or(Fail::Refused(LIMIT))?;
+    let mut inv = Vec::new();
+    let chunks: Vec<&[Entry]> = if entries.is_empty() {
+        vec![&[]]
+    } else {
+        entries.chunks(per_part).collect()
+    };
+    for (i, part_entries) in chunks.into_iter().enumerate() {
+        let part = u32::try_from(i).map_err(|_| Fail::Refused(LIMIT))?;
+        let body = inventory::encode_part(part_entries).ok_or(Fail::Refused(INTERNAL))?;
+        let bytes = encode(&object(&t, ObjectKind::InventoryPart, body)?)?;
+        inv.push(put(
+            host,
+            &t,
+            inventory_part_key(t.seq, ck, part),
+            bytes,
+            bound,
+        )?);
+    }
+    let envelopes = envelope_parts(&t, host, &sealed, bound)?;
+    let keys = key_union(sealed.iter().map(|(_, k)| *k));
+    let mut p = proposal(&t, release, snapshot_parts, inv, &entries, &rec)?;
+    // SEAM-24 INV-BAK-28: the key versions the fetched records need, one per (key_id, version): two different values
+    // of one version are no canonical list, and the attempt fails rather than drop or pick one (SEAM-15 P1)
+    p.key_dependencies_digest =
+        key_dependencies_digest(&keys, &sha256).ok_or(Fail::Refused(MALFORMED))?;
+    p.key_dependencies = keys;
+    p.envelopes = envelopes;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the data is put (snapshot, record, inventory and envelope parts)
+    // and the manifest is not: a builder lost here leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterData)?;
     // created_tso is advisory and CP-005 reads no TSO: 0
     let body = manifest::body(&t, &p, 0).encode_to_vec();
     let trailer = sign_manifest(host, &t, &body)?;
     let mf_bytes = encode(&manifest_object(&t, body, trailer)?)?;
     let mf = put(host, &t, manifest_key(t.seq, ck), mf_bytes, bound)?;
-    let others = p.snapshot_parts.len() + p.inventory.parts.len();
+    let others = p.snapshot_parts.len() + p.inventory.parts.len() + p.envelopes.parts.len();
     p.manifest_readback = ManifestReadback {
         key: mf.key.clone(),
         sha256: mf.sha256,
@@ -288,8 +360,32 @@ fn run(
         binding_mac: mf.binding_mac,
     };
     p.manifest = mf;
+    // SEAM-24 INV-BAK-02: (T6-1 failpoint, CT-BAK-06) the manifest is put and nothing is proposed: a builder lost here
+    // leaves `accepted` unchanged
+    #[cfg(feature = "failpoints")]
+    point(&t, crate::failpoints::Failpoint::AfterManifest)?;
     let body = Proposal::from(&p).encode_to_vec();
-    match host.call(PROPOSE_CHECKPOINT, &body) {
+    let reply = host.call(PROPOSE_CHECKPOINT, &body);
+    // SEAM-24 INV-BAK-04: (T6-1 failpoint, CT-BAK-06) the proposal went out and its answer is lost: the acceptance
+    // may have committed, so nothing is abandoned (an unknown outcome) and a resend is idempotent
+    #[cfg(feature = "failpoints")]
+    if let Some(a) = crate::failpoints::hit(
+        t.attempt.as_bytes(),
+        crate::failpoints::Failpoint::AfterPropose,
+    ) {
+        match a {
+            crate::failpoints::Action::Continue(h) => h(),
+            crate::failpoints::Action::Stop(h) => {
+                h();
+                return Err(Fail::Unknown(UNAVAILABLE));
+            }
+            crate::failpoints::Action::DropReply => {
+                crate::failpoints::keep_dropped(*t.attempt.as_bytes(), body);
+                return Err(Fail::Unknown(UNKNOWN));
+            }
+        }
+    }
+    match reply {
         Ok(r) if r.status.is_empty() => Ok(r.body),
         Ok(r) => Err(Fail::Refused(registered(&r.status))),
         // nothing left this process: nothing can have been accepted
@@ -300,12 +396,41 @@ fn run(
     }
 }
 
-/// `ReadSnapshot` until `done`, the frames packed into parts of at most `frames_max` bytes each (module docs step 2).
+/// (S4.18 T6-1) One fault point before the proposal: `Continue` runs its hook and goes on; `Stop` runs its hook and
+/// ends the build as an unknown outcome, so nothing is abandoned, as a killed builder leaves it; `DropReply` is a miss
+/// here (it acts after the proposal only).
+#[cfg(feature = "failpoints")]
+fn point(t: &CheckpointTicket, at: crate::failpoints::Failpoint) -> Result<(), Fail> {
+    match crate::failpoints::hit(t.attempt.as_bytes(), at) {
+        Some(crate::failpoints::Action::Continue(h)) => {
+            h();
+            Ok(())
+        }
+        Some(crate::failpoints::Action::Stop(h)) => {
+            h();
+            Err(Fail::Unknown(UNAVAILABLE))
+        }
+        Some(crate::failpoints::Action::DropReply) | None => Ok(()),
+    }
+}
+
+/// One record a snapshot page named: its `stored_length` and the opaque reference `FetchRecords` takes back.
+struct Named {
+    stored_length: u64,
+    record_ref: Vec<u8>,
+}
+
+/// The records the snapshot pages named, by record ID.
+type NamedRecords = BTreeMap<[u8; 16], Named>;
+
+/// `ReadSnapshot` until `done`: the frames packed into parts of at most `frames_max` bytes each, and the records the
+/// pages named, by record ID (module docs step 2).
 fn read_parts(
     t: &CheckpointTicket,
     host: &dyn RecoveryCalls,
     frames_max: usize,
-) -> Result<Vec<Vec<u8>>, Fail> {
+) -> Result<(Vec<Vec<u8>>, NamedRecords), Fail> {
+    let mut named = BTreeMap::new();
     let mut parts = Vec::new();
     let mut part = Vec::new();
     let mut cursor = Vec::new();
@@ -320,16 +445,13 @@ fn read_parts(
         let page = SnapshotPage::decode(page.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
         let rows = snapshot::rows(&page.frames).ok_or(Fail::Refused(MALFORMED))?;
         let mut at = 0usize;
-        for (family, tuple, value) in rows {
+        for (_, tuple, value) in rows {
             let len = FRAME_FIXED + tuple.len() + value.len();
             let frame = page
                 .frames
                 .get(at..at + len)
                 .ok_or(Fail::Refused(MALFORMED))?;
             at += len;
-            if family == FAMILY_RECORD_DIRECTORY {
-                return Err(Fail::Refused(PLANNED));
-            }
             // a part is never truncated: one frame over the bound is refused, before anything is put
             if len > frames_max {
                 return Err(Fail::Refused(LIMIT));
@@ -338,6 +460,18 @@ fn read_parts(
                 parts.push(std::mem::take(&mut part));
             }
             part.extend_from_slice(frame);
+        }
+        for r in page.records {
+            let rid = <[u8; 16]>::try_from(r.record_id.as_slice())
+                .map_err(|_| Fail::Refused(MALFORMED))?;
+            if r.record_ref.is_empty() {
+                return Err(Fail::Refused(MALFORMED));
+            }
+            // a record two rows name is fetched once: its entry is one
+            named.entry(rid).or_insert(Named {
+                stored_length: r.stored_length,
+                record_ref: r.record_ref,
+            });
         }
         if page.done {
             break;
@@ -351,7 +485,186 @@ fn read_parts(
     if !part.is_empty() {
         parts.push(part);
     }
-    Ok(parts)
+    Ok((parts, named))
+}
+
+/// An encrypted record's envelope entry and the key version its header names (T2-1e-2b).
+type Sealed = (EnvelopeEntry, KeyDependency);
+
+/// What [`fetch_records`] answers: the inventory entries, the `rec/` parts put and the sealed records.
+type Fetched = (Vec<Entry>, Vec<RecObject>, Vec<Sealed>);
+
+/// The fields of a record's first `FetchRecords` answer every later one must repeat: image length, representation,
+/// security domain, envelope and key version.
+type Repeated = (u64, u32, Vec<u8>, Vec<u8>, Option<KeyDep>);
+
+/// (T2-1e-1b, module docs step 3) Every named record fetched and put as `rec/` parts: the records' inventory entries
+/// (ascending by record ID), every part put (ascending by key), each with its object's SHA-256 and size, and (T2-1e-2b)
+/// each encrypted record's envelope and key version (ascending by record ID).
+fn fetch_records(
+    t: &CheckpointTicket,
+    host: &dyn RecoveryCalls,
+    named: &NamedRecords,
+    chunk_max: u32,
+    bound: usize,
+) -> Result<Fetched, Fail> {
+    let mut entries = Vec::with_capacity(named.len());
+    let mut rec = Vec::new();
+    let mut sealed = Vec::new();
+    for (rid, n) in named {
+        let (entry, s) = fetch_record(t, host, rid, n, chunk_max, bound, &mut rec)?;
+        entries.push(entry);
+        sealed.extend(s);
+    }
+    rec.sort();
+    Ok((entries, rec, sealed))
+}
+
+/// (T2-1e-2b, module docs step 3a) The envelope parts of `sealed` (ascending by record ID), each put as it is packed,
+/// and their commitment; none for a plaintext checkpoint.
+fn envelope_parts(
+    t: &CheckpointTicket,
+    host: &dyn RecoveryCalls,
+    sealed: &[Sealed],
+    bound: usize,
+) -> Result<EnvelopeCommitment, Fail> {
+    let entries: Vec<EnvelopeEntry> = sealed.iter().map(|(e, _)| e.clone()).collect();
+    if entries.is_empty() {
+        // SEAM-24 INV-BAK-08: (the owner's ruling) a plaintext checkpoint writes no env/ part
+        return Ok(EnvelopeCommitment::empty(&sha256));
+    }
+    let overhead = encode(&object(t, ObjectKind::EnvelopePart, Vec::new())?)?.len();
+    let body_max = bound
+        .checked_sub(overhead)
+        .map(|n| n.min(envelope::PART_BODY_MAX))
+        .ok_or(Fail::Refused(LIMIT))?;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        // as many whole entries as fit the part's body; a single entry over it is refused, never split
+        let mut end = start;
+        let mut size = 0usize;
+        while let Some(e) = entries.get(end) {
+            let len = 18usize.saturating_add(e.envelope.len());
+            if size.saturating_add(len) > body_max {
+                break;
+            }
+            size = size.saturating_add(len);
+            end += 1;
+        }
+        if end == start {
+            return Err(Fail::Refused(LIMIT));
+        }
+        let part = u32::try_from(parts.len()).map_err(|_| Fail::Refused(LIMIT))?;
+        let body = envelope::encode_part(entries.get(start..end).unwrap_or_default())
+            .ok_or(Fail::Refused(MALFORMED))?;
+        // SEAM-15 INV-KEY-27: (P5) the part holds the stored envelopes only, never a key
+        let bytes = encode(&object(t, ObjectKind::EnvelopePart, body)?)?;
+        parts.push(put(
+            host,
+            t,
+            envelope_part_key(t.seq, &t.checkpoint_id, part),
+            bytes,
+            bound,
+        )?);
+        start = end;
+    }
+    Ok(EnvelopeCommitment {
+        merkle_root: envelope::merkle_root(&entries, &sha256)
+            .map_err(|_| Fail::Refused(MALFORMED))?,
+        records: u64::try_from(entries.len()).map_err(|_| Fail::Refused(LIMIT))?,
+        parts,
+    })
+}
+
+/// One record's image, `FetchRecords` from offset 0 in order, each chunk put as its `rec/` part as it comes; its
+/// inventory entry.
+fn fetch_record(
+    t: &CheckpointTicket,
+    host: &dyn RecoveryCalls,
+    rid: &[u8; 16],
+    n: &Named,
+    chunk_max: u32,
+    bound: usize,
+    rec: &mut Vec<RecObject>,
+) -> Result<(Entry, Option<Sealed>), Fail> {
+    let bad = Fail::Refused(MALFORMED);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut offset = 0u64;
+    let mut part = 0u32;
+    // the image length, the entry fields, the envelope and the key the first answer names; every later answer must
+    // repeat them (T2-1e-2b: an envelope or key that changes between chunks fails the attempt)
+    let mut first: Option<Repeated> = None;
+    loop {
+        let req = FetchRecordsRequest {
+            attempt: t.attempt.as_bytes().to_vec(),
+            record_ref: n.record_ref.clone(),
+            offset,
+            max_len: chunk_max,
+        };
+        let a = call_ok(host, FETCH_RECORDS, &req.encode_to_vec())?;
+        let a = FetchRecordsAnswer::decode(a.as_slice()).map_err(|_| Fail::Refused(MALFORMED))?;
+        let len = u64::try_from(a.bytes.len()).map_err(|_| Fail::Refused(MALFORMED))?;
+        let end = offset.checked_add(len).ok_or(Fail::Refused(MALFORMED))?;
+        let fields = (
+            a.image_len,
+            a.representation,
+            a.security_domain.clone(),
+            a.envelope.clone(),
+            a.key.clone(),
+        );
+        // the answer is the chunk asked for, of the record asked for, within the image every answer names
+        if a.record_id.as_slice() != rid.as_slice()
+            || a.offset != offset
+            || a.bytes.is_empty()
+            || a.bytes.len() > chunk_max as usize
+            || end > a.image_len
+            || first.as_ref().is_some_and(|f| *f != fields)
+        {
+            return Err(bad);
+        }
+        first.get_or_insert(fields);
+        digest.update(&a.bytes);
+        // SEAM-24 INV-BAK-08: the bytes are stored as served, never decoded; S1: the key is the served record's
+        let bytes = encode(&object(t, ObjectKind::DataRecord, a.bytes)?)?;
+        let r = put(host, t, data_record_key(rid, part), bytes, bound)?;
+        rec.push((r.key, r.sha256, r.size));
+        offset = end;
+        part = part.checked_add(1).ok_or(Fail::Refused(LIMIT))?;
+        if offset == a.image_len {
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(digest.finish().as_ref());
+            // the image CP-005 put is the one the kernel served whole
+            if a.image_sha256.as_slice() != sha.as_slice() {
+                return Err(bad);
+            }
+            let (_, representation, domain, env, key) = first.ok_or(Fail::Refused(MALFORMED))?;
+            let entry = Entry {
+                record_id: *rid,
+                stored_len: n.stored_length,
+                sha256: sha,
+                representation: u16::try_from(representation)
+                    .map_err(|_| Fail::Refused(MALFORMED))?,
+                security_domain: <[u8; 16]>::try_from(domain.as_slice())
+                    .map_err(|_| Fail::Refused(MALFORMED))?,
+                op: OP_PRESENT,
+            };
+            // SEAM-24 INV-BAK-28: an envelope and a key version together, or neither (a none record: P4); CP-005 only
+            // carries what the kernel served, never decodes it
+            let sealed = match (env.is_empty(), key) {
+                (true, None) => None,
+                (false, Some(k)) => Some((
+                    EnvelopeEntry {
+                        record_id: *rid,
+                        envelope: env,
+                    },
+                    nv_stx_backup::wire::key_dep(&k).map_err(|_| Fail::Refused(MALFORMED))?,
+                )),
+                _ => return Err(bad),
+            };
+            return Ok((entry, sealed));
+        }
+    }
 }
 
 /// The `NXBK` object of `kind` of `t`'s checkpoint with `body`: its tenant, namespace, repository and sequence, the
@@ -374,7 +687,12 @@ fn object(t: &CheckpointTicket, kind: ObjectKind, body: Vec<u8>) -> Result<Conta
             tenant: t.tenant,
             namespace: t.namespace,
             subject,
-            checkpoint_seq: t.seq,
+            // §3.10.2: a DataRecord is repository-wide, sequence 0
+            checkpoint_seq: if kind == ObjectKind::DataRecord {
+                0
+            } else {
+                t.seq
+            },
             // SEAM-24 INV-BAK-08: none is written explicitly, never implied
             encryption_code: ENCRYPTION_NONE,
             required_caps: Vec::new(),
@@ -463,10 +781,20 @@ fn proposal(
     t: &CheckpointTicket,
     release: ArtifactDigest,
     snapshot_parts: Vec<ObjectReceipt>,
-    inventory_part: ObjectReceipt,
+    inventory_parts: Vec<ObjectReceipt>,
+    entries: &[Entry],
+    rec: &[RecObject],
 ) -> Result<CheckpointProposal, Fail> {
-    let empty_root = sha256(MERKLE_EMPTY_PREIMAGE);
     let nothing = sha256(&[]);
+    let first_part = inventory_parts
+        .first()
+        .cloned()
+        .ok_or(Fail::Refused(INTERNAL))?;
+    let records = u64::try_from(entries.len()).map_err(|_| Fail::Refused(LIMIT))?;
+    let stored_bytes = entries
+        .iter()
+        .try_fold(0u64, |a, e| a.checked_add(e.stored_len))
+        .ok_or(Fail::Refused(LIMIT))?;
     Ok(CheckpointProposal {
         attempt: t.attempt,
         checkpoint_id: t.checkpoint_id,
@@ -481,7 +809,7 @@ fn proposal(
         base_seq: t.base_seq,
         barrier_digest: t.barrier.digest(&sha256),
         prev_manifest_digest: t.prev.as_ref().map(|a| a.manifest_digest),
-        manifest: inventory_part.clone(),
+        manifest: first_part,
         manifest_readback: ManifestReadback {
             key: String::new(),
             sha256: [0; 32],
@@ -492,20 +820,18 @@ fn proposal(
         },
         segments: Vec::new(),
         snapshot_parts,
+        // SEAM-24 INV-BAK-01: (§3.8, A13) the kernel holds both to what it served and stored for this attempt
         inventory: InventoryCommitment {
-            merkle_root: empty_root,
-            records: 0,
-            stored_bytes: 0,
+            merkle_root: inventory::merkle_root(entries, &sha256)
+                .map_err(|_| Fail::Refused(INTERNAL))?,
+            records,
+            stored_bytes,
             added: 0,
             removed: 0,
-            parts: vec![inventory_part],
+            parts: inventory_parts,
         },
-        // no rec/ objects in an inline namespace
-        data: ReceiptCommitment {
-            merkle_root: empty_root,
-            objects: 0,
-            bytes: 0,
-        },
+        // (R-e4) every rec/ part put, new or found identical
+        data: inventory::data_commitment(rec, &sha256).map_err(|_| Fail::Refused(INTERNAL))?,
         // ruling R5/A10: no protection generation exists yet (sync_scope None), so the protection state is empty
         protection: ProtectionCommitment {
             generation_watermark: 0,
@@ -517,6 +843,8 @@ fn proposal(
         key_dependencies: Vec::new(),
         extension_state_digest: nothing,
         encryption: t.encryption,
+        // (S4.18 T2-1e-2b) the caller sets the envelopes and key versions it fetched; a plaintext checkpoint keeps these
+        envelopes: EnvelopeCommitment::empty(&sha256),
     })
 }
 

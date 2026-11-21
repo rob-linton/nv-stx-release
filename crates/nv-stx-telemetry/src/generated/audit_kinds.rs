@@ -154,8 +154,14 @@ pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
+/// `mgt.namespace.key_rewrap_step` (owner SEAM-17).
+pub const MGT_NAMESPACE_KEY_REWRAP_STEP: u32 = 0x0007_001E;
+
 /// `mgt.devmode.test_clock_frontier_discarded` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
+
+/// `mgt.tenant.created` (owner SEAM-17).
+pub const MGT_TENANT_CREATED: u32 = 0x0007_0020;
 
 /// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
@@ -240,6 +246,15 @@ pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
 
 /// `bak.checkpoint.opened` (owner SEAM-24).
 pub const BAK_CHECKPOINT_OPENED: u32 = 0x0009_0006;
+
+/// `bak.restore.created` (owner SEAM-24).
+pub const BAK_RESTORE_CREATED: u32 = 0x0009_0007;
+
+/// `bak.restore.aborted` (owner SEAM-24).
+pub const BAK_RESTORE_ABORTED: u32 = 0x0009_0008;
+
+/// `bak.restore.failed` (owner SEAM-24).
+pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -845,11 +860,29 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_NAMESPACE_KEY_REWRAP_STEP,
+        name: "mgt.namespace.key_rewrap_step",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceKeyRewrapStep",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED,
         name: "mgt.devmode.test_clock_frontier_discarded",
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_TENANT_CREATED,
+        name: "mgt.tenant.created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtTenantCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },
@@ -1102,6 +1135,33 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakCheckpointOpened",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_CREATED,
+        name: "bak.restore.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_ABORTED,
+        name: "bak.restore.aborted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreAborted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_FAILED,
+        name: "bak.restore.failed",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreFailed",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

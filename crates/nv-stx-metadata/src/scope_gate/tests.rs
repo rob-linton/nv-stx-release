@@ -241,6 +241,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             deadline(),
         );
     }
+    // (S3.6 slice 1a) the tenant create's scope, as its product constructor builds it
+    if purpose == ScopePurpose::TenantCreate {
+        return tenant_create::create_scope();
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -1614,6 +1618,7 @@ every_purpose! {
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
+    KeyRewrapAdmin,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -1626,11 +1631,13 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RestoreAdmin,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
     SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantCreate,
     TenantInventoryRead,
     TimePolicyWrite,
 }
@@ -2106,6 +2113,10 @@ mod cluster_session;
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;
 
+// (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
+#[path = "tests_restore_admin.rs"]
+mod restore_admin;
+
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
@@ -2146,6 +2157,10 @@ mod namespace_authz;
 #[path = "tests_role_binding.rs"]
 mod role_binding;
 
+// (S4.3 slices (a)+(b)) the KeyRewrapAdmin scope (purpose 48)
+#[path = "tests_key_rewrap.rs"]
+mod key_rewrap;
+
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
@@ -2165,6 +2180,11 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S3.6 slice 1a) the tenant create's scope: its actor's system-home 0x04, the System 0x06 rows, the new tenant's 0x01
+// and root 0x04, the system name index 0x02, its AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_tenant_create.rs"]
+mod tenant_create;
 
 // (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
 // SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach

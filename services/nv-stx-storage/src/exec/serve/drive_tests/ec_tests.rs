@@ -458,6 +458,50 @@ async fn put_fed_digest(
     (md, req)
 }
 
+/// (S4.18 T2-1e-1b) Plain PUTs of `objects` (key, body) of the context's namespace through the PUT path onto `bed`'s
+/// home pool, each published into its own [`Mem`] (record IDs `[tag + i, n, 0x77..]`, so no two objects share one):
+/// every RecordDirectory row published, with its stored key, in object order.
+pub(in crate::exec) async fn put_rows(
+    bed: &Bed,
+    objects: &[(&[u8], &[u8])],
+    tag: u8,
+) -> Vec<(Vec<u8>, RecordDirectoryEntry)> {
+    let ctx = ctx();
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let mut out = Vec::new();
+    for (i, (key, body)) in objects.iter().enumerate() {
+        let req = put_req(body.len() as u64, key);
+        let mut s = PutSession::begin(
+            &ctx,
+            &*bed.set,
+            scopes[0].1.clone(),
+            &req,
+            &EngineLimits::DEFAULT,
+            StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut rids = Ids(tag + u8::try_from(i).unwrap(), 0);
+        for w in body.chunks(1 << 20) {
+            s.write(w, &mut rids).await.unwrap();
+        }
+        let ready = s.finish().unwrap();
+        assert!(ready.ec().is_none());
+        let md = publish_ready(&ctx, &req, &ready).await;
+        out.extend(md.keyed_rows_of::<RecordDirectoryEntry>());
+    }
+    out
+}
+
+/// (S4.18 T2-1e-1b) The kernel READ store scope of the context's namespace on each of `bed`'s pools (as
+/// `DataPath::backup_read_scopes` builds them).
+pub(in crate::exec) fn read_scopes(bed: &Bed) -> Vec<StoreScope> {
+    let ctx = ctx();
+    bed.pools
+        .iter()
+        .filter_map(|p| super::super::store_scope(&p.allocations, &ctx, CAP, StoreOps::READ))
+        .collect()
+}
+
 /// [`publish`] of the finished PUT `ready` of `req` into a fresh [`Mem`] (fixed event IDs: one publication per `Mem`).
 async fn publish_ready(
     ctx: &nv_stx_types::context::RequestContext,
@@ -10837,7 +10881,7 @@ async fn rebalance_pass(
 ) -> usize {
     let mut b = reclaim.pass_budget().unwrap();
     reclaim
-        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b)
+        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b, 0)
         .await
 }
 
@@ -10933,7 +10977,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     let deadline =
         || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
     let scope = MetadataScope::for_maintenance(&c, deadline());
-    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false)
+    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false, 0)
         .await
         .unwrap()
         .expect("harness: pool 0 holds a whole-live segment of the object");
@@ -10947,6 +10991,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
         &pairs[1].0,
         &seg,
         &mut mint,
+        0,
     )
     .await
     .unwrap();
@@ -11074,7 +11119,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
         let deadline =
             nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
         let scope = MetadataScope::for_maintenance(&ctx(), deadline);
-        plan_migration(md, &*bed.set, &scope, read, |_| false)
+        plan_migration(md, &*bed.set, &scope, read, |_| false, 0)
             .await
             .unwrap()
             .map(|c| c.live_bytes)
@@ -11096,7 +11141,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
     for _ in 0..6 {
         let mut b = reclaim.pass_budget().unwrap();
         reclaim
-            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b)
+            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b, 0)
             .await;
         assert!(
             b.moved <= per_pass,

@@ -1590,6 +1590,12 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
+    /// `KeyRewrapAdmin` metadata scope writes only its actor's Idempotency `0x0B` record (inserted in progress, then
+    /// finished by compare-and-set) and outbox partition 0 (`0x70`/`0x71`, the step's T1 audit row); it reads the
+    /// owner check's rows and the namespace's `0x43` bindings. The step's SupersedingEnvelope `0x26` rows are written
+    /// under per-version kernel-minted `KEY_REWRAP` contexts, never under this grant.
+    KeyRewrap,
     /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
     /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
     BucketIntegrity,
@@ -3227,6 +3233,85 @@ impl core::fmt::Debug for SystemRoleBindingGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SystemRoleBindingGrant")
             .finish_non_exhaustive()
+    }
+}
+
+/// (S3.6 slice 1a, EN-D2-07; nv-stx's SEAM-02 rulings Q1 and Q2 and nv-stx7's SEAM-14 ruling of 19 November 2026) A
+/// storage instance's authority to write, for ONE `metadata.tenant.create` dispatch that CP-023 forwarded, exactly one
+/// new tenant: its TenantRecord `0x01`, its TenantNameIndex `0x02` and its root's Principal `0x04`, with its
+/// AdminIdempotency record and its T2 audit event. The new [`TenantCreateGrant::tenant`] and its root
+/// [`TenantCreateGrant::root`] are drawn by the kernel inside the mint (its `tenant-create-mint` funnel), never by a
+/// caller or a request. Like [`SystemRoleBindingGrant`] it grants nothing about the actor: who may create a tenant is
+/// decided inside the write's own CP-019 transaction on the System rows it locks. The fields are private and the one
+/// constructor takes the kernel's [`crate::MintToken`] behind `mint-context`
+/// (`nv_stx_kernel::tenant_create::mint_tenant_create_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantCreateGrant;
+/// let _ = TenantCreateGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantCreateGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantCreateGrant>();
+/// fn by(g: &nv_stx_types::context::TenantCreateGrant) -> (nv_stx_types::id::TenantId, nv_stx_types::id::PrincipalId) {
+///     (g.tenant(), g.root())
+/// }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct TenantCreateGrant {
+    tenant: crate::id::TenantId,
+    root: crate::id::PrincipalId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TenantCreateGrant {
+    /// The kernel's constructor; the IDs are the kernel's draw, `deadline` the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        root: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            root,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The new tenant (0x0001), drawn by the kernel: the one tenant whose rows the write may insert.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The new tenant's root (0x000F), drawn with it: the one Principal `0x04` the write may insert, homed in it.
+    pub fn root(&self) -> crate::id::PrincipalId {
+        self.root
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantCreateGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantCreateGrant").finish_non_exhaustive()
     }
 }
 

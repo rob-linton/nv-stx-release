@@ -32,7 +32,7 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, ctx as home_ctx, tid};
-use crate::exec::serve::drive_tests::ec_tests::{bed, route_wiring};
+use crate::exec::serve::drive_tests::ec_tests::{Bed, bed, route_wiring};
 use crate::recovery_host::RecoveryMethods as _;
 use crate::recovery_methods::tests as rm;
 use crate::recovery_methods::{
@@ -114,6 +114,14 @@ pub(crate) struct Real<S> {
     pub(crate) answers: Mutex<Vec<(String, bool)>>,
     /// (S4.18 T2-1d-3b) The binding of the last put (the M3 e2e reads back through it after the attempt ended).
     pub(crate) binding: Mutex<Option<AttemptBinding>>,
+    /// (S4.18 T2-1e-1b) The kernel READ scopes record reads go through on `store` (the product's `read_whole`); empty:
+    /// the scripted `fake` answers record reads.
+    read_scopes: Vec<StoreScope>,
+    /// (T2-1e-1b) The real pools `store` is over, kept for the port's life.
+    _bed: Option<Bed>,
+    /// (T2-1e-2b) The KMS bed and pool root of a sealed port, kept for its life (behind a mutex: the bed's log
+    /// receiver is Send but not Sync).
+    _sealed: Option<Mutex<Box<dyn std::any::Any + Send>>>,
 }
 
 impl<S: EncodedStore> Real<S> {
@@ -136,7 +144,68 @@ impl<S: EncodedStore> Real<S> {
             sent: Mutex::new(HashMap::new()),
             answers: Mutex::new(Vec::new()),
             binding: Mutex::new(None),
+            read_scopes: Vec::new(),
+            _bed: None,
+            _sealed: None,
         }
+    }
+
+    /// (S4.18 T6-1) The scripted half (its fault knobs, CT-BAK-06).
+    pub(crate) fn fake(&self) -> &rm::Fake {
+        &self.fake
+    }
+
+    /// (S4.18 T6-1) `t` is opened on the policy as CP-019's open leaves it: `BackupState.open` (the accepted reference
+    /// kept), its `Open` Checkpoint row, and the scripted ticket.
+    pub(crate) fn reopen(&self, t: &CheckpointTicket) {
+        use nv_stx_metadata::records::backup_state::{Checkpoint, CheckpointState};
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let accepted = self.backup_state().and_then(|b| b.accepted);
+        put_row(
+            &self.md,
+            &s,
+            &BackupStateKey { policy: t.policy },
+            &BackupState {
+                policy_id: t.policy.as_bytes().to_vec(),
+                accepted,
+                open: Some(ticket_body(t)),
+                builder_fence: t.builder_fence,
+            },
+        );
+        put_row(
+            &self.md,
+            &s,
+            &CheckpointKey {
+                checkpoint: t.checkpoint_id,
+            },
+            &Checkpoint {
+                checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
+                attempt: t.attempt.as_bytes().to_vec(),
+                policy_id: t.policy.as_bytes().to_vec(),
+                seq: t.seq,
+                kind: KIND_FULL,
+                base_seq: t.base_seq,
+                barrier: ticket_body(t).barrier,
+                state: CheckpointState::Open as i32,
+                ..Checkpoint::default()
+            },
+        );
+        self.fake.set_ticket(t.clone());
+    }
+
+    /// (S4.18 T6-1) The policy's `BackupState` row as stored.
+    pub(crate) fn backup_state(&self) -> Option<BackupState> {
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let key = BackupStateKey {
+            policy: BackupPolicyId::from_bytes(rm::POLICY).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        let rows = self.md.rows.lock().unwrap();
+        rows.get(&key).map(|(_, body)| {
+            <BackupState as Record>::decode_body(body, <BackupState as Record>::SCHEMA_VERSION)
+                .unwrap()
+        })
     }
 }
 
@@ -148,6 +217,101 @@ impl Real<Refuse> {
         let bed = bed(tag);
         let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
         Self::seeded(Arc::new(Refuse), home, *home_ctx().scope())
+    }
+}
+
+/// (S4.18 T2-1e-1b) A port over REAL CP-014 pools holding pool-stored objects.
+pub(crate) type Pooled = Real<crate::drives::DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>;
+
+impl Pooled {
+    /// [`Real::seeded`] for the home context's namespace over six real CP-014 pools (bed `tag`, the PUT arm's drive set
+    /// and home WRITE scope), after the plain PUTs of `objects` (key, body) through the PUT path wrote their records onto
+    /// the pools (record IDs from `id_tag`). CP-019's side stays scripted as everywhere in this e2e: the snapshot names
+    /// each published RecordDirectory row under its stored key (grouped, family `0xE7`; the snapshot body), the read at
+    /// `T` answers the published row, and the recount is theirs. Record reads are the product's `read_whole` on the
+    /// pools under the namespace's kernel READ scopes. Also answers the published rows.
+    pub(crate) fn with_objects(
+        tag: &str,
+        objects: &[(&[u8], &[u8])],
+        id_tag: u8,
+    ) -> (
+        Self,
+        Vec<(
+            Vec<u8>,
+            nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+        )>,
+    ) {
+        use nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord;
+        let bed = bed(tag);
+        let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+        let mut real = Self::seeded(bed.drives(), home, *home_ctx().scope());
+        let rows = real
+            .rt
+            .block_on(crate::exec::serve::drive_tests::ec_tests::put_rows(
+                &bed, objects, id_tag,
+            ));
+        for (k, e) in &rows {
+            real.fake.rows.push((k.clone(), e.snapshot_body()));
+            real.fake.page_records.push(SnapshotRecord {
+                record_id: e.record_id.as_slice().try_into().unwrap(),
+                stored_length: e.stored_length,
+                key: k.clone(),
+            });
+            real.fake.at_t.insert(k.clone(), e.clone());
+            real.fake.recount.0 += 1;
+            real.fake.recount.1 += e.stored_length;
+        }
+        real.fake.rows.sort();
+        real.read_scopes = crate::exec::serve::drive_tests::ec_tests::read_scopes(&bed);
+        real._bed = Some(bed);
+        (real, rows)
+    }
+
+    /// (S4.18 T2-1e-2b) [`Pooled::with_objects`] for SEALED objects: `objects` (key, body) written through the PUT
+    /// path's CP-011 sealer (AES-256-GCM v1, DEKs from the real `nv-stx-kms serve` bed pinned to the home context's
+    /// namespace) in records of `record` bytes onto a real CP-014 pool, published, their rows named by the scripted
+    /// snapshot as `with_objects` names them, beside the extra snapshot rows `extra` (MD key and value, verbatim).
+    /// Record reads are the product's `read_whole` under the namespace's kernel READ scopes. Also answers the rows.
+    #[cfg(feature = "provider-cp-011")]
+    pub(crate) fn with_sealed_objects(
+        objects: &[(&[u8], &[u8])],
+        record: u64,
+        extra: &[(Vec<u8>, Vec<u8>)],
+    ) -> (
+        Self,
+        Vec<(
+            Vec<u8>,
+            nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+        )>,
+    ) {
+        use nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = *home_ctx().scope();
+        let sealed =
+            crate::exec::serve::drive_tests::cp011_e2e::sealed_rows(s, objects, record, &rt);
+        drop(rt);
+        let mut real = Self::seeded(Arc::clone(&sealed.set), sealed.write.clone(), s);
+        let rows = sealed.rows.clone();
+        for (k, e) in &rows {
+            real.fake.rows.push((k.clone(), e.snapshot_body()));
+            real.fake.page_records.push(SnapshotRecord {
+                record_id: e.record_id.as_slice().try_into().unwrap(),
+                stored_length: e.stored_length,
+                key: k.clone(),
+            });
+            real.fake.at_t.insert(k.clone(), e.clone());
+            real.fake.recount.0 += 1;
+            real.fake.recount.1 += e.stored_length;
+        }
+        real.fake.rows.extend(extra.iter().cloned());
+        real.fake.rows.sort();
+        real.read_scopes = sealed.read.clone();
+        real._sealed = Some(Mutex::new(Box::new(sealed)));
+        (real, rows)
     }
 }
 
@@ -218,7 +382,7 @@ impl<S: EncodedStore> Real<S> {
             seq: b.seq,
             policy: policy(),
             destination: dest,
-            seal: is_seal_key(rel),
+            seal: is_kernel_key(rel),
         };
         (ctx, key, rows)
     }
@@ -228,13 +392,25 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
     fn inline_max(&self) -> u64 {
         EngineLimits::DEFAULT.inline_max
     }
-    fn put(&self, b: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+    fn put_stored(
+        &self,
+        b: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(Receipt, bool), ErrorCode> {
         self.sent
             .lock()
             .unwrap()
             .insert(input.key.clone(), input.bytes.clone());
         *self.binding.lock().unwrap() = Some(b.clone());
         let (ctx, key, rows) = self.target(b, &input.key);
+        // SEAM-21 INV-ADM-02: the loopback bucket's limits decision, as `RepositoryWriter::put` takes it (V3')
+        let bucket = ctx.bucket().unwrap().bucket;
+        let quota = self
+            .rt
+            .block_on(nv_stx_object_io::pipeline::quota::derived(
+                &self.md, &ctx, bucket,
+            ))
+            .map_err(|e| e.code())?;
         let publisher = MdPublisher(&self.md, None, None, None, None, None, Metering::Disabled);
         let mut entropy = OsEntropy::new();
         let stored = self.rt.block_on(Box::pin(publish_object(
@@ -248,7 +424,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
                 key: &key,
                 rows: &rows,
                 input,
-                quota: None,
+                quota,
                 committed_at_ns: 1_000,
                 tso_ordered: false,
             },
@@ -258,7 +434,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             .lock()
             .unwrap()
             .push((input.key.clone(), stored.replayed));
-        Ok(receipt(b, repo(), input, &stored))
+        Ok((receipt(b, repo(), input, &stored), stored.replayed))
     }
 }
 
@@ -271,6 +447,10 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         scope: &NamespaceScope,
         policy: BackupPolicyId,
     ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        // (S4.18 T6-1) a ticket the A-commit closed is closed: CP-019 reads `BackupState.open`
+        if self.backup_state().is_some_and(|b| b.open.is_none()) {
+            return Ok(None);
+        }
         self.fake.open_ticket(scope, policy)
     }
     fn snapshot_page(
@@ -291,6 +471,9 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
             .map_err(|e| e.code())?;
         Ok(stored_bytes(head.as_ref(), version))
     }
+    fn destination(&self, _b: &AttemptBinding) -> Result<Destination, ErrorCode> {
+        Ok(destination(profile_bytes(true)))
+    }
     fn accept(
         &self,
         b: &AttemptBinding,
@@ -307,6 +490,32 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
         self.fake.abandon(b, code)
+    }
+    fn development(&self) -> bool {
+        self.fake.development()
+    }
+    fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>, ErrorCode>
+    {
+        self.fake.record_at(b, key)
+    }
+    fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+    ) -> Result<(nv_stx_format::record::RecordHeaderV1, Vec<u8>), ErrorCode> {
+        if self.read_scopes.is_empty() {
+            return self.fake.read_record(b, e);
+        }
+        // (T2-1e-1b) the product's read of the record from the real pools (SEAM-04 ruling (a))
+        self.rt.block_on(crate::recovery_methods::fetch::read_whole(
+            &self.store,
+            &self.read_scopes,
+            e,
+        ))
     }
 }
 
@@ -371,11 +580,9 @@ fn accepted_rows(md: &Mem, b: &AttemptBinding) {
     );
 }
 
-/// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
-fn seeded(t: &CheckpointTicket) -> Mem {
-    let md = Mem::default();
-    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
-    let open = TicketBody {
+/// `t` as `BackupState.open` stores it.
+fn ticket_body(t: &CheckpointTicket) -> TicketBody {
+    TicketBody {
         attempt: t.attempt.as_bytes().to_vec(),
         checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
         policy_generation: t.policy_generation,
@@ -393,7 +600,14 @@ fn seeded(t: &CheckpointTicket) -> Mem {
         }),
         encryption: nv_stx_metadata::records::backup_state::ENCRYPTION_NONE,
         ..TicketBody::default()
-    };
+    }
+}
+
+/// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
+fn seeded(t: &CheckpointTicket) -> Mem {
+    let md = Mem::default();
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let open = ticket_body(t);
     let policy_id = BackupPolicyId::from_bytes(rm::POLICY).unwrap();
     put_row(
         &md,
@@ -509,7 +723,21 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         *w.answers.lock().unwrap().last().unwrap(),
         (rm::SEAL.to_string(), false)
     );
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    // (S4.18) the repository's first accepted checkpoint is its activation: the descriptor, then the seal
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits + 2,
+        "the descriptor and the seal"
+    );
+    assert_eq!(
+        w.answers.lock().unwrap()[6..],
+        [
+            (rm::DESCRIPTOR.to_string(), false),
+            (rm::SEAL.to_string(), false)
+        ]
+    );
+    let descriptor = w.read_stored(&b, rm::DESCRIPTOR).unwrap().unwrap();
+    rm::verified_descriptor(&leaf, &descriptor, &b);
     // (S4.18 T2-1d-3a) an NXBK kind-8 container: its body is the answer, its trailer verifies under the leaf
     let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
     let (body, ck) = rm::sealed_body(&leaf, &stored);
@@ -523,7 +751,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     // the identical resend replays the same bytes; one acceptance, one seal
     assert_eq!(rm::propose(&m, &p).unwrap(), out);
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 2);
     // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
     let seal = PutInput::seal(&b, stored.clone());
     w.put(&b, &seal).unwrap();
@@ -548,7 +776,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     assert_eq!(w.put(&other, &foreign), Err(err::ERR_CONCEALED_NOT_FOUND));
     assert_eq!(
         w.md.markers.lock().unwrap().len(),
-        commits + 1,
+        commits + 2,
         "nothing published"
     );
     // and a provider's seal put never reaches the writer
@@ -573,4 +801,190 @@ fn e2e_on_a_real_cp014_pool_open_put_propose_is_accepted_and_the_pool_takes_no_r
     let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
     // SEAM-05 INV-IO-04: (B4) an inline repository object is durable in its publication commit; the pool takes nothing
     assert_eq!(open_put_propose_accepted(bed.drives(), home), 0);
+}
+
+/// The loopback bucket's limits document with `logical_total_bytes` at `ceiling` bytes (as PutBucketLimits writes it).
+fn seed_limit(md: &Mem, ceiling: u64) {
+    use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
+    let bucket = home_ctx().bucket().unwrap().bucket;
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let doc = BucketLimitsDocument {
+        bucket: bucket.as_bytes().to_vec(),
+        limits_generation: 1,
+        entries: vec![BucketLimitEntry {
+            dimension: 0x0004,
+            ceiling: nv_stx_admission::LimitValue::Max(ceiling).to_bytes(),
+            guaranteed: 0,
+            burst: vec![1],
+        }],
+    };
+    put_row(
+        md,
+        &s,
+        &nv_stx_metadata::authority::BucketLimitsKey { bucket },
+        &doc,
+    );
+}
+
+/// The methods over `real` in a fresh process (no attempt held), the ticket adopted and record `RID` served whole: its
+/// `rec/` part objects, in order.
+fn served_in(real: Real<Refuse>) -> (StorageRecoveryMethods<Real<Refuse>>, Vec<Vec<u8>>) {
+    use crate::recovery_methods::fetch::tests as ft;
+    let s = *home_ctx().scope();
+    let attempts = Arc::new(OpenAttempts::default());
+    attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+    let m = StorageRecoveryMethods::new(attempts, real, RELEASE, None);
+    m.handle(
+        nv_stx_backup::recovery_family::OPEN_CHECKPOINT,
+        &rm::open_body(0),
+    )
+    .unwrap();
+    let r = ft::record_ref_of(&m);
+    let parts = ft::fetch_all(&m, &r)
+        .into_iter()
+        .map(|a| ft::part_object_in(s, rm::REPO, 0, &a.bytes))
+        .collect();
+    (m, parts)
+}
+
+/// S4.18 T2-1e-1a, the XO's V3' ruling: the per-namespace `rec/` cap is the loopback bucket's durable E8 quota. ALLOW:
+/// a part within the quota is stored through the real publication. DENY: the next part past it is
+/// `ADM_QUOTA_EXCEEDED`, nothing published; after a restart (a fresh process over the same metadata, the attempt
+/// re-adopted and the record served again) the same part is still refused, the usage durable.
+#[test]
+fn v3_a_rec_part_past_the_loopback_buckets_quota_is_refused_and_still_refused_after_a_restart() {
+    use crate::recovery_methods::fetch::tests as ft;
+    let s = *home_ctx().scope();
+    let mut real = Real::in_memory("t21e1a-v3-quota");
+    ft::seed(&mut real.fake, s);
+    // room for part 0 (312 bytes: a 200-byte chunk in its NXBK kind-6 container), not for part 1 beside it
+    seed_limit(&real.md, 400);
+    let (m, parts) = served_in(real);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].len(), 312);
+    let key0 = nv_stx_backup::verify::data_record_key(&ft::RID, 0);
+    let key1 = nv_stx_backup::verify::data_record_key(&ft::RID, 1);
+    ft::put(&m, &key0, &parts[0]).unwrap();
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(
+        ft::put(&m, &key1, &parts[1]),
+        Err(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED)
+    );
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+    assert_eq!(m.writer.read_stored(&b, &key1).unwrap(), None);
+
+    // restart: the in-memory attempts are gone; the metadata (and the bucket's usage) is what survives
+    let StorageRecoveryMethods { writer, .. } = m;
+    let mut again = Real::in_memory("t21e1a-v3-quota-2");
+    again.md = writer.md;
+    ft::seed(&mut again.fake, s);
+    let (m, parts) = served_in(again);
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(
+        ft::put(&m, &key1, &parts[1]),
+        Err(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED)
+    );
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+    assert_eq!(
+        m.writer.read_stored(&b, &key0).unwrap(),
+        Some(parts[0].clone())
+    );
+    assert_eq!(m.writer.read_stored(&b, &key1).unwrap(), None);
+}
+
+/// S4.18 T2-1e-1a (nv-stx7's S4, create-only): DENY a DELETE and an overwrite of a stored `rec/` part under the
+/// backup-writer context. The DELETE (object-io `delete_current`) is the concealed miss before anything is read; an
+/// overwrite through the gate is refused (S2: not the served chunk) and one straight to the real publication is
+/// `BAK_REPOSITORY_INTEGRITY`; nothing is published and the part reads back unchanged. ALLOW (the control): the same
+/// part stored first is `written`, its identical repeat answers again with nothing published.
+#[test]
+fn s4_a_stored_rec_part_is_never_deleted_or_overwritten_by_the_backup_writer() {
+    use crate::recovery_methods::fetch::tests as ft;
+    use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+    let s = *home_ctx().scope();
+    let mut real = Real::in_memory("t21e1a-s4-create-only");
+    ft::seed(&mut real.fake, s);
+    let (m, parts) = served_in(real);
+    let key0 = nv_stx_backup::verify::data_record_key(&ft::RID, 0);
+    let first = ft::put(&m, &key0, &parts[0]).unwrap();
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(ft::put(&m, &key0, &parts[0]).unwrap(), first);
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    assert_eq!(
+        *m.writer.answers.lock().unwrap(),
+        vec![(key0.clone(), false), (key0.clone(), true)]
+    );
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+
+    // DELETE under the backup-writer context the writer itself mints for this key
+    let (ctx, key, _) = m.writer.target(&b, &key0);
+    assert_eq!(
+        ctx.principal().kind,
+        nv_stx_types::principal::PrincipalKind::BackupWriter
+    );
+    let bucket = ctx.bucket().unwrap().bucket;
+    let (head, _) = m
+        .writer
+        .rt
+        .block_on(read_current(&m.writer.md, &ctx, bucket, &key))
+        .unwrap();
+    let generation =
+        InternalGenerationId::from_bytes(head.unwrap().current.as_slice().try_into().unwrap())
+            .unwrap();
+    let req = DeleteRequest {
+        ctx: &ctx,
+        bucket,
+        key: &key,
+        generation,
+        commit_id: nv_stx_types::id::CommitId::from_bytes([0xC0; 16]).unwrap(),
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE0; 16]).unwrap(),
+        removed_event_id: None,
+        now_ns: 2_000,
+        withdraw: &[],
+        withdraw_ids: &[],
+        withdraw_chunks: &[],
+        versioning: None,
+        marker_generation: None,
+        bypass_governance: false,
+        metered: false,
+    };
+    let refused = m
+        .writer
+        .rt
+        .block_on(delete_current(&m.writer.md, &req))
+        .unwrap_err();
+    assert_eq!(refused.code(), err::ERR_CONCEALED_NOT_FOUND);
+
+    // overwrite: through the gate (other bytes are not the served chunk), then straight to the real publication
+    let other = ft::part_object_in(s, rm::REPO, 0, b"other bytes");
+    assert_eq!(
+        ft::put(&m, &key0, &other),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+    let direct = PutInput {
+        attempt: b.attempt,
+        key: key0.clone(),
+        scope: KeyScope::Rec {
+            record_id: ft::RID,
+            part: 0,
+        },
+        sha256: crate::recovery_methods::sha256(&other),
+        bytes: other,
+    };
+    assert_eq!(
+        m.writer.put(&b, &direct),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+
+    assert_eq!(
+        m.writer.md.markers.lock().unwrap().len(),
+        commits,
+        "nothing published"
+    );
+    assert_eq!(
+        m.writer.read_stored(&b, &key0).unwrap(),
+        Some(parts[0].clone())
+    );
 }

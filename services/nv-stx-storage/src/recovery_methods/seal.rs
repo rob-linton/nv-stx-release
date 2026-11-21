@@ -70,6 +70,47 @@ pub(crate) fn cursor_key(mac: &dyn ReceiptMac, cursor: &[u8]) -> Option<Vec<u8>>
     mac_matches(mac, &[CURSOR_DOMAIN, after].concat(), &tag).then(|| after.to_vec())
 }
 
+/// (S4.18 T2-1e) The `record_ref` tag's domain.
+const REF_DOMAIN: &[u8] = b"nvstx-bak-fetch-ref-v1";
+
+/// The tag input of a `record_ref`: domain ‖ attempt ‖ `T` u64 ‖ record ID ‖ stored key.
+fn ref_input(attempt: &[u8; 16], t: u64, rid: &[u8; 16], key: &[u8]) -> Vec<u8> {
+    [REF_DOMAIN, attempt, &t.to_be_bytes(), rid, key].concat()
+}
+
+/// (S4.18 T2-1e, nv-stx6's C2) The opaque `FetchRecords` reference of record `rid` at stored key `key` of the snapshot
+/// at `t` of `attempt`: `rid ‖ key ‖ HMAC(domain ‖ attempt ‖ t ‖ rid ‖ key)` under the attempt's key.
+pub(crate) fn record_ref(
+    mac: &dyn ReceiptMac,
+    attempt: &[u8; 16],
+    t: u64,
+    rid: &[u8; 16],
+    key: &[u8],
+) -> Vec<u8> {
+    let tag = mac.mac(&ref_input(attempt, t, rid, key));
+    [rid.as_slice(), key, tag.as_slice()].concat()
+}
+
+/// The record ID and stored key a reference names, when its tag is this attempt's at `t`; `None` for another
+/// attempt's, another `T`'s, a flipped byte or a forged reference.
+pub(crate) fn open_ref(
+    mac: &dyn ReceiptMac,
+    attempt: &[u8; 16],
+    t: u64,
+    r: &[u8],
+) -> Option<([u8; 16], Vec<u8>)> {
+    let split = r.len().checked_sub(32)?;
+    let (body, tag) = r.split_at(split);
+    let tag: [u8; 32] = tag.try_into().ok()?;
+    let (rid, key) = body.split_at_checked(16)?;
+    let rid: [u8; 16] = rid.try_into().ok()?;
+    if key.is_empty() {
+        return None;
+    }
+    // SEAM-24 INV-BAK-07: a reference never moves between attempts or snapshots (C2: the MAC is not tenancy, C1 is)
+    mac_matches(mac, &ref_input(attempt, t, &rid, key), &tag).then(|| (rid, key.to_vec()))
+}
+
 /// Storage's seal signer (module docs).
 pub(crate) struct BackupSealer {
     store: Arc<dyn ServiceKeyStore + Send + Sync>,
@@ -140,6 +181,35 @@ impl BackupSealer {
             signer_spki_sha256: self.spki_sha256,
             signature,
         }
+    }
+
+    /// The SHA-256 of the leaf's DER SubjectPublicKeyInfo (the trailer's signer digest).
+    pub(crate) fn spki_sha256(&self) -> [u8; 32] {
+        self.spki_sha256
+    }
+
+    /// (S4.18) The `NXBK` trailer of the repository descriptor of header `h` and `body`: the leaf's signature over the
+    /// container's generic signing input (`"nv-stx/bak/nxbk-trailer/v1\0"` ‖ header ‖ body), never one of the
+    /// manifest's or the seal's domain-tagged inputs.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the header is refused or the key store does not sign (never an unsigned descriptor).
+    pub(crate) fn sign_descriptor(
+        &self,
+        h: &nv_stx_backup::container::ContainerHeader,
+        body: &[u8],
+    ) -> Result<SignedTrailer, ErrorCode> {
+        if h.kind != nv_stx_backup::container::ObjectKind::Repository {
+            return Err(err::ERR_INTERNAL);
+        }
+        let input = nv_stx_backup::container::signing_input(h, body, &super::sha256)
+            .map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        let signature = self.store.sign(self.name, &input).map_err(|_| {
+            tracing::error!("recovery: the svc leaf key did not sign a repository descriptor");
+            err::ERR_INTERNAL
+        })?;
+        Ok(self.trailer(signature))
     }
 
     /// (S4.18 T2-1d-3a, `SignManifest`) The manifest trailer over `"nv-stx backup-manifest v1"` ‖ `commitment` (nv-stx6's

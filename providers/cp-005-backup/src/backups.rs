@@ -1,7 +1,9 @@
 //! S4.18 T2-1d-3b: CP-005's handlers for `POST /v1/namespaces/{namespace_id}/backups` (SEAM-17 registry row
 //! `namespaces.backups.create`, audit code 118) and `GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`
 //! (`namespaces.backups.get`, a read), both `ProductDispatch(Backup)` at cluster authority (SEAM-24 §3.7.2, §3.18).
-//! Backups cover inline, unencrypted namespaces; others are refused until slice e (storage's ticket open answers
+//! Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are
+//! kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with
+//! superseding key envelopes (0x26) is refused until their codec exists (storage's ticket open answers
 //! `ERR_FEATURE_PLANNED` and writes nothing).
 //!
 //! CP-005 judges the request; the ticket and its state are the storage kernel's. Each route forwards exactly one inner
@@ -70,7 +72,7 @@ fn home_of(request: &DispatchRequest) -> Option<PrincipalHome> {
 }
 
 /// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success).
-fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(crate) fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id).unwrap_or_else(|| {
         tracing::error!(code = %code, "cp-005: a backups refusal rendered no problem document");
         DispatchResponse {
@@ -83,7 +85,7 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// An answer whose open may have committed (SEAM-20 INV-ERR-13): reconciled by the route's key fingerprint.
-fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
+pub(crate) fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
     dispatch::problem_response_reconciled(
         err::ERR_OUTCOME_UNKNOWN,
         id,
@@ -96,7 +98,11 @@ fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
 
 /// The inner request of `operation` with `body`: the open dispatch's request ID, chain, deadline and fields 4, 9 and 14
 /// as they are (the agent compares them byte for byte); no field 3, no field 13.
-fn inner(request: &DispatchRequest, operation: &str, body: &serde_json::Value) -> DispatchRequest {
+pub(crate) fn inner(
+    request: &DispatchRequest,
+    operation: &str,
+    body: &serde_json::Value,
+) -> DispatchRequest {
     DispatchRequest {
         request_id: request.request_id.clone(),
         operation: operation.to_owned(),
@@ -111,15 +117,15 @@ fn inner(request: &DispatchRequest, operation: &str, body: &serde_json::Value) -
 }
 
 /// A request past [`admitted`]: its ID and the `[tenant, namespace]` it targets.
-struct Admitted {
-    id: [u8; 16],
-    tenant: [u8; 16],
-    namespace: [u8; 16],
+pub(crate) struct Admitted {
+    pub(crate) id: [u8; 16],
+    pub(crate) tenant: [u8; 16],
+    pub(crate) namespace: [u8; 16],
 }
 
 /// The checks every backups request passes before anything is forwarded (module docs "Order"): the request ID, the
 /// target and the caller of the target's own tenant.
-fn admitted(request: &DispatchRequest) -> Result<Admitted, DispatchResponse> {
+pub(crate) fn admitted(request: &DispatchRequest) -> Result<Admitted, DispatchResponse> {
     let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
         // decode_request refuses it first; never reached
         return Err(DispatchResponse {
