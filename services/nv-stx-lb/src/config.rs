@@ -185,7 +185,7 @@ struct DevWorkerValues {
     /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
     release_digest: String,
     /// An lb worker slot uid (OD-EXT-04 (a), [1065536, 1069631]). Present: the worker runs as
-    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd and the polkit rule `51-nv-stx-lbworker.rules`
+    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd by the lb's `nv-stx-worker-ctl` helper
     /// (SEAM-16 §12.2), not under the local-development launch, and `scratch` is not used. Absent: the
     /// local-development launch. A storage slot is refused.
     #[serde(default)]

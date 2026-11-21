@@ -1,0 +1,25 @@
+# Storage release: /usr/local/lib/systemd/system/nv-stx-worker-ctl-storage.socket (SEAM-19 §3.5, OD-DEP-06; S4.23
+# task 5). nv-stx-storage's one path to start, stop and kill its worker units on every polkit version: storage connects
+# here and each connection starts one root nv-stx-worker-ctl-storage@.service instance (Accept=yes), which serves
+# storage's pool only (peer nvstx-storage, storage slots, systemctl by absolute path). polkit 0.105 (Ubuntu 22.04) runs
+# no JavaScript rule, so 50-nv-stx-worker.rules alone left storage refused there ("Interactive authentication
+# required"); the rule stays shipped. Root's socket, mode 0660, group nvstx-storage: only root and the group connect,
+# and the helper still checks the peer's uid itself.
+# No [Install]: as the role unit, it is never enabled by the package (a dormant package has no listener, INV-DEP-01).
+# nv-stx-storage.service pulls it in (Wants=/After=), so it listens whenever storage runs, with no operator step.
+[Unit]
+Description=nv-stx storage worker unit control socket
+
+[Socket]
+ListenSequentialPacket=/run/nv-stx/worker-ctl/storage.sock
+Accept=yes
+SocketUser=root
+SocketGroup=nvstx-storage
+SocketMode=0660
+# /run/nv-stx/worker-ctl, created by systemd: root's, traversable
+DirectoryMode=0755
+# storage asks one request at a time (at most its 7 slots' stops at start); a burst beyond this is closed unanswered
+MaxConnections=16
+RemoveOnStop=yes
+# a socket unit's traffic is its own, never its service's (§3.23)
+IPAccounting=yes
