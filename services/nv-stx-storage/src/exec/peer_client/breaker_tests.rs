@@ -165,6 +165,43 @@ fn s432_s4_breaker_opens_after_three_in_the_window_and_doubles() {
     }
 }
 
+/// #3672 review H1 (REGRESSION): a half-open probe whose attempt sent nothing (NeedsS2b, Input, Mint) is handed back,
+/// so the next admit takes a probe again and the peer stays eligible. The breaker then closes on successes or reopens
+/// on a failure as before, and never stays half-open with its probe out. `release_probe` touches no other state.
+#[test]
+fn s432_s4_a_half_open_probe_that_sent_nothing_is_released() {
+    let mut h = health(&[1, 2]);
+    let p = n(1);
+    for t in [0u64, 1_000, 2_000] {
+        h.on_failure(&p, t);
+    }
+    assert!(matches!(h.breaker(&p), Some(Breaker::Open { .. })));
+    // closed and open breakers: release_probe leaves them alone
+    h.release_probe(&n(2));
+    assert_eq!(h.breaker(&n(2)), Some(Breaker::Closed));
+    let open = h.breaker(&p);
+    h.release_probe(&p);
+    assert_eq!(h.breaker(&p), open);
+    // one release per attempt that sent nothing (NeedsS2b, Input, Mint: three in a row)
+    assert_eq!(h.admit(&p, 7_000), (true, Some(Transition::HalfOpened)));
+    for _ in 0..3 {
+        assert!(!h.eligible(&p, 7_000), "the probe is out");
+        h.release_probe(&p);
+        assert!(
+            h.eligible(&p, 7_000),
+            "the probe is back: the peer is eligible"
+        );
+        assert_eq!(
+            h.admit(&p, 7_000),
+            (true, None),
+            "the next admit takes it again"
+        );
+    }
+    // and the breaker still leaves half-open normally: a failed probe reopens it
+    assert_eq!(h.on_failure(&p, 7_000), Some(Transition::Opened));
+    assert!(matches!(h.breaker(&p), Some(Breaker::Open { .. })));
+}
+
 /// Half-open: the EWMA is re-seeded from the other peers' median when the breaker goes half-open, a probe that
 /// completes within its deadline is a success (MINOR-LOG) even though its own throughput sample is low, and the
 /// breaker closes only after 3 consecutive successes.

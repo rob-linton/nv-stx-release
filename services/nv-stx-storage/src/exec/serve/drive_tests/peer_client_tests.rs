@@ -705,6 +705,77 @@ fn s432_s4_an_open_breaker_keeps_the_peer_out_of_later_puts() {
     assert_eq!(health.open_count(), 1);
 }
 
+/// #3672 review H1 (REGRESSION, end to end): a half-open peer's probe that ends `NeedsS2b` sends nothing and hands the
+/// probe back, so the peer stays eligible and the next PUT's probe stages to it (Held): it never wedges half-open.
+#[test]
+fn s432_s4_a_needs_s2b_probe_does_not_wedge_a_half_open_peer() {
+    let rt = rt();
+    let peer = storage("h1-peer", [0x46; 16], false);
+    let mut conn = Connector {
+        sessions: [&peer]
+            .into_iter()
+            .map(|s| (s.node, in_proc(&rt, s, false)))
+            .collect(),
+        dials: Vec::new(),
+    };
+    let p = node(peer.node);
+    let eligible = [p];
+    let mut health = PeerHealth::new(Tuning::default());
+    health.add_peer(p);
+    for t in [0u64, 1, 2] {
+        health.on_failure(&p, t);
+    }
+    assert!(!health.eligible(&p, 3), "open");
+    let sc = scope();
+    let mut clock = 600_000u64; // past any open period: the next admit goes half-open and takes the probe
+    let mut now = || {
+        clock += 10;
+        clock
+    };
+    let mut mint = mint_on(allocs(&[&peer]));
+    let mut big = staged(1);
+    big.payload = vec![0x5B; 70 * 1024];
+    big.payload_sha256 = sha(&big.payload);
+    big.logical_length = big.payload.len() as u64;
+    for (recs, want_held) in [(vec![big], false), (records(), true)] {
+        let mut plan =
+            CopyPlan::new(&[CopyTarget::Local([0xEE; 16]), CopyTarget::Peer(p)]).unwrap();
+        let out = stage_peer_slots(
+            &mut plan,
+            &eligible,
+            &mut health,
+            &mut now,
+            &mut conn,
+            &mut mint,
+            &SlotRequest {
+                scope: &sc,
+                placement_generation: 1,
+                topology_generation: 1,
+                records: &recs,
+                put_deadline_ms: 30_000,
+            },
+        );
+        if want_held {
+            assert!(
+                matches!(&out[..], [SlotOutcome::Held { slot: 1, .. }]),
+                "the released probe staged: {out:?}"
+            );
+        } else {
+            assert!(matches!(
+                &out[..],
+                [SlotOutcome::Failed {
+                    slot: 1,
+                    error: StageError::NeedsS2b
+                }]
+            ));
+            assert!(
+                health.eligible(&p, 600_000),
+                "the NeedsS2b probe was handed back: the peer is still eligible"
+            );
+        }
+    }
+}
+
 /// DENY, fail closed: a record over the derived inline bound (`MAX_STAGED_PAYLOAD`), and a stage whose records each
 /// fit but whose frame does not fit `FRAME_BODY_MAX` (SEAM-08 §3.3, 64 KiB), are refused `NeedsS2b` before anything
 /// is sent (the windowed path is slice S2b's).

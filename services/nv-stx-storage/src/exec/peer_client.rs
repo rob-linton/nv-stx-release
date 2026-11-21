@@ -487,8 +487,12 @@ fn attempt(
     let elapsed = now.saturating_sub(started);
     let t = match &result {
         Ok(_) => health.on_complete(&node, bytes, elapsed, deadline, now),
-        // the coordinator's own input or its kernel's refusal is no fault of the peer
-        Err(StageError::Input(_) | StageError::NeedsS2b | StageError::Mint) => None,
+        // the coordinator's own input or its kernel's refusal is no fault of the peer, and nothing was sent: a probe
+        // the admit took goes back (#3672 review H1), so a half-open breaker never wedges with its probe out
+        Err(StageError::Input(_) | StageError::NeedsS2b | StageError::Mint) => {
+            health.release_probe(&node);
+            None
+        }
         Err(_) => health.on_failure(&node, now),
     };
     log_transition(&node, t, health);

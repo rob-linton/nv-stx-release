@@ -372,6 +372,27 @@ impl PeerHealth {
         }
     }
 
+    /// Hands back a half-open breaker's probe that `admit` took for an attempt that sent nothing to `node` (the
+    /// coordinator's own input, a stage that needs S2b, or its kernel's mint refusal): no success and no failure is
+    /// counted, and the next `admit` takes the probe again. Without it the breaker would stay half-open with its probe
+    /// out for good, the peer never eligible again (nv-stx5's #3672 review H1; the pilot review's MED-1). Any other
+    /// state is left as it is.
+    pub(crate) fn release_probe(&mut self, node: &NodeId) {
+        if let Some(p) = self.peers.get_mut(node)
+            && let Breaker::HalfOpen {
+                successes,
+                probe_out: true,
+                period_ms,
+            } = p.breaker
+        {
+            p.breaker = Breaker::HalfOpen {
+                successes,
+                probe_out: false,
+                period_ms,
+            };
+        }
+    }
+
     /// Whether `node` may take a slot now, and the transition taken. An open breaker whose period ended goes half-open
     /// (EWMA re-seeded from the other peers' median, else its baseline, else the seed) and admits one probe; a
     /// half-open breaker with its probe out admits nothing more. Taking the probe marks it out.
