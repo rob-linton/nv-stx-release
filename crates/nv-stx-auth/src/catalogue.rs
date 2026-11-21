@@ -8,8 +8,9 @@
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
 //! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
-//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]; S4.3, the key-rewrap step
-//! [`ACTION_NAMESPACE_KEYS_REWRAP`]) and is never combined with `namespace.admin`
+//! [`ACTION_NAMESPACE_KEYS_LIST`], key item [`ACTION_NAMESPACE_KEYS_GET`], rotation [`ACTION_NAMESPACE_KEYS_ROTATE`],
+//! revocation [`ACTION_NAMESPACE_KEYS_REVOKE`]; S4.3, the key-rewrap step [`ACTION_NAMESPACE_KEYS_REWRAP`])
+//! and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -68,6 +69,18 @@ pub const ACTION_NAMESPACE_BUCKET_OWNERSHIP_TRANSFER: &str =
 /// `GET /v1/namespaces/{namespace_id}/keys/{key_id}` that reaches nv-stx-kms's op 0x0228 (GetKey) through CP-023. Held
 /// as the list is: by the built-in `namespace.key-admin` only (never `namespace.admin`, INV-AUZ-47).
 pub const ACTION_NAMESPACE_KEYS_GET: &str = "mgmt:namespaces.keys.get";
+
+/// (S4.14) A key lineage's rotation: `mgmt:` + SEAM-17 `namespaces.keys.rotate`, the cluster route
+/// `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate` that reaches nv-stx-kms's op 0x0220 (RotateKey) through
+/// CP-023. Held by the built-in `namespace.key-admin` only (SEAM-22 §3.19 row 0x0220 "key-admin"; never
+/// `namespace.admin`, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_ROTATE: &str = "mgmt:namespaces.keys.rotate";
+
+/// (S4.14) A key version's revocation: `mgmt:` + SEAM-17 `namespaces.keys.revoke`, the cluster route
+/// `POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke` that reaches nv-stx-kms's op 0x0222 (RevokeKey) through
+/// CP-023. Held by the built-in `namespace.key-admin` only (SEAM-22 §3.19 row 0x0222 names `system.kms-admin` too; that
+/// path is owed with the KMS's own, and never `namespace.admin`, INV-AUZ-47).
+pub const ACTION_NAMESPACE_KEYS_REVOKE: &str = "mgmt:namespaces.keys.revoke";
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group write (`PUT
@@ -329,6 +342,24 @@ pub static ACTIONS: &[ActionRow] = &[
     },
     ActionRow {
         id: ACTION_NAMESPACE_KEYS_GET,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_ROTATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_REVOKE,
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         requires_reason: false,
@@ -624,11 +655,14 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "namespace.key-admin",
         scope_kind: ScopeKind::Namespace,
         system_only: false,
-        // (S4.14) plus the namespace key list and item, the KMS's ListKeys and GetKey (SEAM-22 §3.19 "key-admin")
+        // (S4.14) plus the namespace key list and item, rotation and revocation: the KMS's ListKeys and GetKey,
+        // RotateKey and RevokeKey (SEAM-22 §3.19 "key-admin")
         actions: &[
             ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
             ACTION_NAMESPACE_KEYS_LIST,
             ACTION_NAMESPACE_KEYS_GET,
+            ACTION_NAMESPACE_KEYS_ROTATE,
+            ACTION_NAMESPACE_KEYS_REVOKE,
             ACTION_NAMESPACE_KEYS_REWRAP,
         ],
         never_combined_with: &["namespace.admin"],

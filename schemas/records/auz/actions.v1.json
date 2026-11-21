@@ -75,6 +75,26 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.keys.rotate",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.keys.revoke",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:system.ingress_groups.read",
       "plane": "mgmt",
       "scope_kind": "system",

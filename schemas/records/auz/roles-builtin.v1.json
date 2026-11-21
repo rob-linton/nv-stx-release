@@ -13,6 +13,8 @@
         "mgmt:namespaces.security_profile.update",
         "mgmt:namespaces.keys.list",
         "mgmt:namespaces.keys.get",
+        "mgmt:namespaces.keys.rotate",
+        "mgmt:namespaces.keys.revoke",
         "mgmt:namespaces.keys.rewrap"
       ],
       "never_combined_with": [

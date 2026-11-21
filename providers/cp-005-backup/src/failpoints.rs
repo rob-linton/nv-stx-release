@@ -18,7 +18,9 @@
 //! - [`Action::Continue`]: the hook runs and the build goes on (a test fences the snapshot lease or bumps the builder
 //!   fence there, mid-attempt).
 //! - [`Action::DropReply`] (after the proposal only; elsewhere a miss): the host's answer is dropped, as on a reply that
-//!   never arrives, the proposal body is kept for [`take_dropped`], and the builder answers `ERR_OUTCOME_UNKNOWN`.
+//!   never arrives on a standing session (a `RequestError::Timeout`), and the proposal body is kept for
+//!   [`take_dropped`]. (S4.18 T6-1b) The builder's lost-answer handling then runs: its identical resend, bounded by
+//!   `builder::PROPOSE_RESENDS` (ruling D-2); with every answer dropped it answers `ERR_OUTCOME_UNKNOWN`.
 //!
 //! The points test the builder's rules; they never change them. Every hit is a `tracing::warn!` naming the point.
 
@@ -70,7 +72,8 @@ pub enum Action {
     Stop(Hook),
     /// Run the hook and go on.
     Continue(Hook),
-    /// Drop the proposal's answer and keep its body (after the proposal only).
+    /// Drop the proposal's answer (a lost answer: the builder's bounded resend follows) and keep its body (after the
+    /// proposal only).
     DropReply,
 }
 

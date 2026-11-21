@@ -163,6 +163,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.keys.rotate",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.14 PR B added the route after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.revoke",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.14 PR B added the route after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.usage.get",
         ApiCallOnly,
         Some("a later slice"),
