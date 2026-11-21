@@ -1910,6 +1910,8 @@
         "a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, a refused path MGT_PATCH_PATH_INVALID, another schema_digest MGT_FIELD_INVALID, a descriptor with a secret field ERR_FEATURE_PLANNED, fail closed);",
         "in any binding state and never changing it, one CP-019 transaction writes the next generation, the head, binding.changed and its T1 ext.binding.config_updated row (IDs, generations and changed_count only) with the record, and a change set that changes nothing writes only its audit row and record.",
         "A replay of a superseded change answers without values (the record holds no body), and no ProductDispatch answer carries Idempotent-Replayed yet (DispatchResponse has no field for it).",
+        "POST .../plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries (namespaces.buckets.plugin_bindings.config_options.query, S2.9 G3, non-mutating, no audit) answers the owner's binding (else concealed 404) one page {options, next_cursor, options_revision} of a field's dynamic choices from the options callback the pinned release declares for the bucket_binding scope, run on the release's preview worker under the broker's scope (verified chain, bucket, pinned schema digest, live policy generation) within the SEAM-17 §3.16.7 bounds (draft 16 KiB, search 128 characters, cursor 512 bytes, page_size 1-200, default 100);",
+        "an undeclared field or a configless binding is 422 MGT_FIELD_INVALID, a release this node does not hold 503 EXT_PROVIDER_MISSING, no runner or a failed, late or out-of-bounds callback 503 MGT_VALIDATION_UNAVAILABLE, never an empty page.",
         "GET .../plugin-bindings/{plugin_binding_id} (namespaces.buckets.plugin_bindings.get, ADMIN §5 L167, no audit code: a read) answers the owner's binding as PluginBindingView: binding_id, generation (also the ETag), desired_state, effective_state, release_digest and subscriptions, never settings;",
         "the same BindingAdmin scope and scope check as the writes, the same owner check and the same live-row lookup as the change (one function), in one optimistic read-only transaction with every read unlocked;",
         "the bucket and binding are checked in the key and in the record, and a non-owner, a system principal, another tenant's, namespace's or bucket's binding, an unknown or malformed ID are the one concealed 404 body.",
@@ -1939,6 +1941,7 @@
       "operations": [
         "namespaces.buckets.plugin_bindings.config.get",
         "namespaces.buckets.plugin_bindings.config.update",
+        "namespaces.buckets.plugin_bindings.config_options.query",
         "namespaces.buckets.plugin_bindings.create",
         "namespaces.buckets.plugin_bindings.disable",
         "namespaces.buckets.plugin_bindings.enable",

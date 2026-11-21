@@ -472,6 +472,33 @@ impl UnitWorker {
             .config_validate(context, query, digest, deadline)
     }
 
+    /// (S2.9 G3) Runs the worker's `config.options` callback on `query` within `deadline` (cut to the 2 s callback wall
+    /// time by the session), bound to the release this unit was started from, as [`Self::config_validate`] runs
+    /// `config.validate`. `Ok` is a page within the bounds and the query's `page_size`; every `Err` is an unavailable
+    /// resolver, never an empty page.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a non-page answer, a page out of bounds, a timeout, a crash or a broken
+    /// session.
+    pub fn config_options(
+        &mut self,
+        query: &crate::rpc::callback::OptionsQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::OptionsPage, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_options(context, query, digest, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
     /// given (the invocation may then heartbeat and checkpoint). `Ok` is the worker's `Ack`; an `Err` never changes the
     /// PUT the event describes (SEAM-16 INV-EXT-24). The correlation is fresh per delivery, as the local worker's is.
