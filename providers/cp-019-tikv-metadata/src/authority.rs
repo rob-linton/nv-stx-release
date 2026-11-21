@@ -1144,10 +1144,15 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
         // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
+        // SEAM-03 INV-MD-05: (S3.6 slice 1a) the tenant create's likewise: its new tenant's 0x01 and root 0x04 (tenant,
+        // 0), its system-scope 0x02, 0x0B and T2 rows all-zero
         (DomainClass::Administrative, Some(t), None)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose()
-                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap
+                        | nv_stx_metadata::authority::ScopePurpose::TenantCreate
+                ) =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
                 ([0u8; 16], [0u8; 16])
@@ -5131,6 +5136,20 @@ impl TikvTxn<'_> {
                 match self.txn.get_for_update(key.clone()).await {
                     Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                         RETAKEN.note(asked.elapsed());
+                        // XO perf lead of 20 Nov (pfdel): which family a single-key lock is retaken on, as `lock_batch`
+                        // logs it; `asked_family` is the family of the key this read locks (SEAM-03 INV-MD-41: families
+                        // only, never key bytes)
+                        let (family, primary_family, _) =
+                            conflict_families(&e).unwrap_or((-1, -1, -1));
+                        tracing::debug!(
+                            target: "cp019.lockwait",
+                            asked_family = key_family(&key),
+                            family,
+                            primary_family,
+                            wait_us = us_since(asked),
+                            retaken = true,
+                            "cp-019: a lock was taken again after a newer write"
+                        );
                         tries += 1;
                     }
                     r => break r,

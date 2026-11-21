@@ -7,6 +7,8 @@ use nv_stx_types::id::TypedId;
 
 use super::*;
 use crate::destination::ObjectLockMode;
+use crate::envelope::{EnvelopeCommitment, EnvelopeEntry};
+use crate::inventory::{EnvObject, RecObject, ServedRecord, ServedSet};
 
 fn sha(b: &[u8]) -> [u8; 32] {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
@@ -64,13 +66,18 @@ struct Fx {
     protection_generation: Option<u64>,
     recount: Recount,
     needed: Vec<KeyDependency>,
+    /// (S4.18 T2-1e) The kernel's served set (`None`: a caller without one): records, `rec/` and `env/` parts.
+    served: Option<(Vec<ServedRecord>, Vec<RecObject>, Vec<EnvObject>)>,
 }
 
 const KEY: KeyDependency = KeyDependency {
     security_domain: [7; 16],
-    purpose: 6,
+    bep: [0xBE; 16],
+    purpose: 1,
     key_id: [8; 16],
     key_version: 3,
+    provider: [0xA0; 16],
+    wrap_alg: 1,
 };
 
 impl Fx {
@@ -91,6 +98,7 @@ impl Fx {
         fix(&mut self.p.manifest);
         self.p.snapshot_parts.iter_mut().for_each(fix);
         self.p.inventory.parts.iter_mut().for_each(fix);
+        self.p.envelopes.parts.iter_mut().for_each(fix);
         let rb = &mut self.p.manifest_readback;
         rb.binding_mac = MAC.mac(&mac_input(
             &scope,
@@ -108,6 +116,10 @@ impl Fx {
 
     fn run(&self) -> Result<(), BakRefusal> {
         let release = ArtifactDigest([0xCC; 32]);
+        let set = self
+            .served
+            .as_ref()
+            .map(|(records, rec, env)| ServedSet { records, rec, env });
         let i = AcceptanceInputs {
             admitted_session: self.admitted_session,
             admitted_release: release,
@@ -122,6 +134,7 @@ impl Fx {
             manifest: self.read.as_ref(),
             recount: self.recount,
             needed_keys: &self.needed,
+            served: set.as_ref(),
             mac: &MAC,
             sha256: &sha,
         };
@@ -204,6 +217,7 @@ fn fx() -> Fx {
         key_dependencies: keys,
         extension_state_digest: [6; 32],
         encryption: BackupEncryption::None,
+        envelopes: EnvelopeCommitment::empty(&sha),
     };
     let mut f = Fx {
         state: BackupState {
@@ -231,6 +245,7 @@ fn fx() -> Fx {
             stored_bytes: 4_096,
         },
         needed: vec![KEY],
+        served: None,
     };
     f.reseal();
     f
@@ -471,6 +486,247 @@ fn deny_a13_a_recount_mismatch_or_a_missing_key_version() {
     assert_eq!(refused(&f), (Check::A13, BakCode::ProposalGap));
 }
 
+/// The kernel's served set of two records (record 1 in two chunks, record 2 in one), every part put; and `fx()` with a
+/// proposal whose inventory and data commit to exactly that set.
+fn served_fx() -> Fx {
+    use crate::inventory::{Entry, OP_PRESENT, data_commitment, merkle_root};
+    use crate::verify::data_record_key;
+    let entry = |rid: u8, len: u64| Entry {
+        record_id: [rid; 16],
+        stored_len: len,
+        sha256: [rid ^ 0x40; 32],
+        representation: 0x0201,
+        security_domain: [0x5D; 16],
+        op: OP_PRESENT,
+    };
+    let records = vec![
+        ServedRecord {
+            entry: entry(1, 3_000),
+            parts: 2,
+            complete: true,
+            key: None,
+            envelope: None,
+        },
+        ServedRecord {
+            entry: entry(2, 1_096),
+            parts: 1,
+            complete: true,
+            key: None,
+            envelope: None,
+        },
+    ];
+    let mut rec: Vec<RecObject> = vec![
+        (data_record_key(&[1; 16], 0), [0x10; 32], 2_000),
+        (data_record_key(&[1; 16], 1), [0x11; 32], 1_200),
+        (data_record_key(&[2; 16], 0), [0x20; 32], 1_300),
+    ];
+    rec.sort();
+    let mut f = fx();
+    let entries: Vec<Entry> = records.iter().map(|r| r.entry).collect();
+    f.p.inventory.merkle_root = merkle_root(&entries, &sha).unwrap();
+    f.p.inventory.records = 2;
+    f.p.inventory.stored_bytes = 4_096;
+    f.recount = Recount {
+        records: 2,
+        stored_bytes: 4_096,
+    };
+    f.p.data = data_commitment(&rec, &sha).unwrap();
+    f.served = Some((records, rec, Vec::new()));
+    f.reseal();
+    f
+}
+
+/// S4.18 T2-1e (R-e5): A13 holds the inventory and data to the kernel's served set. ALLOW the equal proposal; DENY,
+/// each `BAK_PROPOSAL_GAP`, an inventory or data commitment that differs from the kernel's, a record not served whole,
+/// a part never put, and records proposed that were never served.
+#[test]
+fn a13_the_inventory_and_data_are_the_kernels_served_set() {
+    assert_eq!(served_fx().run(), Ok(()));
+    // the empty set takes the empty roots (CP-005's builder for an inline namespace)
+    let mut f = fx();
+    let empty = sha(b"NXBK-empty");
+    f.p.inventory.merkle_root = empty;
+    (f.p.inventory.records, f.p.inventory.stored_bytes) = (0, 0);
+    f.recount = Recount {
+        records: 0,
+        stored_bytes: 0,
+    };
+    f.p.data = ReceiptCommitment {
+        merkle_root: empty,
+        objects: 0,
+        bytes: 0,
+    };
+    f.served = Some((Vec::new(), Vec::new(), Vec::new()));
+    f.reseal();
+    assert_eq!(f.run(), Ok(()));
+    let gap = (Check::A13, BakCode::ProposalGap);
+    // another image digest than the one the kernel computed
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().0[1].entry.sha256[0] ^= 1;
+    assert_eq!(refused(&f), gap);
+    // a rec/ part whose stored digest is not the one the proposal's data commits to
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().1[0].1[0] ^= 1;
+    assert_eq!(refused(&f), gap);
+    // a record not served whole
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().0[0].complete = false;
+    assert_eq!(refused(&f), gap);
+    // a part never put (the kernel's data and the proposal's both without it)
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().1.remove(1);
+    f.p.data = crate::inventory::data_commitment(&f.served.as_ref().unwrap().1, &sha).unwrap();
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // the proposal names records the kernel never served (its recount agrees, its served set is empty)
+    let mut f = served_fx();
+    f.served = Some((Vec::new(), Vec::new(), Vec::new()));
+    assert_eq!(refused(&f), gap);
+}
+
+/// The envelope of served record 1 in [`sealed_fx`].
+fn envelope_1() -> EnvelopeEntry {
+    EnvelopeEntry {
+        record_id: [1; 16],
+        envelope: vec![0xD1; 72],
+    }
+}
+
+/// S4.18 T2-1e-2: [`served_fx`] with record 1 sealed under [`KEY`]: its envelope stored in one `env/` part, the
+/// proposal's key list exactly [`KEY`] and its envelope commitment exactly the kernel's.
+fn sealed_fx() -> Fx {
+    let mut f = served_fx();
+    let (records, _, env) = f.served.as_mut().unwrap();
+    records[0].key = Some(KEY);
+    records[0].envelope = envelope_1().leaf_hash(&sha);
+    let part = receipt(&crate::verify::envelope_part_key(2, &tid(11), 0), 0xE0);
+    env.push(EnvObject {
+        key: part.key.clone(),
+        sha256: part.sha256,
+        size: part.size,
+        records: vec![[1; 16]],
+    });
+    f.needed = Vec::new();
+    f.p.envelopes = EnvelopeCommitment {
+        merkle_root: crate::envelope::merkle_root(&[envelope_1()], &sha).unwrap(),
+        records: 1,
+        parts: vec![part],
+    };
+    // the readback follows every other object, the env/ part included
+    f.p.manifest_readback.read_after_receipt_index = 2;
+    f.reseal();
+    f
+}
+
+/// S4.18 T2-1e-2 (the SEAM-24 owner's ruling, A13 EXACT): ALLOW the proposal whose keys are exactly the served union
+/// and whose envelopes are exactly the served ones. DENY, each `BAK_PROPOSAL_GAP`: a key missing, an extra key, a
+/// forged key (one field changed), a bad digest, a tampered envelope, a short envelope commitment (count or a part not
+/// put), a part the kernel never stored, an envelope held by no part or by two, a keyed record without an envelope.
+#[test]
+fn a13_the_keys_and_envelopes_are_exactly_the_kernels_served_ones() {
+    let gap = (Check::A13, BakCode::ProposalGap);
+    // the sealed record's key was never listed: missing
+    let mut f = sealed_fx();
+    f.p.key_dependencies = Vec::new();
+    f.p.key_dependencies_digest = key_dependencies_digest(&[], &sha).unwrap();
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    let with_keys = |keys: Vec<KeyDependency>| {
+        let mut f = sealed_fx();
+        f.p.key_dependencies_digest = key_dependencies_digest(&keys, &sha).unwrap();
+        f.p.key_dependencies = keys;
+        f.reseal();
+        f
+    };
+    // ALLOW: exactly the served key
+    assert_eq!(with_keys(vec![KEY]).run(), Ok(()));
+    // an extra key version nothing served or needs
+    let extra = KeyDependency {
+        key_version: 4,
+        ..KEY
+    };
+    assert_eq!(refused(&with_keys(vec![KEY, extra])), gap);
+    // forged: the served key version under another provider, bep or wrap algorithm
+    for forged in [
+        KeyDependency {
+            provider: [0xA1; 16],
+            ..KEY
+        },
+        KeyDependency {
+            bep: [0xBF; 16],
+            ..KEY
+        },
+        KeyDependency { wrap_alg: 2, ..KEY },
+    ] {
+        assert_eq!(refused(&with_keys(vec![forged])), gap);
+    }
+    // a digest that does not cover the list
+    let mut f = with_keys(vec![KEY]);
+    f.p.key_dependencies_digest[0] ^= 1;
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // a tampered envelope: the proposal's root is not the kernel's
+    let mut f = with_keys(vec![KEY]);
+    let mut tampered = envelope_1();
+    tampered.envelope[0] ^= 1;
+    f.p.envelopes.merkle_root = crate::envelope::merkle_root(&[tampered], &sha).unwrap();
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // short: the count, or the part list without the stored part
+    let mut f = with_keys(vec![KEY]);
+    f.p.envelopes.records = 0;
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    let mut f = with_keys(vec![KEY]);
+    f.p.envelopes.parts.clear();
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // a plaintext commitment for a checkpoint holding a sealed record
+    let mut f = with_keys(vec![KEY]);
+    f.p.envelopes = EnvelopeCommitment::empty(&sha);
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // the kernel stored no env/ part, or one holding no envelope, or the envelope twice
+    let mut f = with_keys(vec![KEY]);
+    f.served.as_mut().unwrap().2.clear();
+    assert_eq!(refused(&f), gap);
+    let mut f = with_keys(vec![KEY]);
+    f.served.as_mut().unwrap().2[0].records.clear();
+    assert_eq!(refused(&f), gap);
+    let mut f = with_keys(vec![KEY]);
+    let mut twice = f.served.as_ref().unwrap().2[0].clone();
+    twice.key = crate::verify::envelope_part_key(2, &tid(11), 1);
+    f.served.as_mut().unwrap().2.push(twice);
+    assert_eq!(refused(&f), gap);
+    // a record served with a key but no envelope
+    let mut f = with_keys(vec![KEY]);
+    f.served.as_mut().unwrap().0[0].envelope = None;
+    assert_eq!(refused(&f), gap);
+    // a second sealed record under another key: the proposal listing only KEY misses it
+    let mut f = with_keys(vec![KEY]);
+    f.served.as_mut().unwrap().0[1].key = Some(extra);
+    assert_eq!(refused(&f), gap);
+}
+
+/// S4.18 T2-1e-2: A8 covers the `env/` parts' receipts and A9 the envelope commitment the signed manifest binds.
+#[test]
+fn a8_a9_cover_the_envelope_parts_and_commitment() {
+    assert_eq!(sealed_fx().run(), Ok(()));
+    let mut f = sealed_fx();
+    f.p.envelopes.parts[0].binding_mac[0] ^= 1;
+    assert_eq!(refused(&f), (Check::A8, BakCode::ReceiptInvalid));
+    // the stored manifest binds another envelope root than the proposal's (nv-stx7's I3)
+    let mut f = sealed_fx();
+    let t = f.state.open.clone().unwrap();
+    let mut other = f.p.clone();
+    other.envelopes.merkle_root[0] ^= 1;
+    f.read = Some(ManifestRead {
+        sha256: f.p.manifest.sha256,
+        body: manifest::body(&t, &other, 0x5EED),
+    });
+    assert_eq!(refused(&f), (Check::A9, BakCode::CheckpointNotDurable));
+}
+
 #[test]
 fn the_first_failure_in_table_order_wins() {
     // A2 and A12 both fail: A2 is reported
@@ -493,7 +749,7 @@ fn the_codes_are_the_seam_names() {
 #[test]
 fn a_proposal_round_trips_through_its_recovery_v1_bytes() {
     use prost::Message;
-    let p = fx().p;
+    let p = sealed_fx().p;
     let bytes = wire::Proposal::from(&p).encode_to_vec();
     let back =
         CheckpointProposal::try_from(&wire::Proposal::decode(bytes.as_slice()).unwrap()).unwrap();
@@ -505,4 +761,17 @@ fn a_proposal_round_trips_through_its_recovery_v1_bytes() {
         CheckpointProposal::try_from(&w).unwrap_err(),
         wire::WireError("manifest_readback")
     );
+    // (T2-1e-2) a missing envelope commitment, or a key dependency missing a field, is refused too
+    let mut w = wire::Proposal::from(&p);
+    w.envelopes = None;
+    assert_eq!(
+        CheckpointProposal::try_from(&w).unwrap_err(),
+        wire::WireError("envelopes")
+    );
+    let mut w = wire::Proposal::from(&fx().p);
+    w.key_dependencies[0].provider.clear();
+    assert!(CheckpointProposal::try_from(&w).is_err());
+    let mut w = wire::Proposal::from(&fx().p);
+    w.key_dependencies[0].wrap_alg = 0;
+    assert!(CheckpointProposal::try_from(&w).is_err());
 }

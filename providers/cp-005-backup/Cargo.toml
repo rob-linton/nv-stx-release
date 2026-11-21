@@ -13,6 +13,12 @@ path = "src/lib.rs"
 name = "nv-stx-cp-005-backup"
 path = "src/main.rs"
 
+[features]
+# S4.18 T6-1 (WP-D3-18 task 6, CT-BAK-06): the checkpoint builder's bak.builder.* fault points (src/failpoints.rs). A
+# `failpoint*` feature makes the build development_only (nv-stx-package::assemble::is_development_only); only
+# nv-stx-storage's tests enable it, through its dev-dependency.
+failpoints = []
+
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }

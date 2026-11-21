@@ -355,13 +355,18 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
         (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_CREATED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_NAMESPACE_KEY_REWRAP_STEP, &LEAF),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
+        (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
@@ -492,6 +497,9 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
         Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
+        Details::BakRestoreCreated(_) => kinds::BAK_RESTORE_CREATED,
+        Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
+        Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -500,9 +508,11 @@ fn member_number(d: &Details) -> u32 {
         Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
         Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        Details::MgtNamespaceKeyRewrapStep(_) => kinds::MGT_NAMESPACE_KEY_REWRAP_STEP,
         Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
         }
+        Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
         Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
@@ -1627,6 +1637,45 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
+        Details::BakRestoreCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the trust anchor's SHA-256 fingerprint, never its bytes
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(matches!(m.target_mode, 1 | 2), "details.target_mode")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
+            // SEAM-24 INV-BAK-10: the backup-read mint audited for the restore reads seal, manifest and descriptor
+            ensure(m.objects_read == 3, "details.objects_read")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreAborted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; a terminal restore (8-10) is never aborted
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure((1..=7).contains(&m.from_state), "details.from_state")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreFailed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the registered generic code, never which scope differed
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
+            ensure((1..=3).contains(&m.objects_read), "details.objects_read")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -1677,6 +1726,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
         }
+        Details::MgtTenantCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 1a) the tenant and its root by their 16-byte IDs, never a name
+            ensure(id16(&m.tenant_id), "details.tenant_id")?;
+            ensure(id16(&m.root_principal_id), "details.root_principal_id")
+        }
         Details::AuzPrincipalCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
@@ -1709,6 +1764,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 !(m.first_grant && m.not_after_ns != 0),
                 "details.not_after_ns",
             )
+        }
+        Details::MgtNamespaceKeyRewrapStep(m) => {
+            // SEAM-18 INV-TEL-07: (S4.3) the namespace and its key by their 16-byte IDs only, never key or DEK bytes
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.key_id), "details.key_id")?;
+            ensure(m.to_version >= 1, "details.to_version")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
@@ -2688,6 +2749,88 @@ mod tests {
             decode(&ev.encode_to_vec()).map(|_| ()),
             Err(AuditCodecError::Invalid("details.prior_state"))
         );
+    }
+
+    /// CT-TEL-60 ALLOW/DENY (S4.3): a `mgt.namespace.key_rewrap_step` admit (T1, namespace stream, target the key)
+    /// round-trips keeping its bytes; a zero `key_id`, a zero `to_version` and the details under another kind's code
+    /// are refused by the encoder and the decoder.
+    #[test]
+    fn ct_tel_60_key_rewrap_step_allow_and_deny() {
+        let (tenant, namespace, key) = (vec![0x74; 16], vec![0x6e; 16], vec![0x6b; 16]);
+        let rewrap = |key_id: Vec<u8>, to_version: u64| {
+            let scope = TelemetryScope {
+                kind: proto::ScopeKind::Namespace as i32,
+                tenant_id: tenant.clone(),
+                namespace_id: namespace.clone(),
+                ..Default::default()
+            };
+            let mut ev = base();
+            ev.kind_code = kinds::MGT_NAMESPACE_KEY_REWRAP_STEP;
+            ev.stream = Some(proto::AuditStreamRef {
+                scope: Some(scope.clone()),
+                stream_kind: proto::StreamKind::T1 as i32,
+                partition: vec![0, 0],
+            });
+            ev.source = Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: vec![7; 16],
+                    service: "storage".into(),
+                    boot_epoch: 2,
+                    console_id: Vec::new(),
+                })),
+            });
+            ev.actor = Some(proto::Actor {
+                actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: vec![0x70; 16],
+                    ..Default::default()
+                })),
+            });
+            ev.target = Some(proto::AuditTarget {
+                scope: Some(scope),
+                resource_kind: "key".into(),
+                resource_id: key.clone(),
+            });
+            ev.action = 139;
+            ev.request_id = vec![0x72; 16];
+            ev.idempotency_digest = vec![0x1d; 32];
+            ev.details = Some(AuditDetails {
+                details: Some(Details::MgtNamespaceKeyRewrapStep(
+                    proto::MgtNamespaceKeyRewrapStep {
+                        namespace_id: namespace.clone(),
+                        key_id,
+                        to_version,
+                    },
+                )),
+            });
+            ev
+        };
+        // ALLOW: the admit encodes, decodes to the same event, keeps its bytes and renders its kind
+        let ev = rewrap(key.clone(), 2);
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.bytes(), bytes.as_slice());
+        assert_eq!(d.event(), &ev);
+        assert_eq!(d.kind().to_string(), "mgt.namespace.key_rewrap_step");
+        // DENY: a zero key_id and a zero to_version, at the encoder and on bytes written past it
+        for (bad, field) in [
+            (rewrap(vec![0; 16], 2), "details.key_id"),
+            (rewrap(key.clone(), 0), "details.to_version"),
+        ] {
+            assert_eq!(encode(&bad), Err(AuditCodecError::Invalid(field)));
+            assert_eq!(
+                decode(&bad.encode_to_vec()).map(|_| ()),
+                Err(AuditCodecError::Invalid(field))
+            );
+        }
+        // DENY: the same details under another kind's code never pair with that kind
+        let mut other = rewrap(key.clone(), 2);
+        other.kind_code = kinds::MGT_NAMESPACE_LIMITS_UPDATED;
+        let mismatch = AuditCodecError::DetailsMismatch {
+            kind_code: kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+            member: Some(kinds::MGT_NAMESPACE_KEY_REWRAP_STEP),
+        };
+        assert_eq!(encode(&other), Err(mismatch.clone()));
+        assert_eq!(decode(&other.encode_to_vec()).map(|_| ()), Err(mismatch));
     }
 
     /// CT-TEL-60 DENY/PRESERVE: the encoder refuses an event over 12 KiB, and details over 6 KiB, before any other

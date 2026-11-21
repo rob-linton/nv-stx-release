@@ -2078,6 +2078,209 @@ mod recycling {
         assert_eq!(replayed(&pool), vec![b"new".to_vec()]);
     }
 
+    /// SEAM-04 CT-PF-24, INV-PF-18 (a new owner of reclaimed space can never read stale bytes), across namespaces on
+    /// one pool. Namespace A (`OWNER`) writes three 64 KiB records of 0xA5 and reclaims them, so its file goes to A's
+    /// free list. The test plants that file in the free list of namespace B (another allocation, namespace and
+    /// security domain of the same pool and tenant), the list B's first segment takes from, so B's write runs the
+    /// reuse path over A's file. `recycle::take` reads the file's own header, finds A's namespace and allocation and
+    /// unlinks it (nv-stx7 C1); B gets a fresh segment.
+    /// - ALLOW: B's 9,000 B and 70,000 B records of 0x5B read back whole and as every 1-byte range, each the byte's
+    ///   own covering window of B's bytes; B's scan lists exactly B's two records.
+    /// - DENY: the planted file is gone, B's free list is empty and B's segment is not RECYCLED; B's segment file holds
+    ///   no run of 16 or more 0xA5 bytes and only zeros past its last span; a read past B's payload is
+    ///   `PF_LENGTH_OVERFLOW` with the buffer untouched; each of A's locators is `PF_OWNERSHIP_MISMATCH` with no byte
+    ///   delivered, under A's scope, under B's, and re-aimed at B's segment (also over B's live first record).
+    ///
+    /// Development-only evidence on a host tmpdir filesystem: the CT-PF-24 row names the real card, so an fsp01 run is
+    /// still owed.
+    #[test]
+    fn ct_pf_24_a_reclaimed_namespace_leaves_no_byte_for_another_on_the_same_pool() {
+        use nv_stx_format::locator::RecordLocatorV1;
+        const B: SegmentOwner = SegmentOwner {
+            pool_id: OWNER.pool_id,
+            allocation_id: [0xB2; 16],
+            tenant_id: OWNER.tenant_id,
+            namespace_id: [0xB4; 16],
+            security_domain_id: [0xB6; 16],
+            allocation_generation: 1,
+        };
+        let a5_run = |f: &[u8]| f.split(|x| *x != 0xA5).map(<[u8]>::len).max().unwrap_or(0);
+        let pool = pool_with(AllocationState::Active);
+        std::fs::create_dir_all(pool.file(&allocation_dir(&B.allocation_id))).unwrap();
+        std::fs::write(
+            pool.file(&format!("{}/ALLOC.desc", allocation_dir(&B.allocation_id))),
+            encode_allocation_descriptor(&alloc_desc(&B, AllocationState::Active)).unwrap(),
+        )
+        .unwrap();
+        let st = recycling(&pool);
+        let sa = scope(&OWNER, rw());
+        let sb = scope(&B, rw());
+        let (da, db) = (OWNER.security_domain_id, B.security_domain_id);
+
+        // A: three dead 64 KiB records of 0xA5, reclaimed onto A's free list
+        let stale = vec![0xA5u8; 65_536];
+        let old: Vec<_> = (1..=3u64)
+            .map(|i| write(&st, i, da, &stale, &tlvs(format!("a-{i}").as_bytes())))
+            .collect();
+        let a = SegmentRef::of(&old[0]);
+        assert!(old.iter().all(|r| SegmentRef::of(r) == a));
+        reclaim(&st, a, &[1, 2, 3]).unwrap();
+        let freed = free_files(&pool, &da);
+        assert_eq!(freed.len(), 1, "A's file is on A's free list");
+
+        // plant it in B's free list: B's first segment runs the reuse path over A's file
+        let b_free = pool.file(&free_dir(&B.allocation_id, &db));
+        std::fs::create_dir_all(&b_free).unwrap();
+        let planted = b_free.join(freed[0].file_name().unwrap());
+        std::fs::rename(&freed[0], &planted).unwrap();
+        // non-vacuous: the planted file is A's by its own header, and still holds A's bytes
+        let f = std::fs::read(&planted).unwrap();
+        let ha = decode_segment_header(&f[..4096], DecodeOptions::default()).unwrap();
+        assert_eq!(
+            (ha.namespace_id, ha.allocation_id),
+            (OWNER.namespace_id, OWNER.allocation_id)
+        );
+        assert!(
+            a5_run(&f) >= stale.len(),
+            "harness: A's bytes are in the file"
+        );
+
+        // B writes
+        let pb = [vec![0x5Bu8; 9_000], vec![0x5Bu8; 70_000]];
+        let bs: Vec<_> = pb
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let t = tlvs(format!("b-{i}").as_bytes());
+                let recs = [record(11 + i as u64, db, p, &t)];
+                block_on(st.write_records(&sb, batch(&recs)))
+                    .unwrap()
+                    .remove(0)
+            })
+            .collect();
+        let b = SegmentRef::of(&bs[0]);
+        assert!(bs.iter().all(|r| SegmentRef::of(r) == b));
+        assert_ne!(b.segment_id, a.segment_id);
+        // SEAM-04 INV-PF-18: the foreign free file was unlinked, never taken
+        assert!(
+            !planted.exists(),
+            "A's file was unlinked from B's free list"
+        );
+        assert!(is_empty_dir(&b_free), "B's free list is empty");
+        assert!(free_files(&pool, &da).is_empty());
+        assert_eq!(segments(&pool), 0, "A has no segment left");
+        let s_dir = pool.file(&format!("{}/s", allocation_dir(&B.allocation_id)));
+        let b_files: usize = std::fs::read_dir(&s_dir)
+            .unwrap()
+            .map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count())
+            .sum();
+        assert_eq!(b_files, 1, "B has exactly its one segment file");
+        let f = std::fs::read(pool.file(&segment_path(&B.allocation_id, &b.segment_id))).unwrap();
+        let hb = decode_segment_header(&f[..4096], DecodeOptions::default()).unwrap();
+        assert!(!hb.is_recycled());
+        assert_eq!(hb.required_features & SEG_REQ_RECYCLED, 0);
+        assert_eq!(
+            (hb.namespace_id, hb.allocation_id, hb.security_domain_id),
+            (B.namespace_id, B.allocation_id, db)
+        );
+        // the raw file: no run of A's bytes, and zeros past B's last span
+        assert!(
+            a5_run(&f) < 16,
+            "a run of {} 0xA5 bytes in B's segment",
+            a5_run(&f)
+        );
+        let end = bs
+            .iter()
+            .map(|r| r.locator.offset + u64::from(r.locator.span_len))
+            .max()
+            .unwrap();
+        assert!(f.len() as u64 >= end);
+        assert!(
+            f[end as usize..].iter().all(|x| *x == 0),
+            "zeros past the last span"
+        );
+
+        // ALLOW: every read B issues returns B's bytes
+        let mut win = vec![0u8; CHECK_BLOCK as usize];
+        for (r, p) in bs.iter().zip(&pb) {
+            assert_eq!(read_all(&st, &sb, r), *p);
+            let stored = r.stored_length;
+            assert_eq!(stored, p.len() as u64);
+            for i in 0..stored {
+                let rec = block_on(st.read_record(&sb, range_req(r, i, 1), &mut win)).unwrap();
+                let (ws, we) = window_of(i, 1, stored);
+                assert_eq!(
+                    rec.verified,
+                    StoredRange {
+                        start: ws,
+                        len: we - ws
+                    }
+                );
+                assert_eq!(rec.payload, &p[ws as usize..we as usize], "byte {i}");
+            }
+            // DENY: past the end, nothing delivered
+            for (s, n) in [(stored, 1), (stored - 1, 2)] {
+                let mut out = vec![0u8; 2 * CHECK_BLOCK as usize];
+                let e = block_on(st.read_record(&sb, range_req(r, s, n), &mut out)).unwrap_err();
+                assert_eq!(code(&e), pf::PF_LENGTH_OVERFLOW, "[{s}, +{n})");
+                assert!(
+                    out.iter().all(|x| *x == 0),
+                    "[{s}, +{n}): no byte delivered"
+                );
+            }
+        }
+        let scanned = block_on(st.scan_segments(&scope(&B, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].segment, b);
+        assert!(scanned[0].clean);
+        let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+        assert_eq!(ids, vec![rid(11), rid(12)]);
+        assert!(
+            block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ)))
+                .unwrap()
+                .is_empty()
+        );
+
+        // DENY: A's locators, whole and as a 1-byte range, with no byte delivered
+        let refused = |sc: &StoreScope,
+                       r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+                       domain: [u8; 16],
+                       locator: RecordLocatorV1,
+                       case: &str| {
+            for range in [None, Some(StoredRange { start: 0, len: 1 })] {
+                let mut buf = vec![0u8; r.stored_length as usize];
+                let req = ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: SecurityDomainId::from_bytes(domain).unwrap(),
+                    locator,
+                    range,
+                };
+                let e = block_on(st.read_record(sc, req, &mut buf)).unwrap_err();
+                assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH, "{case}, {range:?}");
+                assert!(buf.iter().all(|x| *x == 0), "{case}: no byte delivered");
+            }
+        };
+        for r in &old {
+            refused(&sa, r, da, r.locator, "A's scope");
+            refused(&sb, r, da, r.locator, "B's scope");
+            refused(&sb, r, db, r.locator, "B's scope and domain");
+            let aimed = RecordLocatorV1 {
+                allocation_id: B.allocation_id,
+                segment_id: b.segment_id,
+                segment_generation: b.segment_generation,
+                ..r.locator
+            };
+            refused(&sb, r, da, aimed, "re-aimed at B's segment");
+        }
+        // re-aimed over B's live first record, B's domain and prefix CRC: only the record identity differs
+        assert_eq!(old[0].locator.offset, bs[0].locator.offset, "harness");
+        let over = RecordLocatorV1 {
+            span_len: old[0].locator.span_len,
+            ..bs[0].locator
+        };
+        refused(&sb, &old[0], db, over, "over B's first record");
+    }
+
     /// nv-stx7 C2, byte-exact. The old life's payload holds a well-formed record (magic, the predicted next segment
     /// generation, this allocation's tenant, namespace, domain and allocation IDs, a valid prefix CRC, payload and
     /// trailer; on one-sync builds an OBJECT_META carrier) placed exactly where the new life's chain ends. Case (a):

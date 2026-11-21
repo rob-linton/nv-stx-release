@@ -138,8 +138,13 @@ pub const MD_BUCKET_NOT_EMPTY: ErrorCode = ErrorCode::registered(DOMAIN, 24);
 /// Source: \[PROPOSED\] SEAM-03 §3.16 ResolveRead (S4.7 task 3, the orchestrator's MAJOR M1; pin shape and a code of its own agreed with the SEAM-03 owners nv-stx5 and nv-stx; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): ResolveReadRequest.expected_generation differs from the generation the head selects in CP-019's own snapshot (a concurrent write moved it after ReadPolicyState evaluated the owner); nothing is served, never the pinned older version. nv-stx-lb re-runs the policy read and ResolveRead once, then answers it (SlowDown 503 by the kind)
 pub const MD_SELECTION_MOVED: ErrorCode = ErrorCode::registered(DOMAIN, 25);
 
+/// The tenant name is already held by another tenant. Kind `already_exists`.
+///
+/// Source: \[PROPOSED\] SEAM-03 §3.19 TenantNameIndex 0x02 (S3.6 slice 1a, EN-D2-07; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants names a tenant name the system TenantNameIndex already maps to another tenant; nothing is written (409 by the kind)
+pub const MD_TENANT_NAME_TAKEN: ErrorCode = ErrorCode::registered(DOMAIN, 26);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 25] = [
+pub(crate) static ENTRIES: [CodeEntry; 26] = [
     CodeEntry::new(
         MD_CONFLICT,
         "MD_CONFLICT",
@@ -440,6 +445,18 @@ pub(crate) static ENTRIES: [CodeEntry; 25] = [
         &[],
         "md.selection_moved",
         "The object version changed while the request was authorized; retry.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        MD_TENANT_NAME_TAKEN,
+        "MD_TENANT_NAME_TAKEN",
+        ErrorKind::AlreadyExists,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "md.tenant_name_taken",
+        "The tenant name is already held by another tenant.",
         CodeStatus::Active,
     ),
 ];

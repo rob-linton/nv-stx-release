@@ -92,6 +92,12 @@
 //! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
 //! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
+//! (S4.18 T4-1b; SEAM-03 owner nv-stx5's ruling R4) [`ScopePurpose::RestoreAdmin`], CP-019's restore create and abort,
+//! has the ticket's shape with other kinds: its namespace's `0xB0` rows of kinds `0x06` RestoreRecord and `0x0D`
+//! RestoreHead (point get; insert-if-absent or compare-and-set at the revision read, never a plain put) and of kinds
+//! `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get only), its actor's Idempotency
+//! `0x0B` rows and outbox partition 0. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -124,6 +130,15 @@
 //! `ScopePurpose::AdminAudit` reaches them (AuditEvent `0x20` insert-if-absent, AuditHead `0x21` get and
 //! compare-and-set, the AuditBatch `0x22` range read bounded to one partition). No delete, overwrite, plain put, marker,
 //! other family, tenant key or unchecked operation; its commit is self-marked (the binding records the CommitId).
+//!
+//! (S3.6 slice 1a, EN-D2-07) [`ScopePurpose::TenantCreate`] (purpose 51: Administrative, the NEW tenant the storage
+//! kernel drew, no namespace, an actor, the new root as subject, self-marked) reaches, each by its exact key: under the
+//! System header `01 20 00`, its actor's system-home Principal `0x04` (point get), the System RoleBinding `0x06` rows
+//! (point get, one range whose bounds are exactly the System `0x06` header), the system TenantNameIndex `0x02` (point
+//! get, insert-if-absent), its own actor's AdminIdempotency `0x0B` rows (point get, insert-if-absent) and the T2 append's
+//! rows as `ScopePurpose::AdminAudit` reaches them; under the new tenant's header, its TenantRecord `0x01` and its root's
+//! Principal `0x04` (point get, insert-if-absent). No delete, overwrite, plain put, marker, other tenant, principal or
+//! family; the system rows are stamped all-zero ([`system_owned`]).
 //!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
@@ -282,10 +297,13 @@ use crate::admin_audit::{
     is_tenant_user_limits_admin,
 };
 // One name per `use`, so that two changes importing a new name touch different lines.
+use crate::admin_audit::created_tenant;
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::BACKUP_KIND_RESTORE;
+use crate::authority::BACKUP_KIND_RESTORE_HEAD;
 use crate::authority::BACKUP_KIND_STATE;
 use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
@@ -318,6 +336,7 @@ use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
 use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_RECORD_OWNER;
 use crate::authority::FAMILY_S3_CREDENTIAL;
 use crate::authority::FAMILY_S3_CREDENTIAL_BY_ID;
 use crate::authority::FAMILY_SESSION;
@@ -378,15 +397,26 @@ pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
 const STREAM_T1: u8 = 1;
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
-/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin` and (q143 PR 3) `BucketIntegrityAdmin`): they share the owner
-/// check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
+/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
+/// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::RoleBindingAdmin
+    )
+}
+
+/// (S4.18 T4-1b) Whether `purpose` writes its `0xB0` rows under the ticket rules: `BackupTicket` and `RestoreAdmin`.
+/// Each point-read `0xB0` row is remembered, and a write of one is insert-if-absent or a compare-and-set at the revision
+/// read, never a plain put; its idempotency record and outbox events are inserted ([`ScopeGate::put`]).
+fn ticketed(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin
     )
 }
 
@@ -432,6 +462,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
@@ -440,12 +471,14 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::RestoreAdmin
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::SystemInventoryRead
             | ScopePurpose::TenantInventoryRead
             | ScopePurpose::SystemRoleBindingAdmin
+            | ScopePurpose::TenantCreate
             | ScopePurpose::TimePolicyWrite
     )
 }
@@ -477,15 +510,27 @@ fn admin_mutator(purpose: ScopePurpose) -> bool {
 /// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, and (S4.2-D) SystemRoot `0x2D`, whose
 /// keys are system-scope. CP-019's `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
-    purpose == ScopePurpose::ClusterBootstrap
-        && matches!(
+    match purpose {
+        ScopePurpose::ClusterBootstrap => matches!(
             family,
             FAMILY_CLUSTER_BOOTSTRAP
                 | FAMILY_TENANT_NAME_INDEX
                 | FAMILY_PRODUCT_REALM
                 | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                 | FAMILY_SYSTEM_ROOT
-        )
+        ),
+        // (S3.6 slice 1a) the TenantCreate scope writes its new tenant's 0x01 and root 0x04 under that tenant, and its
+        // system-scope rows (the name index, its actor's AdminIdempotency and the system T2 event and head) all-zero
+        ScopePurpose::TenantCreate => matches!(
+            family,
+            FAMILY_TENANT_NAME_INDEX
+                | FAMILY_ADMIN_IDEMPOTENCY
+                | FAMILY_ADMIN_AUDIT_EVENT
+                | FAMILY_ADMIN_AUDIT_HEAD
+                | FAMILY_ADMIN_AUDIT_BATCH
+        ),
+        _ => false,
+    }
 }
 
 /// The purpose-level family table: whether `op` on (`domain`, `family`) is admitted under `purpose` before the cursor
@@ -672,13 +717,16 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
         // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
         // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), the SEAM-03 owner's widening; no purpose 49) and point gets of its
+        // own namespace's RecordOwner 0x2B rows, so a key-rewrap step names a selected record's object and generation;
+        // never a 0x2B range read or write
         return domain == DomainClass::Namespace
             && matches!(
                 (family, op),
                 (
                     FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
                     Get | Scan
-                )
+                ) | (FAMILY_RECORD_OWNER, Get)
             );
     }
     if purpose == ScopePurpose::IngressGroups {
@@ -726,6 +774,25 @@ pub fn family_admitted(
                 (FAMILY_PRINCIPAL, Get)
                     | (FAMILY_ROLE_BINDING, Get | Scan | Put)
                     | (FAMILY_SYSTEM_FIRST_GRANT, Get | Put)
+                    | (FAMILY_ADMIN_IDEMPOTENCY, Get | Put)
+                    | (FAMILY_ADMIN_AUDIT_EVENT, Put)
+                    | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
+                    | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
+            );
+    }
+    if purpose == ScopePurpose::TenantCreate {
+        // SEAM-03 INV-MD-02: (S3.6 slice 1a) the tenant create's rows: the actor's system-home 0x04 and the System 0x06
+        // rows read for its decision; the new tenant's 0x01, its root's 0x04 and the name's 0x02 read and inserted; the
+        // actor's AdminIdempotency 0x0B and the T2 append's 0x20/0x21/0x22 as AdminAudit has them (`ScopeGate` pins
+        // every key and narrows every write to insert-if-absent, the head to compare-and-set); no delete, no other
+        // family or domain
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_PRINCIPAL, Get | Put)
+                    | (FAMILY_ROLE_BINDING, Get | Scan)
+                    | (FAMILY_TENANT_RECORD, Get | Put)
+                    | (FAMILY_TENANT_NAME_INDEX, Get | Put)
                     | (FAMILY_ADMIN_IDEMPOTENCY, Get | Put)
                     | (FAMILY_ADMIN_AUDIT_EVENT, Put)
                     | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
@@ -850,6 +917,17 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) a key-rewrap step's admit and finish: the namespace's own
+        // role bindings, read only (a member's namespace.key-admin grant), the actor's own idempotency record (narrowed
+        // by `ScopeGate::put` to insert-if-absent or the finish's compare-and-set) and its outbox emit; no record, no
+        // SupersedingEnvelope, no delete
+        ScopePurpose::KeyRewrapAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
         ScopePurpose::OutboxScan => matches!(
             (family, op),
@@ -887,7 +965,9 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.18 T2-1b) the namespace's own 0xB0 rows (kinds narrowed by `ScopeGate`), its
         // Destination 0x0E rows read only, the actor's idempotency record and outbox partition 0; no range read, no
         // delete
-        ScopePurpose::BackupTicket => matches!(
+        // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore create and abort have the ticket's family set; `ScopeGate`
+        // narrows the 0xB0 kinds to 0x06/0x0D (written) and 0x01/0x03/0x04 (read only)
+        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin => matches!(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
                 | (FAMILY_DESTINATION, Get)
@@ -967,6 +1047,9 @@ pub struct ScopeGate {
     /// (S4.2-C) Whether the scope is a `SystemRoleBindingAdmin` scope ([`is_system_role_binding_admin`]): only such a
     /// gate admits a key under that purpose at all.
     system_grant: bool,
+    /// (S3.6 slice 1a) Whether the scope is a `TenantCreate` scope of its exact shape ([`created_tenant`]): only such a
+    /// gate admits a key under that purpose at all.
+    tenant_create: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)) and a namespace target's `LimitsAdmin` (WP-D3-19 task 2): the exact
     /// administrative keys the owner check reads, each with its family: the scope's tenant's TenantRecord `0x01` and,
     /// when the scope names an actor, that actor's Principal `0x04` under the same tenant.
@@ -1200,6 +1283,9 @@ impl ScopeGate {
             }
             // (S4.2-C) the System grant's header `01 20 00`; a scope that is not its exact shape gets none
             _ if is_system_role_binding_admin(scope) => admin_header(AdminScope::System)?,
+            // (S3.6 slice 1a) the tenant create's system rows under `01 20 00` (its new tenant's 0x01 and root 0x04 are
+            // pinned exactly in `authz_exact`); a scope that is not its exact shape gets none
+            _ if created_tenant(scope).is_some() => admin_header(AdminScope::System)?,
             // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the System administrative header `01 20 00`: every 0x02
             // range bound must sit under it (the 0x01 point keys are checked by their exact shape)
             (None, None) if scope.purpose() == ScopePurpose::SystemInventoryRead => {
@@ -1252,6 +1338,8 @@ impl ScopeGate {
                         ScopePurpose::BindingAdmin
                             | ScopePurpose::InstallationAdmin
                             | ScopePurpose::BackupTicket
+                            // (S4.18 T4-1b) a restore create's or abort's actor too
+                            | ScopePurpose::RestoreAdmin
                     ))
                     && !header.is_empty() =>
             {
@@ -1284,6 +1372,16 @@ impl ScopeGate {
             // header, never another actor's
             (ScopePurpose::SystemRoleBindingAdmin, Some(actor))
                 if is_system_role_binding_admin(scope) && !header.is_empty() =>
+            {
+                let mut p = header.clone();
+                p.push(FAMILY_ADMIN_IDEMPOTENCY);
+                p.extend_from_slice(actor.as_bytes());
+                Some(p)
+            }
+            // SEAM-03 INV-MD-02: (S3.6 slice 1a) the tenant create's own actor's AdminIdempotency 0x0B rows under the
+            // System header, never another actor's or the new tenant's
+            (ScopePurpose::TenantCreate, Some(actor))
+                if created_tenant(scope).is_some() && !header.is_empty() =>
             {
                 let mut p = header.clone();
                 p.push(FAMILY_ADMIN_IDEMPOTENCY);
@@ -1505,6 +1603,25 @@ impl ScopeGate {
                 SystemFirstGrantKey.encode(scope)?,
             ));
         }
+        if let (Some(tenant), Some(actor), Some(root)) = (
+            created_tenant(scope),
+            scope.profile_actor(),
+            scope.binding_subject(),
+        ) {
+            // SEAM-03 INV-MD-02: (S3.6 slice 1a) the actor's system-home 0x04, the new tenant's 0x01 and its root's 0x04
+            // under that tenant, each built from the verified scope alone
+            for (home, principal) in [(None, actor), (Some(tenant), root)] {
+                let k = PrincipalKey {
+                    home,
+                    principal: *principal,
+                };
+                authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+            }
+            authz_exact.push((
+                FAMILY_TENANT_RECORD,
+                TenantRecordKey { tenant }.encode(scope)?,
+            ));
+        }
         // SEAM-03 INV-MD-02: (S3.6 slice 3, nv-stx's Q2') an add-credential scope's one mirror key, built by the codec
         // under the verified scope from the grant's principal alone (stripe 0); every other scope gets none
         let credential_mirror = match (scope.purpose(), scope.tenant_user_credential_principal()) {
@@ -1529,6 +1646,7 @@ impl ScopeGate {
                 .then(|| scope.target_user().map(|u| *u.as_bytes()))
                 .flatten(),
             system_grant: is_system_role_binding_admin(scope),
+            tenant_create: created_tenant(scope).is_some(),
             profile_admin,
             binding,
             installations,
@@ -1583,7 +1701,7 @@ impl ScopeGate {
     /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
     /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if self.purpose == ScopePurpose::BackupTicket {
+        if ticketed(self.purpose) {
             return self.ticket_key(family, key, false);
         }
         if self.purpose == ScopePurpose::BindingAdmin {
@@ -1674,11 +1792,21 @@ impl ScopeGate {
     /// Under `BackupTicket` (S4.18 T2-1b): `key` (of `family`, already checked to be this scope's) is one the scope may
     /// name, for a write when `write`: a `0xB0` row of kind `0x03`, `0x04`, `0x0B` or `0x0C` (and `0x01` read only); a
     /// `0x0E` row read only; an Idempotency `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    /// Under `RestoreAdmin` (S4.18 T4-1b) the same, with the `0xB0` kinds `0x06` and `0x0D` written and `0x01`, `0x03`
+    /// and `0x04` read only.
     fn ticket_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
+        let restore = self.purpose == ScopePurpose::RestoreAdmin;
         let ok = match family {
+            // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore's own kinds; the policy, the state (latest accepted) and
+            // the checkpoint (the same-cluster cross-check) read only
+            FAMILY_BACKUP_RECORD if restore => match tail.first().copied() {
+                Some(BACKUP_KIND_RESTORE | BACKUP_KIND_RESTORE_HEAD) => true,
+                Some(BACKUP_KIND_POLICY | BACKUP_KIND_STATE | BACKUP_KIND_CHECKPOINT) => !write,
+                _ => false,
+            },
             // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
             // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
             // policy and destination read only
@@ -1900,6 +2028,30 @@ impl ScopeGate {
                         .authz_exact
                         .iter()
                         .any(|(f, k)| *f == family && k.as_slice() == key),
+                    FAMILY_ADMIN_IDEMPOTENCY => self
+                        .profile_idem
+                        .as_ref()
+                        .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+                    FAMILY_ADMIN_AUDIT_EVENT
+                    | FAMILY_ADMIN_AUDIT_HEAD
+                    | FAMILY_ADMIN_AUDIT_BATCH => exact_admin_audit_key(&self.header, family, key),
+                    _ => false,
+                };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S3.6 slice 1a) the tenant create names exactly one System 0x06 row per key, its actor's
+        // system-home 0x04 and its new root's 0x04, its new tenant's 0x01, one system TenantNameIndex 0x02 row, one of
+        // its own actor's 0x0B rows, and one 0x20/0x21/0x22 row under the System header; anything else (another
+        // principal or tenant, a prefix) is refused
+        if self.purpose == ScopePurpose::TenantCreate {
+            let exact = self.tenant_create
+                && match family {
+                    FAMILY_ROLE_BINDING => exact_system_binding_key(key),
+                    FAMILY_PRINCIPAL | FAMILY_TENANT_RECORD => self
+                        .authz_exact
+                        .iter()
+                        .any(|(f, k)| *f == family && k.as_slice() == key),
+                    FAMILY_TENANT_NAME_INDEX => system_name_index_key(key),
                     FAMILY_ADMIN_IDEMPOTENCY => self
                         .profile_idem
                         .as_ref()
@@ -2408,8 +2560,9 @@ impl ScopeGate {
             self.bindings.push((key.to_vec(), seen));
             return;
         }
-        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base
-        if self.purpose == ScopePurpose::BackupTicket && R::FAMILY == FAMILY_BACKUP_RECORD {
+        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base; (S4.18 T4-1b)
+        // and a RestoreAdmin gate
+        if ticketed(self.purpose) && R::FAMILY == FAMILY_BACKUP_RECORD {
             self.ticket_rows.retain(|(k, _)| k.as_slice() != key);
             self.ticket_rows
                 .push((key.to_vec(), got.map(|v| v.revision)));
@@ -2564,14 +2717,18 @@ impl ScopeGate {
         let sealing = self.purpose == ScopePurpose::NamespaceAuditSeal;
         // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
         // (S4.2-C) and the System grant's, under the System header
+        // (S3.6 slice 1a) and the tenant create's, under the System header
         let t2_append = matches!(
             self.purpose,
-            ScopePurpose::LimitsAdmin | ScopePurpose::SystemRoleBindingAdmin
+            ScopePurpose::LimitsAdmin
+                | ScopePurpose::SystemRoleBindingAdmin
+                | ScopePurpose::TenantCreate
         ) && R::DOMAIN == DomainClass::Administrative
             && R::FAMILY == FAMILY_ADMIN_AUDIT_BATCH;
         // (S4.19 T3 user grant) a tenant user target's LimitsAdmin T2 append too
         let own_t2 = match self.purpose {
             ScopePurpose::LimitsAdmin => self.limits_tenant || self.limits_user,
+            ScopePurpose::TenantCreate => self.tenant_create,
             _ => self.system_grant,
         };
         if t2_append && !own_t2 {
@@ -2757,8 +2914,9 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's rows are written only for what this transaction expects (insert
-        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted
-        if self.purpose == ScopePurpose::BackupTicket {
+        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted;
+        // (S4.18 T4-1b) a restore's rows under the same rule
+        if ticketed(self.purpose) {
             self.ticket_key(R::FAMILY, key, true)?;
             let ok = match R::FAMILY {
                 FAMILY_BACKUP_RECORD | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
@@ -2932,7 +3090,12 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S4.2-C) the System grant inserts its binding, its first-grant marker, its AdminIdempotency
         // record and its T2 event, never overwriting any; the T2 head moves only by compare-and-set after its locking
         // read
-        if self.purpose == ScopePurpose::SystemRoleBindingAdmin {
+        // SEAM-03 INV-MD-12: (S3.6 slice 1a) the tenant create likewise: its three tenant rows, its AdminIdempotency
+        // record and its T2 event are inserted, never overwritten; the T2 head moves only by compare-and-set
+        if matches!(
+            self.purpose,
+            ScopePurpose::SystemRoleBindingAdmin | ScopePurpose::TenantCreate
+        ) {
             let ok = match R::FAMILY {
                 FAMILY_ADMIN_AUDIT_HEAD => expected.is_some(),
                 _ => expected == Some(None),
@@ -2952,6 +3115,18 @@ impl ScopeGate {
                 }
                 FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
                 FAMILY_POLICY_STRIPE => true,
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) the step's idempotency record is inserted in progress by
+        // the admit and moved to its answer by the finish's compare-and-set at the revision read, never by a plain put;
+        // the audit event is inserted and the partition head moves only by compare-and-set
+        if self.purpose == ScopePurpose::KeyRewrapAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_IDEMPOTENCY | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
                 _ => expected == Some(None),
             };
             if !ok {
@@ -3134,8 +3309,12 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
+            // (S4.3) the key-rewrap step's admit and finish are self-marked as the profile update is
+            | ScopePurpose::KeyRewrapAdmin
             // (S4.18 T2-1b) the ticket and acceptance commits are self-marked
             | ScopePurpose::BackupTicket
+            // (S4.18 T4-1b) as the restore create and abort are
+            | ScopePurpose::RestoreAdmin
             | ScopePurpose::LimitsAdmin
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin
@@ -3160,6 +3339,8 @@ impl ScopeGate {
             | ScopePurpose::SystemInventoryRead
             // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
             | ScopePurpose::IngressGroupsWrite
+            // (S3.6 slice 1a) the tenant create's commit is self-marked (its AdminIdempotency record names the CommitId)
+            | ScopePurpose::TenantCreate
             // SEAM-03 INV-MD-02: (B5-18 M1) the namespace audit sealer is self-marked: its commit carries its scope's
             // CommitId and writes no 0x16 row, so no bucket is named
             | ScopePurpose::NamespaceAuditSeal
@@ -3236,6 +3417,19 @@ fn exact_system_binding_key(key: &[u8]) -> bool {
         && h.record_family == FAMILY_ROLE_BINDING
         && r.id().is_ok()
         && r.finish().is_ok()
+}
+
+/// Under `TenantCreate` (S3.6 slice 1a): `key` is one system TenantNameIndex `0x02` row, `01 20 00 02 ‖ esc(name)`; a
+/// tenant header or another family is not one. The name is the `TenantName` type at the key's encoder, so a folded or
+/// unchecked spelling never reaches a key.
+// SEAM-03 INV-MD-02: the system scope's name rows only
+fn system_name_index_key(key: &[u8]) -> bool {
+    read_header(key).is_ok_and(|(h, _)| {
+        h.domain == DomainClass::Administrative
+            && h.admin_scope == Some(AdminScope::System)
+            && h.family == FAMILY_TENANT_NAME_INDEX
+            && h.record_family == FAMILY_TENANT_NAME_INDEX
+    })
 }
 
 /// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's

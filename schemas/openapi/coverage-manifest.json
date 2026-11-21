@@ -646,18 +646,23 @@
         "S4.14 adds GET /v1/namespaces/{namespace_id}/keys (namespaces.keys.list, mgmt:namespaces.keys.list held by namespace.key-admin): the agent asks internal.auz.evaluate with kms_op, storage mints the SEAM-14 KmsAdminAssertion on ALLOW, the agent sends DispatchRequest.kms_admin to CP-023, which posts the KmsAdminRequest over mTLS to the KMS card's /v1/system/kms/admin-requests and answers the KmsAdminResult unchanged;",
         "the agent maps it to KeyList.",
         "Its item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get, mgmt:namespaces.keys.get held by namespace.key-admin) takes the same path with GetKeyBody sub_op GET for the path's key_id (a key_id that is not ky_ text is 400 before anything is asked) and maps GetKeyAnswer to KeyDetail.",
-        "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119)."
+        "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119).",
+        "S3.6 slice 1a adds POST /v1/tenants (tenants.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.create) creates a tenant named by its SEAM-02 TenantName; the storage kernel draws the TenantId and its root PrincipalId inside its sealed tenant-create grant, and CP-019 writes the TenantRecord 0x01, TenantNameIndex 0x02 and root Principal 0x04 with the AdminIdempotency record and the T2 administrative audit event (mgt.tenant.created 0x00070020, audit_code 141) in one transaction; a taken name is 409 MD_TENANT_NAME_TAKEN.",
+        "S4.3 slices (a)+(b) add POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (namespaces.keys.rewrap, audit_code 139), ProductDispatch(ProductAdmin) at cluster authority: one synchronous, bounded rewrap step of the namespace's key to to_version ({\"to_version\": u64 >= 1}, at most 256 bytes, 413 ERR_LIMIT_EXCEEDED above it before dispatch).",
+        "CP-023 checks the caller is a principal of the tenant, the key_id and the body, then forwards metadata.namespace_key.rewrap with a 24-byte body (the key's 16 bytes, to_version big-endian) and passes through CP-019's answer (rewrapped, refused by error code, outstanding, complete) only with this namespace's T1 audit reference; the namespace.key-admin decision is CP-019's."
       ],
       "operations": [
         "namespaces.keys.get",
         "namespaces.keys.list",
+        "namespaces.keys.rewrap",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
         "system.kms.admin_requests.create",
         "system.kms.status.get",
         "system.kms.unseal_shares.create",
-        "system.role_bindings.create"
+        "system.role_bindings.create",
+        "tenants.create"
       ],
       "requirement_refs": [
         "COV API-B14",
@@ -679,6 +684,14 @@
         "kms_status_allow_the_supervisor_socket_receives_exactly_one_status_request",
         "kms_status_an_unavailable_kms_is_503_and_another_answer_500",
         "kms_status_deny_outside_the_four_roles_is_the_same_refusal_on_and_off_a_kms_card",
+        "s36_a_failed_create_leaves_neither_the_tenant_rows_nor_the_root",
+        "s36_a_super_admin_creates_a_tenant_with_its_root_t2_event_and_record",
+        "s36_a_taken_name_is_refused_and_writes_nothing",
+        "s36_a_tenant_root_never_creates_a_tenant",
+        "s36_allow_a_system_caller_forwards_the_name_only_and_answers_201",
+        "s36_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing",
+        "s36_infra_admin_and_read_only_system_principals_never_create_a_tenant",
+        "s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal",
         "s414_a_non_admin_principal_is_refused_and_cp023_never_asked",
         "s414_a_server_that_is_not_the_kms_card_agent_is_refused",
         "s414_allow_mints_the_assertion_the_kms_verifies",
@@ -692,6 +705,19 @@
         "s42c_of_two_concurrent_first_grants_exactly_one_commits",
         "s42c_the_root_gate_never_reopens_even_with_no_super_admin_left",
         "s42c_the_root_grants_the_first_super_admin_with_its_marker_and_t2_event",
+        "s43_rewrap_a_system_principal_is_denied_before_any_dispatch",
+        "s43_rewrap_allow_a_200_with_its_t1_ref_passes_through",
+        "s43_rewrap_allow_the_inner_request_carries_exactly_the_key_and_version",
+        "s43_rewrap_an_oversize_body_is_refused_before_dispatch",
+        "s43_rewrap_another_tenants_principal_rewraps_nothing",
+        "s43_rewrap_deny_a_200_without_the_t1_ref_or_for_another_key_is_outcome_unknown",
+        "s43_rewrap_deny_a_body_or_key_id_outside_the_shape_forwards_nothing",
+        "s43_rewrap_deny_a_malformed_dispatch_forwards_nothing",
+        "s43_rewrap_deny_another_tenants_or_a_system_principal_forwards_nothing",
+        "s43_rewrap_the_route_forwards_the_inner_op_and_needs_its_t1_audit",
+        "s43_rewrap_the_tenant_root_and_a_key_admin_are_forwarded",
+        "s43_rewrap_unsent_unanswered_and_refused_forwards",
+        "s43_rewrap_without_an_idempotency_key_is_refused",
         "s47_5_a_row_without_a_revision_rule_dispatches_without_if_match",
         "s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201",
         "s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing",
@@ -905,8 +931,10 @@
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id} (namespaces.backup_policies.get, S4.18 B5): CP-005 forwards storage's owner-checked metadata.backup_policy.get and answers the public fields only.",
         "POST /v1/namespaces/{namespace_id}/backups and GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id} (namespaces.backups.create, .get, S4.18 T2-1d-3b): ProductDispatch(Backup) at cluster authority only;",
         "CP-005 forwards metadata.backup.open (storage opens the ticket and starts the build on the recovery session) and metadata.backup.get.",
-        "Backups cover inline, unencrypted namespaces;",
-        "others are refused until slice e.",
+        "Backups cover every namespace as a Full;",
+        "encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held;",
+        "backup encryption is not offered (policies are explicit none);",
+        "a namespace with superseding key envelopes (0x26) is refused until their codec exists.",
         "Planned: list, update, delete, pause, resume, status;",
         "backup listing and restores."
       ],
@@ -944,13 +972,30 @@
     {
       "feature_id": "API-B22",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/restores, GET /v1/namespaces/{namespace_id}/restores/{restore_id} and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort (namespaces.restores.create, .get, .abort, S4.18 T4-1): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.restore.create (storage reads the seal, the manifest and the repository descriptor of the policy's own repository, the kernel plans V1/V2/V4 and CP-019 writes the restore planned or failed in one transaction), metadata.restore.get and metadata.restore.abort.",
+        "The feature stays planned until validation, staging and promotion land.",
+        "Planned: validate, stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
+      ],
+      "operations": [
+        "namespaces.restores.abort",
+        "namespaces.restores.create",
+        "namespaces.restores.get"
+      ],
       "requirement_refs": [
         "COV API-B22"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "allow_the_create_forwards_the_plan_request_and_passes_the_202_through",
+        "s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route",
+        "s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects",
+        "s418_t41_deny_non_owner_foreign_tenant_other_policy_concealed_reads_nothing",
+        "s418_t41_m3_create_get_abort_through_cp005_and_storage",
+        "the_restores_rows_are_cluster_backup_dispatches"
+      ],
       "title": "restore, disaster promotion and replacement"
     },
     {
@@ -1882,6 +1927,8 @@
         "a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, a refused path MGT_PATCH_PATH_INVALID, another schema_digest MGT_FIELD_INVALID, a descriptor with a secret field ERR_FEATURE_PLANNED, fail closed);",
         "in any binding state and never changing it, one CP-019 transaction writes the next generation, the head, binding.changed and its T1 ext.binding.config_updated row (IDs, generations and changed_count only) with the record, and a change set that changes nothing writes only its audit row and record.",
         "A replay of a superseded change answers without values (the record holds no body), and no ProductDispatch answer carries Idempotent-Replayed yet (DispatchResponse has no field for it).",
+        "POST .../plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries (namespaces.buckets.plugin_bindings.config_options.query, S2.9 G3, non-mutating, no audit) answers the owner's binding (else concealed 404) one page {options, next_cursor, options_revision} of a field's dynamic choices from the options callback the pinned release declares for the bucket_binding scope, run on the release's preview worker under the broker's scope (verified chain, bucket, pinned schema digest, live policy generation) within the SEAM-17 §3.16.7 bounds (draft 16 KiB, search 128 characters, cursor 512 bytes, page_size 1-200, default 100);",
+        "an undeclared field or a configless binding is 422 MGT_FIELD_INVALID, a release this node does not hold 503 EXT_PROVIDER_MISSING, no runner or a failed, late or out-of-bounds callback 503 MGT_VALIDATION_UNAVAILABLE, never an empty page.",
         "GET .../plugin-bindings/{plugin_binding_id} (namespaces.buckets.plugin_bindings.get, ADMIN §5 L167, no audit code: a read) answers the owner's binding as PluginBindingView: binding_id, generation (also the ETag), desired_state, effective_state, release_digest and subscriptions, never settings;",
         "the same BindingAdmin scope and scope check as the writes, the same owner check and the same live-row lookup as the change (one function), in one optimistic read-only transaction with every read unlocked;",
         "the bucket and binding are checked in the key and in the record, and a non-owner, a system principal, another tenant's, namespace's or bucket's binding, an unknown or malformed ID are the one concealed 404 body.",
@@ -1911,6 +1958,7 @@
       "operations": [
         "namespaces.buckets.plugin_bindings.config.get",
         "namespaces.buckets.plugin_bindings.config.update",
+        "namespaces.buckets.plugin_bindings.config_options.query",
         "namespaces.buckets.plugin_bindings.create",
         "namespaces.buckets.plugin_bindings.disable",
         "namespaces.buckets.plugin_bindings.enable",

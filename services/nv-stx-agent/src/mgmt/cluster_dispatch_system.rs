@@ -67,6 +67,11 @@
 //!   one is the plain 404, nothing sent), forwarded to CP-019's `metadata.system_tenant_namespaces.list` /
 //!   `metadata.system_namespaces.get`. The allowed record names the list's tenant and count (action 129) or the get's
 //!   owner tenant, read from the 200 it answers, and namespace (action 130).
+//! - **(S3.6 slice 1a) The tenant create.** `tenants.create` (`POST /v1/tenants`, also [`is_system_grant_row`]) is built
+//!   the same way: `Acting::SystemGrant`, the chain `[System(cluster)]`, a tenant-home principal (any tenant's root
+//!   included) `AUZ_DENIED` with nothing sent. Storage decides `mgmt:tenants.create` (super administrators only) on the
+//!   System rows CP-019 locks in the create's own transaction, where the tenant and its root are written with its T2
+//!   event; the agent asks no evaluate first.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
@@ -189,9 +194,16 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
 /// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
 pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
 
-/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+/// `POST /v1/tenants` (CP-023's `tenant_create::OPERATION`): a super administrator's tenant create (S3.6 slice 1a).
+pub(crate) const OP_TENANTS_CREATE: &str = "tenants.create";
+
+/// Whether `row` is a System row a system principal writes and CP-019 alone decides (module docs, "The System
+/// super-admin grant" and "The tenant create").
 pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
-    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
+    matches!(
+        row.operation.0,
+        OP_SYSTEM_ROLE_BINDINGS_CREATE | OP_TENANTS_CREATE
+    )
 }
 
 /// `GET /v1/tenants/{tenant_id}` and `GET /v1/tenants` (CP-023's `tenants::GET_OPERATION` / `LIST_OPERATION`): a

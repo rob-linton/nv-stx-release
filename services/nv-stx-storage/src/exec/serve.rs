@@ -115,6 +115,10 @@ mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
 
+// (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
+#[cfg(feature = "provider-cp-011")]
+mod key_rewrap;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -463,6 +467,37 @@ impl DataPath {
     /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
     fn allocated(&self, scope: &NamespaceScope) -> bool {
         allocated(&self.pools, scope)
+    }
+
+    /// (S4.18 T2-1e, the SEAM-04 owner's ruling (a)) The kernel READ store scopes of a backup's record read in `ns`:
+    /// one per open pool holding the namespace's allocation, under `capability`, never WRITE; a placement's locator
+    /// selects among them by allocation, as a GET's does. No context is minted: the backup writer's is write-only.
+    pub(crate) fn backup_read_scopes(
+        &self,
+        ns: &NamespaceScope,
+        capability: [u8; 16],
+    ) -> Vec<StoreScope> {
+        self.pools
+            .iter()
+            .filter_map(|p| {
+                let a = allocation_of(
+                    &p.allocations,
+                    *ns.tenant.as_bytes(),
+                    *ns.namespace.as_bytes(),
+                )?;
+                // SEAM-11 INV-TOP-12: a READ scope never doubles as a write grant
+                Some(StoreScope {
+                    capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability)
+                        .ok()?,
+                    tenant: ns.tenant,
+                    namespace: ns.namespace,
+                    allocation: AllocationId::from_bytes(a.id).ok()?,
+                    allocation_generation: a.generation,
+                    ops: StoreOps::READ,
+                    writer_epoch: None,
+                })
+            })
+            .collect()
     }
 
     /// S6.27: [`write_scopes`] over this node's pools.
@@ -1821,6 +1856,9 @@ impl<S: ExecSource> ExecHost<S> {
             }),
             // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
             windowless: bench.windowless(),
+            // S6.24 slice 2: a membership change past the start's single holder demotes the Enabled buckets kept
+            // one-sync, on a bed and a product start alike (the pass's one demotion source)
+            demote: Some(super::bench_ack::demote_hook(bench)),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
@@ -2562,6 +2600,9 @@ impl<S: ExecSource> ExecHost<S> {
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
+            // S6.24 V3 (c): a kept versioned carrier holds this namespace's replay floor; the STATUS line shows it
+            super::bench_ack::REPLAY_KEPT_VERSIONED
+                .fetch_add(n.kept_versioned, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(scopes)
     }
@@ -6910,9 +6951,10 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
         // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
         // later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = super::bench_ack::versioning_gates(
+        // (S6.24 slice 2: the change's hold, released at its outcome; only a clean commit to Enabled lifts the two-sync)
+        let change = match super::bench_ack::versioning_gates(
             &self.host.rt,
-            self.host.bench.as_deref(),
+            self.host.bench.as_ref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
@@ -6920,10 +6962,13 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             md_scope.deadline(),
         ) {
-            let status = engine_status(&e);
-            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
-            return failure(status, &e);
-        }
+            Ok(change) => change,
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+                return failure(status, &e);
+            }
+        };
         // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
         // answered PUT this process keeps unpublished for a later start
         if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
@@ -6961,6 +7006,10 @@ impl<S: ExecSource> SessionExec<S> {
         )) {
             Ok(_) => {
                 tracing::info!("exec: bucket versioning committed");
+                // S6.24 slice 2 (XO V2): a known commit; the lift decides (Enabled, single holder, no overlap)
+                if let Some(change) = change {
+                    change.lift(to);
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
@@ -8289,7 +8338,7 @@ impl<S: ExecSource> SessionExec<S> {
             ack.fell_back();
             return two_sync();
         }
-        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // S6.24: an Enabled bucket's PUTs keep one-sync on a single holder, its Completes do not (a
         // one-sync Complete names no version); decided before anything is written
         if ack.puts_only(bucket) {
             ack.fell_back();

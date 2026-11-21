@@ -768,6 +768,34 @@ impl core::fmt::Debug for ExecClient {
     }
 }
 
+/// S6.29 s629r3h (XO 21 Nov, proof before a fix): the PutObject placements this process has made; the first logs the
+/// pool's members ([`ExecPool::place_put`]).
+static PUT_PLACEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// S6.29 s629r3h: how many of the first PutObject placements log the node picked (bounded log volume).
+const PUT_PICKS_LOGGED: u64 = 8;
+
+/// S6.29 s629r3i (XO 21 Nov ruling 1): the members' indices in the order [`ExecPool::pick_tier`]'s rotation visits
+/// them: round-robin over the storage targets, each target's members in their own order. Tied picks (every load equal,
+/// as in a short burst or a run's first PUTs) then go node by node instead of filling target 0's sessions first: s629r3i
+/// placed all 24 datagen PUTs on one node of three. The identity on a one-target pool (single-node order unchanged).
+fn interleaved(targets: &[usize]) -> Vec<usize> {
+    let mut by_target =
+        std::collections::BTreeMap::<usize, std::collections::VecDeque<usize>>::new();
+    for (i, t) in targets.iter().enumerate() {
+        by_target.entry(*t).or_default().push_back(i);
+    }
+    let mut order = Vec::with_capacity(targets.len());
+    while order.len() < targets.len() {
+        for q in by_target.values_mut() {
+            if let Some(i) = q.pop_front() {
+                order.push(i);
+            }
+        }
+    }
+    order
+}
+
 /// D9-4c PILOT: the lb's storage sessions for the exec path. [`ExecPool::pick`] hands a relay the member with the
 /// fewest relays in flight (ties to the next in rotation); the relay mints and sends on that one member only.
 /// Clones share the members: `main` keeps one to put a re-established session in a lost one's place
@@ -775,6 +803,9 @@ impl core::fmt::Debug for ExecClient {
 pub(crate) struct ExecPool<T = ExecClient> {
     members: std::sync::Arc<[Member<T>]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// S6.29 s629r3i (XO 21 Nov ruling 1): the order the rotation visits the members in, round-robin over the targets
+    /// ([`interleaved`]); member indices themselves never move ([`ExecPool::replace`] keeps a session task's index).
+    order: std::sync::Arc<[usize]>,
     /// E4b: how many storage targets (nodes) the members are spread over; 1 on a single-node bed.
     targets: usize,
     /// S6.29-AIS-L1 option C: whether a PutObject prefers the lb's own node (`put_local_preference`, off by default).
@@ -849,6 +880,7 @@ impl<T> Clone for ExecPool<T> {
         ExecPool {
             members: std::sync::Arc::clone(&self.members),
             next: std::sync::Arc::clone(&self.next),
+            order: std::sync::Arc::clone(&self.order),
             targets: self.targets,
             put_local: self.put_local,
             ineligible: std::sync::Arc::clone(&self.ineligible),
@@ -903,6 +935,7 @@ impl<T> ExecPool<T> {
             .map(|(t, _)| *t)
             .max()
             .map_or(1, |t| t.saturating_add(1));
+        let order = interleaved(&members.iter().map(|(t, _)| *t).collect::<Vec<_>>()).into();
         Some(ExecPool {
             members: members
                 .into_iter()
@@ -915,6 +948,7 @@ impl<T> ExecPool<T> {
                 })
                 .collect(),
             next: std::sync::Arc::default(),
+            order,
             targets,
             put_local: false,
             ineligible: std::sync::Arc::default(),
@@ -1195,7 +1229,122 @@ impl<T> ExecPool<T> {
     ///
     /// Selection reads the lb's own in-flight counts and storage's own earlier answers only; nothing here authorizes or
     /// makes a worker eligible (SEAM-11 INV-TOP-26).
+    ///
+    /// S6.29 s629r3h (XO 21 Nov, proof before a fix): the first PutObject placement of the process logs every member's
+    /// placement inputs at WARN ([`ExecPool::warn_put_members`]), and the first [`PUT_PICKS_LOGGED`] placements log
+    /// the node picked and why, so a pool whose PUTs all land on one node shows why the others were passed over.
     pub(crate) fn place_put(
+        &self,
+        namespace: [u8; 16],
+        own: impl Fn(&T) -> Option<[u8; 16]>,
+        node: impl Fn(&T) -> Option<[u8; 16]>,
+        now: Instant,
+    ) -> Placed<'_, T> {
+        use std::sync::atomic::Ordering;
+        let seq = PUT_PLACEMENTS.fetch_add(1, Ordering::Relaxed);
+        if seq == 0 {
+            self.warn_put_members(namespace, &node, now);
+        }
+        let placed = self.place_put_inner(namespace, own, &node, now);
+        if seq < PUT_PICKS_LOGGED {
+            tracing::warn!(
+                target: "nvstx.lb.placement",
+                seq,
+                reason = ?placed.reason,
+                node = %node(&placed.picked).map_or_else(|| "unknown".to_owned(), |n| crate::membership::hex(&n)),
+                probe = placed.probe.is_some(),
+                "lb: PUT placed"
+            );
+        }
+        placed
+    }
+
+    /// S6.29 s629r3h: one WARN line per member with what [`ExecPool::place_put`] reads of it (bounded by the pool's
+    /// size, once per process), and `passed_over`: the first reason a preference-off NewWrite pick skips it, or
+    /// `none` when it is a candidate.
+    fn warn_put_members(
+        &self,
+        namespace: [u8; 16],
+        node: &impl Fn(&T) -> Option<[u8; 16]>,
+        now: Instant,
+    ) {
+        use std::sync::atomic::Ordering;
+        let top = self.top_writable_live();
+        tracing::warn!(
+            target: "nvstx.lb.placement",
+            members = self.members.len(),
+            targets = self.targets,
+            put_local = self.put_local,
+            membership = self.membership.is_some(),
+            top_writable_live = top,
+            "lb: first PUT placement: the pool"
+        );
+        for (i, m) in self.members.iter().enumerate() {
+            let c = m.current();
+            let n = node(&c);
+            let route = self
+                .membership
+                .as_ref()
+                .map(|(view, node_of)| view.route(&node_of(&c)));
+            tracing::warn!(
+                target: "nvstx.lb.placement",
+                member = i,
+                target_index = m.target,
+                node = %n.map_or_else(|| "unknown".to_owned(), |n| crate::membership::hex(&n)),
+                route = ?route,
+                lost = m.lost.load(Ordering::Acquire),
+                ended = m.ended.load(Ordering::Acquire),
+                load = m.load.load(Ordering::Acquire),
+                new_write_active = self.meets(&c, Need::NewWrite, false),
+                new_write_joining = self.meets(&c, Need::NewWrite, true),
+                eligible_cached = n.is_some_and(|n| self.eligible.hit(namespace, n, now)),
+                ineligible_cached = n.is_some_and(|n| self.ineligible.hit(namespace, n, now)),
+                passed_over = self.put_pass_over(m, n, namespace, now, top),
+                "lb: first PUT placement: a member"
+            );
+        }
+    }
+
+    /// S6.29 s629r3h: the first reason a preference-off NewWrite pick ([`ExecPool::place_put`]) passes over member `m`
+    /// (storage node `n`), or `"none"` when it is a candidate; `top`: [`ExecPool::top_writable_live`].
+    fn put_pass_over(
+        &self,
+        m: &Member<T>,
+        n: Option<[u8; 16]>,
+        namespace: [u8; 16],
+        now: Instant,
+        top: bool,
+    ) -> &'static str {
+        let c = m.current();
+        if m.lost.load(std::sync::atomic::Ordering::Acquire) {
+            "lost"
+        } else if !self.meets(&c, Need::NewWrite, true) {
+            "route takes no new write"
+        } else if top && !self.meets(&c, Need::NewWrite, false) {
+            "tier: Joining while a live place is Active"
+        } else if n.is_some_and(|n| self.ineligible.hit(namespace, n, now)) {
+            "pair cached ineligible"
+        } else {
+            "none"
+        }
+    }
+
+    /// S6.29 s629r3h: [`ExecPool::put_pass_over`] for every member, in member order (tests).
+    #[cfg(test)]
+    fn put_pass_overs(
+        &self,
+        node: impl Fn(&T) -> Option<[u8; 16]>,
+        namespace: [u8; 16],
+        now: Instant,
+    ) -> Vec<&'static str> {
+        let top = self.top_writable_live();
+        self.members
+            .iter()
+            .map(|m| self.put_pass_over(m, node(&m.current()), namespace, now, top))
+            .collect()
+    }
+
+    fn place_put_inner(
         &self,
         namespace: [u8; 16],
         own: impl Fn(&T) -> Option<[u8; 16]>,
@@ -1416,7 +1565,8 @@ impl<T> ExecPool<T> {
             let mut best = None;
             let mut best_load = usize::MAX;
             for k in 0..n {
-                let i = (start + k) % n;
+                // S6.29 s629r3i: the k-th member in rotation order (out of range, so passed over, never on a short order)
+                let i = self.order.get((start + k) % n).copied().unwrap_or(n);
                 let (Some(m), Some(true)) = (self.members.get(i), ok.get(i)) else {
                     continue;
                 };
@@ -4194,7 +4344,7 @@ mod slot_tests {
 
 #[cfg(test)]
 mod pool_tests {
-    use super::ExecPool;
+    use super::{ExecPool, interleaved};
 
     /// D9-4c: concurrent relays go to different sessions, a freed session is picked next, and with one session both
     /// relays share it (they then queue on its one exec slot). The keys half, a token admitted only on the session
@@ -4221,6 +4371,51 @@ mod pool_tests {
         let x = one.pick();
         let y = one.pick();
         assert_eq!((*x, *y), (7, 7));
+    }
+
+    /// S6.29 s629r3i (XO 21 Nov ruling 1): with every load equal, consecutive picks rotate node by node. 27 sessions
+    /// over 3 targets (grouped by target, as the lb builds them): the first 3 tied picks hit 3 distinct nodes and
+    /// every 9 picks take 3 per node (s629r3i: 8 PUTs per lb all on target 0). Member indices are unchanged.
+    #[test]
+    fn s629r3i_tied_picks_rotate_across_targets() {
+        let members: Vec<(usize, u32)> = (0..27_u32).map(|i| ((i / 9) as usize, i)).collect();
+        let pool = ExecPool::with_targets(members).unwrap();
+        assert_eq!(pool.targets(), 3);
+        let target = |m: u32| m / 9;
+        let picks: Vec<u32> = (0..9).map(|_| *pool.pick()).collect();
+        let mut first3: Vec<u32> = picks.iter().take(3).map(|m| target(*m)).collect();
+        first3.sort_unstable();
+        assert_eq!(
+            first3,
+            vec![0, 1, 2],
+            "first 3 tied picks on 3 distinct nodes: {picks:?}"
+        );
+        for t in 0..3 {
+            assert_eq!(
+                picks.iter().filter(|m| target(**m) == t).count(),
+                3,
+                "3 of 9 on node {t}: {picks:?}"
+            );
+        }
+        assert_eq!(picks, vec![0, 9, 18, 1, 10, 19, 2, 11, 20]);
+        assert!(pool.replace(9, 99), "place 9 is still the 10th member");
+        assert_eq!(
+            interleaved(&[0, 0, 0, 1]),
+            vec![0, 3, 1, 2],
+            "uneven targets: round-robin, then the rest"
+        );
+    }
+
+    /// S6.29 s629r3i PRESERVE (D36 single-node numbers): a one-target pool's tied picks run in member order, as on
+    /// main before the interleave (0, 1, 2, 0, ...), and its rotation order is the identity.
+    #[test]
+    fn s629r3i_single_target_pick_order_unchanged() {
+        let pool = ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+        let picks: Vec<u32> = (0..7).map(|_| *pool.pick()).collect();
+        assert_eq!(picks, vec![10, 11, 12, 10, 11, 12, 10]);
+        assert_eq!(interleaved(&[0; 9]), (0..9).collect::<Vec<_>>());
+        let one = ExecPool::new(vec![7_u32]).unwrap();
+        assert_eq!((*one.pick(), *one.pick()), (7, 7));
     }
 
     /// A lost session's place takes its re-established successor, seen through every clone of the pool (the
@@ -4695,6 +4890,53 @@ mod membership_pool_tests {
         assert!([20, 21].contains(&*t1.pick_upload_step().ok().unwrap()));
         let plain = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
         assert_eq!(*plain.pick_upload_step().ok().unwrap(), 10);
+    }
+
+    /// S6.29 s629r3h: the first-placement log names why a PutObject passes over a member: a Joining node while an
+    /// Active one is live, a node the bed record does not hold (routes nothing), a pair cached ineligible; the
+    /// candidates say `none` and are exactly where the PUTs go.
+    #[test]
+    fn s629r3h_put_pass_over_reasons() {
+        let ns = [7; 16];
+        let now = Instant::now();
+        let some = |m: &u32| Some(node(m));
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 1), (2, MemberState::Joining, 1)],
+        );
+        let tier = "tier: Joining while a live place is Active";
+        assert_eq!(
+            p.put_pass_overs(some, ns, now),
+            ["none", "none", tier, tier]
+        );
+        assert_eq!(puts(&p), BTreeSet::from([10, 11]));
+        // a bed record that holds only node 1: node 2 routes nothing
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(&view, &[(1, MemberState::Active, 1)]);
+        let none = "route takes no new write";
+        assert_eq!(
+            p.put_pass_overs(some, ns, now),
+            ["none", "none", none, none]
+        );
+        assert_eq!(puts(&p), BTreeSet::from([10, 11]));
+        // both Active: every member a candidate, PUTs on both nodes; node 2 cached ineligible is passed over
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 1), (2, MemberState::Active, 1)],
+        );
+        assert_eq!(p.put_pass_overs(some, ns, now), ["none"; 4]);
+        assert_eq!(puts(&p), BTreeSet::from([10, 11, 20, 21]));
+        p.note_ineligible(ns, node(&20), now);
+        let inel = "pair cached ineligible";
+        assert_eq!(
+            p.put_pass_overs(some, ns, now),
+            ["none", "none", inel, inel]
+        );
     }
 
     /// Item 3 + the lb owner's "prefer Active" (a): with one Active and one Joining node every new PutObject (both

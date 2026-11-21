@@ -674,6 +674,15 @@ impl ProductReady {
         false
     }
 
+    /// The SEAM-18 §3.7 "Failure" row: the exec server's S1 audit spool did not open (it has no boot epoch); `false`
+    /// without an exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn audit_spool_unavailable(&self) -> bool {
+        self.exec
+            .as_ref()
+            .is_some_and(|e| e.host.s1_boot().is_none())
+    }
+
     /// The pool opening's host inputs (P3b-2 S5): the shared authority the GET engine reads and the exec server as its
     /// data sink; `None` without an exec server.
     #[cfg(feature = "data-path")]
@@ -1346,6 +1355,9 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S4.3 slices (a)+(b)) the key-rewrap step, through this exec server's data path and keys
+                        #[cfg(feature = "provider-cp-011")]
+                        let h = h.with_key_rewrap(e.key_rewrap());
                         h
                     },
                 );
@@ -2085,6 +2097,18 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
+    // The SEAM-18 §3.7 "Failure" row: an exec server whose S1 audit spool did not open (no boot epoch) refuses audited
+    // work, and storage's readiness reports it as the advisory `audit_spool_unavailable` in its STATUS line (the agent
+    // reads it back into `GET /v1/readiness` `data.advisories`). The spool is opened once, so this holds for the
+    // process's life; a process with no exec server has no spool to report.
+    #[cfg(feature = "bed-config-source")]
+    let audit_spool_unavailable = exec_host.as_ref().is_some_and(|e| e.s1_boot().is_none());
+    #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
+    let audit_spool_unavailable = product
+        .as_ref()
+        .is_some_and(ProductReady::audit_spool_unavailable);
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "data-path")))]
+    let audit_spool_unavailable = false;
     // S3.4: the product binding resolver and its producer, held for step 9's stop and final seal
     #[cfg(feature = "data-path")]
     let product_plugin_work = product.as_ref().and_then(ProductReady::plugin_work);
@@ -2352,10 +2376,10 @@ async fn start_and_serve(
         );
     }
     // step 8
-    // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
-    // L2b) the revocation feed's advisories change
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part, (WP-D3-17
+    // L2b) the revocation feed's advisories or (S6.24 V3 (c)) the kept-version part change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
-    let feed_part = || crate::acceptor::feed_status(&feed);
+    let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
     let last_feed = std::sync::Mutex::new(feed_part());
     let feed_changed = || {
         let now = feed_part();
@@ -2366,9 +2390,29 @@ async fn start_and_serve(
         *last = now;
         changed
     };
+    // S6.24 V3 (c): a replay floor held by a kept versioned PUT, counts only (empty while none is kept)
+    #[cfg(feature = "data-path")]
+    let kept_part = crate::exec::bench_ack::kept_floor_status;
+    #[cfg(not(feature = "data-path"))]
+    let kept_part = String::new;
+    let last_kept = std::sync::Mutex::new(kept_part());
+    let kept_changed = || {
+        let now = kept_part();
+        let mut last = last_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
     let send_status = |now: &DataReady| {
         let line = engines::status_text(
-            &format!("{base}; {}{}", time_status.text(), feed_part()),
+            &format!(
+                "{base}; {}{}{}",
+                time_status.text(),
+                feed_part(),
+                kept_part()
+            ),
             now,
         );
         let _ = notifier.status(&line);
@@ -2387,8 +2431,9 @@ async fn start_and_serve(
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
             // both are read every beat, so neither change is lost behind the other
-            let (time_moved, feed_moved) = (time_status.take_changed(), feed_changed());
-            if time_moved || feed_moved {
+            let (time_moved, feed_moved, kept_moved) =
+                (time_status.take_changed(), feed_changed(), kept_changed());
+            if time_moved || feed_moved || kept_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
