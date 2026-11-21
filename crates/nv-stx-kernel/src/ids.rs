@@ -520,6 +520,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
+    // S4.18 T5-2: an import's im, minted by the destination's storage kernel before its admission
+    <nv_stx_types::id::ImportKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -599,6 +601,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -895,6 +901,7 @@ mod tests {
             admits::<nv_stx_types::id::ShardKind>(),
             admits::<nv_stx_types::id::CheckpointKind>(),
             admits::<nv_stx_types::id::BackupAttemptKind>(),
+            admits::<nv_stx_types::id::ImportKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -902,7 +909,7 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0085,
             ]
             .into()
         );
@@ -1015,11 +1022,14 @@ mod tests {
         assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
         let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
         assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
+        // S4.18 T5-2: an import's im
+        let im = mint::<Storage, nv_stx_types::id::ImportKind>(&mut e).unwrap();
+        assert!(im.to_text().starts_with("im_"), "{}", im.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0085,
             ]
         );
     }
