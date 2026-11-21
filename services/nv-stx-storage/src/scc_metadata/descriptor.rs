@@ -458,15 +458,40 @@ pub(crate) fn binding_options(
         );
         return Err(unavailable);
     };
+    let field_id = query.field_id().to_owned();
     let query = query.scope(broker_scope(site, d.schema_digest));
     // SEAM-17 INV-MGT-39: a callback that does not answer within its bounds is an unavailable resolver, never an
     // empty list
-    runner
+    let page = runner
         .options(site.release, *site.scope.namespace.as_bytes(), &query)
         .map_err(|e| {
             tracing::warn!(callback, error = ?e, "binding config options: the options callback did not answer; refused");
             unavailable
-        })
+        })?;
+    // Rule (SEAM-17 owner nv-stx3, 21 Nov, G3 condition (c)): every choice is a value the field accepts. A choice's
+    // value is the wire string of a string-valued field (the SDK's form), checked against the field's schema in the
+    // pinned descriptor; one value it refuses refuses the whole page, never a filtered, partial list
+    let pointer = format!("/{field_id}");
+    let refused = page.options.iter().any(|c| {
+        let mut candidate = serde_json::Map::new();
+        candidate.insert(field_id.clone(), Value::String(c.value.clone()));
+        linted
+            .validate_settings(BINDING_SCOPE, &Value::Object(candidate))
+            .err()
+            .is_some_and(|errors| {
+                errors
+                    .iter()
+                    .any(|e| e.pointer == pointer || e.pointer.starts_with(&format!("{pointer}/")))
+            })
+    });
+    if refused {
+        tracing::warn!(
+            callback,
+            "binding config options: the callback answered a value the field's schema refuses; refused"
+        );
+        return Err(unavailable);
+    }
+    Ok(page)
 }
 
 #[cfg(test)]

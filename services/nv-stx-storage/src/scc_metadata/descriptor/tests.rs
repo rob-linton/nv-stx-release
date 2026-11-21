@@ -764,4 +764,13 @@ fn s29_g3_a_declared_options_callback_answers_the_fields_choices() {
         );
         assert_eq!(failed.asked_options.lock().unwrap().len(), 1, "{e:?}");
     }
+    // DENY (G3 condition (c)): one choice whose value the field's schema refuses ("off" is not in `mode`'s enum)
+    // refuses the whole page, never a filtered list
+    let mut bad = two_choices();
+    bad.options[1].value = "off".into();
+    let wrong = Stub::options(Ok(bad));
+    assert_eq!(
+        binding_options(Some(&d), &digest, query(), &site(&wrong)),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
 }
