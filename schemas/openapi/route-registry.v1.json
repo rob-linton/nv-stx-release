@@ -2514,6 +2514,32 @@
       }
     },
     {
+      "operation": "tenants.namespaces.create",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/namespaces",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.namespaces.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 142,
+      "request_schema": "TenantNamespaceCreate",
+      "response_schema": "TenantNamespaceCreated",
+      "openapi": {
+        "summary": "Create a namespace in a tenant (S3.6 slice 1b, EN-D2-07; SEAM-03 NamespaceOwnership 0x02, NamespaceNameIndex 0x2E; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.namespaces.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create. The tenant comes from the path only: a body naming a tenant is refused 422, and an unknown tenant is the concealed 404. The namespace ID is drawn by the storage kernel, never taken from the request; the body names only the namespace's name (SEAM-02 NamespaceName), which is unique within the tenant (a taken name is 409); the same name may exist in another tenant. NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 administrative audit event (mgt.tenant.namespace_created) commit together, or nothing does. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The namespace as created: its ID, its tenant's ID and its name" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
@@ -3690,6 +3716,56 @@
         "summary": "Install an admitted release for a tenant (S2.7 task 3 slice 1; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The tenant's Active root principal only: any other caller, another tenant and a system principal are the concealed 404, with nothing written. The release must be the one staged on the storage node, else 503 EXT_PROVIDER_MISSING. automatic_bucket_activation true and config are refused 422 MGT_FIELD_INVALID in slice 1. If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
         "success": { "status": 201, "description": "The tenant installation as created at generation 1" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.plugin_installations.enable",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.plugin_installations.enable" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 137,
+      "response_schema": "TenantInstallationChanged",
+      "openapi": {
+        "summary": "Enable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-51; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller (another tenant's principal, a non-root principal of the tenant, a system principal) and an installation the tenant does not have are the concealed 404, with nothing written. An installation with a revocation floor is 422 MGT_FIELD_INVALID, nothing written: an enable never revives a revoked installation. Otherwise the installation is desired Enabled, effective Active when its release is staged on the storage node, else Pending: a new generation and its T2 ext.tenant_installation.enabled event in the same transaction. Its bindings are not written. An installation already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "success": { "status": 200, "description": "The installation's generation after the enable (unchanged when it was already enabled)" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.plugin_installations.disable",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.plugin_installations.disable" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 138,
+      "response_schema": "TenantInstallationChanged",
+      "openapi": {
+        "summary": "Disable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-18 and INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller and an installation the tenant does not have are the concealed 404, with nothing written. Needs no release, staged provider or worker (never EXT_PROVIDER_MISSING), and a revoked installation is disabled too: desired Disabled, effective Disabled, a new generation and its T2 ext.tenant_installation.disabled event in the same transaction. Its bindings are not written: the host suspends them. An installation already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "success": { "status": 200, "description": "The installation's generation after the disable (unchanged when it was already disabled)" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
       }
     },
     {

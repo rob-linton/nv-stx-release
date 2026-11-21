@@ -31,6 +31,10 @@
 //!   the same reason; on a `created` session of a registered card that delegates `dev`, start is the console's 504
 //!   `CON_CHANNEL_DISCONNECTED` (13, nothing written) and both card reads the concealed 404 (5)
 //!   (`dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console`).
+//! - S2.19 plan slice 7 `console dev checkpoints|explain|traces|logs|events …` and `console dev bundles restore`: on
+//!   the caller's own session each is the console's planned-row 501 `ERR_FEATURE_PLANNED` (9), and on a session the
+//!   console does not hold the concealed 404 (5), equal to the console's own answers; nothing is written
+//!   (`dev_planned_rows_answer_unsupported_feature_to_the_owner_on_the_real_console`).
 //! - S2.15 (EX-D1-04): `console dev sessions` through `nv-stxctl` and through `nv-stx-pdk-mcp` give the same outcome
 //!   and the same error kind, the console's own (`cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console`).
 //! - S2.19 plan slice 14: `console me show`, `console me login-credentials set`, `console audit lookup`, `console
@@ -1828,6 +1832,176 @@ fn dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console
         console.ask(&get_req(&item)),
         (200, before),
         "the reads changed nothing"
+    );
+}
+
+/// S2.19 plan slice 7 (`console dev checkpoints|explain|traces|logs|events …`, `console dev bundles restore`): the PDK
+/// console's planned `/dev/v1` rows through the real console, each CLI answer equal to the console's own answer to
+/// the same request.
+///
+/// - ALLOW (setup): a card registered through the real ceremony with `dev` delegated, and a session created on it.
+/// - DENY (planned): each of the eleven verbs on the caller's own session is the console's 501 `unsupported_feature`
+///   with `ERR_FEATURE_PLANNED`, exit 9 (SEAM-17 INV-MGT-34: a planned row is never a concealed 404 or a silent no-op
+///   for a caller past the owner check); the session is unchanged, byte for byte.
+/// - DENY (owner): the same verbs on a session the console does not hold are the concealed 404, exit 5, with no
+///   `detail_code`, so a caller without the session never learns the planned surface exists.
+///
+/// No ALLOW of the rows themselves: the console serves none of them yet.
+#[test]
+fn dev_planned_rows_answer_unsupported_feature_to_the_owner_on_the_real_console() {
+    let console = RealConsole::start_in("devplanned");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let nd = register_card_delegating(&console, &auth, 0x34, Some(&["observe", "dev"]));
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        &nd,
+        "--workspace",
+        "ws-e2e",
+        "--operations",
+        "builds",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "create: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let ds = created["session_id"].as_str().unwrap().to_owned();
+    let ask = |method: &str, path: &str| {
+        let body = if method == "POST" {
+            "content-length: 0\r\n"
+        } else {
+            ""
+        };
+        console.ask(&format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n{body}connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let item = format!("/dev/v1/sessions/{ds}");
+    let (st, before) = ask("GET", &item);
+    assert_eq!(st, 200, "{before}");
+
+    let rq = "rq_0123456789abcdefghjkmnpqrs";
+    // (verb words after `console dev`, method, path after the session)
+    let rows: [(Vec<&str>, &str, String); 11] = [
+        (
+            vec!["bundles", "restore", "@", "1"],
+            "POST",
+            "/bundles/1/restore".to_owned(),
+        ),
+        (
+            vec!["checkpoints", "create", "@"],
+            "POST",
+            "/checkpoints".to_owned(),
+        ),
+        (
+            vec!["checkpoints", "list", "@"],
+            "GET",
+            "/checkpoints".to_owned(),
+        ),
+        (
+            vec!["checkpoints", "show", "@", "dc_1"],
+            "GET",
+            "/checkpoints/dc_1".to_owned(),
+        ),
+        (
+            vec!["checkpoints", "restore", "@", "dc_1"],
+            "POST",
+            "/checkpoints/dc_1/restore".to_owned(),
+        ),
+        (
+            vec!["checkpoints", "export", "@", "dc_1"],
+            "POST",
+            "/checkpoints/dc_1/export".to_owned(),
+        ),
+        (
+            vec!["explain", "request", "@", rq],
+            "GET",
+            format!("/requests/{rq}/explanation"),
+        ),
+        (
+            vec!["explain", "job", "@", "dj_1"],
+            "GET",
+            "/jobs/dj_1/explanation".to_owned(),
+        ),
+        (vec!["traces", "query", "@"], "GET", "/traces".to_owned()),
+        (vec!["logs", "query", "@"], "GET", "/logs".to_owned()),
+        (vec!["events", "query", "@"], "GET", "/events".to_owned()),
+    ];
+    let foreign = "ds_0000000000000000000000000a";
+    for (words, method, tail) in &rows {
+        for (session, want_status, want_exit) in [(ds.as_str(), 501, 9), (foreign, 404, 5)] {
+            let mut verb = vec!["console", "dev"];
+            verb.extend(words.iter().map(|w| if *w == "@" { session } else { w }));
+            let o = auth(&verb);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(want_exit), "{verb:?}: {stderr}");
+            assert!(
+                stderr.contains(&format!("HTTP {want_status}")),
+                "{verb:?}: {stderr}"
+            );
+            let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+            let (st, oracle) = ask(method, &format!("/dev/v1/sessions/{session}{tail}"));
+            assert_eq!(st, want_status, "{verb:?}: {oracle}");
+            let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+            assert_eq!(
+                (
+                    &ours["code"],
+                    &ours["status"],
+                    &ours["detail"],
+                    &ours["detail_code"],
+                    &ours["effect"]
+                ),
+                (
+                    &theirs["code"],
+                    &theirs["status"],
+                    &theirs["detail"],
+                    &theirs["detail_code"],
+                    &theirs["effect"]
+                ),
+                "{verb:?}"
+            );
+            if want_status == 501 {
+                assert_eq!(ours["code"], "unsupported_feature", "{verb:?}: {ours}");
+                assert_eq!(
+                    ours["detail_code"], "ERR_FEATURE_PLANNED",
+                    "{verb:?}: {ours}"
+                );
+            } else {
+                assert_eq!(ours["code"], "not_found", "{verb:?}: {ours}");
+                assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+            }
+        }
+    }
+    assert_eq!(
+        ask("GET", &item),
+        (200, before),
+        "the planned rows changed nothing"
     );
 }
 

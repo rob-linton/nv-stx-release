@@ -143,8 +143,13 @@ pub const MD_SELECTION_MOVED: ErrorCode = ErrorCode::registered(DOMAIN, 25);
 /// Source: \[PROPOSED\] SEAM-03 §3.19 TenantNameIndex 0x02 (S3.6 slice 1a, EN-D2-07; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants names a tenant name the system TenantNameIndex already maps to another tenant; nothing is written (409 by the kind)
 pub const MD_TENANT_NAME_TAKEN: ErrorCode = ErrorCode::registered(DOMAIN, 26);
 
+/// The namespace name is already held in this tenant. Kind `already_exists`.
+///
+/// Source: \[PROPOSED\] SEAM-03 §3.19 NamespaceNameIndex 0x2E (S3.6 slice 1b, EN-D2-07; SEAM-03 owner nv-stx5's condition (iii); the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants/{tenant_id}/namespaces names a namespace name the tenant's NamespaceNameIndex already holds; raised only from the index insert losing inside the create's transaction, after the authorization decision, and echoing no ID; nothing is written (409 by the kind)
+pub const MD_NAMESPACE_NAME_TAKEN: ErrorCode = ErrorCode::registered(DOMAIN, 27);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 26] = [
+pub(crate) static ENTRIES: [CodeEntry; 27] = [
     CodeEntry::new(
         MD_CONFLICT,
         "MD_CONFLICT",
@@ -457,6 +462,18 @@ pub(crate) static ENTRIES: [CodeEntry; 26] = [
         &[],
         "md.tenant_name_taken",
         "The tenant name is already held by another tenant.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        MD_NAMESPACE_NAME_TAKEN,
+        "MD_NAMESPACE_NAME_TAKEN",
+        ErrorKind::AlreadyExists,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "md.namespace_name_taken",
+        "The namespace name is already held in this tenant.",
         CodeStatus::Active,
     ),
 ];

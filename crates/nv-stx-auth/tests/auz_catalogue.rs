@@ -339,7 +339,8 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     // §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov, standing rule (a)) write; (SEAM-06 §3.15.5,
     // nv-stx7's ruling of 20 November 2026) and the time policy's read and change; (S3.6 slice 3, nv-stx7's ruling Q2)
     // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S3.6 slice 1a, nv-stx7's
-    // ruling of 19 November 2026, condition 1) and the tenant create: exactly these fourteen
+    // ruling of 19 November 2026, condition 1) and the tenant create; and (S3.6 slice 1b, the XO's ruling of 19
+    // November 2026, option (b)) the namespace create in a tenant: exactly these fifteen
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const GET: &str = "mgmt:tenants.get";
     const LIST: &str = "mgmt:tenants.list";
@@ -351,6 +352,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
+    const NAMESPACES_CREATE: &str = "mgmt:tenants.namespaces.create";
     const TP_READ: &str = "mgmt:system.time_policy.read";
     const TP_UPDATE: &str = "mgmt:system.time_policy.update";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
@@ -373,7 +375,8 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             INGRESS_WRITE,
             TP_READ,
             TP_UPDATE,
-            TENANTS_CREATE
+            TENANTS_CREATE,
+            NAMESPACES_CREATE
         ]
     );
     let roles = load("roles-builtin.v1.json");
@@ -402,7 +405,8 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             INGRESS_WRITE,
             TP_READ,
             TP_UPDATE,
-            TENANTS_CREATE
+            TENANTS_CREATE,
+            NAMESPACES_CREATE
         ])
     );
     // every system.infrastructure-admin action is super-admin's too, so may_grant rule 6 lets a super administrator
@@ -615,6 +619,51 @@ fn s36_the_tenant_create_action_is_the_registry_operation_and_only_super_admin_h
         .expect("the route is in the registry");
     let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
     assert_eq!(catalogue::ACTION_TENANTS_CREATE, want);
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let rust = catalogue::action(&want).expect("in the Rust catalogue");
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only && !rust.requires_reason && !rust.data_access);
+    assert!(!rust.separation_of_duties);
+    assert_eq!(rust.min_assurance, 1);
+    let json = load("actions.v1.json");
+    let j = json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("in actions.v1.json");
+    assert_eq!(j["scope_kind"], "system");
+    assert_eq!(j["system_only"], true);
+    assert_eq!(j["requires_reason"], false);
+    assert_eq!(j["min_assurance"], 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+}
+
+/// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b))
+/// `mgmt:tenants.namespaces.create` is `mgmt:` + the operation name SEAM-17's route registry gives `POST
+/// /v1/tenants/{tenant_id}/namespaces` (read from the registry file), in both catalogue files as System scope,
+/// system-only, no reason, assurance 1. ALLOW: row 1 (`system.super-admin`) holds it. DENY: no other built-in role does,
+/// `system.infrastructure-admin` (the root's implicit role) and every tenant or namespace role included.
+#[test]
+fn s36_the_namespace_create_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["method"] == "POST" && r["path_template"] == "/v1/tenants/{tenant_id}/namespaces"
+        })
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(catalogue::ACTION_TENANTS_NAMESPACES_CREATE, want);
     assert_eq!(row["action"]["fixed"], want.as_str());
     let rust = catalogue::action(&want).expect("in the Rust catalogue");
     assert_eq!(rust.scope_kind.as_str(), "system");

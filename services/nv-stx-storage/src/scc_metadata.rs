@@ -130,6 +130,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // S2.7 task 3 lend: the tenant root's installation enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_DISABLE,
+        ),
         // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -228,6 +239,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_create::OP_TENANT_CREATE,
+        ),
+        // (S3.6 slice 1b) a super administrator's namespace create in the path's tenant (decided as the tenant create;
+        // the namespace is drawn in the kernel's NamespaceCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_create::OP_NAMESPACE_CREATE,
         ),
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1956,6 +1974,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         // never an allow and never generation 0
         self.stand_ins.namespace_authority(scope).is_some()
     }
+    fn namespace_owned(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        subject: nv_stx_types::id::PrincipalId,
+    ) -> bool {
+        // (S3.6 slice 1b) a namespace created after the catalog: its NamespaceOwnership row, read under its own grant
+        crate::scc_session::evaluate::namespace_owned_by_row(self, scope, subject)
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -2032,6 +2058,12 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_ENABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Enable)
+            }
+            tenant_installation::OP_INSTALLATION_DISABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Disable)
+            }
             tenant_installation::OP_INSTALLATION_GET
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
@@ -2062,6 +2094,8 @@ impl MetadataHandler for ProductHandler {
             }
             // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
             tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
+            // (S3.6 slice 1b) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            namespace_create::OP_NAMESPACE_CREATE => self.namespace_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
@@ -2376,6 +2410,8 @@ mod namespace_buckets;
 pub(crate) mod system_role_binding;
 // S3.6 slice 1a: the super administrator's tenant create
 mod tenant_create;
+// S3.6 slice 1b: the super administrator's namespace create in a tenant
+mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // q143 PR 3: one bucket's integrity setting, read and changed

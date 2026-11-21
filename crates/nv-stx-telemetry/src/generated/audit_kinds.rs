@@ -166,6 +166,9 @@ pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
 /// `mgt.tenant.created` (owner SEAM-17).
 pub const MGT_TENANT_CREATED: u32 = 0x0007_0020;
 
+/// `mgt.tenant.namespace_created` (owner SEAM-17).
+pub const MGT_TENANT_NAMESPACE_CREATED: u32 = 0x0007_0021;
+
 /// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 
@@ -231,6 +234,12 @@ pub const EXT_HOOK_DENIED: u32 = 0x0008_0015;
 
 /// `ext.job.replayed` (owner SEAM-16).
 pub const EXT_JOB_REPLAYED: u32 = 0x0008_0016;
+
+/// `ext.tenant_installation.enabled` (owner SEAM-16).
+pub const EXT_TENANT_INSTALLATION_ENABLED: u32 = 0x0008_0017;
+
+/// `ext.tenant_installation.disabled` (owner SEAM-16).
+pub const EXT_TENANT_INSTALLATION_DISABLED: u32 = 0x0008_0018;
 
 /// `bak.policy.created` (owner SEAM-24).
 pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
@@ -902,6 +911,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_TENANT_NAMESPACE_CREATED,
+        name: "mgt.tenant.namespace_created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtTenantNamespaceCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         name: "mgt.devmode.test_clock_script_set",
         streams: &[Stream::Node],
@@ -1096,6 +1114,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A2,
         details_schema: "audit-event.v1.proto#ExtJobReplayed",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_TENANT_INSTALLATION_ENABLED,
+        name: "ext.tenant_installation.enabled",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtTenantInstallationEnabled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_TENANT_INSTALLATION_DISABLED,
+        name: "ext.tenant_installation.disabled",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtTenantInstallationDisabled",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },

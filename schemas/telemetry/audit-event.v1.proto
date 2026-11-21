@@ -323,6 +323,7 @@ message AuditDetails {
     MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
+    MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
@@ -348,6 +349,8 @@ message AuditDetails {
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
     ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
+    ExtTenantInstallationEnabled ext_tenant_installation_enabled = 524311;   // 0x00080017, SEAM-16 (S2.7 task 3)
+    ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -683,6 +686,16 @@ message MgtTenantCreated {
   MgtCommon common = 1;                         // required
   bytes tenant_id = 2;                          // 16 B: the new SEAM-02 TenantId, never all zero
   bytes root_principal_id = 3;                  // 16 B: its root PrincipalId, created with it, never all zero
+}
+
+// mgt.tenant.namespace_created (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator
+// (POST /v1/tenants/{tenant_id}/namespaces), its rows committed by CP-019 in the create's own transaction (the system's
+// T2 stream). The namespace itself is the envelope's target (resource_kind "namespace", its namespace scope); the actor
+// is the creator. No namespace name.
+message MgtTenantNamespaceCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the owning SEAM-02 TenantId, never all zero
+  bytes namespace_id = 3;                       // 16 B: the new SEAM-02 NamespaceId, never all zero
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
@@ -1483,6 +1496,28 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.tenant_installation.enabled (0x00080017, S2.7 task 3 lend): a tenant installation (0x07) desired Enabled by its
+// tenant root in the CP-019 transaction that wrote it (or found already Enabled at that state: old = new and the
+// generation unchanged). The tenant is also the stream's scope. IDs, digest, codes and the generation only.
+message ExtTenantInstallationEnabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 1 ENABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
+}
+
+// ext.tenant_installation.disabled (0x00080018, S2.7 task 3 lend): as ext.tenant_installation.enabled, desired Disabled.
+message ExtTenantInstallationDisabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 2 DISABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
 }
 
 // ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019

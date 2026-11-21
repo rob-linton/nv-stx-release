@@ -367,6 +367,10 @@ pub fn route_full(
         }
         // (S3.6 slice 1a) the tenant create: a system-home pre-check, then CP-019's in-transaction decision
         crate::tenant_create::OPERATION => crate::tenant_create::create(&request, forward),
+        // (S3.6 slice 1b) the tenant namespace create: the same pre-check, then CP-019's in-transaction decision
+        crate::tenant_namespace_create::OPERATION => {
+            crate::tenant_namespace_create::create(&request, forward)
+        }
         // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
         crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
         // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision
@@ -405,6 +409,17 @@ pub fn route_full(
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)
         }
+        // S2.7 task 3 lend: the tenant root's installation enable and disable (decided by CP-019, the same docs)
+        crate::tenant_installation::ENABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Enable,
+        ),
+        crate::tenant_installation::DISABLE_OPERATION => crate::tenant_installation::change(
+            &request,
+            forward,
+            crate::tenant_installation::Verb::Disable,
+        ),
         // S3.6 task 1: the tenant root's installation get and list (decided by CP-019, tenant_installation docs)
         crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
             crate::tenant_installation::read(&request, forward)
