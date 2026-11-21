@@ -1735,6 +1735,57 @@ fn cli_calls_resolve_to_their_operations() {
                 )
                 .unwrap()
         }),
+        // S2.19 slice C17: the on-demand backup, the tenant plugin installations and the node's installation list
+        (
+            "namespace backups create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace backups create --namespace {} --policy bp_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace backups show",
+            get(Command::BackupShow {
+                namespace: namespace_text(),
+                checkpoint: "ck_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "tenant plugin-installations create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant plugin-installations create --tenant {} sha256:{} --hooks put.admit",
+                    tenant_text(),
+                    "0a".repeat(32)
+                ),
+            ),
+        ),
+        (
+            "tenant plugin-installations list",
+            get(Command::TenantInstallationList {
+                tenant: tenant_text(),
+            }),
+        ),
+        (
+            "tenant plugin-installations show",
+            get(Command::TenantInstallationShow {
+                tenant: tenant_text(),
+                installation: IN.to_owned(),
+            }),
+        ),
+        (
+            "plugins installations list",
+            get(Command::InstallationList {
+                page_size: None,
+                cursor: None,
+            }),
+        ),
         ("trust show", get(Command::TrustShow)),
         // S2.19 slice 13: `get` is `show`'s read; `apply` reads, then writes as `trust update` does
         // (remote/declarative/trust.rs)
