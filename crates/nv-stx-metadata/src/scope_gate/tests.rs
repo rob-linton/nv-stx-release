@@ -211,6 +211,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (B5-18 M1) the namespace audit sealer's scope always carries its paired operation, as `for_audit_seal` builds it
+    if purpose == ScopePurpose::NamespaceAuditSeal {
+        return MetadataScope::for_test_paired(
+            purpose,
+            Some(crate::authority::OP_AUDIT_SEAL),
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
     // builds it
     if purpose == ScopePurpose::TenantInventoryRead {
@@ -1619,6 +1630,7 @@ every_purpose! {
     AdminAuditSeal,
     BackupPolicyAdmin,
     BackupRead,
+    BackupTicket,
     BindingAdmin,
     BudgetGrantAdmin,
     BucketAdmin,
@@ -1643,6 +1655,7 @@ every_purpose! {
     LimitsAdmin,
     Management,
     MeteringReconcile,
+    NamespaceAuditSeal,
     NamespaceAuthzRead,
     NamespaceProfileAdmin,
     ObjectIo,
@@ -1682,7 +1695,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
         }
     }
     // harness: every purpose but the two above answers alike (derived from the list, never a hand-kept count), and the
-    // BucketAdmin and OutboxScan checks below show both answers occur, so the comparison is not vacuous
+    // BucketAdmin and OutboxScan checks below show both answers occur, so the comparison is not vacuous. (S4.18 T2-1b)
+    // BackupTicket refuses both operations (0xC0 range read and the unchecked op), so it answers alike too.
     assert_eq!(same, EVERY_PURPOSE.len() - 2);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
@@ -2125,6 +2139,10 @@ mod cluster_revoke;
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
 
+// (S4.18 T2-1b) the BackupTicket scope (purpose 35)
+#[path = "tests_backup_ticket.rs"]
+mod backup_ticket;
+
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
@@ -2148,6 +2166,10 @@ mod limits_scan;
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
+
+// (B5-18 M1) the NamespaceAuditSeal scope (purpose 33): its table, exact keys, bounded ranges and operation pairing
+#[path = "tests_namespace_audit_seal.rs"]
+mod namespace_audit_seal;
 
 // (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
 #[path = "tests_feed_audit.rs"]

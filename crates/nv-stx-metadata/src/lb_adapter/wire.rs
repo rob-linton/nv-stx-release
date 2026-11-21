@@ -1116,7 +1116,8 @@ pub fn decode_credential_answer(
             OP_CRED,
             "principal_kind is not one PrincipalKind",
         )? {
-            PrincipalKind::ExtensionJob => {
+            // (S4.18 T2-1c) nor a backup writer, which no code decodes to (defence in depth)
+            PrincipalKind::ExtensionJob | PrincipalKind::BackupWriter => {
                 return Err(reject(OP_CRED, "principal_kind is not one PrincipalKind"));
             }
             k => k,

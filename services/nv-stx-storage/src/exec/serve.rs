@@ -112,6 +112,8 @@ mod scrub;
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
 mod repository_read;
+// (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
+mod recovery;
 
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
@@ -3044,6 +3046,32 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             if let Some(feed) = self.committed.as_ref() {
                 feed.scan_idle(&scopes);
             }
+            // B5-18 M1 (design S1): every namespace this node serves (an allocation on one of its open pools) is handed
+            // to the T1 sealer with no context; the sealer mints one per pass through this port (the kernel's
+            // `mint_audit_seal_context`, from the live view read then), so committed audit events of a namespace no
+            // carrier names (versioned-only, carriers below the replay floor or refused) are sealed on the first tick
+            // with no later write. A refused mint is a warn, never a failed start
+            if let Some(cluster) = self.cluster {
+                let port = HostSealMint {
+                    live: HostGrantLive {
+                        reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+                        local: self.service,
+                        admitted: self.admitted.clone(),
+                    },
+                    cluster,
+                    served: scopes.clone(),
+                };
+                if !self.sealer.set_mint(Box::new(port)) {
+                    tracing::debug!("exec: the audit sealer's mint port was already set");
+                }
+                for s in &scopes {
+                    self.sealer.resume_namespace(*s);
+                }
+            } else {
+                tracing::warn!(
+                    "exec: no admitted cluster; the audit sealer resumes only namespaces a carrier or a PUT names"
+                );
+            }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
@@ -3482,6 +3510,137 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
                         "exec: the kernel refused a stripe's scrub-open context"
                     );
                     None
+                }
+            }
+        })
+    }
+}
+
+/// B5-18 M1: how long one pass's audit-seal context lives (a pass of a namespace's queued partitions; a seal past it
+/// fails and its partition is sealed under the next pass's fresh mint).
+const SEAL_MINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// B5-18 M1: a recovery live view that also says whether this node serves the namespace: `served` is whether the
+/// namespace has an allocation on one of this node's open pools (the start's replay scopes).
+struct ServedLive<'a> {
+    inner: &'a super::bench_replay::RecoveryLive,
+    served: bool,
+}
+
+impl nv_stx_kernel::authority::LiveAuthority for ServedLive<'_> {
+    fn admission(
+        &self,
+        s: &nv_stx_types::topology::ServiceInstanceRef,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        self.inner.admission(s)
+    }
+    fn namespace(&self, s: &NamespaceScope) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        self.inner.namespace(s)
+    }
+    fn endpoint(
+        &self,
+        s: &NamespaceScope,
+        e: nv_stx_types::id::EndpointId,
+    ) -> Option<nv_stx_types::generation::EndpointGeneration> {
+        self.inner.endpoint(s, e)
+    }
+    fn bucket(
+        &self,
+        s: &NamespaceScope,
+        b: BucketId,
+    ) -> Option<nv_stx_types::context::BucketContext> {
+        self.inner.bucket(s, b)
+    }
+    fn serves(&self, s: &NamespaceScope) -> bool {
+        self.served && *s == self.inner.scope
+    }
+}
+
+/// B5-18 M1 (design S1; SEAM-14 owner nv-stx7's conditions 1 and 5): the T1 sealer's mint port over this node's served
+/// namespaces. Each mint reads the namespace's live view now (`ExecReads::recovery_live`, no bucket, as the scrub's
+/// does) and asks the kernel for this pass's audit-seal context (`mint_audit_seal_context`) under this instance's own
+/// admission and admitted cluster, with a fresh request ID and a [`SEAL_MINT_DEADLINE`]. A namespace not in `served` is
+/// answered `NotServed` from this list before any read (final: the sealer drops it; never inferred from the kernel's
+/// concealed `ScopeMismatch`). A view not read is logged and retried next pass; any kernel refusal is logged with the
+/// namespace and the reason and answered `Refused` (retryable: not `Active` yet, a stale admission generation; pilot
+/// review M1 of #2873).
+struct HostSealMint<T> {
+    live: HostGrantLive<T>,
+    cluster: nv_stx_types::id::ClusterId,
+    served: Vec<NamespaceScope>,
+}
+
+impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::audit_sealer::SealMint
+    for HostSealMint<T>
+{
+    fn mint(&self, scope: NamespaceScope) -> super::audit_sealer::SealMinted<'_> {
+        use super::audit_sealer::Minted;
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            // SEAM-14 INV-AUZ-55: a namespace this node does not serve is never sealed from here (final, from our list)
+            if !self.served.contains(&scope) {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    "audit sealer: this node does not serve the namespace; it is not sealed from here"
+                );
+                return Minted::NotServed;
+            }
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "audit sealer: no seal context this pass (the live view was not read)"
+                    );
+                    return Minted::Unavailable;
+                }
+            };
+            let view = ServedLive {
+                inner: &live,
+                served: self.served.contains(&scope),
+            };
+            // SEAM-14 INV-AUZ-13: (nv-stx7's condition 5) a fresh request ID per mint, a bounded deadline
+            let mut request = [0u8; 16];
+            let request = match super::entropy::OsEntropy::new()
+                .fill(&mut request)
+                .ok()
+                .and_then(|()| nv_stx_types::id::RequestId::from_bytes(request).ok())
+            {
+                Some(r) => r,
+                None => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        "audit sealer: no seal context this pass (no entropy for its request ID)"
+                    );
+                    return Minted::Unavailable;
+                }
+            };
+            let deadline =
+                nv_stx_errors::Deadline::after(std::time::Instant::now(), SEAL_MINT_DEADLINE);
+            match nv_stx_kernel::authority::mint_audit_seal_context(
+                &view,
+                &local,
+                scope,
+                self.cluster,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Minted::Context(ctx),
+                Err(e) => {
+                    // SEAM-18 INV-TEL-03: a namespace whose events this node cannot seal now is named, never dropped quietly
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        reason = ?e,
+                        "audit sealer: the kernel refused this pass's seal context; the namespace stays queued and is retried"
+                    );
+                    Minted::Refused
                 }
             }
         })

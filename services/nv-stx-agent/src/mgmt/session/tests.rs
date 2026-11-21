@@ -1125,7 +1125,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get and T2-1d-3b's backups create and get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
     // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
     // (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits, and SEAM-06
@@ -1136,6 +1136,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
         "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+        "GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}",
         // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
         "GET /v1/namespaces/{namespace_id}/buckets",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
@@ -1178,6 +1179,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
+        "POST /v1/namespaces/{namespace_id}/backups",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
@@ -2074,8 +2076,9 @@ fn the_ownership_view_words_and_order_are_pinned() {
         ]
     );
     assert_eq!(states, STATE_WORDS);
-    let rights = [R::Observe, R::Use, R::Own].map(super::delegated_rights_word);
-    assert_eq!(rights, ["observe", "use", "own"]);
+    let rights =
+        [R::Observe, R::Use, R::Allocate { quota: 7 }, R::Own].map(super::delegated_rights_word);
+    assert_eq!(rights, ["observe", "use", "allocate", "own"]);
     assert_eq!(rights, RIGHTS_WORDS);
 
     let rec = |kind, res: &str, state, owner, delegations| ResourceOwnershipRecord {
@@ -2105,6 +2108,8 @@ fn the_ownership_view_words_and_order_are_pinned() {
                 S::Assigned,
                 OwnerId(9),
                 vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Use,
                     active: false,
@@ -2173,6 +2178,8 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Assigned,
                 owner: OwnerId(9),
                 delegations: vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Observe,
                     active: true,

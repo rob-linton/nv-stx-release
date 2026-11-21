@@ -769,6 +769,10 @@ impl Clock for &LbAdapterFixture {
 #[path = "test_doubles_backup_read.rs"]
 pub mod backup_read;
 
+/// (S4.18 T2-1b-3) One accept's proposal, the kernel's readback and a stand-in for the kernel's acceptance.
+#[path = "test_doubles_backup_accept.rs"]
+pub mod backup_accept;
+
 /// (S4.20 slice 1) The `AppendMeterCheckpoint` acceptance stand-in: the lb members' ServiceAssignments and the SEAM-18
 /// `LbRelay` producers recorded for `(node, index)`. A separate fixture from [`LbAdapterFixture`], so an adapter test
 /// wires meter ports only where it means to.

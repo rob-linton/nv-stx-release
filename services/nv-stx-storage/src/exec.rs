@@ -248,6 +248,9 @@ pub(crate) mod part_ready;
 pub(crate) mod reclaim;
 #[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// S4.18 T2-1c-1: recovery host method 0x0219, a repository object of a DevelopmentLoopback checkpoint (SEAM-24 §3.6)
+#[cfg(feature = "data-path")]
+pub(crate) mod repository_write;
 // S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
 #[cfg(feature = "data-path")]
 pub(crate) mod ec;

@@ -15,6 +15,8 @@ use std::fmt;
 
 use nv_stx_types::ClaimClass;
 use nv_stx_types::id::NodeId;
+use nv_stx_types::platform::ResourceOwnerRef;
+use serde::ser::SerializeStruct as _;
 use serde::{Serialize, Serializer};
 
 use crate::admit::NodeMode;
@@ -299,6 +301,28 @@ pub struct DeviceCaps {
     pub part_number: Option<String>,
     pub link_layer: &'static str,
     pub engines: Vec<EngineCaps>,
+    /// SEAM-09 `RdmaDeviceReport.ownership`: the SEAM-26 claim on this device's function (`fn/<pci_bdf>`) the
+    /// provider holds, or absent: discovered, not claimed. The report's node is the reference's node, so it is not
+    /// repeated: `{"kind_code":32,"selector":"fn/<bdf>","owner":3,"generation":1,"delegation":[id,version]|null}`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_ownership"
+    )]
+    pub ownership: Option<ResourceOwnerRef>,
+}
+
+/// [`DeviceCaps::ownership`]'s JSON form (its doc).
+fn ser_ownership<S: Serializer>(o: &Option<ResourceOwnerRef>, s: S) -> Result<S::Ok, S::Error> {
+    let Some(r) = o else {
+        return s.serialize_none();
+    };
+    let mut st = s.serialize_struct("ResourceOwnerRef", 5)?;
+    st.serialize_field("kind_code", &r.kind.code())?;
+    st.serialize_field("selector", r.resource.selector.as_str())?;
+    st.serialize_field("owner", &r.owner.get())?;
+    st.serialize_field("generation", &r.generation)?;
+    st.serialize_field("delegation", &r.delegation.map(|(id, v)| [id.0, v]))?;
+    st.end()
 }
 
 /// `build_info` as the report carries it (digests in hex).
@@ -502,6 +526,8 @@ impl CapabilityReport {
                         .iter()
                         .map(|e| engine_caps(e, &profile, manifest, policy, mode))
                         .collect(),
+                    // discovery observes; the provider that holds a claim attaches it (CP-015)
+                    ownership: None,
                 })
                 .collect(),
             vendor_pins_profile: profile,

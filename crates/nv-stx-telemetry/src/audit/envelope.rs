@@ -350,6 +350,10 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
         (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
+        (kinds::BAK_CHECKPOINT_ACCEPTED, &LEAF),
+        (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
+        (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
+        (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -483,6 +487,10 @@ fn member_number(d: &Details) -> u32 {
         }
         Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
+        Details::BakCheckpointAccepted(_) => kinds::BAK_CHECKPOINT_ACCEPTED,
+        Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
+        Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
+        Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1326,6 +1334,23 @@ fn upgrade_ok(
     ensure(to.len() == 32, "details.to_digest")
 }
 
+/// The fields `bak.checkpoint.rejected` and `bak.checkpoint.abandoned` share (R35): the 16-byte checkpoint and policy,
+/// a seq and an attempt of at least 1, and a code name of SEAM-20 registry shape.
+fn checkpoint_closed_ok(
+    checkpoint_id: &[u8],
+    policy_id: &[u8],
+    seq: u64,
+    attempt: u32,
+    code: &str,
+) -> Result<(), AuditCodecError> {
+    // SEAM-24 INV-BAK-10: identifiers and numbers only; never a path, name, key or address
+    ensure(id16(checkpoint_id), "details.checkpoint_id")?;
+    ensure(id16(policy_id), "details.policy_id")?;
+    ensure(seq >= 1, "details.seq")?;
+    ensure(attempt >= 1, "details.attempt")?;
+    ensure(error_code_ok(code), "details.code")
+}
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
         Details::DepUpgradePlanned(m) => upgrade_ok(
@@ -1534,6 +1559,33 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.destination_kind",
             )?;
             ensure(id16(&m.policy_id), "details.policy_id")
+        }
+        Details::BakCheckpointAccepted(m) => {
+            // SEAM-24 INV-BAK-10: identifiers and numbers only (R35); never a path, name, key or address
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            // the SEAM-24 checkpoint kind code (nv_stx_backup::wire::kind_code): 1 Full, 2 Incremental
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.vector_digest.len() == 32, "details.vector_digest")?;
+            ensure(m.manifest_digest.len() == 32, "details.manifest_digest")
+        }
+        Details::BakCheckpointRejected(m) => {
+            checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointAbandoned(m) => {
+            checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointOpened(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the key's 8-byte fingerprint, never the key
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;

@@ -1459,6 +1459,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             // and, in a bucket without folders, that it still has none (its own BucketRecord and stripe 0, one batch)
             gate: Some(&folder_gate),
             job: Some(&job),
+            backup: None,
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
             // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
             versioning: None,

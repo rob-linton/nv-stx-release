@@ -12,6 +12,9 @@
 //!   (`PackageHost::installed_native`); then `nv_stx_package::admitted_native::resolve` against the native-dependency
 //!   store (`releases/native-deps`): name `nvidia-shim`, both listed files, the signature from the record's status,
 //!   the canonical path inside the release directory.
+//! - **RDMA claims** (S4.13 task 5). With the node's ownership registry ([`NativeAdmission::rdma`]), the document's
+//!   `rdma_claims` are the functions nv-stx may `Use` at this launch (`crate::rdma_ownership::ClaimSource::claims`);
+//!   none, or no registry, writes no member.
 //! - **Unresolved.** Any of those missing: the document is removed and one `tracing::warn!` names what is missing.
 //!   Never a partial file.
 //! - **Write.** `.admitted-native.json.tmp` created new 0440, written, `fsync`ed, renamed over
@@ -58,6 +61,8 @@ pub(crate) struct NativeAdmission {
     pub(crate) services_root: PathBuf,
     /// The native-dependency store the helper installs into (`/var/lib/nv-stx/releases/native-deps` on a card).
     pub(crate) native_deps_root: PathBuf,
+    /// The ownership registry the RDMA claims come from; `None` claims nothing.
+    pub(crate) rdma: Option<crate::rdma_ownership::ClaimSource>,
 }
 
 impl NativeAdmission {
@@ -125,11 +130,12 @@ impl NativeAdmission {
         let shim =
             nv_stx_package::admitted_native::resolve(&record, &manifest, &self.native_deps_root)
                 .map_err(|r| r.to_string())?;
-        Ok(AdmittedNative::new(
-            Sha256Text(selected.0),
-            generation,
-            shim,
-        ))
+        let claims = self
+            .rdma
+            .as_ref()
+            .map(crate::rdma_ownership::ClaimSource::claims)
+            .unwrap_or_default();
+        Ok(AdmittedNative::new(Sha256Text(selected.0), generation, shim).with_rdma_claims(&claims))
     }
 }
 

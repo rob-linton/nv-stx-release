@@ -745,6 +745,31 @@ def validate_member(name, m):
         need(id16(m.get("egress_grant", b"")), "details.egress_grant")
         need(m.get("destination_kind", 0) in (1,), "details.destination_kind")
         need(id16(m.get("policy_id", b"")), "details.policy_id")
+    elif name == "bak_checkpoint_accepted":
+        # S4.18 T2-1b (nv-stx3's R35 ruling): identifiers and numbers only; the SEAM-24 kind code 1 Full, 2 Incremental
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(m.get("barrier_ts", 0) >= 1, "details.barrier_ts")
+        need(len(m.get("vector_digest", b"")) == 32, "details.vector_digest")
+        need(len(m.get("manifest_digest", b"")) == 32, "details.manifest_digest")
+    elif name in ("bak_checkpoint_rejected", "bak_checkpoint_abandoned"):
+        # S4.18 T2-1b (R35): the checkpoint, the policy, seq and attempt >= 1, a SEAM-20 code name
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("attempt", 0) >= 1, "details.attempt")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
+    elif name == "bak_checkpoint_opened":
+        # S4.18 T2-1d-3b: identifiers and numbers only; the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(m.get("barrier_ts", 0) >= 1, "details.barrier_ts")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
         # fingerprint, never the key; no limit values
@@ -1310,6 +1335,14 @@ K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
 # §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
 K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
+# S4.18 T2-1b (nv-stx3's R35 ruling): the checkpoint state transaction's T1 records, by the storage kernel (a system
+# actor); action = the nvpv/1 recovery-family method that caused it (nv_stx_backup::recovery_family: 0x0217
+# ProposeCheckpoint for accepted and rejected, 0x0218 AbandonCheckpoint for abandoned), as rpc.request.rejected names
+# its nvrpc/1 method
+K_BAK_CK_ACCEPTED, K_BAK_CK_REJECTED, K_BAK_CK_ABANDONED = 0x00090003, 0x00090004, 0x00090005
+PROPOSE_CHECKPOINT, ABANDON_CHECKPOINT = 0x0217, 0x0218
+# S4.18 T2-1d-3b: POST /v1/namespaces/{namespace_id}/backups' T1 record in the ticket open's transaction, action 118
+K_BAK_CK_OPENED, BACKUPS_CREATE = 0x00090006, 118
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2286,6 +2319,45 @@ def goldens():
                   action=BACKUP_POLICY_CREATE, request_id=REQ, trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T2-1b (nv-stx3's R35 ruling): CP-019's checkpoint state transaction for the policy above, each a T1 record
+    # in outbox partition 0 of the namespace's stream; the storage kernel is the actor, the checkpoint the target. An
+    # accepted Full checkpoint (seq 1), a rejected proposal (seq 2, attempt 1) and an abandoned ticket (seq 2, attempt 2)
+    checkpoint_id = bytes.fromhex("636b0000000000000000000000000081")
+    for n, kind, action, outcome, member, details in (
+            (86, K_BAK_CK_ACCEPTED, PROPOSE_CHECKPOINT, {"succeeded": {}}, "bak_checkpoint_accepted", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 1, "kind": 1,
+                "barrier_ts": 0x0663_2B1C_0004_0001, "vector_digest": bytes(range(0x40, 0x60)),
+                "manifest_digest": bytes(range(0x60, 0x80)), "bytes": 1_048_576, "lag_ms": 1250}),
+            (87, K_BAK_CK_REJECTED, PROPOSE_CHECKPOINT, {"denied": {"reason": "BAK_PROPOSAL_STALE"}},
+             "bak_checkpoint_rejected", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 2, "attempt": 1,
+                "code": "BAK_PROPOSAL_STALE"}),
+            (88, K_BAK_CK_ABANDONED, ABANDON_CHECKPOINT, {"succeeded": {}}, "bak_checkpoint_abandoned", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 2, "attempt": 2,
+                "code": "BAK_SNAPSHOT_FENCED"})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(profile_ns), "resource_kind": "backup_checkpoint",
+                          "resource_id": checkpoint_id},
+                  action=action, outcome=outcome, request_id=b"", trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T2-1d-3b: the namespace owner's POST /v1/namespaces/{namespace_id}/backups opens the policy's ticket (seq 3):
+    # one T1 record in the open's own transaction, outbox partition 0; actor the dispatch's principal, target the
+    # checkpoint, action 118, origin http-cluster
+    ev = base(89, K_BAK_CK_OPENED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "backup_checkpoint", "resource_id": checkpoint_id},
+              action=BACKUPS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"bak_checkpoint_opened": {
+        "common": common("namespaces.backups.create", origin=2), "checkpoint_id": checkpoint_id,
+        "policy_id": policy_id, "seq": 3, "kind": 1, "barrier_ts": 0x0663_2B1C_0004_0002,
+        "key_fingerprint": bytes.fromhex("a1b2c3d401020306")}}
+    g["kind-bak-checkpoint-opened"] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)
@@ -2924,6 +2996,27 @@ def refusals(g):
     mutate("refuse-bak-destination-kind-unspecified", "kind-bak-destination-granted",
            "Invalid(details.destination_kind)",
            lambda e: e["details"]["bak_destination_granted"].update(destination_kind=0))
+    # S4.18 T2-1b (R35): a checkpoint record with a zero id, kind 0, barrier 0, a 31-byte vector digest, attempt 0, a
+    # lowercase code, seq 0 or a zero policy (each pinned by name in ct_tel_60_bak_checkpoint_details)
+    cka, ckr, ckb = "bak_checkpoint_accepted", "bak_checkpoint_rejected", "bak_checkpoint_abandoned"
+    mutate("refuse-bak-checkpoint-accepted-zero-id", "kind-bak-checkpoint-accepted", "Invalid(details.checkpoint_id)",
+           lambda e: e["details"][cka].update(checkpoint_id=bytes(16)))
+    mutate("refuse-bak-checkpoint-accepted-kind-0", "kind-bak-checkpoint-accepted", "Invalid(details.kind)",
+           lambda e: e["details"][cka].update(kind=0))
+    mutate("refuse-bak-checkpoint-accepted-barrier-0", "kind-bak-checkpoint-accepted", "Invalid(details.barrier_ts)",
+           lambda e: e["details"][cka].update(barrier_ts=0))
+    mutate("refuse-bak-checkpoint-accepted-short-vector-digest", "kind-bak-checkpoint-accepted",
+           "Invalid(details.vector_digest)",
+           lambda e: e["details"][cka].update(vector_digest=e["details"][cka]["vector_digest"][:31]))
+    mutate("refuse-bak-checkpoint-rejected-attempt-0", "kind-bak-checkpoint-rejected", "Invalid(details.attempt)",
+           lambda e: e["details"][ckr].update(attempt=0))
+    mutate("refuse-bak-checkpoint-rejected-lowercase-code", "kind-bak-checkpoint-rejected", "Invalid(details.code)",
+           lambda e: e["details"][ckr].update(code=e["details"][ckr]["code"].lower()))
+    mutate("refuse-bak-checkpoint-abandoned-seq-0", "kind-bak-checkpoint-abandoned", "Invalid(details.seq)",
+           lambda e: e["details"][ckb].update(seq=0))
+    mutate("refuse-bak-checkpoint-abandoned-zero-policy", "kind-bak-checkpoint-abandoned",
+           "Invalid(details.policy_id)",
+           lambda e: e["details"][ckb].update(policy_id=bytes(16)))
     # WP-D3-19 task 2: a limits record skipping a generation, or carrying anything but the key's 8-byte fingerprint
     nsl = "mgt_namespace_limits_updated"
     mutate("refuse-namespace-limits-skipped-generation", "kind-mgt-namespace-limits-updated",

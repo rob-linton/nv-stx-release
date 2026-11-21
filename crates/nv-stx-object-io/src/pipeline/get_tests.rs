@@ -5652,6 +5652,50 @@ async fn c7_a_part_root_above_one_level_or_a_forged_leaf_is_refused() {
     }
 }
 
+/// S4.18 T2-1c-1 (SEAM-14 INV-AUZ-13, nv-stx7's write-only condition). DENY: a backup writer's context never reads: the
+/// concealed miss before any read, although the same context passes the GET's own bucket admission (so the refusal is the
+/// principal's, not the request's). PRESERVE: the owner's context of the same bucket is admitted.
+#[test]
+fn deny_a_backup_writers_context_never_reads() {
+    use nv_stx_kernel::authority::{
+        BackupTicketAuthority, JobAuthorityRead, mint_backup_write_context,
+    };
+    let writer = mint_backup_write_context(
+        &local(),
+        BackupTicketAuthority {
+            scope: ns(2),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+            principal: PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+        },
+        JobAuthorityRead {
+            profile: NamespaceProfileRef {
+                profile_id: NamespaceProfileId::from_bytes([9; 16]).unwrap(),
+                profile_version: ProfileVersion::new(3).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(4).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+            bucket: owned(2, BUCKET),
+        },
+        RequestId::from_bytes([12; 16]).unwrap(),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .unwrap();
+    assert_eq!(writer.principal().kind, PrincipalKind::BackupWriter);
+    let req = whole(b"snap/0000000000000002/p0000.sp");
+    assert!(admit_get(&writer, &req).is_ok());
+    let scopes = ReadScopes::new(vec![store_scope(&writer)], vec![POOL]).unwrap();
+    assert!(matches!(
+        admit_and_bind(&writer, &req, &scopes),
+        Err(GetError::NotFound)
+    ));
+    let owner = context(2, BUCKET);
+    let scopes = ReadScopes::new(vec![store_scope(&owner)], vec![POOL]).unwrap();
+    assert!(admit_and_bind(&owner, &req, &scopes).is_ok());
+}
+
 // ---- s629p-lb-reserve-exhausted-503: what holds the GET streams at a Backpressure refusal (diagnostics only)
 
 /// Waits up to 10 s for every stream slot of `w`'s read path to be free again; the time it took.
