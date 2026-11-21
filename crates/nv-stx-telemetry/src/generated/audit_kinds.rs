@@ -235,6 +235,9 @@ pub const BAK_CHECKPOINT_REJECTED: u32 = 0x0009_0004;
 /// `bak.checkpoint.abandoned` (owner SEAM-24).
 pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
 
+/// `bak.checkpoint.opened` (owner SEAM-24).
+pub const BAK_CHECKPOINT_OPENED: u32 = 0x0009_0006;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -1078,6 +1081,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakCheckpointAbandoned",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_OPENED,
+        name: "bak.checkpoint.opened",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointOpened",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

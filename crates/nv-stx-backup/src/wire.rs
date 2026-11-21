@@ -260,6 +260,31 @@ pub struct PutRepositoryObjectRequest {
     pub sha256: Vec<u8>,
 }
 
+/// `SignManifest` (`0x021A`) request (S4.18 T2-1d-3a): the manifest body (§3.11, the [`Manifest`] bytes CP-005 is about
+/// to store as the `NXBK` kind-2 body) of the held attempt `attempt`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SignManifestRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub attempt: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub manifest_body: Vec<u8>,
+}
+
+/// The `SignManifest` reply: the manifest's signed trailer (`crate::container::SignedTrailer`'s fields: `alg` 1 is
+/// ES256 with an ASN.1 DER `signature` over [`crate::manifest::manifest_signing_input`] of the body's commitment, the
+/// signer's SPKI SHA-256) and the chain `[signing leaf DER, issuing CA DER]`. Never the key.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SignManifestAnswer {
+    #[prost(uint32, tag = "1")]
+    pub alg: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub signer_spki_sha256: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub signature: Vec<u8>,
+    #[prost(bytes = "vec", repeated, tag = "4")]
+    pub chain: Vec<Vec<u8>>,
+}
+
 /// `ProposeCheckpoint` (`0x0217`) request.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct Proposal {

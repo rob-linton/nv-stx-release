@@ -38,7 +38,8 @@
 //! `u16::from_be_bytes(commit_id[0..2]) % 8` ([`METERED_SHARDS`]), so concurrent writes of one bucket do not meet on one
 //! key; one shard may go negative (a delete on another shard than its PUT), the bucket's sum never does: every
 //! decrement (a DELETE, or an unversioned overwrite by a smaller object) reads all the bucket's shards locked and frees
-//! at most their sum ([`decrement_unlimited`]), while growth stays on one shard. A bucket whose `logical_total_bytes` is explicitly `Disabled` stays uncounted. With the
+//! at most their sum ([`decrement_unlimited`]; (M32) unless its fast path below applies), while growth stays on one
+//! shard. A bucket whose `logical_total_bytes` is explicitly `Disabled` stays uncounted. With the
 //! switch off, none of this runs: the PUT, DELETE and Complete paths read and write exactly what they did before.
 //! A LIMITED bucket counts exactly as before (R1-R7, shard 0 only); shards 1..7 never hold usage while it is limited,
 //! because the transaction that makes it limited folds them into shard 0 and seals them (CP-019 `bucket_limits`), and a
@@ -50,12 +51,21 @@
 //! - **Growth** (a positive net change of an unlimited bucket with metering on: a PUT publication, a multipart
 //!   Complete) writes ONE insert-if-absent UsageDelta `0x64` row keyed by its own `CommitId` ([`count_unlimited`]) and
 //!   reads or writes no `0x61` row; the publication locks no shard ahead. Two commits never write one key.
-//! - **Decrements** stay on the 8 shards ([`decrement_unlimited`]), but the clamp's sum is the shards plus the bucket's
-//!   deltas, read after the shards, LOCKED by key, page by page and no more pages than the decrement needs (none when
-//!   the shards alone cover it; `usage_deltas::locked_sum`):
-//!   a fold that landed meanwhile has deleted the rows it moved into shard 0 (they read absent), so nothing is counted
-//!   twice. A concurrent PUT's delta the clamp does not see makes it under-free: that stays within the coverage-drop
-//!   rule (the bucket reads uncounted, never silently exact). A negative net change never writes a delta.
+//! - **Decrements** (a DELETE, an unversioned overwrite by a smaller object, a negative-net Complete;
+//!   [`decrement_metered`]). (M32, SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)) Measured on the
+//!   abdel bed (cell M32): c32 metered DELETEs of one bucket all locked the same 8 shard keys and 15% of keys ran out of
+//!   their conflict retries. Now a decrement is first tried as ONE insert-if-absent UsageDelta row of `-amount` keyed by
+//!   its own `CommitId` ([`decrement_fast`]): no `0x61` row is read locked or written, so two decrements never share a
+//!   key. It is taken only when, at the transaction's snapshot and unlocked, no shard is sealed, shard 0 proves exact
+//!   coverage (SINCE_CREATE), and (i) the 8 shards alone sum to at least `amount`, or (iii) (a DELETE only) the
+//!   removed version's own PUT row is present with a delta of at least `amount`, or (ii) the shards plus a COMPLETE
+//!   read of the bucket's deltas do (owner condition 8: a partial or early-stopped read never passes). In that regime
+//!   the bucket's sum is at least every live object's bytes, so concurrent decrements of distinct objects cannot take it
+//!   below zero. Anything else takes the slow path, [`decrement_unlimited`]: every shard read locked by key, the clamp's
+//!   sum the shards plus EVERY delta page up to the bound read after them LOCKED by key (`usage_deltas::locked_sum`; a
+//!   fold that landed meanwhile has deleted the rows it moved into shard 0, so nothing is counted twice), freeing at
+//!   most that sum (nothing at all when the read is incomplete) and dropping coverage when it frees less (the bucket
+//!   reads uncounted, never silently exact). A limited or `Disabled` bucket's decrement never writes a delta.
 //! - **The limited path** (R1-R7) counts shard 0 plus the bucket's unfolded deltas, read the same way ([`ShardZero`]):
 //!   its ceiling check sees them, and shard 0 is written as the new total less those deltas, which stay where they are.
 //! - **The fold** ([`fold_deltas`], storage's reclaimer pass): per bucket, ONE transaction moves its deltas into shard 0
@@ -70,8 +80,9 @@
 //! - **C4 backlog bound.** One fold pass drains at most [`FOLD_PAGES_PER_PASS`] × `FOLD_PAGE` (1,024 × 128 = 131,072)
 //!   rows per namespace, within its maintenance scope's deadline; at the reclaimer's 60 s tick that is at most about
 //!   2,180 rows/s. A reader reads at most `usage_deltas::DELTA_READ_PAGES` × `DELTA_PAGE` (4,096) unfolded rows of one
-//!   bucket: `/usage` reports a bucket with more as uncounted, and a sum-dependent writer takes the rows it read (a
-//!   decrement then under-frees, an over-count, never under).
+//!   bucket: `/usage` reports a bucket with more as uncounted, a metered decrement takes the slow path, and a
+//!   sum-dependent writer takes the rows it read. (M32) With signed rows a partial sum is not a bound of the whole:
+//!   `/usage` reports a COMPLETE sum below zero as uncounted too, with a WARN, never as a negative or exact number.
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_admission::{DimensionCode, LimitValue};
@@ -228,8 +239,9 @@ fn write_released<T: GuardedTxn>(
 /// folded; they are counted with shard 0 and never written into it here (the fold moves them).
 struct ShardZero {
     read: Option<Versioned<UsageCounterShard>>,
-    /// Σ of the bucket's unfolded deltas read.
-    deltas: u64,
+    /// Σ of the bucket's unfolded deltas read, signed ((M32) a metered decrement that committed after a limit was set
+    /// is a negative row here, counted like any other).
+    deltas: i128,
 }
 
 impl ShardZero {
@@ -278,7 +290,7 @@ impl ShardZero {
             .read
             .as_ref()
             .map_or(0, |s| i128::from(s.record.committed));
-        let committed = held.saturating_add(i128::from(self.deltas)).max(0);
+        let committed = held.saturating_add(self.deltas).max(0);
         ShardCounts {
             committed: u64::try_from(committed).unwrap_or(u64::MAX),
             reserved: self.read.as_ref().map_or(0, |s| s.record.reserved),
@@ -293,7 +305,7 @@ impl ShardZero {
         bucket: BucketId,
         next: ShardCounts,
     ) -> Result<(), NvStxError> {
-        let committed = i128::from(next.committed).saturating_sub(i128::from(self.deltas));
+        let committed = i128::from(next.committed).saturating_sub(self.deltas);
         let committed = i64::try_from(committed).map_err(|_| refuse(err::ERR_INTERNAL))?;
         write_shard(txn, bucket, self.read.as_ref(), committed, next.reserved)
     }
@@ -382,10 +394,10 @@ async fn count_on_shard_zero<T: GuardedTxn + Send>(
     zero.write(txn, bucket, next)
 }
 
-/// What [`decrement_unlimited`] found.
+/// What [`decrement_unlimited`] (or (M32) [`decrement_fast`]) found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decrement {
-    /// The decrement was applied on the metered shards.
+    /// The decrement was applied: on the metered shards, or (M32) as the commit's own negative UsageDelta row.
     Applied,
     /// A shard is sealed: the bucket became limited after this transaction's snapshot, so the limited path (shard 0)
     /// takes the change; nothing was written.
@@ -396,12 +408,15 @@ enum Decrement {
 /// overwrite by a smaller object. Every shard `0..`[`METERED_SHARDS`] (the fixed set) is read for update BY KEY,
 /// absent ones included, so two decrements on two shards (present or not) serialize on the locks instead of both
 /// passing the sum check on one snapshot. Σ is the shards plus the bucket's unfolded UsageDelta `0x64` rows (read
-/// locked after the shards, no more pages than needed: C1). The commit's shard gives up `min(amount, Σ)`, so Σ committed
-/// never goes below zero; the deltas are never written here (the fold moves them). When less than `amount` is freed (bytes that were never counted: a bucket created while metering was off, or
-/// a metering-off interval), or Σ read below zero (a legacy or corrupt counter, treated as 0 and brought back to 0),
-/// shard 0's coverage is dropped (the bucket reads uncounted, never silently exact) and one event names the bucket, the
-/// sum read, the decrement and the shard: a warning when the bucket was counted (coverage SINCE_CREATE), a debug line
-/// when it was already uncounted. Coverage only ever drops here. Never a refusal.
+/// locked after the shards, C1; (M32) EVERY page up to the bound, never stopped early: rows are signed, so a partial sum
+/// is no bound of Σ). The commit's shard gives up `min(amount, Σ)`, so Σ committed never goes below zero; the deltas are
+/// never written here (the fold moves them). (M32) A delta read that hit its bound (incomplete) frees NOTHING: Σ is
+/// unknown, so the bucket over-counts by `amount`, never under. When less than `amount` is freed (bytes that were never
+/// counted: a bucket created while metering was off, or a metering-off interval; or an incomplete read), or Σ read below
+/// zero (a legacy or corrupt counter, treated as 0 and brought back to 0), shard 0's coverage is dropped (the bucket
+/// reads uncounted, never silently exact) and one event names the bucket, the sum read, the decrement and the shard: a
+/// warning when the bucket was counted (coverage SINCE_CREATE), a debug line when it was already uncounted. Coverage only
+/// ever drops here. Never a refusal.
 async fn decrement_unlimited<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
@@ -425,21 +440,31 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
         .sum();
     let wanted = i128::from(amount);
     // SEAM-21 INV-ADM-03: (C1) the clamp's sum is the shards plus the bucket's unfolded deltas, read after the shards'
-    // locks and locked by key (a fold that landed meanwhile moved them into shard 0: counted once), page by page and no
-    // more pages than this decrement needs to prove it frees bytes that were counted. A delta committed after this transaction's
-    // snapshot is not seen: the decrement then under-frees, within the coverage-drop rule below, never over
-    let need = u64::try_from(wanted.saturating_sub(shards).max(0)).unwrap_or(u64::MAX);
-    let deltas = usage_deltas::locked_sum(txn, &bucket, DIMENSION, Some(need)).await?;
-    let sum = shards.saturating_add(i128::from(deltas.sum));
+    // locks and locked by key (a fold that landed meanwhile moved them into shard 0: counted once). (M32, SEAM-21 owner
+    // ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)) every page up to the bound, with no early stop: a signed
+    // partial sum could cover the decrement while the whole does not (an over-free). A delta committed after this
+    // transaction's snapshot is not seen: the decrement then under-frees, within the coverage-drop rule below, never over
+    let deltas = usage_deltas::locked_sum(txn, &bucket, DIMENSION, None).await?;
+    let sum = shards.saturating_add(deltas.sum);
     let floor = sum.max(0);
-    let freed = floor.min(wanted);
-    let clamped = sum < 0 || freed < wanted;
+    // SEAM-21 INV-ADM-03: (M32) an incomplete read proves nothing about Σ: free nothing (an over-count, never under)
+    let freed = if deltas.complete {
+        floor.min(wanted)
+    } else {
+        0
+    };
+    let clamped = !deltas.complete || sum < 0 || freed < wanted;
     let key = metered_key(bucket, commit);
     let own = read.get(usize::from(key.shard)).and_then(Option::as_ref);
     let held = own.map_or(0, |s| i128::from(s.record.committed));
-    // the new sum is floor - freed: the commit's shard moves by the difference from the sum read
-    let next =
-        i64::try_from(held + (floor - freed - sum)).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    // the new sum is floor - freed: the commit's shard moves by the difference from the sum read (an incomplete read
+    // moves nothing: its sum is partial, so neither a free nor a repair is computed from it)
+    let shift = if deltas.complete {
+        floor - freed - sum
+    } else {
+        0
+    };
+    let next = i64::try_from(held + shift).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut body = metered_body(bucket, key.shard, next, own);
     if clamped {
         let counted = i64::try_from(sum).unwrap_or(i64::MIN);
@@ -450,20 +475,37 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
             .and_then(Option::as_ref)
             .is_some_and(|z| z.record.coverage == COVERAGE_SINCE_CREATE)
         {
-            tracing::warn!(
-                origin = ORIGIN,
-                bucket = ?bucket,
-                counted,
-                decrement = amount,
-                shard = key.shard,
-                "quota: a metered decrement exceeds a counted bucket's usage; the sum stops at zero and the bucket \
-                 is marked uncounted"
-            );
+            if deltas.complete {
+                tracing::warn!(
+                    origin = ORIGIN,
+                    bucket = ?bucket,
+                    counted,
+                    complete = true,
+                    decrement = amount,
+                    shard = key.shard,
+                    "quota: a metered decrement exceeds a counted bucket's usage; the sum stops at zero and the \
+                     bucket is marked uncounted"
+                );
+            } else {
+                // SEAM-21 INV-ADM-03: (M32) an incomplete read frees nothing: the bucket over-counts, so it is
+                // reported uncounted, never exact
+                tracing::warn!(
+                    origin = ORIGIN,
+                    bucket = ?bucket,
+                    counted,
+                    complete = false,
+                    decrement = amount,
+                    shard = key.shard,
+                    "quota: a metered decrement met more unfolded usage deltas than one read takes; nothing is \
+                     freed and the bucket is marked uncounted"
+                );
+            }
         } else {
             tracing::debug!(
                 origin = ORIGIN,
                 bucket = ?bucket,
                 counted,
+                complete = deltas.complete,
                 decrement = amount,
                 shard = key.shard,
                 "quota: a metered decrement exceeds an uncounted bucket's usage; the sum stops at zero"
@@ -501,11 +543,126 @@ pub fn delta_key(bucket: BucketId, commit: CommitId) -> UsageDeltaKey {
     }
 }
 
+/// Writes `bucket`'s UsageDelta `0x64` row of `commit` holding `delta` (non-zero, never `i64::MIN`), insert-if-absent.
+fn write_delta<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    delta: i64,
+) -> Result<(), NvStxError> {
+    let row = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        commit_id: commit.as_bytes().to_vec(),
+        delta,
+    };
+    txn.put_if_revision(&delta_key(bucket, commit), &row, None)
+}
+
+/// (M32, SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)) The fast path of a metered DECREMENT of
+/// `amount` (> 0) bytes on a bucket whose limits document read Unlimited in this transaction: ONE insert-if-absent
+/// UsageDelta `0x64` row of `-amount` keyed by the commit's own `CommitId`, with no `0x61` row read locked or written,
+/// so two decrements of one bucket never meet on a key. Every read here is unlocked, at the transaction's snapshot:
+/// - the 8 metered shards (one batch): any sealed is [`Decrement::Sealed`] (the bucket became limited; the caller
+///   takes the limited path, as [`decrement_unlimited`] answers);
+/// - shard 0 must prove exact coverage (SINCE_CREATE): outside that regime a free of bytes never counted is possible
+///   and only the slow path's locked clamp keeps the sum at or above zero;
+/// - then, in order, the first that holds passes:
+///   (i) the shards alone sum to at least `amount` (no delta read);
+///   (iii) DELETE only (`published`: the removed version's own `CommitId`, `None` for an overwrite or bytes that are
+///   not a CommitId): that version's PUT row `delta_key(bucket, published)`, one point read, is present with a delta of
+///   at least `amount` (its growth is unfolded and still counted, so the bucket's sum covers its removal);
+///   (ii) a COMPLETE read of the bucket's deltas, within the bound, whose signed sum with the shards reaches `amount`
+///   (owner condition 8: a partial read is no bound once rows are signed).
+///
+/// `None`: nothing was written and the slow path ([`decrement_unlimited`]) decides, also for an `amount` past
+/// `i64::MAX` (a row never holds it, nor `i64::MIN`).
+async fn decrement_fast<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    published: Option<CommitId>,
+    amount: u64,
+) -> Result<Option<Decrement>, NvStxError> {
+    // SEAM-21 INV-ADM-03: (M32) a decrement a row cannot hold (past i64::MAX; -i64::MAX is the floor) is never written
+    let Ok(delta) = i64::try_from(amount).map(|a| -a) else {
+        return Ok(None);
+    };
+    let keys: Vec<UsageCounterShardKey> = (0..METERED_SHARDS)
+        .map(|shard| UsageCounterShardKey::bucket(bucket, DIMENSION, shard))
+        .collect();
+    // SEAM-21 INV-ADM-03: (M32) unlocked snapshot read: the decision writes no shard, so it locks none (the c32 fix)
+    let read = txn.get_many::<UsageCounterShard>(&keys, false).await?;
+    if read.iter().flatten().any(|s| s.record.sealed) {
+        return Ok(Some(Decrement::Sealed));
+    }
+    let exact = read
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|z| z.record.coverage == COVERAGE_SINCE_CREATE);
+    if !exact {
+        return Ok(None);
+    }
+    // at most METERED_SHARDS i64 values: the i128 sum cannot overflow
+    let shards: i128 = read
+        .iter()
+        .flatten()
+        .map(|s| i128::from(s.record.committed))
+        .sum();
+    let wanted = i128::from(amount);
+    // (i) the shards alone
+    let covered = shards >= wanted || {
+        // (iii) the removed version's own unfolded PUT row
+        // SEAM-21 INV-ADM-03: (M32 rule (iii)) sound: the row is this version's own add, and a version is freed once
+        // (two DELETEs of it conflict on its head); a delta row is never rewritten, only deleted by a fold in the same
+        // transaction as its shard-0 add, so present here means its bytes are still in Σ, and absent means moved to shard 0
+        let own = match published {
+            // one point read of exactly this bucket's (the resolved scope's) row of that commit, unlocked at the
+            // transaction's snapshot; absent, a row that does not decode, or any read failure falls through, never refused
+            Some(p) => matches!(
+                txn.get::<UsageDelta>(&delta_key(bucket, p)).await,
+                Ok(Some(v)) if i128::from(v.record.delta) >= wanted
+            ),
+            None => false,
+        };
+        own || {
+            // (ii) a complete read
+            let deltas = usage_deltas::snapshot_sum(txn, &bucket, DIMENSION).await?;
+            // SEAM-21 INV-ADM-03: (M32, owner condition 8) only a complete signed sum may cover the decrement
+            deltas.complete && shards.saturating_add(deltas.sum) >= wanted
+        }
+    };
+    if !covered {
+        return Ok(None);
+    }
+    // SEAM-21 INV-ADM-03: (M32) the decrement is its own row, insert-if-absent: two DELETEs never share a key
+    write_delta(txn, bucket, commit, delta)?;
+    Ok(Some(Decrement::Applied))
+}
+
+/// (M32) A metered decrement of `amount` (> 0) bytes on a bucket whose limits document read Unlimited in this
+/// transaction: [`decrement_fast`] when its pre-check passes (`published`: a DELETE's removed version's `CommitId`,
+/// rule (iii); `None` otherwise), else [`decrement_unlimited`] (the slow path).
+async fn decrement_metered<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    published: Option<CommitId>,
+    amount: u64,
+) -> Result<Decrement, NvStxError> {
+    if let Some(d) = decrement_fast(txn, bucket, commit, published, amount).await? {
+        return Ok(d);
+    }
+    decrement_unlimited(txn, bucket, commit, amount).await
+}
+
 /// (S4.19 PR-A; metering-on follow-up) Counts the net change `d` of a metered write on an unlimited bucket. Growth is
 /// ONE UsageDelta `0x64` row keyed by the commit's own `CommitId`, written insert-if-absent: no shard is read or
 /// written, so no two commits meet on a key (a commit that lands after the transaction that made the bucket limited
 /// is the C2 window: counted by every reader, folded into shard 0 later). A decrease (an unversioned overwrite by a
-/// smaller object) is [`decrement_unlimited`]'s, so the sum never goes below zero; it never writes a delta. A sealed
+/// smaller object, a negative-net Complete) is [`decrement_metered`]'s: (M32) a negative row of its commit when the
+/// fast path's pre-check passes, else [`decrement_unlimited`]'s locked clamp, so the sum never goes below zero. A sealed
 /// shard met by a decrease (the bucket became limited after this transaction's snapshot) sends it to shard 0.
 async fn count_unlimited<T: GuardedTxn + Send>(
     txn: &mut T,
@@ -518,22 +675,16 @@ async fn count_unlimited<T: GuardedTxn + Send>(
     }
     if d < 0 {
         let amount = u64::try_from(d.unsigned_abs()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        return match decrement_unlimited(txn, bucket, commit, amount).await? {
+        // an overwrite has no rule (iii): the version it replaces may have been counted by a net change below its length
+        return match decrement_metered(txn, bucket, commit, None, amount).await? {
             Decrement::Applied => Ok(()),
             Decrement::Sealed => count_on_shard_zero(txn, bucket, d).await,
         };
     }
-    let key = delta_key(bucket, commit);
-    let delta = UsageDelta {
-        scope_kind: SCOPE_KIND_BUCKET,
-        scope_id: bucket.as_bytes().to_vec(),
-        dimension: u32::from(DIMENSION),
-        commit_id: commit.as_bytes().to_vec(),
-        delta: i64::try_from(d).map_err(|_| refuse(err::ERR_INTERNAL))?,
-    };
+    let delta = i64::try_from(d).map_err(|_| refuse(err::ERR_INTERNAL))?;
     // SEAM-21 INV-ADM-03: (C1) growth is its own row, insert-if-absent: it depends on no counter, so it reads and locks
     // none, and every reader sums it with the shards in one transaction
-    txn.put_if_revision(&key, &delta, None)
+    write_delta(txn, bucket, commit, delta)
 }
 
 /// (S4.19 PR-A) E8 of a publication with metering on and no W1 decision (an unlimited bucket at W1): the net change
@@ -557,10 +708,13 @@ pub async fn count_in<T: GuardedTxn + Send>(
     }
 }
 
-/// (S4.19 PR-A) A DELETE with metering on: a limited (or `Disabled`) bucket frees as [`free_in`] does; an unlimited
-/// one frees `len` through [`decrement_unlimited`]: every shard read locked by key, the bucket's sum never below zero,
-/// a free larger than the sum (bytes never counted) freeing only the sum and dropping shard 0's coverage. A DELETE is
-/// never refused for the bucket's counters, whatever they hold.
+/// (S4.19 PR-A) A DELETE with metering on: a limited (or `Disabled`) bucket frees as [`free_in`] does and never writes
+/// a delta; an unlimited one frees `len` through [`decrement_metered`]: (M32) one negative UsageDelta row of the
+/// DELETE's own commit when the fast path's unlocked pre-check passes, else [`decrement_unlimited`]: every shard read
+/// locked by key, the bucket's sum never below zero, a free larger than the sum (bytes never counted) freeing only the
+/// sum and dropping shard 0's coverage. A DELETE is never refused for the bucket's counters, whatever they hold.
+/// `published` is the removed version's own `CommitId` (`None` when its stored bytes are not one): the fast path's rule
+/// (iii) reads that version's PUT row.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a stored ceiling that does not decode; `ERR_INTERNAL` for a shard that would overflow;
@@ -569,6 +723,7 @@ pub async fn free_metered_in<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
     commit: CommitId,
+    published: Option<CommitId>,
     len: u64,
 ) -> Result<(), NvStxError> {
     if limit_in(txn, bucket).await? != Limit::Unlimited {
@@ -577,7 +732,7 @@ pub async fn free_metered_in<T: GuardedTxn + Send>(
     if len == 0 {
         return Ok(());
     }
-    match decrement_unlimited(txn, bucket, commit, len).await? {
+    match decrement_metered(txn, bucket, commit, published, len).await? {
         Decrement::Applied => Ok(()),
         Decrement::Sealed => free_in(txn, bucket, len).await,
     }
@@ -1270,8 +1425,8 @@ pub struct FoldPass {
     pub scanned: usize,
     /// Rows folded into their bucket's shard 0 (deleted).
     pub folded: usize,
-    /// Bytes those rows held.
-    pub bytes: u64,
+    /// Σ of the bytes those rows held, signed ((M32) metered decrements are negative rows).
+    pub bytes: i128,
     /// Fold transactions that failed (a conflict with a writer, a store error): their rows wait for the next pass.
     pub failed: usize,
 }

@@ -568,6 +568,36 @@ fn s419_a_limit_folds_the_buckets_deltas_into_shard_zero() {
     );
 }
 
+/// M32 (SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta), condition (3)): negative UsageDelta rows
+/// (metered decrements) go through the limits write's seal and fold exactly as growth rows: with shard 0 at 100
+/// (coverage SINCE_CREATE), growth +60 and decrements -40 and -15, `Max(1000)` folds 100 + 60 - 40 - 15 = 105 into
+/// shard 0 (no clamp: coverage kept), deletes every row and seals shards 1..7. Neither lost nor counted twice.
+#[test]
+fn m32_a_limit_folds_negative_delta_rows_like_positive_ones() {
+    use crate::bucket_admin::tests::{deltas_in, plant_delta};
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x62, b"metered", 0x40);
+    plant_shard(&mem, 0x62, 0, 100, COVERAGE_SINCE_CREATE);
+    plant_delta(&mem, A, 0x62, 0x71, 60);
+    plant_delta(&mem, A, 0x62, 0x72, -40);
+    plant_delta(&mem, A, 0x62, 0x73, -15);
+    assert_eq!(deltas_in(&mem, A, 0x62), vec![60, -40, -15]);
+    put(&mem, A, 0x62, 0, &limit(LimitValue::Max(1000)), &reg, 0x42).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((105, COVERAGE_SINCE_CREATE, false))
+    );
+    assert_eq!(deltas_in(&mem, A, 0x62), Vec::<i64>::new(), "folded once");
+    for s in 1..METERED_SHARDS {
+        assert_eq!(
+            shard_of(&mem, 0x62, s),
+            Some((0, COVERAGE_UNKNOWN, true)),
+            "shard {s}"
+        );
+    }
+}
+
 /// The §3.5 `schema_version` of the value stored at bucket `b`'s shard `shard` in namespace [`A`].
 fn stored_version(mem: &Mem, b: u8, shard: u16) -> u16 {
     let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard)
