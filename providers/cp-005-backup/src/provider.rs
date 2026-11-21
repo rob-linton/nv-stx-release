@@ -313,7 +313,9 @@ fn accept_loop(
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // SEAM-16 INV-EXT-80: on nvpv only the hosting data service is served; the agent's uid is refused here
     let requester = nvpv::Requester::new();
-    let mut session = crate::builder::RecoverySession::new(requester.clone(), cfg.release_digest);
+    // S4.18 T5-1: the export builder answers the kernel's Export; every other method the checkpoint builder
+    let mut session =
+        crate::export_builder::ExportingSession::new(requester.clone(), cfg.release_digest);
     log_end(
         FD_NAME,
         nvpv::serve_session(
