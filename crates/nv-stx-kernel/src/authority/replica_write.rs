@@ -1,9 +1,12 @@
 //! S4.32 slice S2: the coordinator storage kernel's `ReplicaWrite` (kind 6) issuer, behind the kernel feature
 //! `replica-write-mint` (SEAM-01 `[kernel-features]`: nv-stx-storage alone; the SEAM-14 owner nv-stx7's acceptance of
 //! 21 November 2026: the coordinator's kernel mints the peer-stage token). xtask's grantee check keeps the feature to
-//! nv-stx-storage. Not closed in this cut: the feature enables `nv-stx-auth/mint`, which Cargo unifies into storage's
-//! own direct nv-stx-auth dependency, so storage code can still reach `nv_stx_auth::capability::mint_replica_write`
-//! (and `mint`, any kind) without this issuer's rules; no check confines those calls to this module yet.
+//! nv-stx-storage. The feature enables `nv-stx-auth/mint-replica-write`, never `nv-stx-auth/mint` (xtask refuses any
+//! package but nv-stx-lb enabling a kernel feature that reaches `nv-stx-auth/mint`), so the storage build has no
+//! generic minter: no `mint`, `mint_bucket_admin` or `mint_writer_lock`. What remains: Cargo unifies
+//! `mint-replica-write` into storage's own direct nv-stx-auth dependency, so storage code can still call
+//! `nv_stx_auth::capability::mint_replica_write` without this issuer's R1-R4. That is within storage's own kind: the
+//! token can only `STAGE` (never publish, read or delete), and an unpublished stage is reclaimed.
 //!
 //! The rules, in order (each refusal is `AUZ_CAPABILITY_INVALID`, nothing minted, one `tracing::warn!` naming it):
 //! - **R1** the context is a kernel-minted write context (`AccessClass::Write`): a peer stage exists only for an

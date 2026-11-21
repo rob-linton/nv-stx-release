@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use aws_lc_rs::{digest, hmac};
 use nv_stx_types::Cbe;
-#[cfg(feature = "mint")]
+#[cfg(any(feature = "mint", feature = "mint-replica-write"))]
 use nv_stx_types::canon::Writer;
 use nv_stx_types::canon::{Reader, StructCode};
 #[cfg(feature = "mint")]
@@ -377,7 +377,7 @@ impl SessionCapKey {
         self.key_id
     }
 
-    #[cfg(feature = "mint")]
+    #[cfg(any(feature = "mint", feature = "mint-replica-write"))]
     fn tag(&self, header: &[u8], body: &[u8]) -> hmac::Tag {
         let k = hmac::Key::new(hmac::HMAC_SHA256, self.key.as_slice());
         let mut ctx = hmac::Context::with_key(&k);
@@ -490,11 +490,11 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
 }
 
 /// The DM-CBE `CapHeader` both minters write, after the shared field checks (ops for the kind, a non-zero device
-/// digest).
-#[cfg(feature = "mint")]
+/// digest). Shared with `mint_replica_write` (feature `mint-replica-write`, which exposes no other minter).
+#[cfg(any(feature = "mint", feature = "mint-replica-write"))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "the header's fields in their declared order, shared by mint and mint_bucket_admin"
+    reason = "the header's fields in their declared order, shared by mint, mint_bucket_admin and mint_replica_write"
 )]
 fn encode_header(
     kind: CapKind,
