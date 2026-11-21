@@ -44,10 +44,16 @@ fn lb_unit(uid: u32) -> Option<String> {
         .map(nv_stx_config::worker_slots::LbSlotUid::unit_name)
 }
 
-/// The lb's pool of worker slots (OD-EXT-04 (a)); the polkit rule `51-nv-stx-lbworker.rules` is the second check.
+/// The lb's pool of worker slots (OD-EXT-04 (a)), its units controlled through the lb's root helper
+/// `nv-stx-worker-ctl` on `/run/nv-stx/worker-ctl/lb.sock` (S4.23 task 5), whose own slot check
+/// (`src/bin/nv-stx-lb-worker-ctl.rs`) is the second one.
 #[cfg(feature = "dev-worker")]
 pub(crate) const LB_POOL: nv_stx_extension::sandbox::unit_launch::systemd::SlotPool =
-    nv_stx_extension::sandbox::unit_launch::systemd::SlotPool::new(lb_unit, LB_WORKER_SOCKET_DIR);
+    nv_stx_extension::sandbox::unit_launch::systemd::SlotPool::new(
+        lb_unit,
+        LB_WORKER_SOCKET_DIR,
+        nv_stx_extension::sandbox::unit_launch::worker_ctl::LB_SOCKET,
+    );
 
 /// The supervised gate over the `[dev_worker]` executable: an lb slot's systemd unit when the table names a slot,
 /// otherwise the local-development launch (never isolation evidence). The worker starts on the first PUT, not here.

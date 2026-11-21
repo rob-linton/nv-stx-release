@@ -241,12 +241,13 @@ pub fn launch_in_unit(
 
 // ---- The broker side (SEAM-16 §12.2 R-21, R-23): nv-stx-storage starts a worker unit and checks who connected ----
 
-/// Starts and ends worker units: storage's `WorkerUnits` over systemd and polkit in production (SEAM-19 §3.5).
+/// Starts and ends worker units: the role's `WorkerUnits` through its root `nv-stx-worker-ctl` helper in production
+/// (SEAM-19 §3.5; [`worker_ctl`]).
 pub trait UnitControl: Send + Sync {
     /// Starts the unit of slot `uid`; returns once systemd has started its launcher.
     ///
     /// # Errors
-    /// Why the unit did not start (polkit's refusal, a failed start, a timeout).
+    /// Why the unit did not start (the helper's refusal, a failed start, a timeout).
     fn start(&self, uid: u32) -> io::Result<()>;
     /// Ends the unit of slot `uid`: `SIGKILL` to all of its processes, then stop (R-04). Best effort, idempotent.
     fn end(&self, uid: u32);
@@ -808,6 +809,10 @@ pub mod launcher;
 
 #[cfg(feature = "systemd-units")]
 pub mod systemd;
+
+// every build, as the launcher: each role's root `nv-stx-worker-ctl` bin serves its pool's socket with it, and the
+// lb's product build ships that bin without `systemd-units`
+pub mod worker_ctl;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,23 @@
+# lb release: /usr/local/lib/systemd/system/nv-stx-worker-ctl-lb.socket (S2.7, SEAM-16 OD-EXT-04 (a); SEAM-19 §3.5;
+# S4.23 task 5). nv-stx-lb's one path to start, stop and kill its worker units on every polkit version: the lb connects
+# here and each connection starts one root nv-stx-worker-ctl-lb@.service instance (Accept=yes), which serves the lb's
+# pool only (peer nvstx-lb, lb slots, systemctl by absolute path). storage's nv-stx-worker-ctl-storage.socket without
+# the lb's: its own path, group nvstx-lb and pool. 51-nv-stx-lbworker.rules stays shipped. Root's socket, mode 0660,
+# group nvstx-lb: only root and the group connect, and the helper still checks the peer's uid itself.
+# No [Install]: as the role unit, it is never enabled by the package (a dormant package has no listener, INV-DEP-01).
+# nv-stx-lb.service pulls it in (Wants=/After=), so it listens whenever the lb runs, with no operator step.
+[Unit]
+Description=nv-stx lb worker unit control socket
+
+[Socket]
+ListenSequentialPacket=/run/nv-stx/worker-ctl/lb.sock
+Accept=yes
+SocketUser=root
+SocketGroup=nvstx-lb
+SocketMode=0660
+# /run/nv-stx/worker-ctl, created by systemd: root's, traversable
+DirectoryMode=0755
+MaxConnections=16
+RemoveOnStop=yes
+# a socket unit's traffic is its own, never its service's (§3.23)
+IPAccounting=yes
