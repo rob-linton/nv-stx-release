@@ -545,7 +545,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["bucket", "versions"]
                 | [
                     "namespace",
-                    "security-profile" | "role-bindings" | "backup-policies",
+                    "security-profile" | "role-bindings" | "backup-policies" | "backups",
                     ..
                 ]
                 | ["bucket", "plugin-bindings", ..]
@@ -556,6 +556,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 ]
                 | ["system", "time-policy", ..]
                 | ["bucket", "integrity", ..]
+                | ["tenant", "plugin-installations", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
                 | ["login" | "logout"]
@@ -607,6 +608,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::BackupPolicyCreate { .. }
             | remote::Command::BackupPolicyShow { .. }
             | remote::Command::BackupPolicyVerify { .. }
+            | remote::Command::BackupCreate { .. }
+            | remote::Command::BackupShow { .. }
+            | remote::Command::TenantInstallationCreate { .. }
+            | remote::Command::TenantInstallationList { .. }
+            | remote::Command::TenantInstallationShow { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -650,6 +656,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::BackupPolicyCreate { .. }
             | remote::Command::BackupPolicyShow { .. }
             | remote::Command::BackupPolicyVerify { .. }
+            | remote::Command::BackupCreate { .. }
+            | remote::Command::BackupShow { .. }
+            | remote::Command::TenantInstallationCreate { .. }
+            | remote::Command::TenantInstallationList { .. }
+            | remote::Command::TenantInstallationShow { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -671,6 +682,8 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    show|declare|drain|remove`, `system role-bindings grant`, `system \
                                    ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \
                                    `bucket integrity show|set`, `namespace backup-policies create|show|verify`, \
+                                   `namespace backups create|show`, `tenant plugin-installations \
+                                   create|list|show`, \
                                    the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
                                    cluster-authority route only";
 
