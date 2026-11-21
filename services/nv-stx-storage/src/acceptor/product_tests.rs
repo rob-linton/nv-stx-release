@@ -1420,6 +1420,9 @@ fn lb_handshake_then(
     );
     let a = &ack.hello;
     assert_eq!(a.role, ServiceRole::Storage);
+    // CT-RPC-40 (unit part, one source): the HELLO_ACK names the worker's one topology generation, the one its placement
+    // snapshot holds and its Dispatch topology pins must match
+    assert_eq!(a.topology.generation, crate::exec::topology_generation());
     // the lb's half (SEAM-13 §3.15a): storage's chain, decision and proof on the product bundle
     let anchors = trust_anchors(pki::cert_pem(w.svc_ca.cert_der()).as_bytes()).unwrap();
     let chain: Vec<CertificateDer<'_>> = a
