@@ -149,6 +149,64 @@ impl<S: EncodedStore> Real<S> {
             _sealed: None,
         }
     }
+
+    /// (S4.18 T6-1) The scripted half (its fault knobs, CT-BAK-06).
+    pub(crate) fn fake(&self) -> &rm::Fake {
+        &self.fake
+    }
+
+    /// (S4.18 T6-1) `t` is opened on the policy as CP-019's open leaves it: `BackupState.open` (the accepted reference
+    /// kept), its `Open` Checkpoint row, and the scripted ticket.
+    pub(crate) fn reopen(&self, t: &CheckpointTicket) {
+        use nv_stx_metadata::records::backup_state::{Checkpoint, CheckpointState};
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let accepted = self.backup_state().and_then(|b| b.accepted);
+        put_row(
+            &self.md,
+            &s,
+            &BackupStateKey { policy: t.policy },
+            &BackupState {
+                policy_id: t.policy.as_bytes().to_vec(),
+                accepted,
+                open: Some(ticket_body(t)),
+                builder_fence: t.builder_fence,
+            },
+        );
+        put_row(
+            &self.md,
+            &s,
+            &CheckpointKey {
+                checkpoint: t.checkpoint_id,
+            },
+            &Checkpoint {
+                checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
+                attempt: t.attempt.as_bytes().to_vec(),
+                policy_id: t.policy.as_bytes().to_vec(),
+                seq: t.seq,
+                kind: KIND_FULL,
+                base_seq: t.base_seq,
+                barrier: ticket_body(t).barrier,
+                state: CheckpointState::Open as i32,
+                ..Checkpoint::default()
+            },
+        );
+        self.fake.set_ticket(t.clone());
+    }
+
+    /// (S4.18 T6-1) The policy's `BackupState` row as stored.
+    pub(crate) fn backup_state(&self) -> Option<BackupState> {
+        let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+        let key = BackupStateKey {
+            policy: BackupPolicyId::from_bytes(rm::POLICY).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        let rows = self.md.rows.lock().unwrap();
+        rows.get(&key).map(|(_, body)| {
+            <BackupState as Record>::decode_body(body, <BackupState as Record>::SCHEMA_VERSION)
+                .unwrap()
+        })
+    }
 }
 
 impl Real<Refuse> {
@@ -324,7 +382,7 @@ impl<S: EncodedStore> Real<S> {
             seq: b.seq,
             policy: policy(),
             destination: dest,
-            seal: is_seal_key(rel),
+            seal: is_kernel_key(rel),
         };
         (ctx, key, rows)
     }
@@ -389,6 +447,10 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         scope: &NamespaceScope,
         policy: BackupPolicyId,
     ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        // (S4.18 T6-1) a ticket the A-commit closed is closed: CP-019 reads `BackupState.open`
+        if self.backup_state().is_some_and(|b| b.open.is_none()) {
+            return Ok(None);
+        }
         self.fake.open_ticket(scope, policy)
     }
     fn snapshot_page(
@@ -408,6 +470,9 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
             .block_on(read_current(&self.md, &ctx, bucket, &k))
             .map_err(|e| e.code())?;
         Ok(stored_bytes(head.as_ref(), version))
+    }
+    fn destination(&self, _b: &AttemptBinding) -> Result<Destination, ErrorCode> {
+        Ok(destination(profile_bytes(true)))
     }
     fn accept(
         &self,
@@ -515,11 +580,9 @@ fn accepted_rows(md: &Mem, b: &AttemptBinding) {
     );
 }
 
-/// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
-fn seeded(t: &CheckpointTicket) -> Mem {
-    let md = Mem::default();
-    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
-    let open = TicketBody {
+/// `t` as `BackupState.open` stores it.
+fn ticket_body(t: &CheckpointTicket) -> TicketBody {
+    TicketBody {
         attempt: t.attempt.as_bytes().to_vec(),
         checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
         policy_generation: t.policy_generation,
@@ -537,7 +600,14 @@ fn seeded(t: &CheckpointTicket) -> Mem {
         }),
         encryption: nv_stx_metadata::records::backup_state::ENCRYPTION_NONE,
         ..TicketBody::default()
-    };
+    }
+}
+
+/// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
+fn seeded(t: &CheckpointTicket) -> Mem {
+    let md = Mem::default();
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let open = ticket_body(t);
     let policy_id = BackupPolicyId::from_bytes(rm::POLICY).unwrap();
     put_row(
         &md,
@@ -653,7 +723,21 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         *w.answers.lock().unwrap().last().unwrap(),
         (rm::SEAL.to_string(), false)
     );
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    // (S4.18) the repository's first accepted checkpoint is its activation: the descriptor, then the seal
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits + 2,
+        "the descriptor and the seal"
+    );
+    assert_eq!(
+        w.answers.lock().unwrap()[6..],
+        [
+            (rm::DESCRIPTOR.to_string(), false),
+            (rm::SEAL.to_string(), false)
+        ]
+    );
+    let descriptor = w.read_stored(&b, rm::DESCRIPTOR).unwrap().unwrap();
+    rm::verified_descriptor(&leaf, &descriptor, &b);
     // (S4.18 T2-1d-3a) an NXBK kind-8 container: its body is the answer, its trailer verifies under the leaf
     let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
     let (body, ck) = rm::sealed_body(&leaf, &stored);
@@ -667,7 +751,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     // the identical resend replays the same bytes; one acceptance, one seal
     assert_eq!(rm::propose(&m, &p).unwrap(), out);
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 2);
     // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
     let seal = PutInput::seal(&b, stored.clone());
     w.put(&b, &seal).unwrap();
@@ -692,7 +776,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     assert_eq!(w.put(&other, &foreign), Err(err::ERR_CONCEALED_NOT_FOUND));
     assert_eq!(
         w.md.markers.lock().unwrap().len(),
-        commits + 1,
+        commits + 2,
         "nothing published"
     );
     // and a provider's seal put never reaches the writer
