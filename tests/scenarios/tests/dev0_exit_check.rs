@@ -491,7 +491,9 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["clause"] == "digest, layout, target, ABI and quota checks active in both modes")
+        .find(|c| {
+            c["clause"] == "digest, layout, target, ABI and quota checks active in both modes"
+        })
         .unwrap();
     assert_eq!(neg["covered"], true);
     assert_eq!(
