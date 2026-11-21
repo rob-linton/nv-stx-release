@@ -385,9 +385,37 @@ where
         bucket: BucketId,
         deadline: Deadline,
     ) -> Result<Arc<RequestContext>, ErrorCode> {
-        // T5-1b part A: mint_export_read_context
-        let _ = (scope, bucket, deadline);
-        Err(err::ERR_FEATURE_PLANNED)
+        use nv_stx_types::id::IdEntropy as _;
+        let w = &self.writer;
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C5) the instance's own admitted cluster; none refuses the read
+        let cluster = w.cluster.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let live = w
+            .reads
+            .recovery_live(w.service, &*w.admitted, scope, &[bucket])
+            .await
+            .map_err(|f| f.error.code())?;
+        let mut request = [0u8; 16];
+        OsEntropy::new()
+            .fill(&mut request)
+            .map_err(|_| err::ERR_INTERNAL)?;
+        let request =
+            nv_stx_types::id::RequestId::from_bytes(request).map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-14 INV-AUZ-13: (nv-stx7's C1-C7) the one call site of the export-read mint (check-layers pins it here)
+        nv_stx_kernel::authority::mint_export_read_context(
+            &live, &w.service, scope, cluster, bucket, request, deadline,
+        )
+        .map_err(|e| {
+            tracing::warn!(
+                namespace = %scope.namespace,
+                request_id = ?request,
+                error = ?e,
+                "export: the export-read mint was refused"
+            );
+            match e {
+                DomainError::StaleGeneration => nv_stx_errors::auz::AUZ_POLICY_CHANGED,
+                _ => err::ERR_CONCEALED_NOT_FOUND,
+            }
+        })
     }
 
     /// (S4.18 T5-1b) The decoded payload of pool object `o` of `export` (module docs "Pool payloads").
