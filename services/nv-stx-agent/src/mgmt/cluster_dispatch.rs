@@ -68,7 +68,8 @@ use nv_stx_mgmt_api::scc::{
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
 use nv_stx_types::id::{
-    BindingId, BucketId, CredentialId, NamespaceId, PrincipalId, RequestId, TenantId,
+    BindingId, BucketId, CredentialId, InstallationId, NamespaceId, PrincipalId, RequestId,
+    TenantId,
 };
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
@@ -98,6 +99,10 @@ pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
 /// (S2.7 task 3 slice 3) The plugin binding routes' path parameter (`route-registry.v1.json` `path_params`), carried
 /// under the same name in field 6.
 pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
+
+/// (S2.7 task 3 lend) The tenant installation routes' path parameter (`route-registry.v1.json` `path_params`), carried
+/// under the same name in field 6.
+pub(crate) const INSTALLATION_ID: &str = "installation_id";
 
 /// (S2.9 G3) The config options route's field parameter (`route-registry.v1.json` `path_params`), carried after the
 /// binding under the same name in field 6.
@@ -1152,9 +1157,13 @@ fn tenant_target(
         if TENANT_READS.contains(&input.row.operation.0) {
             return Err(Refused::Code(auz::AUZ_DENIED));
         }
-        // (slice 3, main) a bucket's resource is concealed too, a binding's enable and disable included
-        let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
-        return Err(Refused::Code(if conceals || bucket_route {
+        // (slice 3, main) a bucket's resource is concealed too, a binding's enable and disable included; (S2.7 task 3
+        // lend) and so is a tenant installation's enable and disable
+        let resource_route = input
+            .params
+            .iter()
+            .any(|(n, _)| *n == "bucket_id" || *n == INSTALLATION_ID);
+        return Err(Refused::Code(if conceals || resource_route {
             err::ERR_CONCEALED_NOT_FOUND
         } else {
             refusal
@@ -1240,13 +1249,16 @@ fn tenant_target(
             )
         }
         // (S3.6 task 1) one tenant installation: [tenant] as above, its `{installation_id}` riding as field 6; another
-        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one
-        [("tenant_id", t), ("installation_id", i)] => {
+        // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one.
+        // (S2.7 task 3 lend) The installation's enable and disable take this arm too, looked up only under that tenant
+        // (CP-019): another tenant's ID is the concealed not-found on them as well (never AUZ_DENIED), before anything
+        // is sent
+        [("tenant_id", t), (INSTALLATION_ID, i)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(refusal));
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
             }
-            let install = nv_stx_types::id::InstallationId::parse_text(i)
+            let install = InstallationId::parse_text(i)
                 .ok()
                 .filter(|x| x.to_text() == *i)
                 .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
@@ -1255,7 +1267,7 @@ fn tenant_target(
                     kind: ScopeKind::Tenant as i32,
                     id: tenant.as_bytes().to_vec(),
                 }],
-                Some(("installation_id", install.to_text())),
+                Some((INSTALLATION_ID, install.to_text())),
             )
         }
         // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{user_id}` (a PrincipalId) riding as field 6; another

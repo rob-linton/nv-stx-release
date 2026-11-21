@@ -347,6 +347,8 @@ message AuditDetails {
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
     ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
+    ExtTenantInstallationEnabled ext_tenant_installation_enabled = 524311;   // 0x00080017, SEAM-16 (S2.7 task 3)
+    ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -1469,6 +1471,28 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.tenant_installation.enabled (0x00080017, S2.7 task 3 lend): a tenant installation (0x07) desired Enabled by its
+// tenant root in the CP-019 transaction that wrote it (or found already Enabled at that state: old = new and the
+// generation unchanged). The tenant is also the stream's scope. IDs, digest, codes and the generation only.
+message ExtTenantInstallationEnabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 1 ENABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
+}
+
+// ext.tenant_installation.disabled (0x00080018, S2.7 task 3 lend): as ext.tenant_installation.enabled, desired Disabled.
+message ExtTenantInstallationDisabled {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId, never all-zero
+  bytes tenant_id = 2;                          // 16 B, the installation's tenant, never all-zero
+  uint32 old_desired_state = 3;                 // the record's desired_state before: 1 ENABLED or 2 DISABLED
+  uint32 new_desired_state = 4;                 // the record's desired_state after: 2 DISABLED
+  uint64 generation = 5;                        // the record's generation after the write, >= 1
+  bytes release_digest = 6;                     // 32 B, the release the installation pins, never all-zero
 }
 
 // ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019
