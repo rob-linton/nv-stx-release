@@ -1426,9 +1426,11 @@ mod groups;
 mod import;
 mod import_dir;
 mod jobs;
+mod me;
 mod operations;
 mod profiles;
 mod sources;
+mod system;
 
 const EG: &str = "eg_00000000000000000000000001";
 const GRANTS: &str =
