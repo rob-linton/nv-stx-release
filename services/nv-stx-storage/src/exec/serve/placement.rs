@@ -105,6 +105,8 @@ fn local_snapshot(
             lifecycle: NodeLifecycle::Member,
             instance_ready: true,
             placement_epoch: NodePlacementEpoch::FIRST,
+            // local-dev never reads the server binding (one node, one failure domain)
+            server: None,
         }],
         pools: vec![PoolCapacityView {
             pool,

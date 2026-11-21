@@ -708,6 +708,9 @@ pub(crate) mod identity;
 /// S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, on this module's client.
 pub(crate) mod folder;
 
+/// S2.19 plan slice 5: `s3 principal create`, `s3 lock …` and `s3 object legal-hold|retention …`, on this module's
+/// client.
+pub(crate) mod admin_b;
 /// S2.19 slice 4: `s3 bucket list|create|delete` and the bucket's `policy`, `versioning`, `object-lock` and `limits`
 /// verbs, on this module's client.
 pub(crate) mod bucket;
