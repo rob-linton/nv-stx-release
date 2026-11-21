@@ -11,6 +11,10 @@
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
 
+// S4.32 slice S4: the Storage-role HELLO admission and the C4 initiator over the real storage.rpc acceptor
+#[cfg(test)]
+mod storage_peer_tests;
+
 use std::fs;
 use std::path::PathBuf;
 

@@ -63,6 +63,10 @@ pub(in crate::exec) mod cp011_e2e;
 #[cfg(test)]
 mod peer_stage_tests;
 
+// S4.32 slice S4: the C4 coordinator against real S2 targets, two or three storages in process
+#[cfg(test)]
+mod peer_client_tests;
+
 // S4.8 task 3: CP-010 compressed PUT and GET over a real pool (no KMS)
 #[cfg(feature = "provider-cp-010")]
 #[cfg(test)]
@@ -443,6 +447,18 @@ fn real_pool_sized(
     ids: &Arc<SegIds>,
     target: u64,
 ) -> (Root, XfsStore) {
+    real_pool_on(tag, pool_id, alloc, ids, target, [8; 16])
+}
+
+/// [`real_pool_sized`] of the storage node `node` (S4.32 S4: several storages in one test, each its own node).
+fn real_pool_on(
+    tag: &str,
+    pool_id: DriveId,
+    alloc: [u8; 16],
+    ids: &Arc<SegIds>,
+    target: u64,
+    node: [u8; 16],
+) -> (Root, XfsStore) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
@@ -473,7 +489,7 @@ fn real_pool_sized(
     )
     .unwrap();
     std::fs::create_dir(path.join("t")).unwrap();
-    let store = open_store(&path, pool_id, ids, target);
+    let store = open_store_on(&path, pool_id, ids, target, node);
     (Root(path), store)
 }
 
@@ -484,11 +500,22 @@ fn open_store(
     ids: &Arc<SegIds>,
     target: u64,
 ) -> XfsStore {
+    open_store_on(path, pool_id, ids, target, [8; 16])
+}
+
+/// [`open_store`] whose receipts name the storage node `node`.
+fn open_store_on(
+    path: &std::path::Path,
+    pool_id: DriveId,
+    ids: &Arc<SegIds>,
+    target: u64,
+    node: [u8; 16],
+) -> XfsStore {
     let root = std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
     XfsStore::new(
         root,
         XfsStoreConfig {
-            node: NodeId::from_bytes([8; 16]).unwrap(),
+            node: NodeId::from_bytes(node).unwrap(),
             pool_id,
             flush_profile: FlushProfile::XfsBufferedFdatasync,
             qualification: Qualification::DevelopmentOnly,

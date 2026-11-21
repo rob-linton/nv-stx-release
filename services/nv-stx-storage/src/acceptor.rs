@@ -1716,6 +1716,10 @@ pub(crate) struct ProcessCtx {
     exec: Option<Arc<dyn ExecServe>>,
     /// WP-D3-17 L2: the agent's `agent.svcadmit.local` socket the decision refresh polls; `None`: no refresh.
     agent: Option<std::path::PathBuf>,
+    /// S4.32 S4: the admitted storage peers and this node's C4 target ([`storage_peer`]); `None` (every product start
+    /// in this slice): a Storage-role HELLO is refused as before.
+    #[cfg(feature = "data-path")]
+    storage_peers: Option<Arc<storage_peer::StoragePeers>>,
 }
 
 /// One of the [`max_sessions`] session slots. It is released on drop, so a session thread that unwinds from a panic,
@@ -1775,7 +1779,23 @@ impl ProcessCtx {
             #[cfg(feature = "data-path")]
             exec: None,
             agent: None,
+            #[cfg(feature = "data-path")]
+            storage_peers: None,
         })
+    }
+
+    /// S4.32 S4: admits the storage peers of `peers` to C4 sessions on the mTLS listener, served by its target.
+    #[cfg(feature = "data-path")]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.32 S4: S5 wires the product start's storage peers"
+        )
+    )]
+    pub(crate) fn with_storage_peers(mut self, peers: Arc<storage_peer::StoragePeers>) -> Self {
+        self.storage_peers = Some(peers);
+        self
     }
 
     /// WP-D3-17 L2: the acceptor's decision refresh polls the agent on `socket` (`agent.svcadmit.local`).
@@ -2240,6 +2260,16 @@ fn verify_lb_credentials(
     service_cert_chain: &[Vec<u8>],
     admission_result: &[u8],
 ) -> Result<(Vec<u8>, VerifiedDecision), Refusal> {
+    verify_role_credentials(ident, service_cert_chain, admission_result, LB_ROLE)
+}
+
+/// [`verify_lb_credentials`] for a peer whose decision must name `want` (S4.32 S4: `Storage` for a C4 peer).
+fn verify_role_credentials(
+    ident: &Identity,
+    service_cert_chain: &[Vec<u8>],
+    admission_result: &[u8],
+    want: u16,
+) -> Result<(Vec<u8>, VerifiedDecision), Refusal> {
     let (now_ms, now) = (ident.clock)();
     let chain: Vec<CertificateDer<'_>> = service_cert_chain
         .iter()
@@ -2264,8 +2294,9 @@ fn verify_lb_credentials(
         .as_ref()
         .ok_or_else(|| id_refusal(IdCode::AdmissionMissing))?
         .role;
-    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is Lb, so a Storage key never obtains the lb's permit key
-    if role != u64::from(LB_ROLE) {
+    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is the one wanted (Lb on an lb session), so a Storage key
+    // never obtains the lb's permit key and an lb key never opens a C4 peer session
+    if role != u64::from(want) {
         return Err(role_mismatch());
     }
     Ok((spki, v))
@@ -3408,9 +3439,20 @@ fn serve_session<S: Wire>(
     stop: &AtomicBool,
 ) {
     conn.size_buffer();
-    #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
-    let Some(mut keys) = handshake(conn, ctx, channel, stop) else {
+    let Some(opened) = handshake(conn, ctx, channel, stop) else {
         return;
+    };
+    #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
+    let mut keys = match opened {
+        Opened::Lb(k) => k,
+        // S4.32 S4: a C4 session serves PEER only
+        #[cfg(feature = "data-path")]
+        Opened::Storage(p) => {
+            if let Some(peers) = ctx.storage_peers.as_deref() {
+                storage_peer::serve_peer(conn, peers, p, stop);
+            }
+            return;
+        }
     };
     match channel {
         Channel::Uds { .. } => tracing::info!("nvrpc/1 session ready"),
@@ -3458,7 +3500,7 @@ fn handshake<S: Wire>(
     ctx: &ProcessCtx,
     channel: Channel,
     stop: &AtomicBool,
-) -> Option<ReadyKeys> {
+) -> Option<Opened> {
     let ident = &ctx.ident;
     // S5.6-3a: an mTLS session's facts come from its own TLS session, never from a HELLO field
     let mtls = match (channel, conn.sock.mtls()) {
@@ -3522,6 +3564,15 @@ fn handshake<S: Wire>(
             return None;
         }
     };
+    // S4.32 S4: a Storage-role HELLO over mTLS, on a process given its admitted storage peers, opens a C4 session;
+    // otherwise it takes the lb checks below and is refused ID_ROLE_MISMATCH, as before
+    #[cfg(feature = "data-path")]
+    if vh.role == ServiceRole::Storage
+        && let (Some(f), Some(peers)) = (&mtls, ctx.storage_peers.as_deref())
+    {
+        return storage_peer::handshake_storage(conn, ctx, &vh, f, peers, stop)
+            .map(Opened::Storage);
+    }
     // step 3: the lb's identity (SEAM-13 §3.15a checks 1-4)
     // S5.6-3a: over mTLS the chain is the one the TLS handshake proved, and its identity and admission URIs must name
     // the node and admission of the verified decision (the admitted record, never a configured pin)
@@ -3806,7 +3857,7 @@ fn handshake<S: Wire>(
     conn.size_buffer();
     // operator q44 R-E: the lb binds its relay pool after Ready, with the descriptor on that request's packet
     conn.take_fd = mtls.is_none() && features.contains(Feature::TRANSPORT_LOCAL_RELAY);
-    Some(ReadyKeys {
+    Some(Opened::Lb(ReadyKeys {
         cap_key: Some(cap_key),
         permit_key: Some(permit_key),
         lb: lb.exec.clone(),
@@ -3824,7 +3875,18 @@ fn handshake<S: Wire>(
         },
         #[cfg(feature = "data-path")]
         own_local: ident.local_of(&own),
-    })
+    }))
+}
+
+/// What a handshake opened: an lb session, or (S4.32 S4) a C4 storage peer session.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per session, moved once into the session's serve loop; boxing would add an allocation to every lb session"
+)]
+enum Opened {
+    Lb(ReadyKeys),
+    #[cfg(feature = "data-path")]
+    Storage(storage_peer::ReadyPeer),
 }
 
 /// Answers a REQUEST before D9-1 serves any method: `METHOD_UNSUPPORTED` with a SEAM-20 `ErrorStatus`, never OK
@@ -5180,6 +5242,12 @@ mod frame_pool;
 
 // S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) over `tls.service` mTLS
 pub(crate) mod tcp;
+
+// S4.32 slice S4: the Storage-role HELLO admission and the C4 session (target side), and the initiator's dial
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_dial;
+#[cfg(feature = "data-path")]
+pub(crate) mod storage_peer;
 
 #[cfg(test)]
 mod tests {
