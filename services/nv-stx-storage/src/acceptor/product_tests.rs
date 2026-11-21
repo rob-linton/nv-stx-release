@@ -1817,6 +1817,75 @@ fn product_acceptor_routes_exec_to_its_exec_host() {
     );
 }
 
+/// S4.32 slice S2 (SEAM-08 §3.1 C4), DENY through the acceptor's serve dispatch: on a real product session (HELLO
+/// verified, the peer's admission decision role `Lb`, an exec server present so every envelope is decoded and routed),
+/// a C4 PEER `StageProtected` request, with feature bit 6 (`peer.protect-v1`) required, is answered
+/// `METHOD_UNSUPPORTED` (8) and never reaches the exec server. PRESERVE on the same session: an EXEC Dispatch between
+/// the two PEER requests is still routed to the exec server and served OK.
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s2_an_lb_session_sending_peer_is_refused_by_the_serve_dispatch() {
+    let seen = Arc::new(ExecSeen::default());
+    let instance = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    };
+    let fake = Arc::new(FakeExec(Arc::clone(&seen)));
+    let ctx = |w: &World, path: &std::path::Path| {
+        let ident = Identity::load_product(&w.storage(&w.content()), at_now, "test").unwrap();
+        crate::serve::product_process_ctx(
+            ident,
+            path,
+            topology(),
+            None,
+            u32::MAX - 1,
+            Some((fake as Arc<dyn super::ExecServe>, instance)),
+        )
+        .unwrap()
+    };
+    let peer = proto::Envelope {
+        service: nv_stx_rpc::exec::service::PEER,
+        method: nv_stx_rpc::peer::method::STAGE_PROTECTED,
+        budget_ms: 2_000,
+        required: Some(
+            nv_stx_rpc::features::FeatureSet::EMPTY
+                .with(nv_stx_rpc::features::Feature::PEER_PROTECT_V1)
+                .into(),
+        ),
+        body: Some(proto::envelope::Body::StageProtected(
+            nv_stx_rpc::proto::peer::StageProtected {
+                stage_id: vec![0x51; 16],
+                capability: vec![0xCA; 64],
+                ..Default::default()
+            },
+        )),
+        ..proto::Envelope::default()
+    };
+    let ok = nv_stx_rpc::status::RpcStatus::Ok.to_wire();
+    let unsupported = nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire();
+    assert_eq!(
+        one_session_with(
+            "s432s2-peer-on-lb",
+            false,
+            super::LB_ROLE,
+            ctx,
+            &[
+                peer.clone(),
+                crate::exec::tests::get(0x02, "token-get-a", 7),
+                peer
+            ],
+        ),
+        Saw::Ready {
+            statuses: vec![unsupported, ok, unsupported]
+        }
+    );
+    assert_eq!(
+        seen.dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the EXEC Dispatch reached the exec server; neither PEER request did"
+    );
+}
+
 /// P3b-2 S5: for the crash replay's product test (`exec::bench_replay_tests`): storage's product exec service (its
 /// `LocalService`, from the product identity's verified decision) and its own admission probe (`OwnAdmission`, what
 /// `serve::product_prestart` hands `ExecHost::product`), once at the injected time and once two days on (the decision

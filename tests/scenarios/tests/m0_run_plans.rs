@@ -79,7 +79,7 @@ fn plans() -> Vec<(String, RunPlan)> {
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(v.len(), 41, "plan set changed or missing (gen.py --check)");
+    assert_eq!(v.len(), 43, "plan set changed or missing (gen.py --check)");
     v
 }
 
@@ -411,7 +411,7 @@ fn dry_run_expected_outcome_product_failure_and_no_data_paths() {
         write_out(&p, "no-data-throttle", &r);
         cases += 1;
     }
-    assert_eq!(cases, 41, "every plan exercised in every scenario");
+    assert_eq!(cases, 43, "every plan exercised in every scenario");
 }
 
 /// The D35 generic-host plans (gen.py `generic_fit` and `generic_tls`, one of each per architecture) and the D36

@@ -369,6 +369,9 @@ mutant doca-ring-below-num-tasks-unchecked src/backend_doca.cpp 's/de->ring.assi
 # Falsifies the test's scoped LeakSanitizer exemption: a leak outside the quarantine cases is still reported.
 mutant doca-region-release-leaks src/backend_doca.cpp 's/^    delete dr;$/    \/* leaked *\//' asan-ubsan nvstx_doca_engine_tests
 mutant refs-released-at-submit-doca src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_refs(*t);/' "" nvstx_doca_engine_tests
+# Card row 50s09-r2: DOCA reads the raw EC matrix column-major by data; the old row-major order must fail
+# test_matrix_layout.
+mutant doca-matrix-row-major src/backend_doca.cpp 's/kMatrixLayout = doca_ec::MatrixLayout::ColumnMajorByData;/kMatrixLayout = doca_ec::MatrixLayout::RowMajorByRedundancy;/' "" nvstx_doca_engine_tests
 # S0.9 task 3: the cuObject rules, killed by the null-backend tests (INV-FFI-32, rule 8) and the fake-cuObject glue
 # tests (an error completion is never QUIESCED while fence_proof is unqualified).
 mutant cuobj-token-not-exclusive src/engine.cpp 's/if (!t->cuobj_token.empty() \&\& eng->cuobj_tokens.count(t->cuobj_token) != 0)/if (false)/' "" nvstx_backend_tests
