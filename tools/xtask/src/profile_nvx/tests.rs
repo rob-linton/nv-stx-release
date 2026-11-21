@@ -29,6 +29,7 @@ const MGMT: Role = Role {
         "nv-stx-verifier.service",
         b"[Unit]\nDescription=test management-service unit\n",
     )),
+    launcher: None,
 };
 
 /// One pin the test wrote: its file, unsigned bytes and signing request.
@@ -69,7 +70,7 @@ fn role_pin(
     edit: impl FnOnce(&mut nv_stx_build::record::BuildRecord),
 ) -> Written {
     let d = dist(r.package, r.package, edit);
-    let (t, files) = crate::service_nvx::assemble(r, &d, &ids(), &opts()).unwrap();
+    let (t, files) = crate::service_nvx::assemble(r, &d, None, &ids(), &opts()).unwrap();
     write(dir, tag, t, &files)
 }
 
