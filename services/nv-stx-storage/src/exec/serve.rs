@@ -115,6 +115,10 @@ mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
 
+// (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
+#[cfg(feature = "provider-cp-011")]
+mod key_rewrap;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]

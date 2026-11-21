@@ -162,6 +162,15 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         None,
         "a chunk body served only to CP-023's provider process (KmsAdmin, OD-MGT-08); never an operator verb",
     ),
+    // S4.3 slices (a)+(b): one key-rewrap step, cluster authority only
+    allow(
+        Registry,
+        "namespaces.keys.rewrap",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "namespaces.limits.get",
