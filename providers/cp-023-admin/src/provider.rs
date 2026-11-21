@@ -391,6 +391,10 @@ pub fn route_full(
             forward,
             crate::plugin_binding::Verb::ConfigUpdate,
         ),
+        // S2.9 G3: the bucket owner's binding config options query (resolved by storage, the same docs)
+        crate::plugin_binding::CONFIG_OPTIONS_OPERATION => {
+            crate::plugin_binding::config_options(&request, forward)
+        }
         // the bucket owner's read of one binding (decided by CP-019, the same docs)
         crate::plugin_binding::GET_OPERATION => crate::plugin_binding::get(&request, forward),
         // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)
