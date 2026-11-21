@@ -13,7 +13,8 @@
 //! - Abandon: ALLOW closes the ticket; DENY another attempt (concealed, nothing written).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_backup::barrier::BarrierVector;
@@ -100,10 +101,23 @@ pub(crate) fn ticket(s: NamespaceScope) -> CheckpointTicket {
     }
 }
 
+/// Open tickets by (namespace, policy).
+type Tickets = HashMap<([u8; 16], [u8; 16]), CheckpointTicket>;
+
 /// The scripted port: tickets by (namespace, policy), stored objects by key, snapshot rows, and every write.
+///
+/// (S4.18 T6-1, CT-BAK-06) Knobs a fault test turns mid-attempt: a ticket set or closed, a snapshot lease fenced (its
+/// snapshot reads `ERR_SNAPSHOT_EXPIRED` and the acceptance sees the lease gone), the policy's builder fence bumped and
+/// the policy paused (both as CP-019's `BackupState` and `PolicyView` would answer them to the kernel's acceptance).
 #[derive(Default)]
 pub(crate) struct Fake {
-    tickets: HashMap<([u8; 16], [u8; 16]), CheckpointTicket>,
+    tickets: Mutex<Tickets>,
+    /// Fenced snapshot leases.
+    fenced_leases: Mutex<HashSet<[u8; 16]>>,
+    /// The policy's builder fence as `BackupState` answers it.
+    fence: AtomicU64,
+    /// The policy paused (`PolicyView.active` false).
+    paused: AtomicBool,
     pub(crate) stored: Mutex<HashMap<String, Vec<u8>>>,
     pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
     accepted: Mutex<Option<[u8; 32]>>,
@@ -129,13 +143,48 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) fn with_ticket(s: NamespaceScope) -> Self {
-        let mut f = Self::default();
-        f.tickets
-            .insert((*s.namespace.as_bytes(), POLICY), ticket(s));
+        let f = Self::default();
+        f.set_ticket(ticket(s));
         f
     }
     pub(crate) fn writes(&self) -> Vec<String> {
         self.writes.lock().unwrap().clone()
+    }
+    /// `t` becomes the open ticket of its namespace and policy.
+    pub(crate) fn set_ticket(&self, t: CheckpointTicket) {
+        self.tickets
+            .lock()
+            .unwrap()
+            .insert((*t.namespace.as_bytes(), *t.policy.as_bytes()), t);
+    }
+    /// Namespace `s`'s ticket of [`POLICY`] is closed.
+    pub(crate) fn close_ticket(&self, s: NamespaceScope) {
+        self.tickets
+            .lock()
+            .unwrap()
+            .remove(&(*s.namespace.as_bytes(), POLICY));
+    }
+    /// The snapshot lease `lease` is fenced (CP-019 found it expired).
+    pub(crate) fn fence_lease(&self, lease: MvccLeaseId) {
+        self.fenced_leases.lock().unwrap().insert(*lease.as_bytes());
+    }
+    /// The policy's builder fence becomes `fence`.
+    pub(crate) fn set_fence(&self, fence: u64) {
+        self.fence.store(fence, Ordering::SeqCst);
+    }
+    /// The policy is paused (`true`) or active.
+    pub(crate) fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+    /// The digest the scripted A-commit accepted, if any.
+    pub(crate) fn accepted(&self) -> Option<[u8; 32]> {
+        *self.accepted.lock().unwrap()
+    }
+    fn is_fenced(&self, lease: &MvccLeaseId) -> bool {
+        self.fenced_leases
+            .lock()
+            .unwrap()
+            .contains(lease.as_bytes())
     }
 }
 
@@ -192,16 +241,25 @@ impl CheckpointPort for Fake {
     ) -> Result<Option<CheckpointTicket>, ErrorCode> {
         Ok(self
             .tickets
+            .lock()
+            .unwrap()
             .get(&(*scope.namespace.as_bytes(), *policy.as_bytes()))
             .cloned())
     }
     fn snapshot_page(
         &self,
-        _b: &AttemptBinding,
+        b: &AttemptBinding,
         after: Option<&[u8]>,
         limit: u32,
         _max_bytes: usize,
     ) -> Result<SnapshotRows, ErrorCode> {
+        // (T6-1) CP-019's snapshot read of a fenced lease
+        if b.view
+            .as_ref()
+            .is_some_and(|t| self.is_fenced(&t.snapshot_lease))
+        {
+            return Err(err::ERR_SNAPSHOT_EXPIRED);
+        }
         let rest: Vec<_> = self
             .rows
             .iter()
@@ -248,28 +306,37 @@ impl CheckpointPort for Fake {
             });
         }
         let s = b.ticket.scope;
+        let open = self
+            .tickets
+            .lock()
+            .unwrap()
+            .get(&(*s.namespace.as_bytes(), POLICY))
+            .cloned();
+        // (T6-1) the lease CP-019 checks is the open ticket's, else the binding's
+        let lease = open
+            .as_ref()
+            .or(b.view.as_deref())
+            .map(|t| t.snapshot_lease);
+        let lease_active = !lease.is_some_and(|l| self.is_fenced(&l));
         let md = MdReads {
             state: BackupState {
-                builder_fence: 0,
+                builder_fence: self.fence.load(Ordering::SeqCst),
                 accepted: None,
-                open: self
-                    .tickets
-                    .get(&(*s.namespace.as_bytes(), POLICY))
-                    .cloned(),
+                open,
             },
             policy: PolicyView {
                 policy: policy(),
                 generation: 1,
                 repository: RepositoryId::from_bytes(REPO).unwrap(),
                 repository_namespace: s.namespace,
-                active: true,
+                active: !self.paused.load(Ordering::SeqCst),
                 sync_scope: SyncScope::None,
                 encryption: BackupEncryption::None,
                 durability: DurabilityClass::DestinationCommitted,
             },
             profile_version: 0,
             provider_profile_generation: 0,
-            lease_active: true,
+            lease_active,
             recount: Recount {
                 records: self.recount.0,
                 stored_bytes: self.recount.1,
@@ -984,7 +1051,7 @@ fn a_failed_seal_put_answers_its_code_and_keeps_the_attempt_for_the_resend() {
 #[test]
 fn after_a_rejected_attempt_the_next_attempt_writes_its_own_keys_at_the_same_seq() {
     let (_, _, sealer, _) = leaf();
-    let mut m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
     let mut p = build(&m, |_| {});
     p.snapshot_parts[0].binding_mac[0] ^= 1;
     assert_eq!(propose(&m, &p), Err(err::ERR_FAILED_PREREQUISITE));
@@ -994,9 +1061,7 @@ fn after_a_rejected_attempt_the_next_attempt_writes_its_own_keys_at_the_same_seq
         checkpoint_id: CheckpointId::from_bytes([0xC5; 16]).unwrap(),
         ..ticket(ns(2))
     };
-    m.writer
-        .tickets
-        .insert((*ns(2).namespace.as_bytes(), POLICY), next);
+    m.writer.set_ticket(next);
     m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
     let key = "snap/0000000000000001-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5/00000000.sp";
     let body = PutRepositoryObjectRequest {
@@ -1171,4 +1236,66 @@ fn every_refusal_answers_a_registered_code() {
             "{code:?}"
         );
     }
+}
+
+// ---- S4.18 T6-1: the fault knobs -----------------------------------------------------------------------------------
+
+/// CT-BAK-06 (SEAM-24 INV-BAK-02, INV-BAK-05): the double's fault knobs reach the kernel's real acceptance as CP-019's
+/// reads would. DENY: a paused policy (`ERR_FEATURE_DISABLED`), a builder fence bumped past the ticket's
+/// (`ERR_REVISION_CONFLICT`) and a fenced snapshot lease (`BAK_SNAPSHOT_FENCED`, answered `ERR_SNAPSHOT_EXPIRED`; its
+/// snapshot read too) accept nothing; a closed ticket opens nothing. ALLOW: the same proposal with every knob back is
+/// accepted.
+#[test]
+fn ct_bak_06_the_fakes_knobs_refuse_a_paused_policy_a_bumped_fence_and_a_fenced_lease() {
+    assert_eq!(BakCode::SnapshotFenced.name(), "BAK_SNAPSHOT_FENCED");
+    for (knob, code) in [
+        ("paused", err::ERR_FEATURE_DISABLED),
+        ("fence", err::ERR_REVISION_CONFLICT),
+        ("lease", err::ERR_SNAPSHOT_EXPIRED),
+    ] {
+        let (_, _, sealer, _) = leaf();
+        let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+        let p = build(&m, |_| {});
+        match knob {
+            "paused" => m.writer.pause(true),
+            "fence" => m.writer.set_fence(1),
+            _ => m.writer.fence_lease(ticket(ns(2)).snapshot_lease),
+        }
+        assert_eq!(propose(&m, &p), Err(code), "{knob}");
+        assert_eq!(m.writer.accepted(), None, "{knob}");
+        assert!(!m.writer.writes().iter().any(|w| w == "accept"), "{knob}");
+        if knob == "lease" {
+            // the fenced proposal ends the attempt; and a fenced lease's snapshot read too (never a newer snapshot)
+            assert!(m.attempts.get(&attempt()).is_none());
+            let m = methods(Fake::with_ticket(ns(2)), None);
+            m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+            m.writer.fence_lease(ticket(ns(2)).snapshot_lease);
+            assert_eq!(
+                m.handle(READ_SNAPSHOT, &read_body(ATTEMPT, Vec::new(), 0)),
+                Err(err::ERR_SNAPSHOT_EXPIRED)
+            );
+            assert!(m.attempts.get(&attempt()).is_none());
+        }
+    }
+    // a closed ticket: nothing to open
+    let m = methods(Fake::with_ticket(ns(2)), None);
+    m.writer.close_ticket(ns(2));
+    assert_eq!(
+        m.handle(OPEN_CHECKPOINT, &open_body(0)),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // ALLOW: knobs turned and turned back, the proposal is accepted once
+    let (_, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    m.writer.pause(true);
+    m.writer.set_fence(1);
+    m.writer.pause(false);
+    m.writer.set_fence(0);
+    assert!(propose(&m, &p).is_ok());
+    assert!(m.writer.accepted().is_some());
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1
+    );
 }
