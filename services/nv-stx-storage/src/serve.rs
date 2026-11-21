@@ -607,6 +607,10 @@ pub(crate) struct ProductExec {
     meta: crate::meta_serve::SharedAuthority,
     /// This storage's instance from the catalog's `holders[]` row for its node (ResolveRead's candidate).
     instance: nv_stx_types::topology::InstanceRef,
+    /// (S4.18 T2-1d-3b) The one set of open attempts CP-005's session serves and `POST N/backups` records into, and the
+    /// session that handler starts builds on (attached once the session starts).
+    #[cfg_attr(feature = "bed-file-identity", allow(dead_code))]
+    backups: Arc<crate::recovery_host::runs::BackupRuns>,
     /// S3.4: the binding resolver the exec server consults, kept so step 9 stops its supervisors before the final seal.
     resolver: Arc<crate::exec::resolver::Resolver>,
     /// S3.4 (A): the resolver's plugin-work producer (`None`: nothing is counted), drained at step 9 after the resolver
@@ -668,6 +672,15 @@ impl ProductReady {
         return self.exec.is_some();
         #[cfg(not(feature = "data-path"))]
         false
+    }
+
+    /// The SEAM-18 §3.7 "Failure" row: the exec server's S1 audit spool did not open (it has no boot epoch); `false`
+    /// without an exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn audit_spool_unavailable(&self) -> bool {
+        self.exec
+            .as_ref()
+            .is_some_and(|e| e.host.s1_boot().is_none())
     }
 
     /// The pool opening's host inputs (P3b-2 S5): the shared authority the GET engine reads and the exec server as its
@@ -1066,6 +1079,9 @@ pub(crate) async fn product_prestart(
                 // engine default), through the one helper the bed start calls too; one INFO line names the effective
                 // limits
                 .with_config_limits(cfg)
+                // S6.29 P5 (q150): the writer-lock acquire switch, as on the bed (`namespace_profiles.writer_lock_acquire`,
+                // off by default); an acquire also needs the trusted time given below (`with_trusted_time`)
+                .with_writer_lock_acquire(cfg.writer_lock_acquire)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1078,6 +1094,8 @@ pub(crate) async fn product_prestart(
                 .with_rebalance(cfg.rebalance_bytes_per_pass)
                 // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
                 .with_release_after(cfg.membership_release_after_ms)
+                // q163 = B: the unblock timeout (`membership.unblock_after_ms`, default 24 h), as on the bed
+                .with_unblock_after(cfg.membership_unblock_after_ms)
                 // S4.19: `[billing] metering_enabled` (absent: on), one WARN when on, as on the bed
                 .with_metering(crate::exec::route_put::metering_at_start(
                     cfg.metering_enabled,
@@ -1093,8 +1111,9 @@ pub(crate) async fn product_prestart(
                 // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
                 // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
                 // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
-                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
-                // writer-lock acquire (`bench_ack::catalog_fallback`)
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: S6.29 P5's acquire (switch on,
+                // trusted time) changes a lock only while this node's membership gate is Clear
+                // (`exec::serve::writer_lock_peer_gate`), so it never overtakes another member's windowless acks
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
@@ -1129,9 +1148,10 @@ pub(crate) async fn product_prestart(
                         gate: crate::exec::membership::PeerGate::unread(),
                         flaggable: cfg.object_meta_one_sync,
                         settled: Arc::new(move || {
-                            weak.upgrade()
-                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                            weak.upgrade().is_some_and(|a| a.windowless_settled())
                         }),
+                        // q162 C2: the start's lease setup sets its port (`start_lease`)
+                        list: crate::exec::membership::PendingList::default(),
                     }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
@@ -1216,6 +1236,9 @@ pub(crate) async fn product_prestart(
                     };
                 let resolver = Arc::new(resolver);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S6.29 P5 (q150): the exec host's writer-lock ops read this node's SEAM-06 trusted time, the same
+                // handle the SCC endpoints read (never the host's clock: INV-LK-31)
+                let e = e.with_trusted_time(time.clone());
                 // S4.14: internal.auz.evaluate mints the cluster key routes' KmsAdminAssertion with storage's own svc
                 // leaf, its audience learned from this data-KMS client (none without `[kms]`: no assertion, 503)
                 let kms_minter = start
@@ -1286,6 +1309,10 @@ pub(crate) async fn product_prestart(
                 };
                 #[cfg(not(feature = "dev-gate"))]
                 let staged_descriptor = None;
+                // S4.18 T2-1d-3b: the attempts the recovery session serves are the ones `POST N/backups` records into
+                let backups = Arc::new(crate::recovery_host::runs::BackupRuns::default());
+                let starter: Arc<dyn crate::recovery_host::runs::CheckpointStarter> =
+                    Arc::clone(&backups) as _;
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
                 let capability = crate::capability::at_activation(
@@ -1320,6 +1347,7 @@ pub(crate) async fn product_prestart(
                     |h| {
                         let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
+                        let h = h.with_backups(starter);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
@@ -1327,6 +1355,9 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S4.3 slices (a)+(b)) the key-rewrap step, through this exec server's data path and keys
+                        #[cfg(feature = "provider-cp-011")]
+                        let h = h.with_key_rewrap(e.key_rewrap());
                         h
                     },
                 );
@@ -1341,6 +1372,7 @@ pub(crate) async fn product_prestart(
                     host: Arc::new(e),
                     meta: authority,
                     instance,
+                    backups,
                     resolver,
                     plugin_meters,
                 });
@@ -1399,6 +1431,46 @@ fn product_exec_inputs(
         )
     })?;
     Ok((instance, service, digest))
+}
+
+/// The exec server, storage's seal signer and (S4.18 T2-1d-3b) the process's one set of open attempts.
+#[cfg(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+))]
+type RecoveryInputs<S> = (
+    Arc<crate::exec::serve::ExecHost<S>>,
+    Option<crate::recovery_methods::seal::BackupSealer>,
+    Arc<crate::exec::repository_write::OpenAttempts>,
+);
+
+/// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
+/// signer); `None` (every method planned) otherwise.
+#[cfg(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+))]
+fn recovery_methods<S: crate::exec::source::ExecSource>(
+    cfg: &StorageConfig,
+    exec: Option<RecoveryInputs<S>>,
+) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
+    let rp = cfg.recovery_provider.as_ref()?;
+    let (host, sealer, attempts) = exec?;
+    Some(host.recovery_methods(
+        crate::scc_metadata::backup_policy::backup_development(cfg),
+        rp.release_digest,
+        sealer,
+        attempts,
+    ))
+}
+
+/// See the exec-server form: a start that builds no exec server serves no recovery host method.
+#[cfg(not(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+)))]
+fn recovery_methods(_: &StorageConfig) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
+    None
 }
 
 async fn start_and_serve(
@@ -1748,6 +1820,8 @@ async fn start_and_serve(
             )
             // S6.23 M6a: T of the release observer
             .with_release_after(cfg.membership_release_after_ms)
+            // q163 = B: the unblock timeout
+            .with_unblock_after(cfg.membership_unblock_after_ms)
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
@@ -2023,6 +2097,18 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
+    // The SEAM-18 §3.7 "Failure" row: an exec server whose S1 audit spool did not open (no boot epoch) refuses audited
+    // work, and storage's readiness reports it as the advisory `audit_spool_unavailable` in its STATUS line (the agent
+    // reads it back into `GET /v1/readiness` `data.advisories`). The spool is opened once, so this holds for the
+    // process's life; a process with no exec server has no spool to report.
+    #[cfg(feature = "bed-config-source")]
+    let audit_spool_unavailable = exec_host.as_ref().is_some_and(|e| e.s1_boot().is_none());
+    #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
+    let audit_spool_unavailable = product
+        .as_ref()
+        .is_some_and(ProductReady::audit_spool_unavailable);
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "data-path")))]
+    let audit_spool_unavailable = false;
     // S3.4: the product binding resolver and its producer, held for step 9's stop and final seal
     #[cfg(feature = "data-path")]
     let product_plugin_work = product.as_ref().and_then(ProductReady::plugin_work);
@@ -2050,6 +2136,34 @@ async fn start_and_serve(
         .as_ref()
         .map(|p| p.start.identity.feed_state())
         .unwrap_or_default();
+    // S4.18 T2-1c-2: CP-005's host methods over this start's exec server and storage's own svc leaf (taken before the
+    // identity moves into the acceptor); a start without an exec server keeps every method planned
+    // S4.18 T2-1d-3b: a product start shares its open attempts with `POST N/backups` (the bed serves no such route)
+    #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+    let backup_runs = product
+        .as_ref()
+        .and_then(|p| p.exec.as_ref().map(|e| Arc::clone(&e.backups)));
+    let recovery_methods = recovery_methods(
+        cfg,
+        #[cfg(feature = "bed-config-source")]
+        exec_host.as_ref().map(|h| {
+            (
+                Arc::clone(h),
+                ident.backup_seal_key(),
+                Arc::new(crate::exec::repository_write::OpenAttempts::default()),
+            )
+        }),
+        #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+        product.as_ref().and_then(|p| {
+            p.exec.as_ref().map(|e| {
+                (
+                    Arc::clone(&e.host),
+                    p.start.identity.backup_seal_key(),
+                    e.backups.attempts(),
+                )
+            })
+        }),
+    );
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
@@ -2138,6 +2252,18 @@ async fn start_and_serve(
             None => None,
         }
     };
+    // S4.18 T2-0 (SEAM-24 §3.6): CP-005's nvpv/1 session, dialled and held on its own thread in every build (bed and
+    // product start alike); without `[recovery_provider]` nothing is dialled and no thread runs, and a refused dial or
+    // HELLO is logged, never a refused start. Held until this function returns, when its thread sends SHUTDOWN
+    let _recovery = crate::recovery_host::RecoveryHost::start_serving(
+        cfg.recovery_provider.as_ref(),
+        recovery_methods,
+    );
+    // S4.18 T2-1d-3b: `POST N/backups` starts its builds on this session (weakly held: this handle still ends it)
+    #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+    if let (Some(runs), Some(session)) = (&backup_runs, &_recovery) {
+        runs.attach(session);
+    }
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
     let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
@@ -2253,7 +2379,7 @@ async fn start_and_serve(
     // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
     // L2b) the revocation feed's advisories change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
-    let feed_part = || crate::acceptor::feed_status(&feed);
+    let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
     let last_feed = std::sync::Mutex::new(feed_part());
     let feed_changed = || {
         let now = feed_part();

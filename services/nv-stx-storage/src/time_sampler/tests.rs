@@ -759,3 +759,75 @@ fn ttp_a_policy_generation_change_requalifies_from_fresh_samples() {
     );
     assert!(time.now().is_ok());
 }
+
+/// S6.29 P5 (q150, Rob 18 Nov: move the bed-only writer-lock acquire into the shipped build), through the product's own
+/// trusted time: the exec host's writer-lock gates read this sampler's handle (`ExecHost::with_trusted_time`) at each
+/// op, on a product stamp (the synced kernel clock, never trusted on its own).
+/// ALLOW: with the time policy's two NTS sources agreeing (`Qualified`) and the switch on (replay finished), an acquire
+/// passes both gates, and its events' advisory time is the reading's lower bound.
+/// DENY: with the switch off, the acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, today's code; with no
+/// qualified reading yet (before the first tick), or one source of two, or no handle at all, every op is refused FAILED
+/// `ERR_FEATURE_UNQUALIFIED` as before, the switch on or off (SEAM-06 INV-LK-31, INV-LK-32).
+#[test]
+fn s629_p5_a_product_writer_lock_acquire_needs_qualified_time_and_the_switch() {
+    use crate::exec::serve::{
+        writer_lock_event_ns, writer_lock_switch, writer_lock_time_gate, writer_lock_trusted,
+    };
+    use nv_stx_errors::err;
+    use nv_stx_rpc::proto::exec as px;
+    use nv_stx_rpc::status::RpcStatus;
+    let product = crate::stamp::StampClock::Synced {
+        read: crate::stamp::tests::synced,
+    };
+    let acquire = px::WRITER_LOCK_OP_ACQUIRE;
+    let gates = |time: Option<&TimeHandle>, on: bool| {
+        writer_lock_time_gate(writer_lock_trusted(&product, time))
+            .or_else(|| writer_lock_switch(acquire, on, true))
+    };
+    let unqualified = |r: Option<nv_stx_rpc::proto::ResponseEnvelope>| {
+        let r = r.expect("refused");
+        r.status == RpcStatus::Failed.to_wire()
+            && r.error.map(|e| e.code) == Some(err::ERR_FEATURE_UNQUALIFIED.get())
+    };
+    // DENY: no handle (a host given none) is the old product: refused unqualified, the switch on or off
+    for on in [false, true] {
+        assert!(unqualified(gates(None, on)), "no handle, switch {on}");
+    }
+    assert_eq!(writer_lock_event_ns(None), 1);
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, _) = sampler(&s, vec![], &clock);
+    let time = t.time();
+    // DENY: nothing sampled yet, so nothing qualified
+    for on in [false, true] {
+        assert!(
+            unqualified(gates(Some(&time), on)),
+            "unsampled, switch {on}"
+        );
+    }
+    t.tick();
+    assert_eq!(time.now().unwrap().1, TimeQuality::Qualified);
+    // ALLOW: qualified time and the switch on: both gates pass
+    assert!(
+        gates(Some(&time), true).is_none(),
+        "qualified time + switch on"
+    );
+    let ns = writer_lock_event_ns(Some(&time));
+    assert_eq!(ns, time.now().unwrap().0.lower().as_millis() * 1_000_000);
+    assert!(
+        ns > T0_NS - 60_000_000_000,
+        "{ns} is the reading, not the minimum"
+    );
+    // DENY: the switch off is refused with today's code, trusted time or not
+    let off = gates(Some(&time), false).expect("refused while off");
+    assert_eq!(off.status, RpcStatus::MethodUnsupported.to_wire());
+    assert_eq!(off.error.map(|e| e.code), Some(err::ERR_UNSUPPORTED.get()));
+    // DENY: one reachable source of two never qualifies, so the gate stays shut with the switch on
+    let s1 = store(Some(policy()));
+    let (mut t1, _) = sampler(&s1, vec!["b"], &clock);
+    let time1 = t1.time();
+    t1.tick();
+    assert!(time1.now().is_err());
+    assert!(unqualified(gates(Some(&time1), true)), "one source of two");
+}

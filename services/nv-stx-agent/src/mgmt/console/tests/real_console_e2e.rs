@@ -8,7 +8,8 @@
 //! it once ([`console_bin`]) with the cargo that runs the tests (`$CARGO`), into the same target directory, and takes
 //! the executable from cargo's own `compiler-artifact` message (never a guessed `target/debug` path). cargo releases
 //! the build-directory lock before it runs test binaries, so the nested build does not wait on the outer one; the build
-//! is bounded by [`BUILD_TIMEOUT`] and a timeout or failure PANICS (never a skip).
+//! is bounded (`node_e2e`'s `BUILD_TIMEOUT`, shared with the node real stack's nv-stxctl build) and a timeout or
+//! failure PANICS (never a skip).
 //!
 //! The operator path to the pin: `serve` writes its TLS anchor as DER to `<state-dir>/console-tls.der`, and
 //! `nv-stx-console pin` prints its SHA-256; the tests hash that file themselves and check `pin` against it.
@@ -20,7 +21,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -32,8 +33,6 @@ use tokio_rustls::TlsConnector;
 
 use super::*;
 
-/// The nested build's bound: a cold build of `nv-stx-console` on the builder.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long `serve` may take to answer on its port.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The console administrator `init` creates.
@@ -78,98 +77,10 @@ fn pick_port() -> u16 {
         .keep()
 }
 
-/// The `nv-stx-console` executable, built once per test binary.
+/// The `nv-stx-console` executable, built once per test binary (the node e2e's nested build).
 fn console_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(build_console)
-}
-
-fn build_console() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.join("../..");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let started = Instant::now();
-    let mut child = Command::new(&cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--offline",
-            "--locked",
-            "-p",
-            "nv-stx-console",
-            "--bin",
-            "nv-stx-console",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("console e2e: cannot run {cargo:?} build: {e}"));
-    // both pipes drained on their own threads, so a chatty build never blocks on a full pipe
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let status = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st;
-        }
-        if started.elapsed() > BUILD_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = err_t.join().unwrap_or_default();
-            panic!(
-                "console e2e: the nested `cargo build -p nv-stx-console` passed {BUILD_TIMEOUT:?} (a deadlock on the \
-                 target directory lock or a stalled build); stderr tail:\n{}",
-                tail_of(&tail, 40)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let stdout = out_t.join().unwrap();
-    let stderr = err_t.join().unwrap();
-    assert!(
-        status.success(),
-        "console e2e: the nested `cargo build -p nv-stx-console` failed ({status}):\n{}",
-        tail_of(&stderr, 60)
-    );
-    let exe = stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "nv-stx-console")
-        .filter(|m| {
-            m["target"]["kind"]
-                .as_array()
-                .is_some_and(|k| k.iter().any(|x| x == "bin"))
-        })
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| {
-            panic!("console e2e: cargo named no nv-stx-console executable in its compiler-artifact messages")
-        });
-    assert!(
-        exe.is_file(),
-        "console e2e: {} is not a file",
-        exe.display()
-    );
-    tracing::info!(
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "console e2e: nested console build done"
-    );
-    exe
-}
-
-fn tail_of(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
+    BIN.get_or_init(|| crate::mgmt::node_e2e::build_bin("nv-stx-console", "nv-stx-console"))
 }
 
 /// A running `nv-stx-console serve`, killed and its directory removed on drop.
@@ -416,14 +327,28 @@ impl RealConsole {
         json(&body)
     }
 
-    /// The administrator approves `dz` for `fingerprint` with `actions` (§3.4.3).
-    fn approve(&self, token: &str, dz: &str, fingerprint: &str, actions: &[&str]) -> (u16, String) {
+    /// The administrator approves `dz` for `fingerprint` and `nonce_sha256` (the card's register answer's
+    /// `request_nonce_sha256`) with `actions` (§3.4.3).
+    fn approve(
+        &self,
+        token: &str,
+        dz: &str,
+        fingerprint: &str,
+        nonce_sha256: &str,
+        actions: &[&str],
+    ) -> (u16, String) {
         let body = serde_json::json!({
             "expected_fingerprint": fingerprint,
+            "expected_request_nonce_sha256": nonce_sha256,
             "delegated_actions": actions,
             "reason": "e2e",
         })
         .to_string();
+        self.approve_body(token, dz, &body)
+    }
+
+    /// `POST …/{dz}/approve` with `body` as given (a malformed one included).
+    fn approve_body(&self, token: &str, dz: &str, body: &str) -> (u16, String) {
         self.ask(format!(
             "POST /v1/system/device-authorizations/{dz}/approve HTTP/1.1\r\nhost: {NAME}:{}\r\n\
              authorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
@@ -551,7 +476,13 @@ fn activate_with(card: &RealCard, console: &RealConsole, last: u8, actions: &[&s
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), actions);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &card.fingerprint(last),
+        v["request_nonce_sha256"].as_str().unwrap(),
+        actions,
+    );
     assert_eq!(st, 200, "approve: {body}");
     wait_state(card, &binding_id, BindingState::Active, console);
     binding_id
@@ -733,8 +664,9 @@ fn register_against_the_real_console_answers_202_and_the_console_holds_the_same_
     );
     let v = json(&out);
     let o = v.as_object().unwrap();
-    assert_eq!(o.len(), 12, "{out}");
+    assert_eq!(o.len(), 13, "{out}");
     assert!(!o.contains_key("device_code"), "{out}");
+    assert!(o.contains_key("request_nonce_sha256"), "{out}");
     assert_eq!(
         (v["binding_generation"].as_str(), v["state"].as_str()),
         (Some("1"), Some("pending"))
@@ -1013,7 +945,13 @@ fn register_then_admin_approves_then_the_card_activates() {
         BindingState::Pending
     );
 
-    let (st, body) = console.approve(&token, &dz, &fp, &["observe", "packages"]);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &fp,
+        v["request_nonce_sha256"].as_str().unwrap(),
+        &["observe", "packages"],
+    );
     assert_eq!(st, 200, "approve: {body}");
     wait_state(&card, &binding_id, BindingState::Active, &console);
     assert_eq!(
@@ -1147,6 +1085,184 @@ fn register_then_admin_denies_then_the_claim_fails() {
     assert_eq!(card.record_types().len(), n, "polling stopped");
 }
 
+/// The console's view of authorization `dz`: its `state`.
+fn authorization_state(console: &RealConsole, token: &str, dz: &str) -> String {
+    let (st, body) = console.ask(format!(
+        "GET /v1/system/device-authorizations/{dz} HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {token}\r\n\r\n",
+        console.port
+    ));
+    assert_eq!(st, 200, "authorization: {body}");
+    json(&body)["state"].as_str().unwrap().to_owned()
+}
+
+/// An approval body for `fingerprint` (delegating `observe`) with `nonce` as `expected_request_nonce_sha256`, or
+/// without that member.
+fn approval_text(fingerprint: &str, nonce: Option<&str>) -> String {
+    let mut v = serde_json::json!({
+        "expected_fingerprint": fingerprint,
+        "delegated_actions": ["observe"],
+        "reason": "e2e",
+    });
+    if let Some(n) = nonce {
+        v["expected_request_nonce_sha256"] = serde_json::json!(n);
+    }
+    v.to_string()
+}
+
+/// A well-formed digest that is no card's here: the SHA-256 of 32 zero bytes.
+fn foreign_digest() -> String {
+    crate::mgmt::inventory::sha256_hex(&[0u8; 32])
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026), ALLOW through the real card and the real console:
+/// the card's register `202` carries `request_nonce_sha256`, 64 lowercase hex characters; before it is used, two
+/// approvals with a foreign digest (the right fingerprint) are the console's `CON_FINGERPRINT_MISMATCH` and three
+/// malformed ones (no member, uppercase, 63 characters) its 400 `ERR_MALFORMED_MESSAGE`, the authorization stays
+/// pending and the card's binding pending through one of its polls. The approval with the digest the `202` printed then
+/// approves, and the card redeems and activates end to end: so the malformed bodies were not counted (a third counted
+/// mismatch would have expired it).
+#[test]
+fn apn_the_register_answers_digest_approves_and_the_card_activates() {
+    let console = RealConsole::start("apn-allow");
+    let d = tmp("real-apn-allow");
+    let card = real_card_timed(&d.0, 0x3a, E2E);
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let digest = v["request_nonce_sha256"].as_str().unwrap().to_owned();
+    assert!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{digest}"
+    );
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let fp = card.fingerprint(0x3a);
+    for _ in 0..2 {
+        let (st, body) =
+            console.approve_body(&token, &dz, &approval_text(&fp, Some(&foreign_digest())));
+        assert_eq!(st, 403, "{body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "CON_FINGERPRINT_MISMATCH",
+            "{body}"
+        );
+    }
+    for nonce in [
+        None,
+        Some(digest.to_ascii_uppercase()),
+        Some(digest[..63].to_owned()),
+    ] {
+        let (st, body) = console.approve_body(&token, &dz, &approval_text(&fp, nonce.as_deref()));
+        assert_eq!(st, 400, "{nonce:?}: {body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "ERR_MALFORMED_MESSAGE",
+            "{body}"
+        );
+    }
+    assert_eq!(authorization_state(&console, &token, &dz), "pending");
+    // the card polls once meanwhile (500 ms units) and stays pending
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Pending
+    );
+    let (st, body) = console.approve(&token, &dz, &fp, &digest, &["observe"]);
+    assert_eq!(st, 200, "approve: {body}");
+    assert_eq!(json(&body)["state"], "approved", "{body}");
+    wait_state(&card, &binding_id, BindingState::Active, &console);
+    let (st, body) = console.registered_device(&token, &node(0x3a));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["fingerprint"], fp.as_str(), "{body}");
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026), DENY through the real card and the real console: an
+/// approval with the right fingerprint and a well-formed digest that is not the card's (another nonce's digest, then
+/// the hex of 32 bytes the card never sent) is `CON_FINGERPRINT_MISMATCH`, nothing is approved and the card journals
+/// nothing (its binding pending, its claim authorized); the third such mismatch expires the authorization, after which
+/// the right digest is `CON_AUTHORIZATION_EXPIRED` and the card's own redeem (a resumed poller) fails its claim
+/// `expired` and removes the binding, with no `0x8020`. The console registers no device.
+#[test]
+fn apn_a_wrong_nonce_digest_is_refused_and_the_third_expires_the_cards_request() {
+    let console = RealConsole::start("apn-deny");
+    let d = tmp("real-apn-deny");
+    let card = real_card(&d.0, 0x3b);
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let digest = v["request_nonce_sha256"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let fp = card.fingerprint(0x3b);
+    let n = card.record_types().len();
+    for wrong in [foreign_digest(), "07".repeat(32)] {
+        assert_ne!(wrong, digest);
+        let (st, body) = console.approve(&token, &dz, &fp, &wrong, &["observe"]);
+        assert_eq!(st, 403, "{body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "CON_FINGERPRINT_MISMATCH",
+            "{body}"
+        );
+        assert_eq!(authorization_state(&console, &token, &dz), "pending");
+    }
+    assert_eq!(card.record_types().len(), n, "the card journals nothing");
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Pending
+    );
+    assert_eq!(card.last_claim().state, ClaimState::Authorized);
+    // the third mismatch expires it; the right digest then finds it expired
+    let (st, body) = console.approve(&token, &dz, &fp, &foreign_digest(), &["observe"]);
+    assert_eq!(
+        (st, json(&body)["detail_code"].clone()),
+        (403, serde_json::json!("CON_FINGERPRINT_MISMATCH")),
+        "{body}"
+    );
+    assert_eq!(authorization_state(&console, &token, &dz), "expired");
+    let (st, body) = console.approve(&token, &dz, &fp, &digest, &["observe"]);
+    assert_eq!(
+        (st, json(&body)["detail_code"].clone()),
+        (410, serde_json::json!("CON_AUTHORIZATION_EXPIRED")),
+        "{body}"
+    );
+    // the card's own redeem: a resumed poller (100 ms units) gets the console's 410 and fails the claim
+    let dynj: Arc<Mutex<dyn Journal>> = card.journal.clone();
+    let resumed = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            WALL_MS + 60_000,
+            E2E,
+        )
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL),
+    );
+    resumed.resume();
+    wait_state(&card, &binding_id, BindingState::Removed, &console);
+    let claim = card.last_claim();
+    assert_eq!(
+        (claim.state, claim.cause),
+        (ClaimState::Failed, Some(ClaimCause::Expired))
+    );
+    assert!(!card.record_types().contains(&CONSUMED_RECORD_TYPE));
+    let (st, body) = console.registered_device(&token, &node(0x3b));
+    assert_eq!(st, 404, "an expired request registers no device: {body}");
+}
+
 /// Slice 3b e2e 3, resume across a restart: the first agent (its poller waits hours) registers and the administrator
 /// approves; the console restarts (its device-management CA is re-issued, same key, new serial); a restarted agent
 /// (a later wall clock) resumes the authorized claim and activates it once, at a poll seq above its own clock, so the
@@ -1167,7 +1283,13 @@ fn resume_after_restart_activates_once() {
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(0x36), &["observe"]);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &card.fingerprint(0x36),
+        v["request_nonce_sha256"].as_str().unwrap(),
+        &["observe"],
+    );
     assert_eq!(st, 200, "approve: {body}");
     console.restart();
     assert_eq!(

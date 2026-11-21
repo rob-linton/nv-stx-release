@@ -64,7 +64,7 @@ fn prior(console_id: &str, identity: &str, generation: u64) -> serde_json::Value
 }
 
 fn approval(card: &Card) -> serde_json::Value {
-    serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["observe"], "reason": "recovery"})
+    serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["observe"], "reason": "recovery"})
 }
 
 /// The registry's record of `node` and the number of stored authorizations.

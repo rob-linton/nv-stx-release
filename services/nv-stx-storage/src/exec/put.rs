@@ -765,8 +765,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// its publication ends (moved into the background job when it is answered early).
     #[cfg(feature = "data-path")]
     quota_hold: Option<super::bench_ack::QuotaHold>,
-    /// S4.6 slice 3: the writer lock the holder's PUT publishes under (`Guard::WriterLockHeld`), from the admission
-    /// whose fingerprint-matched token the handler opened; `None` for an unlocked PUT (`Guard::NoWriterLock`).
+    /// S4.6 slice 3: the writer lock the holder's PUT publishes under (`Guard::WriterLockHeld`; S5.12 step 2b: or its
+    /// part commits under), from the admission whose fingerprint-matched token the handler opened; `None` for an
+    /// unlocked PUT or a token-less part (`Guard::NoWriterLock`).
     writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]); its token says the
     /// early answer's publication is `publish_settled` (C1), so the answer may carry a T1 carried ref.
@@ -952,6 +953,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 declared_len: Some(declared_len),
                 generation: generation.as_bytes().to_vec(),
                 checksum_alg,
+                // S5.12 step 2b: never kept here; the part's writer is the admission's opened holding (`writer`)
+                lock_token: Vec::new(),
             },
         });
         // SEAM-05 INV-IO-54: the PUT generation is adopted from PutTarget.generation; storage mints none. A part's is
@@ -2338,12 +2341,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
                 job: None,
+                backup: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
                 // a part commit publishes no version (G11 runs at Complete); unused by `commit_part`
                 retention: RetentionJudgement::InTransaction(None),
-                // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
-                writer: None,
+                // S5.12 step 2b (SEAM-06 §3.9): the holder's part, its opened token's holding (`commit_part` admits it only
+                // under that exact holding); None for a token-less part, which a held lock refuses
+                writer: self.writer,
                 // S4.12 B1, S4.12b B2: a coded part commits every stripe's descriptor and parity rows with its part row,
                 // or (over one page) with the leaf page of the stripe's last data record
                 ec: ready.ec(),
@@ -2473,6 +2478,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             metering_event_id: None,
             gate: publish_gate,
             job: None,
+            backup: None,
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
@@ -2874,7 +2880,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.outcome == Outcome::Pending
             && quota_ok
             && part_ok
-            // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
+            // S4.6 slice 3: the holder's PUT (S5.12 step 2b: or part) is never answered before its guarded publication
+            // or part commit (two-sync): the ordered, answered part path carries no holding
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             // SEAM-05 INV-IO-01: (S4.7 folder ACL slice B) a pinned PUT is never answered before the W6 transaction that

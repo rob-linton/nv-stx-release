@@ -1581,6 +1581,45 @@ impl Bed {
         handle_admin(self.store.as_mut().unwrap(), verified, rotation)
     }
 
+    /// [`Bed::rotate`] carrying the `RequestDedup` identity of `request_id` and `body` (as `verify_admin_request`
+    /// binds it).
+    fn rotate_dedup(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        request_id: u8,
+        body: &[u8],
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let d = super::verify::admin_dedup(&id16(request_id), 0x0220, body).unwrap();
+        let verified =
+            VerifiedAdminRequest::seal(ctx.clone(), RotateOp { key_id: kid }, u64::MAX, nonce)
+                .with_dedup(d);
+        handle_admin(self.store.as_mut().unwrap(), verified, &fresh_software)
+    }
+
+    /// [`Bed::revoke`] carrying the `RequestDedup` identity of `request_id` and `body`.
+    fn revoke_dedup(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+        request_id: u8,
+        body: &[u8],
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RevokeOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            reason: RevocationReason::KeyCompromised,
+        };
+        let d = super::verify::admin_dedup(&id16(request_id), 0x0222, body).unwrap();
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce).with_dedup(d);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
     /// v`n` of `kid` in `scope`, or `None` when the store holds no such version.
     fn rec_opt(&self, scope: NamespaceScope, kid: KeyId, n: u64) -> Option<KeyVersionRecord> {
         self.store()
@@ -1929,6 +1968,72 @@ fn inproc_rotate_a_key_admin_rotates_and_the_old_version_is_decrypt_only() {
         bed.rec_in(scope_b(), kid_b(), 2).state,
         KeyVersionState::Active
     );
+}
+
+/// SEAM-22 §3.10 `RequestDedup` on the admin path (S4.14, family 0x22): a rotate retried with the same `request_id`
+/// and op body answers the rotation it committed and adds no version; the same ID with another body is
+/// `KMS_STATE_CONFLICT` and changes nothing; a fresh ID rotates again. A revoke retried likewise answers its
+/// `RevocationSeq` and commits no second revocation record (a revoke without the ID is refused: v4 is no longer
+/// `Active` or `DecryptOnly`). The store's record check opens the rows.
+#[test]
+fn inproc_admin_dedup_a_retried_rotate_or_revoke_answers_what_it_committed() {
+    let mut bed = Bed::new("admin-dedup");
+    let ctx = bed.ctx(requester(), 3, T0);
+    let rotated = AdminOutcome::Rotated {
+        active: kref(scope_a(), kid_a(), 4),
+        previous: v(3),
+    };
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r1").unwrap(),
+        rotated
+    );
+    // the retry: same ID, same body -> the committed answer, no v5
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r1").unwrap(),
+        rotated
+    );
+    assert_eq!(bed.rec_opt(scope_a(), kid_a(), 5), None);
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    // the same ID with another body: a conflict, nothing written
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x71, b"r2"),
+        Err(AdminRefusal::StateConflict(
+            crate::state::store::DEDUP_MISMATCH
+        ))
+    );
+    assert_eq!(bed.rec_opt(scope_a(), kid_a(), 5), None);
+    // a fresh ID is a new rotation
+    assert_eq!(
+        bed.rotate_dedup(&ctx, kid_a(), 0x72, b"r1").unwrap(),
+        AdminOutcome::Rotated {
+            active: kref(scope_a(), kid_a(), 5),
+            previous: v(4),
+        }
+    );
+    // revoke v4 (DecryptOnly now) once, then its retry answers the same RevocationSeq with no second record
+    let ctx4 = bed.ctx(requester(), 4, T0);
+    let first = bed.revoke_dedup(&ctx4, kid_a(), 4, 0x73, b"k1").unwrap();
+    let AdminOutcome::Revoked { revocation_seq } = first.clone() else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        bed.revoke_dedup(&ctx4, kid_a(), 4, 0x73, b"k1").unwrap(),
+        first
+    );
+    assert_eq!(bed.revocation(revocation_seq.0 + 1), None);
+    assert!(matches!(
+        bed.revoke(&ctx4, kid_a(), 4),
+        Err(AdminRefusal::StateConflict(_))
+    ));
+    // the same ID under the revoke op's digest never matches the rotate row of 0x71
+    assert_eq!(
+        bed.revoke_dedup(&ctx4, kid_a(), 5, 0x71, b"r1"),
+        Err(AdminRefusal::StateConflict(
+            crate::state::store::DEDUP_MISMATCH
+        ))
+    );
+    assert_eq!(bed.rec(5).state, KeyVersionState::Active);
+    assert!(bed.store().verify_records().unwrap() > 0);
 }
 
 /// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE rotate that follows on the same bed:

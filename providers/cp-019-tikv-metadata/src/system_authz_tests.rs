@@ -200,9 +200,16 @@ fn s58_the_subject_and_every_system_binding_are_read_with_their_revisions_and_no
     let mem = seeded();
     let before = mem.snapshot();
     let begins = mem.begins();
+    // the double's start ts is a test TSO drawn at begin (S4.18 T2-1c-2), strictly increasing: the read's snapshot_ts
+    // is the one drawn by its own transaction, so above any drawn before it
+    let drawn_before = crate::test_doubles::mem_tso();
     let f = block_on(read_system_authz(&mem, &rb_scope(SUBJECT), subject())).unwrap();
     assert_eq!(mem.begins(), begins + 1, "one transaction");
-    assert_eq!(f.snapshot_ts, 1, "the transaction's start TSO");
+    assert!(
+        f.snapshot_ts > drawn_before,
+        "the transaction's start TSO: {} after {drawn_before}",
+        f.snapshot_ts
+    );
     let p = f.principal.as_ref().unwrap();
     assert_eq!(
         (p.record.principal_id.as_slice(), p.revision),

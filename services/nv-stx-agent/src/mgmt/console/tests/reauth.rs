@@ -168,6 +168,19 @@ fn the_renew_flag_must_match_the_key_store_and_only_node_root_reaches_it() {
     );
     assert_eq!(v["state"], "active");
     let create = c.double.request_json(n);
+    // the re-authorization's 202 also shows the SHA-256 of this attempt's request nonce, never the nonce (SEAM-23
+    // §3.4.3; nv-stx3's ruling, 21 November 2026)
+    let nonce =
+        crate::mgmt::console_contact::unb64(create["request_nonce_b64"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        v["request_nonce_sha256"].as_str(),
+        Some(crate::mgmt::inventory::sha256_hex(&nonce).as_str()),
+        "{body}"
+    );
+    assert!(
+        !body.contains(create["request_nonce_b64"].as_str().unwrap()),
+        "{body}"
+    );
     assert_eq!(
         create["prior_binding"],
         serde_json::json!({

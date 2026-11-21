@@ -14,7 +14,7 @@
     clippy::arithmetic_side_effects
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -392,6 +392,27 @@ impl Flat {
                     f.s(&format!("{p}route"), &x.route);
                     f.e(&format!("{p}transport"), x.transport);
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                }
+                Some(Details::AuzSystemReadAllowed(x)) => {
+                    let p = f.m("details.auz_system_read_allowed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(n) = x.returned {
+                        f.0.push(format!("{p}returned={n}"));
+                    }
+                    // (S4.19 T1 slice 6) the namespace get's namespace; empty bytes are not written
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
+                Some(Details::AuzSystemReadDenied(x)) => {
+                    let p = f.m("details.auz_system_read_denied");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.e(&format!("{p}reason"), x.reason);
                 }
                 Some(Details::MgtSessionLoginFailed(x) | Details::MgtSessionLoginThrottled(x)) => {
                     let member = if matches!(d.details, Some(Details::MgtSessionLoginFailed(_))) {
@@ -788,6 +809,46 @@ impl Flat {
                     f.e(&format!("{p}destination_kind"), x.destination_kind);
                     f.b(&format!("{p}policy_id"), &x.policy_id);
                 }
+                Some(Details::BakCheckpointAccepted(x)) => {
+                    let p = f.m("details.bak_checkpoint_accepted");
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}vector_digest"), &x.vector_digest);
+                    f.b(&format!("{p}manifest_digest"), &x.manifest_digest);
+                    f.u(&format!("{p}bytes"), x.bytes);
+                    f.u(&format!("{p}lag_ms"), x.lag_ms);
+                }
+                Some(Details::BakCheckpointRejected(x)) => {
+                    let p = f.m("details.bak_checkpoint_rejected");
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}attempt"), u64::from(x.attempt));
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::BakCheckpointAbandoned(x)) => {
+                    let p = f.m("details.bak_checkpoint_abandoned");
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}attempt"), u64::from(x.attempt));
+                    f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::BakCheckpointOpened(x)) => {
+                    let p = f.m("details.bak_checkpoint_opened");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -818,6 +879,15 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzS3CredentialCreated(x)) => {
+                    let p = f.m("details.auz_s3_credential_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -827,6 +897,12 @@ impl Flat {
                     f.b(&format!("{p}role_id"), &x.role_id);
                     f.t(&format!("{p}first_grant"), x.first_grant);
                     f.u(&format!("{p}not_after_ns"), x.not_after_ns);
+                }
+                Some(Details::MgtNamespaceKeyRewrapStep(x)) => {
+                    let p = f.m("details.mgt_namespace_key_rewrap_step");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}key_id"), &x.key_id);
+                    f.u(&format!("{p}to_version"), x.to_version);
                 }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
@@ -844,6 +920,16 @@ impl Flat {
                     f.u(&format!("{p}max_hits"), x.max_hits);
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
+                }
+                Some(Details::MgtBucketIntegrityUpdated(x)) => {
+                    let p = f.m("details.mgt_bucket_integrity_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.t(&format!("{p}require_whole_sha256"), x.require_whole_sha256);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::MgtSystemIngressGroupUpdated(x)) => {
                     let p = f.m("details.mgt_system_ingress_group_updated");
@@ -897,6 +983,18 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                    // q163 = B: LIST_EXPIRED's buckets, every-bucket flag and key range
+                    f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
+                    f.t(&format!("{p}expired_all"), x.expired_all);
+                    f.e(&format!("{p}key_range"), x.key_range);
+                }
+                Some(Details::AdmBudgetGrantIssued(x)) => {
+                    let p = f.m("details.adm_budget_grant_issued");
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}grant_id"), &x.grant_id);
+                    f.u(&format!("{p}grant_generation"), x.grant_generation);
+                    f.b(&format!("{p}actor"), &x.actor);
                 }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
@@ -1217,6 +1315,132 @@ fn ct_tel_60_withdrawn_by_absent_or_another_commit() {
     }
 }
 
+/// CT-TEL-60 (S4.18 T2-1b; nv-stx3's R35 ruling): the three `bak.checkpoint.*` members. ALLOW: each golden encodes to
+/// its own bytes. DENY: each refusal vector, pinned by name so dropping it from the reference and the file together
+/// turns this red, is refused by decode, and the same mutation of its golden is refused by encode, with one reason.
+#[test]
+fn ct_tel_60_bak_checkpoint_details() {
+    let v = vectors();
+    let event = |name: &str| -> AuditEvent {
+        let c = v.get(name).unwrap_or_else(|| panic!("no vector {name}"));
+        assert!(!is_refusal(c), "{name}: a golden");
+        let d = decode(&c.bytes).unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
+        assert_eq!(
+            encode(d.event()).as_deref(),
+            Ok(c.bytes.as_slice()),
+            "{name}: encodes"
+        );
+        d.event().clone()
+    };
+    fn details(e: &mut AuditEvent) -> &mut Details {
+        e.details.as_mut().and_then(|d| d.details.as_mut()).unwrap()
+    }
+    type Mutate = fn(&mut Details);
+    let cases: [(&str, &str, &str, Mutate); 8] = [
+        (
+            "refuse-bak-checkpoint-accepted-zero-id",
+            "kind-bak-checkpoint-accepted",
+            "Invalid(details.checkpoint_id)",
+            |d| {
+                if let Details::BakCheckpointAccepted(m) = d {
+                    m.checkpoint_id = vec![0; 16];
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-accepted-kind-0",
+            "kind-bak-checkpoint-accepted",
+            "Invalid(details.kind)",
+            |d| {
+                if let Details::BakCheckpointAccepted(m) = d {
+                    m.kind = 0;
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-accepted-barrier-0",
+            "kind-bak-checkpoint-accepted",
+            "Invalid(details.barrier_ts)",
+            |d| {
+                if let Details::BakCheckpointAccepted(m) = d {
+                    m.barrier_ts = 0;
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-accepted-short-vector-digest",
+            "kind-bak-checkpoint-accepted",
+            "Invalid(details.vector_digest)",
+            |d| {
+                if let Details::BakCheckpointAccepted(m) = d {
+                    m.vector_digest.truncate(31);
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-rejected-attempt-0",
+            "kind-bak-checkpoint-rejected",
+            "Invalid(details.attempt)",
+            |d| {
+                if let Details::BakCheckpointRejected(m) = d {
+                    m.attempt = 0;
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-rejected-lowercase-code",
+            "kind-bak-checkpoint-rejected",
+            "Invalid(details.code)",
+            |d| {
+                if let Details::BakCheckpointRejected(m) = d {
+                    m.code = m.code.to_ascii_lowercase();
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-abandoned-seq-0",
+            "kind-bak-checkpoint-abandoned",
+            "Invalid(details.seq)",
+            |d| {
+                if let Details::BakCheckpointAbandoned(m) = d {
+                    m.seq = 0;
+                }
+            },
+        ),
+        (
+            "refuse-bak-checkpoint-abandoned-zero-policy",
+            "kind-bak-checkpoint-abandoned",
+            "Invalid(details.policy_id)",
+            |d| {
+                if let Details::BakCheckpointAbandoned(m) = d {
+                    m.policy_id = vec![0; 16];
+                }
+            },
+        ),
+    ];
+    for (name, pair, reason, mutate) in cases {
+        let c = v
+            .get(name)
+            .unwrap_or_else(|| panic!("{name}: missing from the vectors"));
+        assert!(is_refusal(c), "{name}: a refusal");
+        assert_eq!(c.expect[1], format!("pair={pair}"), "{name}: its pair");
+        assert_eq!(
+            decode(&c.bytes).err().map(|e| e.reason()),
+            Some(reason.to_owned()),
+            "{name}: decode"
+        );
+        let mut e = event(pair);
+        let before = details(&mut e).clone();
+        mutate(details(&mut e));
+        assert_ne!(*details(&mut e), before, "{name}: the mutation applied");
+        assert_eq!(
+            encode(&e).err().map(|e| e.reason()),
+            Some(reason.to_owned()),
+            "{name}: encode"
+        );
+    }
+}
+
 /// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes
 /// byte for byte (Q3: only canonical bytes decode, so no golden can be lossy), one golden per stream kind.
 #[test]
@@ -1509,4 +1733,47 @@ fn ct_tel_60_registry_rows_and_unknown_rendering() {
             .iter()
             .all(|(c, _)| kinds::lookup(*c).is_none())
     );
+}
+
+/// INV-TEL-54: the generated `AuditDetails` oneof tag list (from the registry) and the hand-written `Details` variants
+/// are the same set. The variant tags are read from `proto.rs` itself and must equal the registry's published envelope
+/// members; each such code must then decode as a member and re-encode to the same bytes. A tag missing from the list
+/// decodes as an unknown field (member dropped), and a listed tag without a variant panics in the derived merge.
+#[test]
+fn ct_tel_60_details_oneof_tags_equal_variants() {
+    use prost::Message as _;
+    let published: BTreeSet<u32> = kinds::KINDS
+        .iter()
+        .filter(|k| k.details_in_envelope())
+        .map(|k| k.code)
+        .collect();
+    let src = include_str!("../src/audit/proto.rs");
+    let module = src.split_once("pub mod audit_details {").unwrap().1;
+    let module = module.split_once("\n}\n").unwrap().0;
+    let variants: BTreeSet<u32> = module
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#[prost(message, tag = \""))
+        .map(|r| r.split_once('"').unwrap().0.parse().unwrap())
+        .collect();
+    assert!(!variants.is_empty());
+    assert_eq!(
+        variants, published,
+        "Details variants vs registry envelope members"
+    );
+    for code in &published {
+        let mut bytes = vec![];
+        prost::encoding::encode_key(
+            *code,
+            prost::encoding::WireType::LengthDelimited,
+            &mut bytes,
+        );
+        bytes.push(0);
+        let d = proto::AuditDetails::decode(bytes.as_slice()).unwrap();
+        assert!(
+            d.details.is_some(),
+            "{}: no member decoded",
+            KindName(*code)
+        );
+        assert_eq!(d.encode_to_vec(), bytes, "{}: re-encode", KindName(*code));
+    }
 }

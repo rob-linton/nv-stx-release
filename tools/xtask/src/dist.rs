@@ -86,8 +86,22 @@ pub fn shipped_graph_findings(package: &str, example: bool, nodes: &[Node]) -> V
 /// The one artifact whose graph may resolve `nv-stx-extension/local-launch` (SEAM-16 §3.21).
 const LOCAL_LAUNCH_ARTIFACT: &str = "nv-stx-plugin";
 
-/// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
+/// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph of a binary dist.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
+    audit_built_graph(pkg, class, false, nodes, layers, f);
+}
+
+/// [`audit_graph`] for one dist build: `example` is a `--example` build, whose record says
+/// `artifact_kind = "example"` (INV-WS-50, never packed). An example may resolve `nv-stx-extension/local-launch`
+/// (`gate_overhead`'s required feature, the tier-U M4 harness); a binary of the same graph is still refused.
+pub fn audit_built_graph(
+    pkg: &str,
+    class: &str,
+    example: bool,
+    nodes: &[Node],
+    layers: &Layers,
+    f: &mut Findings,
+) {
     // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
     let sealed = layers.dev_only_grants();
     for n in nodes {
@@ -109,8 +123,10 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
     }
     // S4.23 task 5 L4 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 5): cargo's own resolved graph, an oracle
     // independent of check-layers' manifest closure, never holds the unsandboxed local-development launch in an
-    // artifact; nv-stx-plugin (`dev --invoke`, its own [artifacts] row) is exempt by package name
+    // artifact; nv-stx-plugin (`dev --invoke`, its own [artifacts] row) is exempt by package name, and an example
+    // build is no artifact (its `artifact_kind = "example"` record is refused by package-core and package-console)
     if pkg != LOCAL_LAUNCH_ARTIFACT
+        && !example
         && nodes
             .iter()
             .any(|n| n.name == "nv-stx-extension" && n.features.iter().any(|x| x == "local-launch"))
@@ -784,18 +800,26 @@ pub fn check_linked(bin: &str, crates: &BTreeSet<String>, layers: &Layers, f: &m
                 f.err(format!("INV-WS-09: {bin} contains code of {pkg}"));
             }
         }
-        if bin == "nv-stx-helper"
+        if let Some((_, owner)) = BIN_ARTIFACTS.iter().find(|(b, _)| *b == bin)
             && let Some(a) = &allowed
             && !a.contains(&pkg)
             && pkg != bin
-            && pkg != "nv-stx-agent"
+            && pkg != *owner
         {
             f.err(format!(
-                "INV-WS-09: nv-stx-helper contains code of {pkg}, outside its [artifacts] list"
+                "INV-WS-09: {bin} contains code of {pkg}, outside its [artifacts] list"
             ));
         }
     }
 }
+
+/// Bin targets shipped as artifacts of their own, each with its own `[artifacts]` row, and the package they are a bin
+/// of: nv-stx-helper (SEAM-01 0.53) and (S4.23 task 5 L6, nv-stx's ruling of 19 November 2026, answer 6) storage's
+/// trusted worker launcher. Their linked code is checked against that row, not their package's.
+pub(crate) const BIN_ARTIFACTS: &[(&str, &str)] = &[
+    ("nv-stx-helper", "nv-stx-agent"),
+    ("nv-stx-worker-launch", "nv-stx-storage"),
+];
 
 /// INV-WS-51: SBOM provenance of a vendored crate: the upstream repository and commit, and the registered tree
 /// digest (crates.io checksums do not exist for path packages).
@@ -1083,7 +1107,14 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
     fn graph(&mut self, nodes: &[Node]) -> Result<Vec<(String, bool)>> {
         let o = self.o;
         let mut audit = Findings::default();
-        audit_graph(&o.package, self.class, nodes, &self.layers, &mut audit);
+        audit_built_graph(
+            &o.package,
+            self.class,
+            o.example.is_some(),
+            nodes,
+            &self.layers,
+            &mut audit,
+        );
         audit_release_failpoints(&o.profile, nodes, &mut audit);
         // SEAM-01 INV-WS-09: the built graph itself, so features the caller adds are covered too (0.21). A binary
         // only: an example is never packaged (INV-WS-50) and its `normal,dev` graph may hold test-only unsafe crates.
@@ -2359,6 +2390,43 @@ mod tests {
         assert!(f.ok(), "{f:?}");
     }
 
+    /// The tier-U M4 harness (`--example gate_overhead`, `required-features = ["local-launch"]`; WP-M0-15 task 4) is
+    /// built by `offcard_build.py dist --example`, recorded `artifact_kind = "example"` and never packed (INV-WS-50:
+    /// package-core and package-console refuse that record). ALLOW: that example graph passes the local-launch check.
+    /// DENY: the same graph built as a binary is refused with the SEAM-16 §3.21 message.
+    #[test]
+    fn local_launch_allowed_in_an_example_build_refused_in_a_binary_of_the_same_graph() {
+        let nodes = [
+            n("nv-stx-extension", &["default", "local-launch"]),
+            n("nv-stx-provider-sdk", &["default"]),
+        ];
+        let built = |example: bool| {
+            let mut f = Findings::default();
+            audit_built_graph(
+                "nv-stx-extension",
+                "card",
+                example,
+                &nodes,
+                &layers(),
+                &mut f,
+            );
+            f
+        };
+        let f = built(true);
+        assert!(f.ok(), "ALLOW --example gate_overhead: {f:?}");
+        let f = built(false);
+        assert!(
+            f.has(
+                "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of nv-stx-extension"
+            ),
+            "DENY the same graph as a binary: {f:?}"
+        );
+        // and `audit_graph`, every other caller's binary audit, still refuses it
+        let mut f = Findings::default();
+        audit_graph("nv-stx-extension", "card", &nodes, &layers(), &mut f);
+        assert!(!f.ok(), "{f:?}");
+    }
+
     /// Option (A) left the bench flag (XO, 9 November 2026): storage's data path (`bed-config-source`, the bed build
     /// dist makes) enables the OBJECT_META codec, its CP-014 scan, object-io's commit lane and the kernel's recovery
     /// mint, and that build passes the artifact audit (PRESERVE). The old bench names are declared nowhere, and the
@@ -2928,5 +2996,38 @@ mod tests {
             "the main binary's or the library's call does not count for the helper: {f:?}"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// S4.23 task 5 L6 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 6): storage's trusted worker launcher is
+    /// checked on its linked code against its own `[artifacts]` row. ALLOW: the launcher module, the slot pool, its own
+    /// crate and storage's. DENY: code of a crate outside the row (object-io, the kernel).
+    #[test]
+    fn s423_l6_the_worker_launcher_links_only_its_own_artifacts_row() {
+        let l = layers();
+        assert!(l.artifacts.contains_key("nv-stx-worker-launch"), "the row");
+        let linked = |names: &[&str]| {
+            let crates: BTreeSet<String> = names.iter().map(|s| (*s).to_owned()).collect();
+            let mut f = Findings::default();
+            check_linked("nv-stx-worker-launch", &crates, &l, &mut f);
+            f
+        };
+        let f = linked(&[
+            "nv_stx_worker_launch",
+            "nv_stx_storage",
+            "nv_stx_extension",
+            "nv_stx_config",
+            "nv_stx_cp_019_tikv_metadata",
+        ]);
+        assert!(f.ok(), "{f:?}");
+        for foreign in ["nv_stx_object_io", "nv_stx_kernel"] {
+            let f = linked(&["nv_stx_worker_launch", "nv_stx_extension", foreign]);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-09: nv-stx-worker-launch contains code of {}",
+                    foreign.replace('_', "-")
+                )),
+                "{foreign}: {f:?}"
+            );
+        }
     }
 }

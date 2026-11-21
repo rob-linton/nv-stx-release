@@ -1954,6 +1954,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
@@ -2115,6 +2116,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
@@ -2142,6 +2144,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             ..publish_req(&ctx, &small, &r, &v)
         },

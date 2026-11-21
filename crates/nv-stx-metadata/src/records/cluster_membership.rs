@@ -27,7 +27,16 @@
 //!   windowless acks ([`Member::pending_buckets`], or [`Member::pending_all`] past [`PENDING_BUCKETS_MAX`]), under a
 //!   floor of at least [`PENDING_LIST_PROTOCOL`]. Only the member's own [`with_pending_bucket`] grows it (CP-019's
 //!   `add_pending_bucket`); a release keeps it on the Fenced entry; every other builder carries it unchanged; a
-//!   Removed tombstone lists nothing. Nothing in production writes it yet (C2).
+//!   Removed tombstone lists nothing. C2: storage lists a bucket before its first windowless ack in it; the own-entry
+//!   rule keeps the own list insert-only (it may only be emptied, after a reconcile or with the flag), a member raises
+//!   the floor only once every member that may hold an ack runs at least the new floor, and a Fenced entry that still
+//!   lists is never removed ([`REMOVE_UNBLOCKS_LISTED_FENCED`]).
+//! - **List expiry** ([`expired_list_record`], [`check_list_expiry`]; operator ruling q163 = B, 20 November 2026): the
+//!   second non-own transition, run only by CP-019's `expire_fenced_list`. Once a Fenced member that still lists stays
+//!   absent for storage's `membership.unblock_after_ms` (default 24 h), another, Active member clears that entry's
+//!   `pending_buckets` and `pending_all` and nothing else, with one audit record naming every bucket: the listed buckets
+//!   serve again with no operator step, and writes that reached only the dead disk read as their older version (the
+//!   q90 single-copy risk the operator accepted). After it the entry lists nothing, so a remove is no longer refused.
 //!
 //! Access: CP-019's `cluster_membership` / `put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
@@ -63,6 +72,13 @@ pub const WINDOWLESS_PROTOCOL: u32 = 2;
 pub const PENDING_LIST_PROTOCOL: u32 = 3;
 /// q162 C: the most buckets one entry lists; past it the entry sets [`Member::pending_all`] instead.
 pub const PENDING_BUCKETS_MAX: usize = 256;
+/// q162 C2 (C1 review M2): whether an administrator's remove of a Fenced entry that still lists pending buckets (or
+/// `pending_all`) is allowed, which would clear the list and so unblock those buckets on every member. `false` (kept by
+/// the operator's ruling q163 = B): refused ([`AdminStep::StillListed`]). The listed buckets stay read-refused
+/// (retryable) until the member returns, reconciles and empties its list itself, or until the list expires
+/// automatically, with its audit record, after storage's `membership.unblock_after_ms` ([`expired_list_record`]). A
+/// Fenced entry with no list (an expired one too) is removed as before.
+pub const REMOVE_UNBLOCKS_LISTED_FENCED: bool = false;
 
 /// One member's state (design §3 M2 `InstanceMembership`). 0 is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -222,6 +238,23 @@ impl ClusterMembership {
     #[must_use]
     pub fn member(&self, node: &[u8; 16]) -> Option<&Member> {
         self.members.iter().find(|m| m.node.as_slice() == node)
+    }
+
+    /// q163 (C2 implements B instead of the q162 A default, 20 Nov 2026): whether `node`'s entry declares windowless
+    /// acks that no pending bucket list covers, so q162 option A's release refusal still holds for it: flagged, and the
+    /// record's `protocol_floor` or the entry's protocol is below [`PENDING_LIST_PROTOCOL`], or the entry lists
+    /// nothing. A flagged entry that lists (a bucket list or `pending_all`) under floor 3 may be released: its list
+    /// keeps the buckets refused on the other members. Floor-mixed: a member flagged while the floor was 2 lists
+    /// nothing for the rest of that flag period, so a later floor raise alone never makes it releasable (its list stays
+    /// empty). The same answer as the peer gate's "unprotected" member (storage `membership::peer_verdict`).
+    #[must_use]
+    pub fn windowless_unlisted(&self, node: &[u8; 16]) -> bool {
+        self.member(node).is_some_and(|m| {
+            m.windowless_acks
+                && (self.protocol_floor < PENDING_LIST_PROTOCOL
+                    || m.protocol < PENDING_LIST_PROTOCOL
+                    || !m.lists_pending())
+        })
     }
 }
 
@@ -444,9 +477,10 @@ pub fn check_own_change(
         }
         return Ok(());
     };
-    // M8: no member redefines the cluster's epoch or protocol floor through its own entry
+    // M8: no member redefines the cluster's epoch or protocol floor through its own entry; q162 C2 (L2): except the floor
+    // raise, once every member that may hold an ack runs at least the new floor
     if old.cluster_epoch != new.cluster_epoch
-        || old.protocol_floor != new.protocol_floor
+        || (old.protocol_floor != new.protocol_floor && !floor_raise_ok(old, new, writer))
         || old.created_on_empty != new.created_on_empty
     {
         return Err(deny("a cluster-wide field changed"));
@@ -510,6 +544,13 @@ pub fn check_own_change(
             ));
         }
     }
+    // q162 C2 (C1 review L1): the own pending list is insert-only; it is only ever emptied whole (the post-reconcile
+    // rewrite, or with the flag)
+    if now.lists_pending() && !was.is_none_or(|w| list_grows(w, now)) {
+        return Err(deny(
+            "the writer shrank or replaced its own pending bucket list",
+        ));
+    }
     // SEAM-03 INV-MD-16: (S6.23 M9-2b) a drain is the administrator's, with its epoch bump; the node only keeps it
     // across a restart and finishes it, never starts or undoes it
     let was_state = was.map(|m| m.member_state());
@@ -530,6 +571,36 @@ pub fn check_own_change(
     }
 }
 
+/// q162 C2 (C1 review L1, pure): whether `now`'s pending list keeps every bucket `was` listed: `pending_all` kept, or
+/// set (the overflow), or every listed bucket still listed.
+fn list_grows(was: &Member, now: &Member) -> bool {
+    if now.pending_all {
+        return true;
+    }
+    !was.pending_all
+        && was.pending_buckets.iter().all(|b| {
+            now.pending_buckets
+                .binary_search_by(|n| n.as_slice().cmp(b.as_slice()))
+                .is_ok()
+        })
+}
+
+/// q162 C2 (C1 review L2, the SEAM-11 co-owner's floor condition; pure): whether `writer`'s write of `new` over `old` may
+/// raise the record's `protocol_floor`: only up, the writer's own entry in `new` at least at the new floor, and every
+/// member of `new` that may hold an ack ([`releasable`]: Joining, Active, Draining, Declared-seeded) too, so no binary
+/// that would drop a field the new floor allows is left to write the record (each refuses a floor above its protocol).
+#[must_use]
+pub fn floor_raise_ok(old: &ClusterMembership, new: &ClusterMembership, writer: &[u8; 16]) -> bool {
+    let floor = new.protocol_floor;
+    floor > old.protocol_floor
+        && new.member(writer).is_some_and(|m| m.protocol >= floor)
+        && new
+            .members
+            .iter()
+            .filter(|m| releasable(m.member_state()))
+            .all(|m| m.protocol >= floor)
+}
+
 /// A state whose member may hold a one-sync ack, and so may be released (S6.23 M6a): Joining, Active, Draining or
 /// Declared-seeded.
 #[must_use]
@@ -547,7 +618,8 @@ pub fn releasable(s: MemberState) -> bool {
 /// row, 0 when it has none), its `instance_generation` raised to `fenced_at` when lower (a body rule), node and protocol
 /// kept; and the cluster epoch + 1 (M8: a fence changes allocation eligibility). `None` when `victim` has no entry or
 /// one in a state that is not [`releasable`], or at epoch overflow. q162 C: the victim's `windowless_acks`,
-/// `pending_buckets` and `pending_all` are kept (its listed buckets stay refused until it returns).
+/// `pending_buckets` and `pending_all` are kept (its listed buckets stay refused until it returns, or until the list
+/// expires, [`expired_list_record`]).
 #[must_use]
 pub fn released_record(
     old: &ClusterMembership,
@@ -605,6 +677,64 @@ pub fn check_release(
     Ok(())
 }
 
+/// q163 = B (pure): `old` with the pending bucket list of `victim`'s Fenced entry expired: its `pending_buckets` and
+/// `pending_all` cleared, and nothing else (no other entry, not its state, generations, protocol or windowless flag,
+/// and no cluster-wide field; the epoch is unchanged: a Fenced member already lost its allocation eligibility at its
+/// release). `None` when `victim` has no entry, or one that is not Fenced or lists nothing: a list expires at most once
+/// per listing, so a retry finds nothing to expire.
+#[must_use]
+pub fn expired_list_record(
+    old: &ClusterMembership,
+    victim: &[u8; 16],
+) -> Option<ClusterMembership> {
+    let mut next = old.clone();
+    let m = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == victim)?;
+    if m.member_state() != MemberState::Fenced || !m.lists_pending() {
+        return None;
+    }
+    m.pending_buckets.clear();
+    m.pending_all = false;
+    Some(next)
+}
+
+/// q163 = B, M8's second non-own transition (security): whether `writer` may replace `old` with `new` as the expiry of
+/// `victim`'s pending bucket list. Allowed only when the writer is another member whose own entry is Active (a joined
+/// survivor that passed the Active check, never a Joining, Fenced or declared one), and `new` is exactly
+/// [`expired_list_record`] of `old` for `victim`.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
+pub fn check_list_expiry(
+    old: &ClusterMembership,
+    new: &ClusterMembership,
+    writer: &[u8; 16],
+    victim: &[u8; 16],
+) -> Result<(), MdCodecError> {
+    let deny = MdCodecError::ScopeViolation;
+    if writer.iter().all(|b| *b == 0) || writer == victim {
+        return Err(deny(
+            "a list expiry by a zero writer or by the victim itself",
+        ));
+    }
+    if !old
+        .member(writer)
+        .is_some_and(|m| m.member_state() == MemberState::Active)
+    {
+        return Err(deny(
+            "a list expiry by a writer that is not an Active member",
+        ));
+    }
+    if expired_list_record(old, victim).as_ref() != Some(new) {
+        return Err(deny(
+            "a list expiry clears only a Fenced entry's pending bucket list",
+        ));
+    }
+    Ok(())
+}
+
 /// S6.23 M9-2b: the management operation on one node's entry (the registry rows `system.membership.members.declare`,
 /// `.drain` and `.remove`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -631,6 +761,10 @@ pub enum AdminStep {
     /// Drain (the SEAM-11 guard, R28 (e)): `node` is the record's last Active member, so draining it would leave the
     /// cluster with none: refused.
     LastActive,
+    /// Remove (q162 C2, [`REMOVE_UNBLOCKS_LISTED_FENCED`] off): `node`'s entry is Fenced and still lists pending
+    /// buckets (or `pending_all`): refused, so its listed buckets stay read-refused until it returns or its list
+    /// expires (q163 = B, [`expired_list_record`]); after either, the remove is allowed.
+    StillListed,
 }
 
 impl Member {
@@ -711,13 +845,24 @@ pub fn drained_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> Admin
 /// list: the body rules), the cluster
 /// epoch unchanged (eligibility already changed at Draining or Fenced; a DeclaredApi entry never had any). Removed is
 /// `Unchanged`; no record or no entry is `Absent`; Active, Joining, Draining and DeclaredSeeded (UNKNOWN: it may be a
-/// process from before the protocol) are `OtherState`.
+/// process from before the protocol) are `OtherState`. q162 C2: a Fenced entry that still lists pending buckets is
+/// `StillListed` while [`REMOVE_UNBLOCKS_LISTED_FENCED`] is off (the default, kept by q163 = B: the list expires on its
+/// own after `membership.unblock_after_ms`, audited, and the remove is allowed from then on).
 #[must_use]
 pub fn removed_record(old: Option<&ClusterMembership>, node: &[u8; 16]) -> AdminStep {
     let Some(old) = old else {
         return AdminStep::Absent;
     };
-    match old.member(node).map(Member::member_state) {
+    let entry = old.member(node);
+    // q162 C2 (C1 review M2): a released member's kept list is where its acked, unpublished writes are; removing it
+    // would unblock those buckets on every member with no record of the loss (q163 = B: only the audited list expiry
+    // unblocks them, after its timeout)
+    if !REMOVE_UNBLOCKS_LISTED_FENCED
+        && entry.is_some_and(|m| m.member_state() == MemberState::Fenced && m.lists_pending())
+    {
+        return AdminStep::StillListed;
+    }
+    match entry.map(Member::member_state) {
         None => AdminStep::Absent,
         Some(MemberState::Removed) => AdminStep::Unchanged,
         Some(MemberState::Drained | MemberState::Fenced | MemberState::DeclaredApi) => {
@@ -2254,14 +2399,20 @@ mod tests {
         assert_eq!(drn.members[1].pending_buckets, y.pending_buckets);
         assert_eq!(drn.members[2], z_all);
         drn.check().unwrap();
-        // remove of the Fenced Y: its own list cleared (a tombstone lists nothing), Z's kept
-        let AdminStep::Write(rem) = removed_record(Some(&rel), &Y) else {
+        // q162 C2 (M2): the remove of the Fenced, still-listing Y is refused (the default policy); once its list is
+        // empty (it returned and reconciled, then was released again with nothing listed) it is removed, Z's kept
+        const { assert!(!REMOVE_UNBLOCKS_LISTED_FENCED) };
+        assert_eq!(removed_record(Some(&rel), &Y), AdminStep::StillListed);
+        assert!(check_admin_change(Some(&rel), &rel, AdminOp::Remove, &Y).is_err());
+        let mut unlisted = rel.clone();
+        unlisted.members[1].pending_buckets.clear();
+        let AdminStep::Write(rem) = removed_record(Some(&unlisted), &Y) else {
             panic!("a remove writes")
         };
         assert!(!rem.members[1].lists_pending());
         assert_eq!(rem.members[2], z_all);
         rem.check().unwrap();
-        check_admin_change(Some(&rel), &rem, AdminOp::Remove, &Y).unwrap();
+        check_admin_change(Some(&unlisted), &rem, AdminOp::Remove, &Y).unwrap();
         // DENY: X changing Y's list, either way
         for edit in [
             (|r: &mut ClusterMembership| r.members[1].pending_buckets.truncate(1))
@@ -2272,6 +2423,200 @@ mod tests {
             let mut new = old.clone();
             edit(&mut new);
             assert!(denied(Some(&old), &new, X));
+        }
+    }
+
+    /// q162 C2 (C1 review L1), the own-entry rule on the writer's own list. DENY: shrinking it to a non-empty subset,
+    /// replacing a bucket, dropping `pending_all` for a list. ALLOW: an insert, the overflow to `pending_all`, the
+    /// clear to empty with the flag kept (the post-reconcile rewrite) and with the flag (the flag clear), a rejoin that
+    /// carries the Fenced entry's list.
+    #[test]
+    fn q162_c2_the_own_list_is_insert_only_except_the_clear() {
+        let x = |s: MemberState| windowless(in_state(joining(X, 2), s));
+        let old = at_floor(
+            3,
+            vec![listing(x(MemberState::Active), &[2, 5]), Member::seeded(Y)],
+        );
+        let with = |f: fn(&mut Member)| {
+            let mut r = old.clone();
+            f(&mut r.members[0]);
+            r
+        };
+        for (what, new) in [
+            ("shrink", with(|m| m.pending_buckets.truncate(1))),
+            (
+                "replace",
+                with(|m| m.pending_buckets[1] = bucket(6).to_vec()),
+            ),
+        ] {
+            new.check().unwrap();
+            assert!(denied(Some(&old), &new, X), "{what}");
+        }
+        let all = with(|m| {
+            m.pending_buckets.clear();
+            m.pending_all = true;
+        });
+        let mut down = all.clone();
+        down.members[0].pending_all = false;
+        down.members[0].pending_buckets = vec![bucket(2).to_vec()];
+        assert!(
+            denied(Some(&all), &down, X),
+            "pending_all dropped for a list"
+        );
+        for (what, new) in [
+            (
+                "insert",
+                with(|m| m.pending_buckets.insert(1, bucket(3).to_vec())),
+            ),
+            ("overflow", all.clone()),
+            ("clear, flag kept", with(|m| m.pending_buckets.clear())),
+            (
+                "clear with the flag",
+                with(|m| {
+                    m.pending_buckets.clear();
+                    m.windowless_acks = false;
+                }),
+            ),
+        ] {
+            new.check().unwrap();
+            check_own_change(Some(&old), &new, &X).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        }
+        check_own_change(Some(&all), &all.clone(), &X).unwrap();
+        // a rejoin over the Fenced entry carries its list
+        let fenced = released_record(&old, &X, 2).unwrap();
+        let mut rejoin = fenced.clone();
+        rejoin.members[0] = listing(x(MemberState::Joining), &[2, 5]);
+        rejoin.members[0].instance_generation = 3;
+        check_own_change(Some(&fenced), &rejoin, &X).unwrap();
+        rejoin.members[0].pending_buckets.truncate(1);
+        assert!(
+            denied(Some(&fenced), &rejoin, X),
+            "a rejoin dropping a bucket"
+        );
+    }
+
+    /// q162 C2 (C1 review L2), the floor raise. ALLOW: a writer raises the floor to its own protocol when every member
+    /// that may hold an ack runs at least it (a Fenced, Drained, Removed or DeclaredApi member does not count). DENY: a
+    /// Declared-seeded member (protocol 0), a Joining or Active member below the new floor, the writer below it, a
+    /// lowered floor, and a raise by another member's entry change.
+    #[test]
+    fn q162_c2_the_floor_is_raised_only_when_every_ack_member_runs_it() {
+        let at = |m: Member, p: u32| Member { protocol: p, ..m };
+        let x = at(joining(X, 2), 3);
+        let y = at(in_state(joining(Y, 4), MemberState::Active), 3);
+        let raise = |members: Vec<Member>| (at_floor(2, members.clone()), at_floor(3, members));
+        let (old, new) = raise(vec![x.clone(), y.clone()]);
+        check_own_change(Some(&old), &new, &X).unwrap();
+        let fenced_z = Member {
+            state: MemberState::Fenced as i32,
+            protocol: 2,
+            fenced_at_generation: 1,
+            instance_generation: 1,
+            ..Member::seeded(Z)
+        };
+        let (old, new) = raise(vec![x.clone(), fenced_z, Member::declared_api([0x5B; 16])]);
+        check_own_change(Some(&old), &new, &X).unwrap();
+        for (what, members) in [
+            ("a seeded member", vec![x.clone(), Member::seeded(Y)]),
+            ("an Active member at 2", vec![x.clone(), at(y.clone(), 2)]),
+            ("the writer at 2", vec![at(x.clone(), 2), y.clone()]),
+        ] {
+            let (old, new) = raise(members);
+            assert!(denied(Some(&old), &new, X), "{what}");
+        }
+        let (high, low) = (at_floor(3, vec![x.clone()]), at_floor(2, vec![x.clone()]));
+        assert!(denied(Some(&high), &low, X), "a lowered floor");
+        assert!(!floor_raise_ok(&high, &low, &X));
+        // the raise rides on the writer's own write only: X raising it while changing Y's entry stays refused
+        let (old, mut new) = raise(vec![x, y]);
+        new.members[1].instance_generation = 9;
+        assert!(denied(Some(&old), &new, X));
+    }
+
+    /// q163 = B, the list expiry (M8's second non-own transition). ALLOW: an Active X expires the Fenced Y's list (and
+    /// the Fenced Z's `pending_all`): only that entry's list and `pending_all` cleared, its flag, state, generations and
+    /// every other entry and cluster-wide field kept, the body rules hold, and a remove of Y is then allowed. DENY: a
+    /// second expiry finds nothing (`None`: once per listing), and so do an unlisted Fenced entry and a listing entry
+    /// that is not Fenced; `check_list_expiry` refuses a writer that is Joining, Fenced, the victim itself or zero, a
+    /// write that also changes another field, and the expiry of a running member's list.
+    #[test]
+    fn q163_b_a_fenced_list_expires_once_and_only_by_an_active_member() {
+        let x = in_state(joining(X, 2), MemberState::Active);
+        let y = listing(in_state(joining(Y, 4), MemberState::Active), &[1, 3]);
+        let z = Member {
+            pending_all: true,
+            ..windowless(in_state(joining(Z, 5), MemberState::Joining))
+        };
+        let live = at_floor(3, vec![x.clone(), y.clone(), z.clone()]);
+        let rel = released_record(&released_record(&live, &Y, 4).unwrap(), &Z, 5).unwrap();
+        rel.check().unwrap();
+        assert_eq!(removed_record(Some(&rel), &Y), AdminStep::StillListed);
+        // ALLOW
+        let exp = expired_list_record(&rel, &Y).unwrap();
+        check_list_expiry(&rel, &exp, &X, &Y).unwrap();
+        exp.check().unwrap();
+        let (was, now) = (rel.member(&Y).unwrap(), exp.member(&Y).unwrap());
+        assert!(!now.lists_pending());
+        assert_eq!(
+            Member {
+                pending_buckets: Vec::new(),
+                pending_all: false,
+                ..was.clone()
+            },
+            *now,
+            "only the list is cleared"
+        );
+        assert!(now.windowless_acks && now.member_state() == MemberState::Fenced);
+        assert_eq!(
+            (exp.cluster_epoch, exp.protocol_floor, exp.created_on_empty),
+            (rel.cluster_epoch, rel.protocol_floor, rel.created_on_empty)
+        );
+        assert_eq!(
+            (&exp.members[0], &exp.members[2]),
+            (&rel.members[0], &rel.members[2])
+        );
+        assert!(matches!(
+            removed_record(Some(&exp), &Y),
+            AdminStep::Write(_)
+        ));
+        let exp_z = expired_list_record(&rel, &Z).unwrap();
+        check_list_expiry(&rel, &exp_z, &X, &Z).unwrap();
+        assert!(!exp_z.member(&Z).unwrap().pending_all);
+        // DENY: once per listing; an unlisted Fenced entry; a listing running entry; an absent node
+        assert_eq!(expired_list_record(&exp, &Y), None);
+        assert_eq!(expired_list_record(&live, &Y), None);
+        assert_eq!(expired_list_record(&rel, &[0x77; 16]), None);
+        assert!(check_list_expiry(&exp, &exp, &X, &Y).is_err());
+        // DENY: the writer is Joining, Fenced, the victim, zero, or absent
+        let mut joining_x = rel.clone();
+        joining_x.members[0].state = MemberState::Joining as i32;
+        let exp_j = expired_list_record(&joining_x, &Y).unwrap();
+        for (what, old, new, writer) in [
+            ("a Joining writer", &joining_x, &exp_j, X),
+            ("a Fenced writer", &rel, &exp, Z),
+            ("the victim", &rel, &exp, Y),
+            ("a zero writer", &rel, &exp, [0; 16]),
+            ("an absent writer", &rel, &exp, [0x77; 16]),
+        ] {
+            assert!(
+                matches!(
+                    check_list_expiry(old, new, &writer, &Y),
+                    Err(MdCodecError::ScopeViolation(_))
+                ),
+                "{what}"
+            );
+        }
+        // DENY: anything more than the list
+        for edit in [
+            (|r: &mut ClusterMembership| r.cluster_epoch += 1) as fn(&mut ClusterMembership),
+            |r| r.members[1].windowless_acks = false,
+            |r| r.members[1].state = MemberState::Removed as i32,
+            |r| r.members[2].pending_all = false,
+            |r| r.members[0].instance_generation = 9,
+        ] {
+            let mut new = exp.clone();
+            edit(&mut new);
+            assert!(check_list_expiry(&rel, &new, &X, &Y).is_err());
         }
     }
 }

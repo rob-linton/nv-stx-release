@@ -621,6 +621,17 @@ pub(crate) enum Close {
     /// session's HELLO sent (keys 12-13); the card closed with `GOAWAY` and reconnects at once, so the console fences
     /// the sessions pinned at the old epoch on the next HELLO (SEAM-23 §3.20.1).
     ModeChanged,
+    /// Row 26r3 attempt 6 (MAJOR): the running core's facts (HELLO keys 15-16: the loaded digest, the journal's
+    /// `core_generation`) moved from what this session's HELLO sent, as a core upgrade that completes inside the session
+    /// does; the card closed with `GOAWAY` and reconnects at once, so the console plans the next upgrade from the new
+    /// generation (its `expected_core_generation` is the live HELLO's key 16), never the stale one.
+    CoreChanged,
+}
+
+/// Row 26r3 attempt 6: whether the node's core facts `now` (as [`PackageHost::core_facts`] reads them) differ from the
+/// `sent` HELLO's keys 15-16. An unreadable generation (`None`) is no change: the HELLO keeps reporting the last one.
+fn core_differs(sent: ([u8; 32], u64), now: ([u8; 32], Option<u64>)) -> bool {
+    now.0 != sent.0 || now.1.is_some_and(|g| g != sent.1)
 }
 
 impl Close {
@@ -642,6 +653,7 @@ impl Close {
             Close::Released => "released",
             Close::DataStack => "data_stack_changed",
             Close::ModeChanged => "mode_changed",
+            Close::CoreChanged => "core_changed",
         }
     }
 
@@ -817,6 +829,21 @@ pub(crate) async fn run(
             failures = 0;
             continue;
         }
+        // row 26r3 attempt 6 (MAJOR): reconnect at once so the next HELLO reports the core's new facts; the storm guard
+        // as for the mode: only while the node's facts still differ from the HELLO just sent, else the backoff below
+        if close == Close::CoreChanged
+            && packages
+                .as_deref()
+                .is_some_and(|p| core_differs((t.loaded_core, t.core_generation), p.core_facts()))
+        {
+            tracing::info!(
+                binding_generation = t.g.get(),
+                core_generation = t.core_generation,
+                "nvcc/1 channel closed to report the changed core in a new HELLO"
+            );
+            failures = 0;
+            continue;
+        }
         if close == Close::Released {
             tracing::info!(
                 binding_generation = t.g.get(),
@@ -962,6 +989,7 @@ async fn exchange(
         packages: packages.cloned(),
         data_stack: data_stack.map(|d| (Arc::clone(d), d.subscribe())),
         mode_watch: devmode.map(|d| d.subscribe()),
+        core_watch: packages.map(|p| p.subscribe_core_facts()),
     };
     s.run(t, state, handshake, keys, renewal).await
 }
@@ -1060,6 +1088,8 @@ struct Session {
     )>,
     /// S2.4 (EX-D1-02): a receiver of the node's durable mode transitions (its sender lives in `devmode`).
     mode_watch: Option<tokio::sync::watch::Receiver<crate::devmode::ModeState>>,
+    /// Row 26r3 attempt 6: a receiver of the core facts the packages store publishes after each upgrade reconciliation.
+    core_watch: Option<tokio::sync::watch::Receiver<([u8; 32], Option<u64>)>>,
 }
 
 impl Session {
@@ -1276,6 +1306,16 @@ impl Session {
             self.goaway(con::CON_SESSION_SUPERSEDED.get());
             return Close::ModeChanged;
         }
+        // row 26r3 attempt 6 (MAJOR): the core facts since this session's HELLO (keys 15-16); an upgrade that completed
+        // between the HELLO's read and this point ends the session at once, as one completing later does (below)
+        let sent_core = (tt.loaded_core, tt.core_generation);
+        let mut core = self.core_watch.take();
+        if let Some(rx) = core.as_mut()
+            && core_differs(sent_core, *rx.borrow_and_update())
+        {
+            self.goaway(con::CON_SESSION_SUPERSEDED.get());
+            return Close::CoreChanged;
+        }
         loop {
             tokio::select! {
                 // the release arm is polled first: a frame that is ready in the same wakeup never wins over it
@@ -1390,6 +1430,29 @@ impl Session {
                     Ok(_) => {}
                     // the sender lives in the session's `devmode`: never; stop watching rather than spin
                     Err(_) => mode = None,
+                },
+                // row 26r3 attempt 6 (MAJOR): a core upgrade completed in this session (at the console's GET of its view
+                // or by the readiness driver) and moved key 16; close and reconnect at once with a new HELLO, so the
+                // console's next plan carries the node's core_generation (SEAM-17 §3.15 revision_conflict)
+                changed = async {
+                    match core.as_mut() {
+                        Some(rx) => rx.changed().await.map(|()| *rx.borrow_and_update()),
+                        None => std::future::pending().await,
+                    }
+                } => match changed {
+                    Ok(now) if core_differs(sent_core, now) => {
+                        tracing::info!(
+                            binding_generation = tt.g.get(),
+                            core_generation_sent = sent_core.1,
+                            core_generation = ?now.1,
+                            "nvcc/1 the core's facts changed since the HELLO; the session closes"
+                        );
+                        self.goaway(con::CON_SESSION_SUPERSEDED.get());
+                        return Close::CoreChanged;
+                    }
+                    Ok(_) => {}
+                    // the sender lives in the session's `packages`: never; stop watching rather than spin
+                    Err(_) => core = None,
                 },
                 // R-C7: a console silent for 3 x heartbeat is dead
                 () = tokio::time::sleep_until(last_seen + silence) => {

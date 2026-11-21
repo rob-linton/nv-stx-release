@@ -202,6 +202,103 @@ fn allow_the_root_gets_its_own_policys_destination_and_repository() {
     assert_eq!(v.repository, repository());
     assert_eq!(v.destination.dest_id, DEST.to_vec());
     assert_eq!(v.destination.backup_profile, vec![1]);
+    assert_eq!(
+        v.generation, 1,
+        "S4.18 T2-1d-3b: the policy's generation as read"
+    );
+}
+
+/// The Checkpoint row `ck` (`[ck; 16]`) of policy [`POLICY`] in `s`, `Open` at seq 1.
+fn put_checkpoint(m: &mut MemPolicyStore, s: &NamespaceScope, ck: u8) {
+    use nv_stx_metadata::records::backup_state::{BarrierBody, CheckpointState, KIND_FULL};
+    let checkpoint = CheckpointId::from_bytes([ck; 16]).unwrap();
+    let k = CheckpointKey { checkpoint }.encode_in(s).unwrap();
+    let c = Checkpoint {
+        checkpoint_id: vec![ck; 16],
+        attempt: vec![0xA7; 16],
+        policy_id: vec![POLICY; 16],
+        seq: 1,
+        kind: KIND_FULL,
+        base_seq: 1,
+        barrier: Some(BarrierBody {
+            barrier_ts: 77,
+            partitions: 1,
+            last_order: vec![0],
+        }),
+        state: CheckpointState::Open as i32,
+        ..Checkpoint::default()
+    };
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(s, &k, &c).unwrap(),
+    );
+}
+
+fn checkpoint_ask(who: u8, ck: u8) -> CheckpointAsk {
+    CheckpointAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        principal_state_generation: PSG,
+        checkpoint: CheckpointId::from_bytes([ck; 16]).unwrap(),
+    }
+}
+
+fn get_checkpoint(m: &MemPolicyStore, a: &CheckpointAsk) -> Result<Option<Checkpoint>, MdError> {
+    let fx = fixture(None, true);
+    run(read_backup_checkpoint(m, &&fx, a))
+}
+
+/// S4.18 T2-1d-3b (`metadata.backup.get`). ALLOW: the tenant's root reads its namespace's checkpoint as stored. DENY,
+/// each the one concealed `None`: a checkpoint of namespace B asked in A, an unknown one, a member who is not the root,
+/// a stale session generation. FAIL CLOSED: no stand-in is `AUZ_DEPENDENCY_UNAVAILABLE`, quorum loss
+/// `MD_QUORUM_UNAVAILABLE`.
+#[test]
+fn s418_t21d3b_the_root_reads_its_own_checkpoint_and_nothing_else() {
+    let mut m = world();
+    put_checkpoint(&mut m, &ns_a(), 0xC1);
+    put_checkpoint(&mut m, &crate::test_doubles::backup_read::ns_b(), 0xC2);
+    let c = get_checkpoint(&m, &checkpoint_ask(OWNER, 0xC1))
+        .unwrap()
+        .unwrap();
+    assert_eq!((c.checkpoint_id, c.seq), (vec![0xC1; 16], 1));
+    assert!(
+        get_checkpoint(&m, &checkpoint_ask(OWNER, 0xC2))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        get_checkpoint(&m, &checkpoint_ask(OWNER, 0xC3))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        get_checkpoint(&m, &checkpoint_ask(OTHER, 0xC1))
+            .unwrap()
+            .is_none()
+    );
+    let stale = CheckpointAsk {
+        principal_state_generation: PSG + 1,
+        ..checkpoint_ask(OWNER, 0xC1)
+    };
+    assert!(get_checkpoint(&m, &stale).unwrap().is_none());
+    let foreign = CheckpointAsk {
+        scope: NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x24; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..checkpoint_ask(OWNER, 0xC1)
+    };
+    assert_eq!(
+        get_checkpoint(&m, &foreign).unwrap_err().code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    m.set_down(true);
+    assert_eq!(
+        get_checkpoint(&m, &checkpoint_ask(OWNER, 0xC1))
+            .unwrap_err()
+            .code(),
+        md::MD_QUORUM_UNAVAILABLE
+    );
 }
 
 /// S4.18 B3a (condition 2). DENY, each the one concealed `None`: a policy ID of namespace B asked in A (B holds
@@ -294,4 +391,69 @@ fn a_bucket_the_root_does_not_own_is_an_owner_only_deny() {
     crate::test_doubles::backup_read::seed_bucket(&mut m, &ns_a(), BUCKET_NAME, BUCKET, OTHER);
     let v = read(&m, None, true, &ask(OWNER)).unwrap().unwrap();
     assert_ne!(v.decision.effect, DecisionEffect::Allow);
+}
+
+fn write_target(
+    m: &MemPolicyStore,
+    policy: u8,
+    name: &'static str,
+) -> Result<Option<BackupWriteView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_backup_write_target(
+        m,
+        &&fx,
+        &ns_a(),
+        crate::test_doubles::backup_read::policy_id(policy),
+        |_| BucketName::new(name).ok(),
+    ))
+}
+
+/// S4.18 T2-1c-1 (SEAM-14 YES, nv-stx7: the Destination bucket is the namespace's own). ALLOW: the ticket's policy in A
+/// names its Destination and A's own `loopback` bucket. DENY, each the concealed `None`: a Destination profile naming a
+/// bucket only namespace B holds, a policy ID no row of A holds, and a profile the caller refuses. FAIL CLOSED: no
+/// stand-in for the namespace.
+#[test]
+fn a_backup_write_target_is_the_namespaces_own_loopback_bucket_only() {
+    let mut m = world();
+    let v = write_target(&m, POLICY, BUCKET_NAME).unwrap().unwrap();
+    assert_eq!(v.repository, repository());
+    assert_eq!(v.destination.dest_id, DEST.to_vec());
+    assert_eq!(
+        v.facts.bucket.map(|b| b.bucket),
+        Some(BucketId::from_bytes([BUCKET; 16]).unwrap())
+    );
+    assert!(v.facts.namespace.is_some());
+    // a bucket only namespace B holds: its name is not under A's key
+    crate::test_doubles::backup_read::seed_bucket(
+        &mut m,
+        &crate::test_doubles::backup_read::ns_b(),
+        "only-in-b",
+        0x45,
+        OWNER,
+    );
+    assert!(write_target(&m, POLICY, "only-in-b").unwrap().is_none());
+    assert!(write_target(&m, 0xB9, BUCKET_NAME).unwrap().is_none());
+    let fx = fixture(None, true);
+    let refused = run(read_backup_write_target(
+        &m,
+        &&fx,
+        &ns_a(),
+        crate::test_doubles::backup_read::policy_id(POLICY),
+        |_| None,
+    ));
+    assert!(refused.unwrap().is_none());
+    let none = crate::test_doubles::backup_read::fixture(None, true);
+    let other = NamespaceScope {
+        tenant: ns_a().tenant,
+        namespace: NamespaceId::from_bytes([0x77; 16]).unwrap(),
+    };
+    let e = run(read_backup_write_target(
+        &m,
+        &&none,
+        &other,
+        crate::test_doubles::backup_read::policy_id(POLICY),
+        |_| BucketName::new(BUCKET_NAME).ok(),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
 }

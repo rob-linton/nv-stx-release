@@ -240,15 +240,20 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 
 /// The removed version's `len` bytes leave the bucket's usage in the DELETE's transaction: with metering off exactly
 /// as before ([`super::quota::free_in`], a limited bucket's shard 0); with it on, an unlimited bucket's metered counter
-/// too ([`super::quota::free_metered_in`]).
+/// too ([`super::quota::free_metered_in`]). `published` is the removed version's own `commit_id` as stored (M32: the
+/// key of the UsageDelta row its PUT wrote; bytes that are not a CommitId are passed as none).
 async fn free<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
     len: u64,
+    published: &[u8],
 ) -> Result<(), NvStxError> {
     // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off DELETE gains no usage read or write
     if req.metered {
-        super::quota::free_metered_in(txn, req.bucket, req.commit_id, len).await
+        let published = <[u8; 16]>::try_from(published)
+            .ok()
+            .and_then(|b| CommitId::from_bytes(b).ok());
+        super::quota::free_metered_in(txn, req.bucket, req.commit_id, published, len).await
     } else {
         super::quota::free_in(txn, req.bucket, len).await
     }
@@ -330,7 +335,13 @@ async fn attempt<T: GuardedTxn + Send>(
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
-    free(txn, req, version.record.logical_length).await?;
+    free(
+        txn,
+        req,
+        version.record.logical_length,
+        &version.record.commit_id,
+    )
+    .await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
@@ -519,7 +530,13 @@ async fn delete_named<T: GuardedTxn + Send>(
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
     *stage = "quota_free";
-    free(txn, req, version.record.logical_length).await?;
+    free(
+        txn,
+        req,
+        version.record.logical_length,
+        &version.record.commit_id,
+    )
+    .await?;
     let null_version = if named_null {
         Vec::new()
     } else {
@@ -900,6 +917,11 @@ pub async fn delete_current_ordered<Md: MetadataAuthority>(
     req: &DeleteRequest<'_>,
     stamp: OrderStamp,
 ) -> Result<DeleteOutcome, NvStxError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T2-1c-1, nv-stx7's write-only condition) a backup writer's context never deletes: the
+    // concealed miss, before anything is read or written
+    if req.ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
     // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}

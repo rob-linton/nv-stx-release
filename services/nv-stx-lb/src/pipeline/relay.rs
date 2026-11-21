@@ -435,8 +435,9 @@ pub(super) fn issue_object(
 /// [`put_lock`]'s answer: the token bytes `PutTarget.lock_token` forwards (wiped on drop) and the capability's io bytes.
 pub(super) type PutLock = (Option<Zeroizing<Vec<u8>>>, Option<Vec<u8>>);
 
-/// S4.6 slice 3: a whole PutObject's presented writer-lock token `text` (`None`: none), as the lb forwards it in
-/// `PutTarget.lock_token`, and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
+/// S4.6 slice 3: a whole PutObject's (S5.12 step 2b: or a CreateMultipartUpload's, UploadPart's or
+/// CompleteMultipartUpload's) presented writer-lock token `text` (`None`: none), as the lb forwards it in
+/// `PutTarget.lock_token` (or the step's target's `lock_token`), and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
 /// `lock_token_fp` over exactly the forwarded bytes. SEAM-06 §3.8 steps 2-3 (`check_plaintext`, against `cluster` and
 /// the endpoint's namespace `scope`) run first; the lb holds no ring and never opens the token (INV-LK-15). No token:
 /// `(None, None)`, so the capability's io stays `None`.
@@ -1156,6 +1157,24 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
         };
         if multipart.is_some() {
+            // S5.12 step 2b: a step's issuance with the SEAM-05 io slot, which names a lock holder's token (put_lock)
+            let issue_io = |write: Option<nv_stx_types::id::InternalGenerationId>,
+                            read: Option<nv_stx_types::id::InternalGenerationId>,
+                            range: ByteRange,
+                            kind: CapKind,
+                            io: Option<&[u8]>| {
+                issue_object_io(
+                    &ctx,
+                    r.decided,
+                    r.authority,
+                    peer,
+                    capability_id,
+                    (write, read),
+                    range,
+                    kind,
+                    io,
+                )
+            };
             let m = super::multipart::Step {
                 exec,
                 r: &r,
@@ -1164,7 +1183,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if_none_match_any: conditions.if_none_match_any,
                 bucket: bucket.bucket,
                 key: key_bytes,
-                issue: &issue_with,
+                issue: &issue_io,
             };
             return self
                 .multipart(m, parts, &mut entropy, body)
@@ -1671,7 +1690,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             None => declared_len(r.p, r.ev)?,
         };
         // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
-        // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
+        // whole PutObject and, S5.12 step 2b, the multipart steps, which `multipart` serves) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
         // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
         // io slot (SEAM-05) then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
         // PutTarget.lock_token. A PUT with no token keeps io None
@@ -1707,9 +1726,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the
                 // dispatch's alg. CRC-32C only on a session that negotiated bit 18 and for evidence the worker will
                 // accept (unsigned payload, no SHA-256 checksum); every other PUT keeps the SHA-256 the client's
-                // signature binds
-                let crc32c = exec.permit_crc32c()
-                    && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
+                // signature binds. (q143 PR 3) A bucket that requires the whole SHA-256 always gets SHA-256
+                let crc32c = super::whole_sha::put_permit_digest(
+                    exec.permit_crc32c(),
+                    nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence),
+                    r.decided.bucket_requires_whole_sha256,
+                ) == nv_stx_rpc::exec::DIGEST_CRC32C;
                 let validator = if crc32c {
                     parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
                     self.adapter
@@ -1750,6 +1772,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             .decided
             .evaluated_selection
             .filter(|_| normalized.op == S3OperationId::PutObject);
+        // q143 PR 3 (nv-stx5's condition 5): a bucket that requires the whole SHA-256 never gets a CRC-32C permit; a PUT
+        // that would leave with one is refused here, before anything is sent
+        super::whole_sha::whole_sha256_held(
+            r.decided.bucket_requires_whole_sha256,
+            parts.digest_alg,
+        )
+        .map_err(code)?;
         let begun = exec
             .begin_put(
                 &eh,

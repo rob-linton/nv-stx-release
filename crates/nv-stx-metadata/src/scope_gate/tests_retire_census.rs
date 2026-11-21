@@ -21,6 +21,8 @@ const ALLOWS: &[(DomainClass, u8, FamilyOp)] = &[
     (DomainClass::Namespace, 0x24, Scan),
     (DomainClass::Namespace, 0x26, Get),
     (DomainClass::Namespace, 0x26, Scan),
+    // (S4.3 slices (a)+(b)) the RecordOwner 0x2B point get a key-rewrap step reads; never its range or a write
+    (DomainClass::Namespace, 0x2B, Get),
 ];
 
 fn census(n: u8) -> MetadataScope {
@@ -155,6 +157,38 @@ fn s43c1_a_census_snapshot_reads_only_its_families() {
     let io = snapshot_scope(&scope(ScopePurpose::ObjectIo, 2), None, now).unwrap();
     snapshot_key::<ObjectHead>(&io, &head(), now).unwrap();
     snapshot_range::<ObjectHead>(&io, &ScopedRange::family(), 8, now).unwrap();
+}
+
+/// S4.3 slices (a)+(b) (the SEAM-03 owner's widening of RetireCensus; no purpose 49). ALLOW: a census snapshot's point
+/// get of its own namespace's RecordOwner 0x2B row (a key-rewrap step reads a selected record's object and
+/// generation). DENY: a 0x2B range read, any 0x2B write or delete in a census transaction's gate, and another
+/// namespace's 0x2B key.
+#[test]
+fn s43_a_census_snapshot_point_gets_record_owner_only() {
+    use crate::authority::RecordOwnerKey;
+    use crate::records::record_directory::RecordOwner;
+    let now = Instant::now();
+    let s = snapshot_scope(&census(2), None, now).unwrap();
+    let owner = RecordOwnerKey { record: record() };
+    snapshot_key::<RecordOwner>(&s, &owner, now).unwrap();
+    scope_violation(
+        snapshot_range::<RecordOwner>(&s, &ScopedRange::family(), 8, now).map(|_| ()),
+        "census 0x2B range",
+    );
+    let c = census(2);
+    let mut g = ScopeGate::new(&c).unwrap();
+    let own = owner.encode(&c).unwrap();
+    g.get::<RecordOwner>(&own).unwrap();
+    scope_violation(g.scan_of::<RecordOwner>(), "0x2B range read");
+    scope_violation(
+        g.put(&own, &RecordOwner::default(), Some(None)),
+        "0x2B insert",
+    );
+    scope_violation(g.delete::<RecordOwner>(&own), "0x2B delete");
+    scope_violation(
+        g.get::<RecordOwner>(&owner.encode(&census(3)).unwrap()),
+        "another namespace's 0x2B",
+    );
 }
 
 /// ALLOW: the census ranges under RetireCensus lie inside the scope's own 0x22, 0xE7 and 0x24 headers. DENY: the same

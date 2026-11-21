@@ -1109,6 +1109,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S4.19 T3) an infrastructure value (a BudgetGrant 0x0A row, an infrastructure audit
+        // 0x12/0x13 row) written under a BudgetGrantAdmin scope carries the all-zero owner §3.5 requires of the domain,
+        // although the scope names its tenant (the key does)
+        (DomainClass::Infrastructure, Some(_), None)
+            if R::DOMAIN == DomainClass::Infrastructure
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (S5.8 slice 2) an infrastructure value (the IngressGroup 0x0B the write scope puts) is owned
         // by no tenant: all-zero, as `encode_ingress_group_record` stamps it
         (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
@@ -1119,6 +1129,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
                 && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+        {
+            (*t.as_bytes(), [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (S3.6 slice 2, nv-stx's M1 ruling (ii)) the tenant user create's AdminIdempotency 0x0B,
+        // keyed under its tenant's administrative header, is owned by the tenant with no namespace; every other record
+        // a PrincipalAdmin scope writes (its namespace rows) keeps the scope's (tenant, namespace)
+        (_, Some(t), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && R::FAMILY == nv_stx_metadata::authority::FAMILY_ADMIN_IDEMPOTENCY
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::PrincipalAdmin =>
         {
             (*t.as_bytes(), [0u8; 16])
         }
@@ -2053,10 +2073,13 @@ pub fn release_allowed(
     !windowless_acks && (created_on_empty || lease_row || !window_rows)
 }
 
-/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+/// q162 option A as q163 narrows it (C2 implements B instead of the A default, 20 Nov 2026): whether `victim`'s entry
+/// in `rec` declares windowless acks that no pending bucket list covers (absent entry: no), the `windowless_acks` input
+/// of [`release_allowed`]. A flagged member that lists under a `protocol_floor` of at least 3 is released; its list
+/// keeps its buckets refused ([`ClusterMembership::windowless_unlisted`]). Pre-list clusters keep option A.
 #[must_use]
-pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
-    rec.member(victim).is_some_and(|m| m.windowless_acks)
+pub fn windowless_unlisted(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.windowless_unlisted(victim)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2117,7 +2140,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
-        declares_windowless_acks(&old, victim),
+        windowless_unlisted(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
@@ -5108,6 +5131,20 @@ impl TikvTxn<'_> {
                 match self.txn.get_for_update(key.clone()).await {
                     Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                         RETAKEN.note(asked.elapsed());
+                        // XO perf lead of 20 Nov (pfdel): which family a single-key lock is retaken on, as `lock_batch`
+                        // logs it; `asked_family` is the family of the key this read locks (SEAM-03 INV-MD-41: families
+                        // only, never key bytes)
+                        let (family, primary_family, _) =
+                            conflict_families(&e).unwrap_or((-1, -1, -1));
+                        tracing::debug!(
+                            target: "cp019.lockwait",
+                            asked_family = key_family(&key),
+                            family,
+                            primary_family,
+                            wait_us = us_since(asked),
+                            retaken = true,
+                            "cp-019: a lock was taken again after a newer write"
+                        );
                         tries += 1;
                     }
                     r => break r,
@@ -6006,6 +6043,9 @@ impl GuardedTxn for TikvTxn<'_> {
         // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
         // bounds, so a BindingAdmin scope reads only its bucket's rows
         self.gate.scan_range::<R>(&b)?;
+        // SEAM-03 INV-MD-07: (S4.19 T3) the gate checks the built range and the limit against its own pins (a
+        // BudgetGrantAdmin scope's one tenant prefix and its cap); every other purpose passes unchanged
+        self.gate.scan_bounded::<R>(&b, limit)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)
@@ -6035,6 +6075,9 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)?;
         let r = outbox_after_range(&self.scope, partition, after)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) and the range itself, before the store: under the namespace audit sealer's scope
+        // both bounds lie inside one partition under its own header (nv-stx5's condition); every other purpose as before
+        self.gate.scan_range::<OutboxEvent>(&r)?;
         let run = self.outbox_scan(r.start.clone(), r.end, limit).await?;
         // SEAM-03 INV-MD-31: outbox retention (§3.12): a run past `after + 1` with nothing retained at or below `after` is a trimmed
         // prefix (MD_FEED_GAP); with an older event still retained it is a hole, and `check_outbox_run` refuses it
@@ -6180,6 +6223,8 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH)?;
         let r = audit_batch_range(&self.scope, stream_kind, partition)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) under the namespace audit sealer's scope, one (T1, partition) of its own 0x90 rows
+        self.gate.scan_range::<AuditBatchBody>(&r)?;
         let mut pairs = self
             .txn
             .scan_reverse(r.start..r.end, 1)
@@ -6547,6 +6592,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
+/// transaction runs on this authority's own client.
+#[path = "membership_unblock.rs"]
+pub mod membership_unblock;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

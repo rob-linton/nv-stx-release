@@ -1590,6 +1590,15 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
+    /// `KeyRewrapAdmin` metadata scope writes only its actor's Idempotency `0x0B` record (inserted in progress, then
+    /// finished by compare-and-set) and outbox partition 0 (`0x70`/`0x71`, the step's T1 audit row); it reads the
+    /// owner check's rows and the namespace's `0x43` bindings. The step's SupersedingEnvelope `0x26` rows are written
+    /// under per-version kernel-minted `KEY_REWRAP` contexts, never under this grant.
+    KeyRewrap,
+    /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
+    /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
+    BucketIntegrity,
 }
 
 impl NamespaceProfileGrant {
@@ -1949,6 +1958,9 @@ pub struct LimitsAdminGrant {
     tenant: crate::id::TenantId,
     /// `Some`: a namespace's document, the namespace live and of `tenant`; `None`: the tenant's own.
     namespace: Option<crate::id::NamespaceId>,
+    /// (S4.19 T3 user grant) `Some(u)`: the TenantUser target (no namespace: the T2 writer of user `u`'s limits) or a
+    /// namespace's install of user `u`'s PrincipalNamespaceGrant; `None`: a tenant or namespace target as before.
+    user: Option<crate::id::PrincipalId>,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
 }
@@ -1967,9 +1979,37 @@ impl LimitsAdminGrant {
         Self {
             tenant,
             namespace,
+            user: None,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S4.19 T3 user grant) The kernel's constructor of a user target: `namespace` `None` for the TenantUser writer,
+    /// `Some` for a namespace's install of `user`'s grant. Its caller checked the namespace against the live view; the
+    /// user's tenancy is CP-019's exact Principal `0x04` read, never this grant's.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_for_user(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: Option<crate::id::NamespaceId>,
+        user: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            user: Some(user),
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S4.19 T3 user grant) The user the grant targets, or `None` for a tenant or namespace target.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
     }
 
     /// The tenant whose administrative scope holds the document.
@@ -1995,6 +2035,239 @@ impl core::fmt::Debug for LimitsAdminGrant {
         f.debug_struct("LimitsAdminGrant")
             .field("tenant", &self.tenant)
             .field("namespace", &self.namespace)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19, WP-D3-19 task 3) A storage instance's authority to issue or accept ONE namespace's BudgetGrant (SEAM-21
+/// §3.8.2 two-step; SEAM-03 BudgetGrant `0x0A`, infrastructure, under the owning tenant) for a dispatch CP-023
+/// forwarded over the supervisor channel. Like [`LimitsAdminGrant`] it is NOT a [`RequestContext`] and names no
+/// principal: who may change a grant is CP-019's owner check in the write's own transaction, and this grant only binds
+/// the write to an admitted storage instance, now, to a namespace the live view knows live and Active under `tenant`,
+/// and to one `grant_kind` (0x01 NamespaceGrant in this slice). The fields are private and the one constructor takes the
+/// kernel's [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_budget_grant_admin_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BudgetGrantAdminGrant;
+/// let _ = BudgetGrantAdminGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// fn t(g: &nv_stx_types::context::BudgetGrantAdminGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BudgetGrantAdminGrant {
+    tenant: crate::id::TenantId,
+    /// The namespace the grant is for, live and Active under `tenant` when minted.
+    namespace: crate::id::NamespaceId,
+    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits 0x01 (NamespaceGrant) and (S4.19 T3 user grant) 0x02
+    /// (PrincipalNamespaceGrant) only.
+    grant_kind: u8,
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant (the kernel pairs them).
+    user: Option<crate::id::PrincipalId>,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BudgetGrantAdminGrant {
+    /// The kernel's constructor; its caller checked the target against the live view and paired `grant_kind` with
+    /// `user` (0x01 with none, 0x02 with one).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: crate::id::NamespaceId,
+        grant_kind: u8,
+        user: Option<crate::id::PrincipalId>,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            grant_kind,
+            user,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
+    }
+
+    /// The tenant whose infrastructure grant rows the write touches.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The namespace the grant is for.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The SEAM-21 `grant_kind` the grant may touch.
+    pub fn grant_kind(&self) -> u8 {
+        self.grant_kind
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BudgetGrantAdminGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BudgetGrantAdminGrant")
+            .field("tenant", &self.tenant)
+            .field("namespace", &self.namespace)
+            .field("grant_kind", &self.grant_kind)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19 T1 slice 3; SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5) A storage instance's authority
+/// to READ one tenant's inventory rows for a `metadata.tenant_users.get` / `.list` dispatch that CP-023 forwarded over
+/// the supervisor channel: the tenant's TenantRecord `0x01` and its tenant-homed Principal `0x04` rows, nothing else and
+/// no write (`MetadataScope::for_tenant_inventory_read`, purpose `TenantInventoryRead`). Like [`LimitsAdminGrant`] it is
+/// NOT a [`RequestContext`] and names no principal: who may read is CP-019's owner check, in the read's own transaction
+/// (SEAM-14 INV-AUZ-62). The fields are private and the one constructor takes the kernel's [`crate::MintToken`] behind
+/// `mint-context` (`nv_stx_kernel::authority::mint_tenant_inventory_read_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantInventoryReadGrant;
+/// let _ = TenantInventoryReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantInventoryReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantInventoryReadGrant>();
+/// fn t(g: &nv_stx_types::context::TenantInventoryReadGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct TenantInventoryReadGrant {
+    tenant: crate::id::TenantId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TenantInventoryReadGrant {
+    /// The kernel's constructor; its caller checked this storage instance's admission against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant whose administrative rows the read reaches.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The storage instance that minted it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantInventoryReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantInventoryReadGrant")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44) A storage instance's authority to READ the cluster's tenant
+/// inventory for one `metadata.system_tenants.get` / `.list` dispatch that CP-023 forwarded over the supervisor channel
+/// for a system caller the agent already authorized (storage's System evaluate, SEAM-14 §3.22): the SYSTEM header's
+/// TenantNameIndex `0x02` rows by one bounded range read and TenantRecord `0x01` rows by point get, nothing else and no
+/// write (`MetadataScope::for_system_inventory_read`, purpose `SystemInventoryRead`). It names no tenant and no
+/// principal and is NOT a [`RequestContext`]. The fields are private and the one constructor takes the kernel's
+/// [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_system_inventory_read_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::SystemInventoryReadGrant;
+/// let _ = SystemInventoryReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::SystemInventoryReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::SystemInventoryReadGrant>();
+/// fn d(g: &nv_stx_types::context::SystemInventoryReadGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct SystemInventoryReadGrant {
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl SystemInventoryReadGrant {
+    /// The kernel's constructor; its caller checked this storage instance's admission against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The storage instance that minted it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for SystemInventoryReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SystemInventoryReadGrant")
             .finish_non_exhaustive()
     }
 }
@@ -2973,7 +3246,10 @@ impl core::fmt::Debug for SystemRoleBindingGrant {
 /// the tenant of the path and the namespace of the body (neither is
 /// authority by itself: CP-019 point-reads the namespace's own record in the write's transaction and refuses one that is
 /// not the tenant's), the dispatch's CommitId and a deadline no later than the dispatch's. One grant, one scope
-/// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`).
+/// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`). (S3.6 slice 3) It also carries its
+/// [`TenantUserGrantOp`]: the same grant type authorises `metadata.tenant_user.s3_credential.create` (one more S3
+/// credential of an existing user, `MetadataScope::for_tenant_user_s3_credential_create`), and each scope constructor
+/// refuses a grant of the other op.
 ///
 /// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`. Its `Debug` prints nothing
 /// but its name.
@@ -3003,8 +3279,26 @@ pub struct TenantUserCreateGrant {
     binding: crate::id::RoleBindingId,
     binding_revision: u64,
     commit: crate::id::CommitId,
+    op: TenantUserGrantOp,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+}
+
+/// (S3.6 slice 3; SEAM-03 owner nv-stx's ruling Q1 of 20 November 2026) Which one write a [`TenantUserCreateGrant`] was
+/// minted for. The kernel sets it from the allow's own action ([`TenantUserCreateGrant::mint`] for
+/// `mgmt:tenants.users.create`, [`TenantUserCreateGrant::mint_s3_credential`] for
+/// `mgmt:tenants.users.s3_credentials.create`), and the scope that consumes the grant checks it: a create-user grant is
+/// never consumed as an add-credential one, nor the reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantUserGrantOp {
+    /// `POST /v1/tenants/{tenant_id}/users`: a new principal and its first S3 credential.
+    CreateUser,
+    /// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`: one more S3 credential of the EXISTING principal
+    /// `user` (the route's path), nothing else of it.
+    AddS3Credential {
+        /// The principal the credential is added to.
+        user: crate::id::PrincipalId,
+    },
 }
 
 /// What a [`TenantUserCreateGrant`] names besides the allow it consumes: the path's tenant, the body's namespace and
@@ -3040,9 +3334,43 @@ impl TenantUserCreateGrant {
             binding: allow.binding,
             binding_revision: allow.binding_revision,
             commit: target.commit,
+            op: TenantUserGrantOp::CreateUser,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S3.6 slice 3) The kernel's constructor of an add-credential grant: as [`TenantUserCreateGrant::mint`], for one
+    /// more S3 credential of the existing principal `user` (the route's path; CP-019 checks its membership in the
+    /// write's transaction). Its op is [`TenantUserGrantOp::AddS3Credential`].
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_s3_credential(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        target: TenantUserTarget,
+        user: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        // SEAM-14 INV-AUZ-30: the decision's values from the allow alone, as `mint`; the op names the path's user
+        Self {
+            tenant: target.tenant,
+            namespace: target.namespace,
+            actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            commit: target.commit,
+            op: TenantUserGrantOp::AddS3Credential { user },
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S3.6 slice 3) The one write the grant was minted for; its consumer checks it (SEAM-03 owner's ruling Q1).
+    pub fn op(&self) -> TenantUserGrantOp {
+        self.op
     }
 
     /// The tenant the principal is created in (the route's path).

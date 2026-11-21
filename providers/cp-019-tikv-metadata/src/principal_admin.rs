@@ -20,6 +20,9 @@
 //! Its namespace membership is the mirror's `membership` state (OD-MD-24: the mirror carries it); the SEAM-14 `0x42`
 //! NamespaceMembership record arrives with the administrative domain.
 //!
+//! (S3.6 slice 3) [`add_tenant_user_credential`] writes one more credential of an EXISTING user through the same
+//! [`stage_credential_rows`], after one locked read of that user's mirror; it never writes the mirror.
+//!
 //! **Retries.** None: `MD_CONFLICT` (a reused principal, credential or access key ID) reaches the caller, which owns the
 //! one retry layer (SEAM-20 §3.10). An undetermined commit is `MD_AMBIGUOUS_COMMIT` carrying the `CommitId`.
 
@@ -29,10 +32,10 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, IdempotencyRecordKey, MarkerPut, MdError, MetadataAuthority,
-    MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft, OutboxPosition,
-    PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose, TxnOptions,
-    commit_placed,
+    AdminIdempotencyKey, AdminIdempotencyRecord, CommitOutcome, GuardedTxn, MarkerPut, MdError,
+    MetadataAuthority, MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft,
+    OutboxPosition, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
+    TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -148,6 +151,19 @@ pub(crate) fn stage_create<T: GuardedTxn>(
         &mirror,
         None,
     )?;
+    stage_credential_rows(txn, req, rec)?;
+    Ok(marker(req.principal, req.commit_id))
+}
+
+/// The credential's coupled `0x08` + `0x45` rows in `txn`, each insert-if-absent: a reused access key ID or credential
+/// ID conflicts at commit and nothing is overwritten. Shared by every create of a credential ([`stage_create`] and (S3.6
+/// slice 3) [`add_tenant_user_credential`]).
+fn stage_credential_rows<T: GuardedTxn>(
+    txn: &mut T,
+    req: &CreatePrincipalRequest<'_>,
+    rec: &S3CredentialRecord,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-16: insert-if-absent, never an overwrite
     txn.put_if_revision(
         &S3CredentialKey {
             access_key_id: req.access_key_id.as_bytes().to_vec(),
@@ -164,8 +180,7 @@ pub(crate) fn stage_create<T: GuardedTxn>(
             access_key_id: req.access_key_id.as_bytes().to_vec(),
         },
         None,
-    )?;
-    Ok(marker(req.principal, req.commit_id))
+    )
 }
 
 /// Creates a principal in the scope's namespace with its first S3 credential, in one guarded transaction (module doc).
@@ -281,9 +296,12 @@ fn replay_malformed(why: &'static str) -> MdError {
 ///    system-home `0x04` and the deciding System `0x06`, each read FOR UPDATE; an actor that is absent, not `Active`
 ///    or at another state generation, or a binding that is absent, not `Active`, another subject's, not System-scoped
 ///    or at another record revision (a revoke bumps it) is `AUZ_POLICY_CHANGED` with nothing written.
-/// 2. The actor's Idempotency `0x0B` record for the key fingerprint: present with the same binding digest, the first
-///    request's principal, credential and access key ID are answered (read back from its `0x45` and `0x08` rows) and
-///    nothing is written, with no secret; present with another digest, `ERR_IDEMPOTENCY_KEY_REUSED`.
+/// 2. The actor's AdminIdempotency `0x0B` record for the key fingerprint, under the grant's TENANT administrative
+///    header (owner `(tenant, 0)`; nv-stx's M1 ruling, the tenant limits write's key), so one key names one request
+///    across the tenant's namespaces: present with the same request digest ([`request_digest`]: the operation, the
+///    namespace and the binding digest) and operation, the first request's principal, credential and access key ID are
+///    answered (read back from its `0x45` and `0x08` rows) and nothing is written, with no secret; present with another
+///    digest or operation (another namespace, another body, another route), `ERR_IDEMPOTENCY_KEY_REUSED`.
 /// 3. ONE point read of the namespace's own NamespaceFence `0x0F` row under the scope (its key carries the grant's
 ///    tenant and namespace, and its value header the owning tenant): absent (no such namespace, or another tenant's) or
 ///    not `Active` is `ERR_CONCEALED_NOT_FOUND` with nothing written.
@@ -319,6 +337,8 @@ where
             .scope
             .tenant_user_allow()
             .is_none_or(|f| f.principal != idem.actor)
+        // (S3.6 slice 3) an add-credential scope never creates a principal
+        || req.scope.tenant_user_credential_principal().is_some()
     {
         return Err(refuse(md::MD_SCOPE_VIOLATION));
     }
@@ -372,14 +392,19 @@ where
     // re-read in this transaction, locked: a revoke, disable or generation move since the decision is
     // AUZ_POLICY_CHANGED with nothing written, and one after these reads conflicts with the commit
     crate::ingress_groups::recheck_system_allow(txn, &allow, "tenant user create").await?;
-    let key = IdempotencyRecordKey {
+    // SEAM-03 INV-MD-02: (nv-stx's M1 ruling) the actor's AdminIdempotency 0x0B under the grant's TENANT header, as the
+    // tenant limits write keys its own: one key space per (tenant, actor), whichever namespace the request names
+    let key = AdminIdempotencyKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),
     };
-    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything
-    // of the request is read or written
-    if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
-        return replayed(txn, &prior.record, idem).await.map(|c| (c, None));
+    let digest = request_digest(idem, ns);
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request (another
+    // namespace, another operation, another body), before anything of the request is read or written
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        return replayed(txn, &prior.record.0, idem, &digest)
+            .await
+            .map(|c| (c, None));
     }
     // SEAM-03 INV-MD-02: (nv-stx's Q3) the one read of the namespace's own record, keyed from the grant's namespace under
     // its tenant: another tenant's namespace has no row under this key, so it answers exactly as an absent one
@@ -405,10 +430,10 @@ where
     // credential, never the secret (SEAM-14 INV-AUZ-42: no secret is stored for replay)
     txn.put_if_revision(
         &key,
-        &IdempotencyRecord {
+        &AdminIdempotencyRecord(IdempotencyRecord {
             actor_id: idem.actor.as_bytes().to_vec(),
             key_fingerprint: idem.key_fingerprint.to_vec(),
-            binding_digest: idem.binding_digest.to_vec(),
+            binding_digest: digest.to_vec(),
             operation: idem.operation.clone(),
             status: 201,
             etag_revision: None,
@@ -418,7 +443,8 @@ where
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.credential.as_bytes().to_vec(),
-        },
+            answer: Vec::new(),
+        }),
         None,
     )?;
     Ok((
@@ -434,14 +460,293 @@ where
     ))
 }
 
+/// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's rulings Q1 and
+/// Q2' of 20 November 2026, SEAM-14 owner nv-stx7's rulings Q1-Q5 of the same day) One more S3 credential of an EXISTING
+/// tenant user: the coupled `0x08` + `0x45` rows only (never the mirror), plus the mutation's T1 audit row and
+/// idempotency record, in one guarded transaction. `req.principal` is the user (the scope's
+/// [`MetadataScope::tenant_user_credential_principal`]); its credential, access key ID, secret and CommitId are the
+/// caller's.
+///
+/// 1. The scope is the grant-built add-credential `PrincipalAdmin` scope
+///    ([`MetadataScope::for_tenant_user_s3_credential_create`]): operation CreatePrincipal, self-marked with
+///    `req.commit_id`, its actor `idem.actor`, its credential principal `req.principal`; anything else is
+///    `MD_SCOPE_VIOLATION` before anything is read. The access key ID's shape is checked too.
+///    In the transaction, first, the System allow is re-read locked (`ingress_groups::recheck_system_allow`, the user
+///    create's M2 re-check): moved, revoked or gone is `AUZ_POLICY_CHANGED`, nothing written.
+/// 2. The actor's AdminIdempotency `0x0B` under the grant's tenant header, as the user create's: the same digest
+///    ([`credential_request_digest`]: its own label, the operation, the namespace, the binding digest and the user)
+///    and operation answer the first credential (read back from its `0x45` and `0x08`), nothing written, no secret;
+///    another digest or operation (another user, namespace, body or route) is `ERR_IDEMPOTENCY_KEY_REUSED`.
+/// 3. The namespace's own NamespaceFence `0x0F`: absent (another tenant's, or none) or not `Active` is
+///    `ERR_CONCEALED_NOT_FOUND`, nothing written.
+/// 4. ONE locked point read of the user's mirror in the namespace (PolicyStripe `0x05`, `scope_kind` `0x03`, stripe 0;
+///    a concurrent disable conflicts with the commit): absent (a user of another tenant or namespace, or none), not an
+///    Active member, homed anywhere but the grant's tenant, naming another principal, or undecodable is
+///    `ERR_CONCEALED_NOT_FOUND`, nothing written (an unauthorized caller never gets here: storage decided first).
+/// 5. The credential record, sealed by `sealer` (`Permanent`, `Active`, generation 1); no `Active` ring member is
+///    `AUZ_DEPENDENCY_UNAVAILABLE`, nothing written.
+/// 6. The `0x08` and `0x45` rows, insert-if-absent ([`stage_credential_rows`]): a reused access key ID or credential ID
+///    is `MD_CONFLICT` at commit, nothing written, never an overwrite.
+/// 7. The caller's `audit.required` event (`audit`, told the IDs and never the secret; outbox partition 0).
+/// 8. The `0x0B` record of the outcome (status 201, `resource_id` the credential), insert-if-absent; committed with the
+///    marker. All of it commits together or not at all.
+///
+/// The SEAM-14 §3.8 per-namespace credential limit (2, [PROPOSED]) is not enforced here: nv-stx7's ruling Q4 defers it
+/// to the rotate/revoke slice (a counter and a shared write, nv-stx's Q3 (b)); the super-admin-only route bounds it.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`, `ERR_MALFORMED_MESSAGE` (step 1, before any transaction).
+/// - `AUZ_POLICY_CHANGED`; `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND`; `AUZ_DEPENDENCY_UNAVAILABLE`;
+///   nothing written.
+/// - The audit closure's refusal; `MD_CONFLICT` (a reused access key ID, credential ID or key record),
+///   `MD_AMBIGUOUS_COMMIT` with the CommitId, or the store's failure class.
+pub async fn add_tenant_user_credential<A, F>(
+    authority: &A,
+    sealer: &dyn SecretSealer,
+    req: &CreatePrincipalRequest<'_>,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<TenantUserCreated, MdError>
+where
+    A: MetadataAuthority,
+    F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    // SEAM-03 INV-MD-02: only the add-credential grant's own scope (its CommitId, its actor, its System allow, its one
+    // user) writes here; the user create's and the S3 context's never do
+    if req.scope.purpose() != ScopePurpose::PrincipalAdmin
+        || req.scope.operation() != Some(OP_CREATE_PRINCIPAL)
+        || req.scope.self_marked_commit() != Some(&req.commit_id)
+        || req.scope.profile_actor() != Some(&idem.actor)
+        || req
+            .scope
+            .tenant_user_allow()
+            .is_none_or(|f| f.principal != idem.actor)
+        || req.scope.tenant_user_credential_principal() != Some(req.principal)
+    {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    }
+    if !is_record_access_key_id(req.access_key_id) {
+        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+    }
+    let (Some(tenant), Some(namespace)) = (req.scope.tenant_id(), req.scope.namespace_id()) else {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    };
+    let ns = NamespaceScope { tenant, namespace };
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_add_credential(&mut txn, req, sealer, ns, idem, audit).await {
+        Ok((created, Some(m))) => {
+            let CommitOutcome::Committed { .. } =
+                commit_placed(txn, MarkerPut::standalone, m).await?;
+            Ok(created)
+        }
+        // a replay wrote nothing: the transaction is let go
+        Ok((created, None)) => {
+            let _ = txn.rollback().await;
+            Ok(created)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Whether `m` (the mirror read at `principal`'s key) is an Active member of the scope's namespace homed in `tenant`
+/// ([`add_tenant_user_credential`] step 4). An undecodable field is not.
+fn member_of(
+    m: &PrincipalMirror,
+    principal: PrincipalId,
+    tenant: nv_stx_types::id::TenantId,
+) -> bool {
+    m.principal_id.as_slice() == principal.as_bytes().as_slice()
+        && matches!(m.membership_active(), Ok(true))
+        && matches!(m.principal_home(), Ok(PrincipalHome::Tenant(t)) if t == tenant)
+}
+
+/// [`add_tenant_user_credential`]'s steps 1 (the re-check) to 8 in `txn`; `None` for the marker: a replay, nothing
+/// queued.
+async fn stage_add_credential<T, F>(
+    txn: &mut T,
+    req: &CreatePrincipalRequest<'_>,
+    sealer: &dyn SecretSealer,
+    ns: NamespaceScope,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<(TenantUserCreated, Option<PublicationMarker>), MdError>
+where
+    T: GuardedTxn + Send,
+    F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    let allow = *req
+        .scope
+        .tenant_user_allow()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?;
+    // SEAM-14 INV-AUZ-30: (the M2 re-check, the user create's own) the actor's 0x04 and the deciding System 0x06, locked
+    crate::ingress_groups::recheck_system_allow(txn, &allow, "tenant user credential create")
+        .await?;
+    // SEAM-03 INV-MD-02: (nv-stx's M1 ruling) the actor's AdminIdempotency 0x0B under the grant's TENANT header
+    let key = AdminIdempotencyKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    let digest = credential_request_digest(idem, ns, req.principal);
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome or refuses a changed request (another user,
+    // namespace, body or route, the user create's included), before anything of the request is read or written
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        let c = replayed(txn, &prior.record.0, idem, &digest).await?;
+        // SEAM-03 INV-MD-38: the replayed credential is the path's user's (the digest names it)
+        if c.principal != req.principal {
+            return Err(replay_malformed(
+                "a replayed credential names another principal",
+            ));
+        }
+        return Ok((c, None));
+    }
+    // SEAM-03 INV-MD-02: (nv-stx's Q3) the one read of the namespace's own record, keyed from the grant's namespace under
+    // its tenant: another tenant's namespace answers exactly as an absent one
+    let fence = txn.get::<NamespaceFence>(&NamespaceFenceKey).await?;
+    match fence {
+        Some(f) if f.record.state()? == FenceState::Active => {}
+        _ => {
+            tracing::info!(
+                "tenant user credential create: the namespace is not this tenant's Active one; concealed"
+            );
+            return Err(concealed());
+        }
+    }
+    // SEAM-03 INV-MD-02: (nv-stx's Q2') exactly ONE locked point read of the user's mirror (stripe 0) from the grant: a
+    // concurrent disable or removal conflicts with this commit
+    let mirror = txn
+        .get_for_update::<PrincipalMirror>(&PrincipalMirrorKey {
+            principal: req.principal,
+        })
+        .await?;
+    // SEAM-14 INV-AUZ-41: absent, not an Active member, or not the tenant's: the same concealed answer, nothing written
+    if !mirror.is_some_and(|m| member_of(&m.record, req.principal, ns.tenant)) {
+        tracing::info!(
+            "tenant user credential create: the user is not an Active member of this tenant's namespace; concealed"
+        );
+        return Err(concealed());
+    }
+    let rec = credential_record(ns, req, sealer)?;
+    let marker = marker(req.principal, req.commit_id);
+    stage_credential_rows(txn, req, &rec)?;
+    // SEAM-18 INV-TEL-02: the add's T1 audit row commits with it or not at all
+    let (draft, audit_event_id) = audit(&CreatedIds {
+        principal: req.principal,
+        credential: req.credential,
+        access_key_id: req.access_key_id,
+    })?;
+    let at = txn.emit(draft).await?;
+    // SEAM-20 INV-ERR-24: the outcome's record, insert-if-absent; it names the credential, never the secret (SEAM-14
+    // INV-AUZ-42: no secret is stored for replay)
+    txn.put_if_revision(
+        &key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 201,
+            etag_revision: None,
+            commit_id: req.commit_id.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: u32::from(at.partition),
+            audit_commit_order: at.commit_order,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.credential.as_bytes().to_vec(),
+            answer: Vec::new(),
+        }),
+        None,
+    )?;
+    Ok((
+        TenantUserCreated {
+            principal: req.principal,
+            credential: req.credential,
+            access_key_id: req.access_key_id.to_owned(),
+            audit: at,
+            audit_event_id,
+            replayed: false,
+        },
+        Some(marker),
+    ))
+}
+
+/// The label [`request_digest`] hashes first.
+const REQUEST_DIGEST_LABEL: &[u8] = b"nv-stx/tenant-user-create/request-digest/v1";
+
+/// (nv-stx's M1 ruling (3)) The request digest a tenant user create's `0x0B` record stores and a replay compares:
+/// SHA-256 over [`REQUEST_DIGEST_LABEL`], the operation (u32 length, then its bytes), the grant's tenant and namespace,
+/// and the dispatch's SEAM-20 §3.16 binding digest (the route's operation, target and JSON body). The operation and
+/// the namespace are folded in here from the route and the grant, never taken from the caller's digest alone, so the
+/// same key under another namespace, or under another operation sharing the tenant's `0x0B` space, never matches.
+fn request_digest(
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    ns: NamespaceScope,
+) -> [u8; 32] {
+    digest_of(REQUEST_DIGEST_LABEL, idem, ns, None)
+}
+
+/// The label [`credential_request_digest`] hashes first (S3.6 slice 3).
+const CREDENTIAL_REQUEST_DIGEST_LABEL: &[u8] =
+    b"nv-stx/tenant-user-s3-credential-create/request-digest/v1";
+
+/// (S3.6 slice 3; nv-stx's M1 ruling (3), applied to the add-credential route) The request digest an add-credential's
+/// `0x0B` record stores and a replay compares: SHA-256 over [`CREDENTIAL_REQUEST_DIGEST_LABEL`], the operation (u32
+/// length, then its bytes), the grant's tenant and namespace, the binding digest, then the user's 16 bytes (the route's
+/// path, from the grant). Its own label and operation keep it apart from a user create's digest under the same
+/// `(tenant, actor)` key space: the same key on the other route is `ERR_IDEMPOTENCY_KEY_REUSED`, never a replay.
+fn credential_request_digest(
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    ns: NamespaceScope,
+    user: PrincipalId,
+) -> [u8; 32] {
+    digest_of(CREDENTIAL_REQUEST_DIGEST_LABEL, idem, ns, Some(user))
+}
+
+/// SHA-256 over `label`, the operation (u32 length, then its bytes), `ns`'s tenant and namespace, the binding digest
+/// and, when named, `user`'s 16 bytes.
+fn digest_of(
+    label: &[u8],
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    ns: NamespaceScope,
+    user: Option<PrincipalId>,
+) -> [u8; 32] {
+    use aws_lc_rs::digest::{Context, SHA256};
+    let mut c = Context::new(&SHA256);
+    c.update(label);
+    // an operation name is 1..=128 bytes (SEAM-17), so its length always fits
+    c.update(
+        &u32::try_from(idem.operation.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    c.update(idem.operation.as_bytes());
+    c.update(ns.tenant.as_bytes());
+    c.update(ns.namespace.as_bytes());
+    c.update(&idem.binding_digest);
+    if let Some(user) = user {
+        c.update(user.as_bytes());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(c.finish().as_ref());
+    out
+}
+
 /// A replay's answer: the first request's IDs, read back from its credential's `0x45` and `0x08` rows (the record
-/// names the credential), with nothing written and no secret.
+/// names the credential), with nothing written and no secret. A record of another request digest or operation is
+/// `ERR_IDEMPOTENCY_KEY_REUSED`.
 async fn replayed<T: GuardedTxn + Send>(
     txn: &mut T,
     r: &IdempotencyRecord,
     idem: &crate::namespace_profile::ProfileIdempotency,
+    digest: &[u8; 32],
 ) -> Result<TenantUserCreated, MdError> {
-    if r.binding_digest.as_slice() != idem.binding_digest {
+    // SEAM-20 INV-ERR-24: (nv-stx's M1 ruling (3)) another namespace, operation or body under the same key is a 409,
+    // never a replay of another request's answer
+    if r.binding_digest.as_slice() != digest.as_slice() || r.operation != idem.operation {
         return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
     }
     let (Ok(credential), Ok(audit_event_id), Ok(partition)) = (

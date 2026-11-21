@@ -2,7 +2,7 @@
   "x-nv-stx-seam": "SEAM-14",
   "x-nv-stx-seam-version": "1.0",
   "schema": "nv-stx.auz.roles-builtin.v1",
-  "description": "SEAM-14 §3.9 built-in roles. Append-only: a role's id, name and scope kind are never changed or reused; custom roles may only narrow these action sets. A built-in RoleId is reserved: its first fourteen bytes are zero (a CSPRNG-drawn custom RoleId never is in practice). Hand-written for S4.7 slice S1 (WP-D3-07) until codegen. `namespace.key-admin` holds only the namespace security-profile update and is never combined with `namespace.admin` in a preset (SEAM-14 §3.9 role table; MVP §18 L1321: storage and key administrators separate). crates/nv-stx-auth/src/catalogue.rs mirrors it; crates/nv-stx-auth/tests/auz_catalogue.rs holds the two equal. `system.super-admin` also holds `mgmt:system.ingress_groups.read` and `mgmt:system.ingress_groups.write` (SEAM-14 §3.9 row 1 / [ARCH] ADMIN §2 L87; nv-stx7 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas).",
+  "description": "SEAM-14 §3.9 built-in roles. Append-only: a role's id, name and scope kind are never changed or reused; custom roles may only narrow these action sets. A built-in RoleId is reserved: its first fourteen bytes are zero (a CSPRNG-drawn custom RoleId never is in practice). Hand-written for S4.7 slice S1 (WP-D3-07) until codegen. `namespace.key-admin` holds only the namespace security-profile update and (S4.3) the key-rewrap step, and is never combined with `namespace.admin` in a preset (SEAM-14 §3.9 role table; MVP §18 L1321: storage and key administrators separate). crates/nv-stx-auth/src/catalogue.rs mirrors it; crates/nv-stx-auth/tests/auz_catalogue.rs holds the two equal. `system.super-admin` also holds `mgmt:system.ingress_groups.read` and `mgmt:system.ingress_groups.write` (SEAM-14 §3.9 row 1 / [ARCH] ADMIN §2 L87; nv-stx7 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas).",
   "roles": [
     {
       "id": "0000000000000000000000000000010d",
@@ -12,7 +12,8 @@
       "actions": [
         "mgmt:namespaces.security_profile.update",
         "mgmt:namespaces.keys.list",
-        "mgmt:namespaces.keys.get"
+        "mgmt:namespaces.keys.get",
+        "mgmt:namespaces.keys.rewrap"
       ],
       "never_combined_with": [
         "namespace.admin"
@@ -53,11 +54,39 @@
       "actions": [
         "mgmt:tenants.limits.update",
         "mgmt:system.role_bindings.create",
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get",
         "mgmt:tenants.users.create",
+        "mgmt:tenants.users.s3_credentials.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",
         "mgmt:system.time_policy.update"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000107",
+      "name": "tenant.admin",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "actions": [
+        "mgmt:tenants.users.limits.update"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000105",
+      "name": "system.read-only",
+      "scope_kind": "system",
+      "system_only": true,
+      "actions": [
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get"
       ],
       "never_combined_with": []
     }

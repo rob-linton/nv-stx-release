@@ -1,0 +1,411 @@
+//! S4.18 T2-1c-2: the product [`CheckpointPort`] over the exec server's [`RepositoryWriter`], blocking on its runtime
+//! (the session thread is not a runtime thread).
+//!
+//! Every CP-019 checkpoint call runs under a `BackupTicket` scope built from a kernel-minted grant
+//! (`mint_backup_policy_grant` on a live view of this instance's admission now, the namespace `Active`;
+//! `MetadataScope::for_backup_ticket`, SEAM-03 owner ruling of 17 November 2026), self-marked with a fresh `CommitId`,
+//! never from a request field. The `bak.checkpoint.accepted`/`.rejected`/`.abandoned` rows are T1 `audit.required`
+//! events of the namespace (partition 0), actor `nv-stx-storage` (the kernel decides, SEAM-24 INV-BAK-01).
+
+use std::time::{Duration, Instant};
+
+use nv_stx_backup::proposal::{CheckpointProposal, CheckpointTicket};
+use nv_stx_cp_019_tikv_metadata::backup_accept::{AcceptRequest, CheckpointAccept, Verdict};
+use nv_stx_cp_019_tikv_metadata::backup_ticket::{AbandonCause, ClosedFacts, TicketClose};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err};
+use nv_stx_format::record::RecordHeaderV1;
+use nv_stx_kernel::authority::mint_backup_policy_grant;
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_metadata::authority::{MdError, MetadataScope, OutboxEventDraft};
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+use nv_stx_telemetry::audit::proto::{self, audit_details::Details};
+use nv_stx_types::id::{AuditEventKind, ClusterId, CommitKind, OutboxEventKind, RequestKind};
+use nv_stx_types::scope::NamespaceScope;
+
+use super::{BlockingWriter, CheckpointPort, KernelAcceptance, RepositoryPut, SnapshotRows};
+use crate::exec::entropy::OsEntropy;
+use crate::exec::repository_write::{AttemptBinding, PutInput, RepositoryWriter};
+
+/// How long one checkpoint metadata call's grant lives.
+const TICKET_CALL: Duration = Duration::from_secs(10);
+
+/// A ticket scope's namespace facts for its audit rows.
+struct Scoped {
+    scope: MetadataScope,
+    commit: nv_stx_types::id::CommitId,
+    policy_generation: u64,
+}
+
+fn code(e: &NvStxError) -> ErrorCode {
+    e.code()
+}
+
+impl<S, G> RepositoryWriter<S, G>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    /// A `BackupTicket` scope of `ns` (module docs).
+    async fn ticket_scope(&self, ns: NamespaceScope) -> Result<Scoped, ErrorCode> {
+        let live = self
+            .reads
+            .recovery_live(self.service, &*self.admitted, ns, &[])
+            .await
+            .map_err(|f| f.error.code())?;
+        let policy_generation = live
+            .namespace
+            .as_ref()
+            .map(|n| n.policy_generation.get())
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view
+        let grant = mint_backup_policy_grant(
+            &live,
+            &self.service,
+            ns,
+            Deadline::after(Instant::now(), TICKET_CALL),
+        )
+        .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)?;
+        let commit = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
+            .map_err(|e| NvStxError::from(e).code())?;
+        Ok(Scoped {
+            scope: MetadataScope::for_backup_ticket(grant, commit, None),
+            commit,
+            policy_generation,
+        })
+    }
+
+    /// The `audit.required` draft of `details` (kind `kind_code`) about `checkpoint` in `ns`.
+    fn audit(
+        &self,
+        ns: NamespaceScope,
+        s: &Scoped,
+        kind_code: u32,
+        checkpoint: &[u8; 16],
+        details: Details,
+    ) -> Result<OutboxEventDraft, MdError> {
+        use proto::{actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source};
+        let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+        let mut e = OsEntropy::new();
+        let event_id = ids::mint::<Storage, AuditEventKind>(&mut e).map_err(|_| internal())?;
+        let outbox = ids::mint::<Storage, OutboxEventKind>(&mut e).map_err(|_| internal())?;
+        let request = ids::mint::<Storage, RequestKind>(&mut e).map_err(|_| internal())?;
+        let now = self.stamp.unix_ns().ok_or_else(internal)?;
+        let tscope = proto::TelemetryScope {
+            kind: proto::ScopeKind::Namespace as i32,
+            tenant_id: ns.tenant.as_bytes().to_vec(),
+            namespace_id: ns.namespace.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        let event = proto::AuditEvent {
+            schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+            event_id: event_id.as_bytes().to_vec(),
+            kind_code,
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(tscope.clone()),
+                stream_kind: proto::StreamKind::T1 as i32,
+                partition: 0u16.to_be_bytes().to_vec(),
+            }),
+            occurred_unix_ns: now,
+            clock: Some(proto::ClockQualityStamp {
+                state: proto::ClockState::Unqualified as i32,
+                uncertainty_ns: None,
+                policy_generation: 0,
+            }),
+            source: Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: self.node.to_vec(),
+                    service: "storage".into(),
+                    boot_epoch: u64::from(self.boot_epoch),
+                    console_id: Vec::new(),
+                })),
+            }),
+            // SEAM-24 INV-BAK-01: the kernel decides a checkpoint's verdict, never CP-005
+            actor: Some(proto::Actor {
+                actor: Some(ActorForm::System(proto::SystemActor {
+                    service: "nv-stx-storage".into(),
+                })),
+            }),
+            target: Some(proto::AuditTarget {
+                scope: Some(tscope),
+                resource_kind: "checkpoint".into(),
+                resource_id: checkpoint.to_vec(),
+            }),
+            outcome: Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+            }),
+            request_id: request.as_bytes().to_vec(),
+            mode: Some(proto::ModeStamp {
+                mode: Some(proto::mode_stamp::Mode::Production(proto::Production {})),
+            }),
+            details: Some(proto::AuditDetails {
+                details: Some(details),
+            }),
+            ..Default::default()
+        };
+        let data = nv_stx_telemetry::audit::encode(&event).map_err(|e| {
+            tracing::error!(
+                err.reason = e.reason(),
+                "recovery: a bak.checkpoint audit event was refused by its codec; nothing commits"
+            );
+            internal()
+        })?;
+        Ok(OutboxEventDraft {
+            event_id: outbox,
+            class: nv_stx_metadata::outbox::EventClass::AuditRequired,
+            partition: 0,
+            time_ns: now,
+            commit_id: Some(s.commit),
+            policy_generation: s.policy_generation,
+            trace_id: None,
+            data,
+        })
+    }
+
+    async fn open_ticket(
+        &self,
+        ns: NamespaceScope,
+        policy: nv_stx_types::id::BackupPolicyId,
+    ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        let s = self.ticket_scope(ns).await?;
+        self.meta
+            .authority()
+            .backup_open_ticket(&s.scope, policy)
+            .await
+            .map_err(|e| code(&e))
+    }
+
+    async fn snapshot_page(
+        &self,
+        b: &AttemptBinding,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<SnapshotRows, ErrorCode> {
+        let s = self.ticket_scope(b.ticket.scope).await?;
+        let page = self
+            .meta
+            .authority()
+            .backup_snapshot_page(&s.scope, b.policy, b.checkpoint, after, limit, max_bytes)
+            .await
+            .map_err(|e| {
+                // SEAM-24 INV-BAK-05: a fenced lease fails the attempt's read, never a short page
+                if e.code() == nv_stx_errors::md::MD_LEASE_FENCED {
+                    err::ERR_SNAPSHOT_EXPIRED
+                } else {
+                    e.code()
+                }
+            })?;
+        Ok(SnapshotRows {
+            rows: page.rows,
+            next: page.next,
+            records: page.records,
+        })
+    }
+
+    /// (S4.18 T2-1e) CP-019's `backup_record_at` under a `BackupTicket` scope of `b`'s namespace.
+    async fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<RecordDirectoryEntry>, ErrorCode> {
+        let s = self.ticket_scope(b.ticket.scope).await?;
+        self.meta
+            .authority()
+            .backup_record_at(&s.scope, b.policy, b.checkpoint, key)
+            .await
+            .map_err(|e| {
+                // SEAM-24 INV-BAK-05: a fenced lease fails the attempt's read, never an answer from another snapshot
+                if e.code() == nv_stx_errors::md::MD_LEASE_FENCED {
+                    err::ERR_SNAPSHOT_EXPIRED
+                } else {
+                    e.code()
+                }
+            })
+    }
+
+    /// (S4.18 T2-1e) `e`'s record read whole from this node's pools under the namespace's READ scopes, the attempt
+    /// being the scopes' capability (as its puts' WRITE scope).
+    async fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &RecordDirectoryEntry,
+    ) -> Result<(RecordHeaderV1, Vec<u8>), ErrorCode> {
+        let Some(data) = self.data.get() else {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let scopes = data.backup_read_scopes(&b.ticket.scope, *b.attempt.as_bytes());
+        super::fetch::read_whole(&*data.drives, &scopes, e).await
+    }
+
+    async fn accept(
+        &self,
+        b: &AttemptBinding,
+        p: &CheckpointProposal,
+        k: &KernelAcceptance<'_>,
+    ) -> Result<CheckpointAccept, ErrorCode> {
+        use nv_stx_telemetry::audit::kinds::{BAK_CHECKPOINT_ACCEPTED, BAK_CHECKPOINT_REJECTED};
+        let ns = b.ticket.scope;
+        let s = self.ticket_scope(ns).await?;
+        let ck = *b.checkpoint.as_bytes();
+        let audit = |v: &Verdict| match v {
+            Verdict::Accepted(f) => self.audit(
+                ns,
+                &s,
+                BAK_CHECKPOINT_ACCEPTED,
+                &ck,
+                Details::BakCheckpointAccepted(proto::BakCheckpointAccepted {
+                    checkpoint_id: f.checkpoint.as_bytes().to_vec(),
+                    policy_id: f.policy.as_bytes().to_vec(),
+                    seq: f.seq,
+                    kind: f.kind,
+                    barrier_ts: f.barrier_ts,
+                    vector_digest: f.vector_digest.to_vec(),
+                    manifest_digest: f.manifest_digest.to_vec(),
+                    bytes: f.bytes,
+                    lag_ms: f.lag_ms,
+                }),
+            ),
+            Verdict::Rejected(f) => self.audit(
+                ns,
+                &s,
+                BAK_CHECKPOINT_REJECTED,
+                &ck,
+                Details::BakCheckpointRejected(closed(f)),
+            ),
+        };
+        self.meta
+            .authority()
+            .accept_backup_checkpoint(
+                &s.scope,
+                AcceptRequest {
+                    proposal: p,
+                    // no 0x0B row in T2-1 (inline, unencrypted namespaces only, XO R6)
+                    key_provider: &[],
+                },
+                k,
+                audit,
+            )
+            .await
+            .map_err(|e| code(&e))
+    }
+
+    async fn abandon(&self, b: &AttemptBinding, why: &str) -> Result<TicketClose, ErrorCode> {
+        use nv_stx_telemetry::audit::kinds::BAK_CHECKPOINT_ABANDONED;
+        let ns = b.ticket.scope;
+        let s = self.ticket_scope(ns).await?;
+        let ck = *b.checkpoint.as_bytes();
+        self.meta
+            .authority()
+            .abandon_backup_ticket(
+                &s.scope,
+                b.policy,
+                b.checkpoint,
+                AbandonCause::Requested { code: why.into() },
+                |f: &ClosedFacts| {
+                    let d = closed(f);
+                    self.audit(
+                        ns,
+                        &s,
+                        BAK_CHECKPOINT_ABANDONED,
+                        &ck,
+                        Details::BakCheckpointAbandoned(proto::BakCheckpointAbandoned {
+                            checkpoint_id: d.checkpoint_id,
+                            policy_id: d.policy_id,
+                            seq: d.seq,
+                            attempt: d.attempt,
+                            code: d.code,
+                        }),
+                    )
+                },
+            )
+            .await
+            .map_err(|e| code(&e))
+    }
+}
+
+/// The R35 fields of a closed checkpoint.
+fn closed(f: &ClosedFacts) -> proto::BakCheckpointRejected {
+    proto::BakCheckpointRejected {
+        checkpoint_id: f.checkpoint.as_bytes().to_vec(),
+        policy_id: f.policy.as_bytes().to_vec(),
+        seq: f.seq,
+        attempt: f.attempt,
+        code: f.code.clone(),
+    }
+}
+
+impl<S, G> RepositoryPut for BlockingWriter<S, G>
+where
+    S: PolicyStateStore + Send + Sync,
+    G: GuardStandIns + Send + Sync,
+{
+    fn inline_max(&self) -> u64 {
+        self.writer.limits.inline_max
+    }
+    fn put_stored(
+        &self,
+        binding: &AttemptBinding,
+        input: &PutInput,
+    ) -> Result<(nv_stx_backup::wire::Receipt, bool), ErrorCode> {
+        self.rt.block_on(self.writer.put(binding, input))
+    }
+}
+
+impl<S, G> CheckpointPort for BlockingWriter<S, G>
+where
+    S: PolicyStateStore + Send + Sync,
+    G: GuardStandIns + Send + Sync,
+{
+    fn cluster(&self) -> Option<ClusterId> {
+        self.writer.cluster
+    }
+    fn open_ticket(
+        &self,
+        scope: &NamespaceScope,
+        policy: nv_stx_types::id::BackupPolicyId,
+    ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        self.rt.block_on(self.writer.open_ticket(*scope, policy))
+    }
+    fn snapshot_page(
+        &self,
+        b: &AttemptBinding,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<SnapshotRows, ErrorCode> {
+        self.rt
+            .block_on(self.writer.snapshot_page(b, after, limit, max_bytes))
+    }
+    fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
+        self.rt.block_on(self.writer.read_stored(b, key))
+    }
+    fn accept(
+        &self,
+        b: &AttemptBinding,
+        p: &CheckpointProposal,
+        k: &KernelAcceptance<'_>,
+    ) -> Result<CheckpointAccept, ErrorCode> {
+        self.rt.block_on(Box::pin(self.writer.accept(b, p, k)))
+    }
+    fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
+        self.rt.block_on(self.writer.abandon(b, code))
+    }
+    fn development(&self) -> bool {
+        self.writer.development
+    }
+    fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<RecordDirectoryEntry>, ErrorCode> {
+        self.rt.block_on(self.writer.record_at(b, key))
+    }
+    fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &RecordDirectoryEntry,
+    ) -> Result<(RecordHeaderV1, Vec<u8>), ErrorCode> {
+        self.rt.block_on(self.writer.read_record(b, e))
+    }
+}

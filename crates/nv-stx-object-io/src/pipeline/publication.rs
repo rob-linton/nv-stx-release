@@ -188,6 +188,10 @@ pub struct PublishRequest<'a> {
     /// [`super::put::PutReady::kernel_verdict`] (`ERR_INTERNAL` otherwise, before any transaction); `None` for every
     /// client publication. It also marks the version's `object.committed` event as derived.
     pub job: Option<&'a dyn PublishJob>,
+    /// (S4.18 T2-1c-1) The backup ticket a backup writer's repository publication runs under ([`PublishBackup`]): its
+    /// rows join the attempt's lock request and are admitted before the first write. Like `job`, required exactly when
+    /// `verdict` is a kernel verdict, and never with a job, a gate or chunks (`ERR_INTERNAL` before any transaction).
+    pub backup: Option<&'a dyn PublishBackup>,
     /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
     /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -253,6 +257,7 @@ impl<'a> PublishRequest<'a> {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             retention: RetentionJudgement::default(),
             writer: None,
@@ -342,6 +347,51 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     fn policy_guards(&self) -> Option<(nv_stx_types::PolicyGuardSet, [u8; 16])> {
         None
     }
+}
+
+/// (S4.18 T2-1c-1; SEAM-05 ruling of 16 November 2026, nv-stx, conditions 1-9) The rows a backup writer's repository
+/// publication (recovery host method 0x0219) re-reads locked in its own transaction, as one attempt read them (`None`
+/// when absent).
+#[derive(Clone, Copy, Debug)]
+pub struct BackupRows<'a> {
+    /// The policy's BackupState `0xB0` kind `0x03`: its `open` ticket must be the writer's.
+    pub state: Option<&'a nv_stx_metadata::records::backup_state::BackupState>,
+    /// The BackupPolicy `0xB0` kind `0x01` row.
+    pub policy: Option<&'a nv_stx_metadata::records::backup_policy::BackupPolicy>,
+    /// The Destination `0x0E` row the policy names.
+    pub destination: Option<&'a nv_stx_metadata::records::destination::Destination>,
+    /// The destination bucket's binding-set head row (PluginBinding `0x80`, R23): present means a binding set exists.
+    pub binding_head: Option<&'a nv_stx_metadata::records::plugin_binding::BindingSetHead>,
+    /// The attempt's start timestamp (PD TSO), for the ticket's expiry.
+    pub start_ts: u64,
+    /// (S4.18 T2-1d) The Checkpoint `0xB0` kind `0x04` row [`PublishBackup::checkpoint`] names, read locked; `None`
+    /// when it names none or the row is absent.
+    pub checkpoint: Option<&'a nv_stx_metadata::records::backup_state::Checkpoint>,
+}
+
+/// (S4.18 T2-1c-1) The backup ticket a repository publication runs under (SEAM-24 §3.6; SEAM-14 YES, nv-stx7): the
+/// ticket, its policy and the policy's Destination are read with `get_for_update` in every attempt, beside the bucket's
+/// binding-set head row, and [`PublishBackup::admit`] decides on them before the first write. A ticket closed or
+/// expired before the read refuses; a close racing it conflicts (the rows are locked), and the retry re-reads it.
+/// Kernel code under SEAM-05 INV-IO-05: `admit` reads nothing and does bounded CPU work.
+pub trait PublishBackup: Send + Sync + core::fmt::Debug {
+    /// The policy's BackupState row key.
+    fn state(&self) -> nv_stx_metadata::authority::BackupStateKey;
+    /// The BackupPolicy row key.
+    fn policy(&self) -> nv_stx_metadata::authority::BackupPolicyKey;
+    /// The Destination row key.
+    fn destination(&self) -> nv_stx_metadata::authority::DestinationKey;
+    /// (S4.18 T2-1d) A Checkpoint row to read locked with the others and admit on ([`BackupRows::checkpoint`]): the
+    /// kernel's seal of an accepted checkpoint is admitted on that row, the ticket being closed by then. `None` (the
+    /// default) reads none.
+    fn checkpoint(&self) -> Option<nv_stx_metadata::authority::CheckpointKey> {
+        None
+    }
+    /// Admits this attempt on the rows it read.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit(&self, rows: &BackupRows<'_>) -> Result<(), NvStxError>;
 }
 
 /// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
@@ -451,17 +501,24 @@ impl core::fmt::Debug for HeldWriter {
 }
 
 impl HeldWriter {
+    /// The holding as the lock record stores it, what `WriterLock::held_refusal` compares (S5.12 step 2b: a multipart
+    /// step's double use, and the held `WriterFencePin` its Create pins).
+    #[must_use]
+    pub fn holder(&self) -> nv_stx_metadata::records::writer_lock::LockHolder {
+        nv_stx_metadata::records::writer_lock::LockHolder {
+            fencing_counter: self.fence.fencing_counter.get(),
+            session: *self.fence.session.as_bytes(),
+            owner: *self.owner.as_bytes(),
+            namespace_epoch: self.fence.namespace_epoch.get(),
+        }
+    }
+
     /// The guard that checks this holding inside the publication transaction.
-    fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
+    pub(crate) fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
         Guard::WriterLockHeld {
             bucket,
             key,
-            holder: nv_stx_metadata::records::writer_lock::LockHolder {
-                fencing_counter: self.fence.fencing_counter.get(),
-                session: *self.fence.session.as_bytes(),
-                owner: *self.owner.as_bytes(),
-                namespace_epoch: self.fence.namespace_epoch.get(),
-            },
+            holder: self.holder(),
         }
     }
 }
@@ -850,13 +907,24 @@ fn precheck_with<'c>(
     }
     // WP-D2-05 slice 1: a kernel verdict (bytes no permit covered) publishes only under a job, and a job only with one,
     // so a client PUT can never skip its permit match, and a derived output never borrows a client's permit
-    if req.verdict.is_kernel() != req.job.is_some() {
+    // (S4.18 T2-1c-1) a backup writer's repository object is the other kernel-verdict publication: never with a job
+    if req.verdict.is_kernel() != (req.job.is_some() || req.backup.is_some())
+        || (req.job.is_some() && req.backup.is_some())
+    {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // a derived publication writes no chunk sub-manifest (its output is at most one inline page). (S4.7) It may run a
-    // gate: storage's folder decision rechecks, on this attempt's NsPolicy stripe 0, the policy generation it was
-    // decided at (SEAM-14 §3.16), as the bed PUT's permit fold does
-    if req.job.is_some() && !req.chunks.is_empty() {
+    // a derived publication (or a repository object) writes no chunk sub-manifest (its output is at most one inline
+    // page). (S4.7) A derived publication may run a gate: storage's folder decision rechecks, on this attempt's NsPolicy
+    // stripe 0, the policy generation it was decided at (SEAM-14 §3.16), as the bed PUT's permit fold does. A repository
+    // object (S4.18 T2-1c-1) runs none
+    if (req.job.is_some() || req.backup.is_some()) && !req.chunks.is_empty() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    if req.backup.is_some() && req.gate.is_some() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // (S4.18 T2-1c-1) a repository object is never striped or copied (storage publishes it inline only, within B4)
+    if req.backup.is_some() && (req.ec.is_some() || req.copies.is_some()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -1895,6 +1963,11 @@ pub(crate) fn version_rows(
     })
 }
 
+/// Whether `head`'s current version is a delete marker (an empty `current` is no version at all).
+fn current_is_delete_marker(head: &Versioned<ObjectHead>) -> bool {
+    !head.record.current.is_empty() && head.record.current_kind == EntryKind::DeleteMarker as i32
+}
+
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
@@ -2066,15 +2139,32 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
     bucket: nv_stx_types::id::BucketId,
     key: &ObjectKey,
 ) -> Result<Option<Versioned<BucketRecord>>, NvStxError> {
+    fenced_bucket_as(txn, epoch, bucket, key, None).await
+}
+
+/// [`fenced_bucket`], declaring the lock holder's `Guard::WriterLockHeld` in place of `Guard::NoWriterLock` when
+/// `writer` names the holding (S5.12 step 2b: the holder's own CompleteMultipartUpload, as a held PUT declares it).
+pub(crate) async fn fenced_bucket_as<T: GuardedTxn>(
+    txn: &mut T,
+    epoch: NamespaceEpoch,
+    bucket: nv_stx_types::id::BucketId,
+    key: &ObjectKey,
+    writer: Option<&HeldWriter>,
+) -> Result<Option<Versioned<BucketRecord>>, NvStxError> {
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let record = txn
         .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, epoch)
         .await?;
-    txn.guard(Guard::NoWriterLock {
-        bucket,
-        key: key.clone(),
-    })
-    .await?;
+    // SEAM-06 INV-LK-05: the holder's own publication is checked against its exact holding, every other one against no
+    // lock, inside the transaction
+    let guard = match writer {
+        Some(w) => w.guard(bucket, key.clone()),
+        None => Guard::NoWriterLock {
+            bucket,
+            key: key.clone(),
+        },
+    };
+    txn.guard(guard).await?;
     Ok(record)
 }
 
@@ -2184,6 +2274,27 @@ async fn attempt<T: GuardedTxn + Send>(
     // WP-D2-05 slice D (SEAM-14 §3.16): and so does the grant row that authorises its output
     let grant_key = req.job.map(|j| j.grant());
     if let Some(k) = &grant_key {
+        ahead.push(k);
+    }
+    // S4.18 T2-1c-1 (SEAM-05 ruling, condition 4): a repository object's ticket, policy, Destination and the bucket's
+    // binding-set head row join the same lock request
+    let backup_keys = req.backup.map(|b| {
+        (
+            b.state(),
+            b.policy(),
+            b.destination(),
+            nv_stx_metadata::authority::PluginBindingKey::head(req.put.bucket),
+        )
+    });
+    if let Some((s, p, d, h)) = &backup_keys {
+        ahead.push(s);
+        ahead.push(p);
+        ahead.push(d);
+        ahead.push(h);
+    }
+    // S4.18 T2-1d: and the Checkpoint row a seal is admitted on
+    let checkpoint_key = req.backup.and_then(|b| b.checkpoint());
+    if let Some(k) = &checkpoint_key {
         ahead.push(k);
     }
     // SEAM-21 INV-ADM-03: (owner ruling R4) a limited bucket's shard (and its reservation) lock just before the outbox
@@ -2310,6 +2421,39 @@ async fn attempt<T: GuardedTxn + Send>(
             .map_err(gate_refused)?;
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }
+    // SEAM-05 INV-IO-31: (S4.18 T2-1c-1) a repository object publishes only under the live ticket, re-read locked in this
+    // attempt with its policy, Destination and the bucket's binding-set head row: a ticket closed, expired or moved before
+    // the read refuses, and a close racing it conflicts (SEAM-14 YES, nv-stx7: the ticket is the revocation point)
+    if let (Some(b), Some((s, p, d, h))) = (req.backup, &backup_keys) {
+        let state = txn
+            .get_for_update::<nv_stx_metadata::records::backup_state::BackupState>(s)
+            .await?;
+        let policy = txn
+            .get_for_update::<nv_stx_metadata::records::backup_policy::BackupPolicy>(p)
+            .await?;
+        let destination = txn
+            .get_for_update::<nv_stx_metadata::records::destination::Destination>(d)
+            .await?;
+        let binding_head = txn
+            .get_for_update::<nv_stx_metadata::records::plugin_binding::BindingSetHead>(h)
+            .await?;
+        let checkpoint = match &checkpoint_key {
+            Some(k) => {
+                txn.get_for_update::<nv_stx_metadata::records::backup_state::Checkpoint>(k)
+                    .await?
+            }
+            None => None,
+        };
+        b.admit(&BackupRows {
+            state: state.as_ref().map(|r| &r.record),
+            policy: policy.as_ref().map(|r| &r.record),
+            destination: destination.as_ref().map(|r| &r.record),
+            binding_head: binding_head.as_ref().map(|r| &r.record),
+            start_ts: txn.start_ts(),
+            checkpoint: checkpoint.as_ref().map(|r| &r.record),
+        })
+        .map_err(gate_refused)?;
+    }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -2344,6 +2488,15 @@ async fn attempt<T: GuardedTxn + Send>(
         && !head_is(pin, current.as_ref())
     {
         return Err(selection_moved());
+    }
+    // SEAM-24 INV-BAK-22: (S4.18 T2-1c-2; nv-stx's SEAM-05 ruling, condition 5) a repository key whose current version
+    // is a delete marker is an integrity failure, never silently recreated: G3's IfNoneMatchAny alone would write there
+    if req.backup.is_some() && current.as_ref().is_some_and(current_is_delete_marker) {
+        return Err(
+            NvStxError::builder(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY)
+                .origin(ORIGIN)
+                .build(),
+        );
     }
     // SEAM-21 INV-ADM-02: (SEAM-05 G10/E8, owner ruling R4) the W1 decision converted on the head read above, in this
     // transaction; the ceiling is the one W1 carried, never re-read (R2)

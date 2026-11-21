@@ -549,6 +549,7 @@ fn idem_body(actor: u8, operation: &str) -> IdempotencyRecord {
         audit_commit_order: 1,
         committed_unix_ms: NOW_MS,
         resource_id: Vec::new(),
+        answer: Vec::new(),
     }
 }
 
