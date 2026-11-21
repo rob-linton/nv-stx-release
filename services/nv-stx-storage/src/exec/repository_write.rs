@@ -275,6 +275,9 @@ pub(crate) enum KeyScope {
     Attempt { seq: u64, checkpoint: CheckpointId },
     /// (S4.18 T2-1e) Part `part` of record `record_id`'s DataRecord image, repository-wide.
     Rec { record_id: [u8; 16], part: u32 },
+    /// (S4.18 T2-1e-2) An EnvelopePart of one checkpoint attempt, in its prefix: its sequence and CheckpointId. Its
+    /// body is gated on the attempt's served envelopes (`recovery_methods::fetch::check_env_part`).
+    Env { seq: u64, checkpoint: CheckpointId },
 }
 
 /// A checked 0x0219 request (module docs step 1).
@@ -318,10 +321,12 @@ pub(crate) fn is_seal_key(key: &str) -> bool {
 }
 
 /// The checkpoint sequence and CheckpointId of a repository-relative `key` of one attempt the loopback put may write
-/// (module docs step 1); `None` for any other key, the seal and `rec/` included.
+/// (module docs step 1), an `env/` part included; `None` for any other key, the seal and `rec/` included.
 pub(crate) fn key_seq(key: &str) -> Option<(u64, CheckpointId)> {
     match key_scope(key)? {
-        KeyScope::Attempt { seq, checkpoint } => Some((seq, checkpoint)),
+        KeyScope::Attempt { seq, checkpoint } | KeyScope::Env { seq, checkpoint } => {
+            Some((seq, checkpoint))
+        }
         KeyScope::Rec { .. } => None,
     }
 }
@@ -346,6 +351,11 @@ pub(crate) fn key_scope(key: &str) -> Option<KeyScope> {
             Some(seq),
             Some(checkpoint),
         ) => Some(KeyScope::Attempt { seq, checkpoint }),
+        // SEAM-24 INV-BAK-07: (S4.18 T2-1e-2) an env/ part names its attempt; the put admits it only in that attempt's
+        // prefix and only with the envelopes served to it (the gate)
+        (ObjectKind::EnvelopePart, Some(seq), Some(checkpoint)) => {
+            Some(KeyScope::Env { seq, checkpoint })
+        }
         // SEAM-14 INV-AUZ-13: (S4.18 T2-1e, nv-stx7's S1) a rec/ key is derived from its record and part, exactly the
         // writer's form; whether that record was served to this attempt is the gate's (recovery_methods::fetch)
         (ObjectKind::DataRecord, None, None) => {
