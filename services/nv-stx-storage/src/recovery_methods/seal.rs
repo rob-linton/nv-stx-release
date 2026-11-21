@@ -70,6 +70,47 @@ pub(crate) fn cursor_key(mac: &dyn ReceiptMac, cursor: &[u8]) -> Option<Vec<u8>>
     mac_matches(mac, &[CURSOR_DOMAIN, after].concat(), &tag).then(|| after.to_vec())
 }
 
+/// (S4.18 T2-1e) The `record_ref` tag's domain.
+const REF_DOMAIN: &[u8] = b"nvstx-bak-fetch-ref-v1";
+
+/// The tag input of a `record_ref`: domain ‖ attempt ‖ `T` u64 ‖ record ID ‖ stored key.
+fn ref_input(attempt: &[u8; 16], t: u64, rid: &[u8; 16], key: &[u8]) -> Vec<u8> {
+    [REF_DOMAIN, attempt, &t.to_be_bytes(), rid, key].concat()
+}
+
+/// (S4.18 T2-1e, nv-stx6's C2) The opaque `FetchRecords` reference of record `rid` at stored key `key` of the snapshot
+/// at `t` of `attempt`: `rid ‖ key ‖ HMAC(domain ‖ attempt ‖ t ‖ rid ‖ key)` under the attempt's key.
+pub(crate) fn record_ref(
+    mac: &dyn ReceiptMac,
+    attempt: &[u8; 16],
+    t: u64,
+    rid: &[u8; 16],
+    key: &[u8],
+) -> Vec<u8> {
+    let tag = mac.mac(&ref_input(attempt, t, rid, key));
+    [rid.as_slice(), key, tag.as_slice()].concat()
+}
+
+/// The record ID and stored key a reference names, when its tag is this attempt's at `t`; `None` for another
+/// attempt's, another `T`'s, a flipped byte or a forged reference.
+pub(crate) fn open_ref(
+    mac: &dyn ReceiptMac,
+    attempt: &[u8; 16],
+    t: u64,
+    r: &[u8],
+) -> Option<([u8; 16], Vec<u8>)> {
+    let split = r.len().checked_sub(32)?;
+    let (body, tag) = r.split_at(split);
+    let tag: [u8; 32] = tag.try_into().ok()?;
+    let (rid, key) = body.split_at_checked(16)?;
+    let rid: [u8; 16] = rid.try_into().ok()?;
+    if key.is_empty() {
+        return None;
+    }
+    // SEAM-24 INV-BAK-07: a reference never moves between attempts or snapshots (C2: the MAC is not tenancy, C1 is)
+    mac_matches(mac, &ref_input(attempt, t, &rid, key), &tag).then(|| (rid, key.to_vec()))
+}
+
 /// Storage's seal signer (module docs).
 pub(crate) struct BackupSealer {
     store: Arc<dyn ServiceKeyStore + Send + Sync>,
