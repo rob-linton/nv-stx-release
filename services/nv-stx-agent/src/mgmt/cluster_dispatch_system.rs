@@ -222,7 +222,7 @@ pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.cr
 /// `POST /v1/tenants` (CP-023's `tenant_create::OPERATION`): a super administrator's tenant create (S3.6 slice 1a).
 pub(crate) const OP_TENANTS_CREATE: &str = "tenants.create";
 
-/// `POST /v1/tenants/{tenant_id}/namespaces` (CP-023's `tenant_namespaces::OPERATION`): a super administrator's
+/// `POST /v1/tenants/{tenant_id}/namespaces` (CP-023's `tenant_namespace_create::OPERATION`): a super administrator's
 /// namespace create in the path's tenant (S3.6 slice 1b).
 pub(crate) const OP_TENANTS_NAMESPACES_CREATE: &str = "tenants.namespaces.create";
 

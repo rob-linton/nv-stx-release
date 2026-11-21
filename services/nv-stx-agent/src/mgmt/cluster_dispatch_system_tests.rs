@@ -1711,7 +1711,7 @@ fn ns_create_run(
 fn s36b_the_namespace_create_row_is_cp023s_and_the_registrys() {
     assert_eq!(
         super::OP_TENANTS_NAMESPACES_CREATE,
-        nv_stx_cp_023_admin::tenant_namespaces::OPERATION
+        nv_stx_cp_023_admin::tenant_namespace_create::OPERATION
     );
     let path = ns_path_text(&tenant_text(TENANT));
     let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();

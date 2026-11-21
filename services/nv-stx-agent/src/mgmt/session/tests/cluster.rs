@@ -1720,7 +1720,7 @@ fn s36b_the_namespace_create_needs_a_cluster_token_and_a_system_principal() {
     let tok = access();
     // DENY: unauthenticated
     let d = tmp("cluster-ns-unauth");
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         56,
         resolve_homed(&tok, PrincipalHome::System),
@@ -1743,7 +1743,7 @@ fn s36b_the_namespace_create_needs_a_cluster_token_and_a_system_principal() {
     // DENY: a tenant-home principal, on its own tenant
     let d = tmp("cluster-ns-home");
     let home = nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap();
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         57,
         resolve_homed(&tok, PrincipalHome::Tenant(home)),
@@ -1767,7 +1767,7 @@ fn s36b_the_namespace_create_needs_a_cluster_token_and_a_system_principal() {
     }
     // ALLOW: a system principal
     let d = tmp("cluster-ns-system");
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         58,
         resolve_homed(&tok, PrincipalHome::System),
