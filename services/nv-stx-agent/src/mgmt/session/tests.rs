@@ -1192,6 +1192,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/system/role-bindings",
+        // S3.6 slice 1a: the super administrator's tenant create
+        "POST /v1/tenants",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",

@@ -365,6 +365,8 @@ pub fn route_full(
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)
         }
+        // (S3.6 slice 1a) the tenant create: a system-home pre-check, then CP-019's in-transaction decision
+        crate::tenant_create::OPERATION => crate::tenant_create::create(&request, forward),
         // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
         crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
         // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision
