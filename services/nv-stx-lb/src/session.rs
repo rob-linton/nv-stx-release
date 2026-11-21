@@ -834,9 +834,59 @@ impl Inputs {
 enum Outgoing {
     Wiped(Zeroizing<Vec<u8>>),
     Plain(Vec<u8>),
+    /// s627ms l1ub (LAB-ONLY, never pushed): a PUT window's EVENT kept as its header and its shared payload body, sent
+    /// as one packet by one `sendmsg` of two iovecs (the kernel joins them), with no userspace join into a packet
+    /// buffer. The receiver gets the same bytes as [`Outgoing::frame`] would send (`l1ub_tests`).
+    Parts([u8; HEADER_LEN], streams::EventBody),
 }
 
 impl Outgoing {
+    /// s627ms l1ub: an EVENT of the lb's: a payload body as [`Outgoing::Parts`] (no join), every other body joined and
+    /// wiped as [`Outgoing::frame`] does.
+    fn event(header: &FrameHeader, body: &streams::EventBody) -> Outgoing {
+        if body.is_payload() {
+            Outgoing::Parts(header.encode(), body.clone())
+        } else {
+            Outgoing::frame(header, body.as_slice(), false)
+        }
+    }
+
+    /// s627ms l1ub: one non-blocking send of the packet (`try_send`, or `try_send_vectored` for [`Outgoing::Parts`]).
+    fn try_send_on(&self, s: &SeqpacketSocket) -> Result<bool, SeqpacketError> {
+        match self {
+            Outgoing::Parts(h, b) => s.try_send_vectored(&[
+                std::io::IoSlice::new(h.as_slice()),
+                std::io::IoSlice::new(b.as_slice()),
+            ]),
+            _ => s.try_send(self.as_slice()),
+        }
+    }
+
+    /// s627ms l1ub: one blocking send of the packet (`send`, or `send_vectored` for [`Outgoing::Parts`]).
+    fn send_on(&self, s: &SeqpacketSocket) -> Result<(), SeqpacketError> {
+        match self {
+            Outgoing::Parts(h, b) => s.send_vectored(&[
+                std::io::IoSlice::new(h.as_slice()),
+                std::io::IoSlice::new(b.as_slice()),
+            ]),
+            _ => s.send(self.as_slice()),
+        }
+    }
+
+    /// s627ms l1ub: the whole packet as one slice, for the TLS link (it encrypts one record stream, so a
+    /// [`Outgoing::Parts`] is joined there, a copy only on that link).
+    fn joined(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Outgoing::Parts(h, b) => {
+                let mut p = Vec::with_capacity(HEADER_LEN.saturating_add(b.as_slice().len()));
+                p.extend_from_slice(h.as_slice());
+                p.extend_from_slice(b.as_slice());
+                std::borrow::Cow::Owned(p)
+            }
+            _ => std::borrow::Cow::Borrowed(self.as_slice()),
+        }
+    }
+
     /// `header` then `body` in one packet, of the class `payload` names.
     fn frame(header: &FrameHeader, body: &[u8], payload: bool) -> Outgoing {
         let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
@@ -851,10 +901,13 @@ impl Outgoing {
         }
     }
 
+    /// The packet of a joined frame; empty for [`Outgoing::Parts`], which only [`Outgoing::try_send_on`],
+    /// [`Outgoing::send_on`] and [`Outgoing::joined`] send.
     fn as_slice(&self) -> &[u8] {
         match self {
             Outgoing::Wiped(p) => p.as_slice(),
             Outgoing::Plain(p) => p.as_slice(),
+            Outgoing::Parts(..) => &[],
         }
     }
 }
@@ -1389,7 +1442,7 @@ impl Sock {
     /// drains keeps its session, and one that stops altogether is still found out.
     async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
         let packet = packet.into();
-        if self.sock.try_send(packet.as_slice())? {
+        if packet.try_send_on(&self.sock)? {
             return Ok(());
         }
         let packet = Arc::new(packet);
@@ -1397,7 +1450,7 @@ impl Sock {
         let mut idle_since = Instant::now();
         loop {
             let (s, p) = (Arc::clone(&self.sock), Arc::clone(&packet));
-            let mut job = tokio::task::spawn_blocking(move || s.send(p.as_slice()));
+            let mut job = tokio::task::spawn_blocking(move || p.send_on(&s));
             // while the slice runs, receive what storage sends (into `held`), so a storage that waits to send to the
             // lb before it reads goes on, and its packets count as progress
             let sent = loop {
@@ -2133,8 +2186,7 @@ impl Conn {
         header: &FrameHeader,
         body: &streams::EventBody,
     ) -> Result<(), SessionError> {
-        self.send_packet(Outgoing::frame(header, body.as_slice(), body.is_payload()))
-            .await
+        self.send_packet(Outgoing::event(header, body)).await
     }
 
     async fn send_packet(&self, packet: Outgoing) -> Result<(), SessionError> {
@@ -3374,3 +3426,146 @@ pub(crate) mod tests;
 // product peer rule, and the product start's storage acceptor (`config/tests.rs`)
 #[cfg(test)]
 pub(crate) mod product_tests;
+
+/// s627ms l1ub (LAB-ONLY, never pushed): an EVENT sent as [`Outgoing::Parts`] reaches storage as the very packet
+/// [`Outgoing::frame`] joins, on every send path (non-blocking, a full socket, the TLS join).
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod l1ub_tests {
+    use super::harness::rt;
+    use super::*;
+    use nv_stx_transport::local_ipc::seqpacket::SeqpacketListener;
+
+    fn pair(tag: &str) -> (SeqpacketSocket, SeqpacketSocket) {
+        let dir = std::env::temp_dir().join(format!("nvlb-l1ub-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("rpc.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = SeqpacketListener::bind(&path, 0o600).expect("bind");
+        let lb = seqpacket::connect(&path).expect("connect");
+        let st = l.accept().expect("accept");
+        (lb, st)
+    }
+
+    fn header(len: usize) -> FrameHeader {
+        let limits = DecodeLimits {
+            max_body: HARD_MAX_FRAME_BODY,
+            inline_payload: false,
+        };
+        FrameHeader::new(
+            FrameType::Event,
+            0,
+            7,
+            u32::try_from(len).expect("harness: a small body"),
+            limits,
+        )
+        .expect("harness: an EVENT header")
+    }
+
+    fn window(n: usize) -> Vec<u8> {
+        (0..n).map(|i| u8::try_from(i % 253).unwrap_or(0)).collect()
+    }
+
+    fn recv(st: &SeqpacketSocket) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_LEN + 70_000];
+        let n = st.recv(&mut buf).expect("harness: storage's receive");
+        buf.truncate(n);
+        buf
+    }
+
+    #[test]
+    fn a_payload_event_is_parts_and_storage_gets_the_joined_packet() {
+        let (lb, st) = pair("parts");
+        for n in [1usize, 100, 4_096, 61_440, 61_440 + 40] {
+            let body = streams::EventBody::payload(window(n));
+            let h = header(n);
+            let want = Outgoing::frame(&h, body.as_slice(), true);
+            let out = Outgoing::event(&h, &body);
+            assert!(
+                matches!(out, Outgoing::Parts(..)),
+                "a payload body is sent in two parts"
+            );
+            assert_eq!(
+                out.joined().as_ref(),
+                want.as_slice(),
+                "the TLS join is the frame"
+            );
+            assert!(
+                out.try_send_on(&lb).expect("try_send_vectored"),
+                "room for one packet"
+            );
+            assert_eq!(
+                recv(&st),
+                want.as_slice(),
+                "non-blocking: one packet, the frame's bytes ({n})"
+            );
+            out.send_on(&lb).expect("send_vectored");
+            assert_eq!(
+                recv(&st),
+                want.as_slice(),
+                "blocking: one packet, the frame's bytes ({n})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_event_is_still_joined_and_wiped() {
+        let body = streams::EventBody::from(Zeroizing::new(window(64)));
+        let out = Outgoing::event(&header(64), &body);
+        assert!(
+            matches!(out, Outgoing::Wiped(_)),
+            "every non-payload EVENT stays one wiped packet"
+        );
+        assert_eq!(
+            out.as_slice(),
+            Outgoing::frame(&header(64), &window(64), false).as_slice()
+        );
+    }
+
+    #[test]
+    fn the_sessions_send_of_parts_is_byte_identical_also_through_a_full_socket() {
+        let (lb, st) = pair("partsfull");
+        let n = 61_440;
+        let body = streams::EventBody::payload(window(n));
+        let h = header(n);
+        let want = Outgoing::frame(&h, body.as_slice(), true)
+            .as_slice()
+            .to_vec();
+        let (direct, queued, last) = rt().block_on(async {
+            let sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("the reader");
+            // the socket has room: the session task's non-blocking sendmsg
+            sock.send(Outgoing::event(&h, &body)).await.expect("send");
+            let direct = recv(&st);
+            // a full socket: the blocking pool's sendmsg once storage drains
+            let mut queued = 0usize;
+            while sock
+                .inner()
+                .try_send(&[7u8; 60_000])
+                .expect("harness: try_send")
+            {
+                queued += 1;
+                assert!(queued < 1_000, "harness: the socket never filled");
+            }
+            let peer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let mut seen = Vec::new();
+                for _ in 0..=queued {
+                    seen.push(recv(&st));
+                }
+                seen
+            });
+            sock.send(Outgoing::event(&h, &body))
+                .await
+                .expect("send after the drain");
+            let seen = peer.join().expect("harness: the peer");
+            (
+                direct,
+                queued,
+                seen.last().cloned().expect("harness: a packet"),
+            )
+        });
+        assert_eq!(direct, want, "the direct send is the frame");
+        assert!(queued > 0, "the socket was full first");
+        assert_eq!(last, want, "the send after the full socket is the frame");
+    }
+}

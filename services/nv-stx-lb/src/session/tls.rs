@@ -199,10 +199,10 @@ impl TlsSock {
                 .tls
                 .lock()
                 .map_err(|_| io(std::io::Error::other("tls state")))?;
-            std::io::Write::write_all(&mut tls.writer(), packet.as_slice()).map_err(io)?;
-            let mut out = Zeroizing::new(Vec::with_capacity(
-                packet.as_slice().len().saturating_add(64),
-            ));
+            // s627ms l1ub: a PUT window's two parts are joined here (TLS link only)
+            let whole = packet.joined();
+            std::io::Write::write_all(&mut tls.writer(), &whole).map_err(io)?;
+            let mut out = Zeroizing::new(Vec::with_capacity(whole.len().saturating_add(64)));
             while tls.wants_write() {
                 tls.write_tls(&mut *out).map_err(io)?;
             }

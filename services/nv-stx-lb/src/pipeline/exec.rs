@@ -3111,17 +3111,14 @@ impl PutStream {
         self.op
             .window_posted(offset, len)
             .map_err(|_| internal("a PUT window out of order"))?;
-        let ev = event(px::stream_event::Event::WindowPosted(px::WindowPosted {
-            seq,
-            logical_offset: offset,
-            len,
-            window: bytes.to_vec(),
-            crc32c: Crc32c.crc32c(bytes),
-        }));
+        // s627ms l1ub (LAB-ONLY, never pushed): the window is encoded straight from `bytes` into the event body, with no
+        // `bytes.to_vec()` copy into a `WindowPosted` first; the bytes equal prost's encoding of the same event
+        // (l1ub_tests)
+        let crc32c = Crc32c.crc32c(bytes);
         // queued, not awaited: the relay validates the next window while the session task sends this one. Object bytes:
         // the payload class (lane nv-stx's ruling; SEAM-08 INV-RPC-19 keeps every other event wiped), one plain
         // allocation shared by the queued frame and the resend handle, freed when both drop, never pooled
-        let body = EventBody::payload(ev.encode_to_vec());
+        let body = EventBody::payload(window_posted_event(seq, offset, len, bytes, crc32c));
         let sent = self
             .stream
             .queue_event(body.clone(), false)
@@ -3316,6 +3313,142 @@ fn until(d: Deadline) -> tokio::time::Instant {
 
 fn event(e: px::stream_event::Event) -> px::StreamEvent {
     px::StreamEvent { event: Some(e) }
+}
+
+/// s627ms l1ub (LAB-ONLY, never pushed): the encoded `StreamEvent { window_posted: WindowPosted { seq, logical_offset,
+/// len, window, crc32c } }`, written straight from `window` (no owned copy of the window first). The bytes are prost's
+/// own for that event: the oneof field 3 always present, its fields in tag order, a zero scalar or an empty `window`
+/// left out as proto3 does (`l1ub_tests` compares it with `encode_to_vec`).
+fn window_posted_event(
+    seq: u32,
+    logical_offset: u64,
+    len: u32,
+    window: &[u8],
+    crc32c: u32,
+) -> Vec<u8> {
+    use prost::encoding::{
+        WireType, encode_key, encode_varint, encoded_len_varint, key_len, uint32, uint64,
+    };
+    let wlen = u64::try_from(window.len()).unwrap_or(u64::MAX);
+    let mut inner = 0usize;
+    if seq != 0 {
+        inner = inner.saturating_add(uint32::encoded_len(1, &seq));
+    }
+    if logical_offset != 0 {
+        inner = inner.saturating_add(uint64::encoded_len(2, &logical_offset));
+    }
+    if len != 0 {
+        inner = inner.saturating_add(uint32::encoded_len(3, &len));
+    }
+    if !window.is_empty() {
+        inner = inner
+            .saturating_add(key_len(4))
+            .saturating_add(encoded_len_varint(wlen))
+            .saturating_add(window.len());
+    }
+    if crc32c != 0 {
+        inner = inner.saturating_add(uint32::encoded_len(5, &crc32c));
+    }
+    let inner64 = u64::try_from(inner).unwrap_or(u64::MAX);
+    let mut buf = Vec::with_capacity(
+        key_len(3)
+            .saturating_add(encoded_len_varint(inner64))
+            .saturating_add(inner),
+    );
+    encode_key(3, WireType::LengthDelimited, &mut buf);
+    encode_varint(inner64, &mut buf);
+    if seq != 0 {
+        uint32::encode(1, &seq, &mut buf);
+    }
+    if logical_offset != 0 {
+        uint64::encode(2, &logical_offset, &mut buf);
+    }
+    if len != 0 {
+        uint32::encode(3, &len, &mut buf);
+    }
+    if !window.is_empty() {
+        encode_key(4, WireType::LengthDelimited, &mut buf);
+        encode_varint(wlen, &mut buf);
+        buf.extend_from_slice(window);
+    }
+    if crc32c != 0 {
+        uint32::encode(5, &crc32c, &mut buf);
+    }
+    buf
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod l1ub_tests {
+    use super::*;
+
+    /// prost's encoding of the same event, as main's `post` built it (`window: bytes.to_vec()`, `encode_to_vec`).
+    fn prost_event(seq: u32, logical_offset: u64, len: u32, window: &[u8], crc32c: u32) -> Vec<u8> {
+        event(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq,
+            logical_offset,
+            len,
+            window: window.to_vec(),
+            crc32c,
+        }))
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn the_window_event_is_byte_identical_to_prosts() {
+        let data: Vec<u8> = (0..INLINE_WINDOW)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let sizes = [
+            0usize,
+            1,
+            2,
+            127,
+            128,
+            129,
+            16_383,
+            16_384,
+            16_385,
+            61_439,
+            INLINE_WINDOW,
+        ];
+        let scalars: [(u32, u64, u32); 7] = [
+            (0, 0, 0),
+            (1, 0, 1),
+            (0, 61_440, 61_440),
+            (127, 128, 16_384),
+            (u32::MAX, u64::MAX, u32::MAX),
+            (300, 64 << 20, 61_440),
+            (5, (64 << 20) - 61_440, 4_096),
+        ];
+        let mut cases = 0u32;
+        for &n in &sizes {
+            let w = data.get(..n).expect("harness: a window within the data");
+            for &(seq, off, len) in &scalars {
+                for crc in [0u32, 1, Crc32c.crc32c(w), u32::MAX] {
+                    let got = window_posted_event(seq, off, len, w, crc);
+                    let want = prost_event(seq, off, len, w, crc);
+                    assert_eq!(
+                        got, want,
+                        "seq {seq} offset {off} len {len} window {n} crc {crc}"
+                    );
+                    let back = px::StreamEvent::decode(got.as_slice()).expect("it decodes");
+                    match back.event {
+                        Some(px::stream_event::Event::WindowPosted(p)) => {
+                            assert_eq!(
+                                (p.seq, p.logical_offset, p.len, p.crc32c),
+                                (seq, off, len, crc)
+                            );
+                            assert_eq!(p.window.as_slice(), w, "the window bytes round-trip");
+                        }
+                        other => panic!("not a WindowPosted: {other:?}"),
+                    }
+                    cases = cases.saturating_add(1);
+                }
+            }
+        }
+        assert_eq!(cases, 11 * 7 * 4);
+    }
 }
 
 /// The `StreamEvent` an EVENT carries, checked by SEAM-08's structural rules.

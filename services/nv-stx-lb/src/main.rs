@@ -342,6 +342,11 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         exec_sessions = cfg.exec_sessions,
         "configuration valid"
     );
+    // s627ms l1ub (LAB-ONLY, never pushed): the marker the s627ms kit checks in this lb's log and binary
+    tracing::warn!(
+        build = "s627ms-l1ub",
+        "lb-l1ub: LAB-ONLY build: PUT window encoded without to_vec; window EVENT sent as two iovecs"
+    );
     // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
     // start). After the usage and configuration checks, so a refused start logs only its refusal
     nofile::raise_to_hard();
