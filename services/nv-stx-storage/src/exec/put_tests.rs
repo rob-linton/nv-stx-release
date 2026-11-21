@@ -6396,21 +6396,19 @@ mod bed_rerun {
                 assert_eq!((held_n, published, seen), (0, true, 1));
             }
 
-            /// S6.24 slice 1, XO ruling R0 (ALLOW/DENY; run plain AND with `bed-config-source`). The permit view at the
-            /// PUT's `T` reads its bucket's versioning (real CP-019 reads of the BucketRecord):
-            /// - ALLOW, bed build: an Enabled bucket's PUT is answered one-sync (before its publication, published in the
+            /// S6.24 (slice 1's rule, flipped by slice 2's gate: ALLOW/DENY in every data-path build). The permit view at
+            /// the PUT's `T` reads its bucket's versioning (real CP-019 reads of the BucketRecord):
+            /// - ALLOW: an Enabled bucket's PUT is answered one-sync (before its publication, published in the
             ///   background) and its answer names its own version ID (the generation's token);
-            /// - DENY, product/default/generic build: the same PUT takes two-sync (published before its answer, counted);
-            /// - DENY, both builds: a Suspended bucket's PUT takes two-sync;
-            /// - PRESERVE, both builds: an Unversioned bucket's PUT is one-sync and names no version, as before.
+            /// - DENY: a Suspended bucket's PUT takes two-sync (published before its answer, counted);
+            /// - PRESERVE: an Unversioned bucket's PUT is one-sync and names no version, as before.
             #[test]
-            fn s624_r0_an_enabled_buckets_put_is_one_sync_on_a_bed_build_only() {
+            fn s624_an_enabled_buckets_put_is_one_sync_in_every_build() {
                 use crate::exec::tests::bed_view;
                 use nv_stx_metadata::records::policy_state::Versioning;
-                let bed = cfg!(feature = "bed-config-source");
                 for (v, one_sync) in [
                     (Versioning::Unversioned, true),
-                    (Versioning::Enabled, bed),
+                    (Versioning::Enabled, true),
                     (Versioning::Suspended, false),
                 ] {
                     let rt = runtime();
@@ -6437,7 +6435,7 @@ mod bed_rerun {
                         assert_eq!(
                             (held.seen().len(), sync.count()),
                             (1, 0),
-                            "{v:?} (bed {bed}): answered early, published in the background"
+                            "{v:?}: answered early, published in the background"
                         );
                         assert_eq!(ack.versioned_two_sync_count(), 0, "{v:?}");
                         let want = if v == Versioning::Unversioned {
@@ -6453,14 +6451,14 @@ mod bed_rerun {
                         assert_eq!(
                             (held.seen().len(), sync.count()),
                             (0, 1),
-                            "{v:?} (bed {bed}): two-sync, published before its answer"
+                            "{v:?}: two-sync, published before its answer"
                         );
                         assert_eq!(ack.versioned_two_sync_count(), 1, "{v:?}: counted");
                     }
                 }
             }
 
-            /// S6.24 slice 1 (bed build), over the REAL publication ([`Outbox`]: object-io's `publication::publish` over
+            /// S6.24 slice 1, over the REAL publication ([`Outbox`]: object-io's `publication::publish` over
             /// the in-memory metadata store, the bucket's record Enabled there and in the permit view, the reference
             /// version-lifecycle provider installed). SEAM-05 owner condition on (b): the version ID answered at the ack is
             /// EXACTLY the version its publication commits, never re-minted.
@@ -6472,10 +6470,28 @@ mod bed_rerun {
             /// - (ii) a third PUT C answers V, then crashes before its publication (held, never published); the start's
             ///   replay of the carriers publishes exactly V (the row's ID equals V, GET by V finds it), settles A by its
             ///   Committed marker under the newer head (never Superseded, never published twice) and finds B current.
-            #[cfg(feature = "bed-config-source")]
             #[test]
             fn s624_versioned_one_sync_puts_answer_the_version_their_publication_and_replay_commit()
             {
+                s624_versioned_one_sync_case(false);
+            }
+
+            /// S6.24 slice 2 (XO V2, 19 November 2026), the user's path: a bucket created Unversioned (so the start's
+            /// read keeps it one-sync), then PutBucketVersioning Enabled at run time: the drain sends it to two-sync, the
+            /// commit turns its record Enabled (in the publication's store and in the permit view), and the known commit
+            /// lifts the two-sync on this single-holder start (`VersioningChange::lift`). Then the same two PUTs as the
+            /// slice-1 test: both answered one-sync (nothing published before its answer), each with its own version ID,
+            /// both versions kept (B latest, A noncurrent), each readable by its version ID, and the crash replay of a
+            /// third publishes exactly the version it answered.
+            #[test]
+            fn s624_slice2_a_bucket_changed_to_enabled_at_run_time_answers_its_puts_one_sync_and_keeps_every_version()
+             {
+                s624_versioned_one_sync_case(true);
+            }
+
+            /// The body of the two S6.24 tests above; `changed`: the bucket starts Unversioned and is changed to Enabled
+            /// at run time (slice 2) rather than read Enabled at the start (slice 1).
+            fn s624_versioned_one_sync_case(changed: bool) {
                 use nv_stx_kernel::authority::{LiveNamespace, LocalService};
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -6510,9 +6526,9 @@ mod bed_rerun {
                 // harness: the namespace's NsPolicy stripe 0 and its bucket's record, Active and Enabled, in the
                 // publication's store (the permit view's store holds the same record, `store_versioned`)
                 let md = Arc::new(Outbox::default());
-                {
+                let write_record = |versioning: i32, commit: u8| {
                     let record = nv_stx_metadata::records::policy_state::BucketRecord {
-                        versioning: enabled,
+                        versioning,
                         ..bed_view::bucket_record(BucketState::Active)
                     };
                     let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
@@ -6529,16 +6545,24 @@ mod bed_rerun {
                         t,
                         MarkerPut::standalone,
                         PublicationMarker {
-                            commit_id: raw(0x67).to_vec(),
+                            commit_id: raw(commit).to_vec(),
                             outcome: MarkerOutcome::Committed as i32,
                             bucket_id: bucket.as_bytes().to_vec(),
                             key: Vec::new(),
-                            generation: raw(0x67).to_vec(),
+                            generation: raw(commit).to_vec(),
                             expires_after_ns: 0,
                         },
                     ))
                     .unwrap();
-                }
+                };
+                write_record(
+                    if changed {
+                        Versioning::Unversioned as i32
+                    } else {
+                        enabled
+                    },
+                    0x67,
+                );
                 let store = MemStore::default();
                 // one one-sync PUT of "abc" to k under `bench`, with CommitId [seq; 16] and generation `g`
                 let put = |bench: BenchPut, seq: u8, g: u8| -> px::CommittedOutcome {
@@ -6576,6 +6600,35 @@ mod bed_rerun {
                     committed_put(&c).clone()
                 };
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                if changed {
+                    // a single-holder start whose read found the bucket Unversioned: one-sync, nothing versioned
+                    crate::exec::bench_ack::OneSyncFallback::default().apply(&ack);
+                    let early = |k: &[u8]| ack.admit(bucket, k).map(|t| ack.finish(&t));
+                    assert!(
+                        early(b"before").is_some(),
+                        "harness: one-sync while Unversioned"
+                    );
+                    // PutBucketVersioning Enabled: the drain (S6.25) sends the bucket to two-sync before the commit
+                    let change = rt
+                        .block_on(crate::exec::bench_ack::versioning_drain(
+                            Some(&ack),
+                            true,
+                            bucket,
+                            nv_stx_errors::Deadline::after(std::time::Instant::now(), READ_BARRIER),
+                        ))
+                        .unwrap()
+                        .expect("the change's hold");
+                    assert!(
+                        early(b"during").is_none(),
+                        "two-sync while the change is in flight"
+                    );
+                    // its commit: the record turns Enabled (the permit views below read Enabled), outcome known
+                    write_record(enabled, 0x68);
+                    assert!(
+                        change.lift(Versioning::Enabled),
+                        "a known commit to Enabled lifted"
+                    );
+                }
                 let live_bench = || BenchPut {
                     ack: Arc::clone(&ack),
                     publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
@@ -6589,6 +6642,7 @@ mod bed_rerun {
                 let b = put(live_bench(), 0x40, gb);
                 assert!(ack.wait_bucket(bucket, READ_BARRIER));
                 assert_eq!(ack.counts(), (2, 0), "both answered early and published");
+                assert_eq!(ack.versioned_two_sync_count(), 0, "neither took two-sync");
                 // both answers carry their own version ID: the generation's token, distinct
                 assert_eq!(a.public_version_id, id(ga), "A's answer");
                 assert_eq!(b.public_version_id, id(gb), "B's answer");
@@ -10159,6 +10213,12 @@ mod bed_rerun {
                 });
                 out.expect("Ok: the client already has its answer");
                 assert_eq!(ack.answered_versioned_kept(), 1, "kept, counted");
+                // S6.24 V3 (c): the operator sees the held floor on the STATUS line (counts only, no key)
+                let status = crate::exec::bench_ack::kept_floor_status();
+                assert!(
+                    status.contains("replay_floor=held") && !status.contains("redacted"),
+                    "{status}"
+                );
                 assert_eq!(
                     ack.answered_publications_superseded(),
                     superseded,

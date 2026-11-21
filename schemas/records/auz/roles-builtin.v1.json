@@ -65,7 +65,8 @@
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",
-        "mgmt:system.time_policy.update"
+        "mgmt:system.time_policy.update",
+        "mgmt:tenants.create"
       ],
       "never_combined_with": []
     },
