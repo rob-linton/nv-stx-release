@@ -1085,6 +1085,8 @@ pub(crate) async fn product_prestart(
                 .with_rebalance(cfg.rebalance_bytes_per_pass)
                 // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
                 .with_release_after(cfg.membership_release_after_ms)
+                // q163 = B: the unblock timeout (`membership.unblock_after_ms`, default 24 h), as on the bed
+                .with_unblock_after(cfg.membership_unblock_after_ms)
                 // S4.19: `[billing] metering_enabled` (absent: on), one WARN when on, as on the bed
                 .with_metering(crate::exec::route_put::metering_at_start(
                     cfg.metering_enabled,
@@ -1137,9 +1139,10 @@ pub(crate) async fn product_prestart(
                         gate: crate::exec::membership::PeerGate::unread(),
                         flaggable: cfg.object_meta_one_sync,
                         settled: Arc::new(move || {
-                            weak.upgrade()
-                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                            weak.upgrade().is_some_and(|a| a.windowless_settled())
                         }),
+                        // q162 C2: the start's lease setup sets its port (`start_lease`)
+                        list: crate::exec::membership::PendingList::default(),
                     }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
@@ -1808,6 +1811,8 @@ async fn start_and_serve(
             )
             // S6.23 M6a: T of the release observer
             .with_release_after(cfg.membership_release_after_ms)
+            // q163 = B: the unblock timeout
+            .with_unblock_after(cfg.membership_unblock_after_ms)
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,

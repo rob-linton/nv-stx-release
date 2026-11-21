@@ -71,6 +71,7 @@ pub use nv_stx_types::context::SystemWriteAllowFacts;
 pub use nv_stx_types::context::TenantInstallationGrant;
 pub use nv_stx_types::context::TenantInventoryReadGrant;
 pub use nv_stx_types::context::TenantUserCreateGrant;
+pub use nv_stx_types::context::TenantUserGrantOp;
 pub use nv_stx_types::context::TenantUserTarget;
 pub use nv_stx_types::context::TimePolicyWriteGrant;
 
@@ -2696,7 +2697,9 @@ pub const TENANT_USERS_CREATE_ACTION: &str = "mgmt:tenants.users.create";
 /// forwarded `metadata.tenant_user.create` dispatch ONLY: the same shape, feature and cap as
 /// [`mint_ingress_write_authz_read_grant`], one per dispatch, named for the dispatch's own principal (field 4), never
 /// cached; it grants nothing (the decision is made on the rows read, and only its sealed allow mints the write's grant,
-/// [`mint_tenant_user_create_grant`]).
+/// [`mint_tenant_user_create_grant`]). (S3.6 slice 3) The same read serves the evaluate of
+/// `mgmt:tenants.users.s3_credentials.create` for CP-023's forwarded `metadata.tenant_user.s3_credential.create`, whose
+/// allow mints [`mint_tenant_user_s3_credential_grant`]'s grant instead.
 ///
 /// # Errors
 /// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`, or this instance is not an admitted storage
@@ -2790,6 +2793,76 @@ pub fn mint_tenant_user_create_grant(
         &SEAL,
         allow,
         target,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S3.6 slice 3) The one action an add-credential [`TenantUserCreateGrant`] is minted for: `mgmt:` + SEAM-17's
+/// `tenants.users.s3_credentials.create` (`nv_stx_auth::catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE`; the
+/// kernel has no `nv-stx-auth` edge, a test compares them).
+#[cfg(feature = "namespace-profile-mint")]
+pub const TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION: &str =
+    "mgmt:tenants.users.s3_credentials.create";
+
+/// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's ruling Q1 of
+/// 20 November 2026, SEAM-14 owner nv-stx7's ruling Q2) The one-use add-credential [`TenantUserCreateGrant`] (its op
+/// [`TenantUserGrantOp::AddS3Credential`] naming `user`) one forwarded `metadata.tenant_user.s3_credential.create`
+/// dispatch writes one more S3 credential of an existing principal under
+/// (`MetadataScope::for_tenant_user_s3_credential_create`, purpose `PrincipalAdmin`). Exactly as
+/// [`mint_tenant_user_create_grant`], but the allow's action must be [`TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION`]:
+/// so a create-user allow never mints an add-credential grant, nor the reverse. `user` is the route's path parameter,
+/// not read here: CP-019 point-reads, locked, that principal's mirror in the grant's namespace and refuses, concealed, a
+/// user that is absent, not an Active member, or not homed in the grant's tenant.
+///
+/// # Errors
+/// As [`mint_tenant_user_create_grant`].
+// SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
+#[cfg(feature = "namespace-profile-mint")]
+#[allow(clippy::too_many_arguments)]
+pub fn mint_tenant_user_s3_credential_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    allow: SystemWriteAllow,
+    cluster: ClusterId,
+    target: TenantUserTarget,
+    user: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<TenantUserCreateGrant, DomainError> {
+    // SEAM-03 INV-MD-02: kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "tenant user credential grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-15: the add-credential action on this cluster's System target, nothing else (never the create's)
+    if allow.action().as_str() != TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION
+        || allow.cluster() != cluster
+    {
+        tracing::warn!(
+            "tenant user credential grant refused: the allow is for another action or cluster"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(TenantUserCreateGrant::mint_s3_credential(
+        &SEAL,
+        allow,
+        target,
+        user,
         local.issuer,
         deadline,
     ))
@@ -6323,7 +6396,7 @@ mod tests {
                 g.deadline()
                     .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
             );
-            let s = MetadataScope::for_tenant_user_create(g);
+            let s = MetadataScope::for_tenant_user_create(g).unwrap();
             let f = s.tenant_user_allow().unwrap();
             assert_eq!(
                 (
@@ -6421,6 +6494,203 @@ mod tests {
                         allow(TENANT_USERS_CREATE_ACTION, here),
                         here,
                         target,
+                        d
+                    )
+                    .unwrap_err(),
+                    want
+                );
+            }
+        }
+
+        /// (S3.6 slice 3; SEAM-03 owner nv-stx's ruling Q1 of 20 November 2026) The op variant is in the kernel-minted
+        /// grant and checked at consumption. ALLOW: the allow of `mgmt:tenants.users.s3_credentials.create` mints an
+        /// add-credential grant naming the path's user, and `MetadataScope::for_tenant_user_s3_credential_create`
+        /// takes it (a `PrincipalAdmin` scope of CreatePrincipal, self-marked, the actor its one `0x0B` actor, the user
+        /// its one credential principal); a create-user grant is still taken by `for_tenant_user_create`. DENY: a
+        /// create-user grant consumed as add-credential, and an add-credential grant consumed as create-user
+        /// (`MD_SCOPE_VIOLATION`, no scope); at mint, the create's allow never mints an add-credential grant, nor the
+        /// reverse; the origin, another cluster, an lb instance, a stale admission and a spent deadline.
+        #[cfg(all(feature = "namespace-profile-mint", feature = "cluster-session-mint"))]
+        #[test]
+        fn s36c_the_grant_op_is_checked_at_consumption_both_ways() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_CREATE_PRINCIPAL, ScopePurpose};
+            use nv_stx_types::id::{ClusterId, CommitId, RoleBindingId};
+            let l = storage_live();
+            let here = ClusterId::from_bytes([0xC1; 16]).unwrap();
+            let elsewhere = ClusterId::from_bytes([0xC2; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let actor = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+            let user = PrincipalId::from_bytes([0x62; 16]).unwrap();
+            let allow = |action: &str, cluster: ClusterId| {
+                seal_system_write_allow(SystemWriteAllowFacts {
+                    action: action.parse().unwrap(),
+                    cluster,
+                    principal: actor,
+                    principal_state_generation: 3,
+                    binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+                    binding_revision: 2,
+                })
+                .unwrap()
+            };
+            let target = TenantUserTarget {
+                tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
+                namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+                commit: CommitId::from_bytes([0xC9; 16]).unwrap(),
+            };
+            // independent oracle: the action text as SEAM-14's catalogue spells it
+            assert_eq!(
+                TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION,
+                "mgmt:tenants.users.s3_credentials.create"
+            );
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let add = || {
+                mint_tenant_user_s3_credential_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                    here,
+                    target,
+                    user,
+                    far,
+                )
+                .unwrap()
+            };
+            let create = || {
+                mint_tenant_user_create_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_CREATE_ACTION, here),
+                    here,
+                    target,
+                    far,
+                )
+                .unwrap()
+            };
+            // ALLOW: the matching grant, both ways
+            let g = add();
+            assert_eq!(g.op(), TenantUserGrantOp::AddS3Credential { user });
+            assert_eq!(
+                (g.actor(), g.tenant(), g.namespace(), g.commit()),
+                (actor, target.tenant, target.namespace, target.commit)
+            );
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_tenant_user_s3_credential_create(g).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::PrincipalAdmin);
+            assert_eq!(s.operation(), Some(OP_CREATE_PRINCIPAL));
+            assert_eq!(s.tenant_user_credential_principal(), Some(user));
+            assert_eq!(s.profile_actor(), Some(&actor));
+            assert_eq!(s.self_marked_commit(), Some(&target.commit));
+            assert_eq!(
+                (s.tenant_id(), s.namespace_id()),
+                (Some(target.tenant), Some(target.namespace))
+            );
+            assert_eq!(s.tenant_user_allow().map(|f| f.principal), Some(actor));
+            assert_eq!(create().op(), TenantUserGrantOp::CreateUser);
+            let c = MetadataScope::for_tenant_user_create(create()).unwrap();
+            assert_eq!(c.tenant_user_credential_principal(), None);
+            // DENY: a create-user grant consumed as add-credential, and the reverse
+            assert_eq!(
+                MetadataScope::for_tenant_user_s3_credential_create(create())
+                    .unwrap_err()
+                    .code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION
+            );
+            assert_eq!(
+                MetadataScope::for_tenant_user_create(add())
+                    .unwrap_err()
+                    .code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION
+            );
+            // DENY at mint: the other route's allow, another action's, another cluster's
+            for (action, cluster) in [
+                (TENANT_USERS_CREATE_ACTION, here),
+                (INGRESS_GROUPS_WRITE_ACTION, here),
+                (TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, elsewhere),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_grant(
+                        &l,
+                        &local(),
+                        cp_023,
+                        allow(action, cluster),
+                        here,
+                        target,
+                        user,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{action} {cluster:?}"
+                );
+            }
+            assert_eq!(
+                mint_tenant_user_create_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                    here,
+                    target,
+                    deadline()
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            // DENY: the origin
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_grant(
+                        &l,
+                        &local(),
+                        origin,
+                        allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                        here,
+                        target,
+                        user,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            // DENY: the instance, its admission, the deadline
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_tenant_user_s3_credential_grant(
+                        live,
+                        &who,
+                        cp_023,
+                        allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
+                        here,
+                        target,
+                        user,
                         d
                     )
                     .unwrap_err(),

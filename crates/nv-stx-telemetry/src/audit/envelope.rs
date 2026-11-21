@@ -309,6 +309,7 @@ const DETAILS: Shape = Shape {
         (kinds::AUZ_SYSTEM_READ_ALLOWED, &MGT_MEMBER),
         (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
+        (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -444,6 +445,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
+        Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -1206,7 +1208,9 @@ fn tenant_installation_created_ok(
 /// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
 /// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
 /// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
-/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove. LIST_EXPIRED (q163 = B) names the
+/// expiring member as `released_by` and its transaction's TSO, no count, and the only buckets any status names: the
+/// expired list (or `expired_all`) with `key_range` WHOLE_BUCKET; every other status leaves those three unset.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
@@ -1219,10 +1223,18 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
                 | proto::TopMembershipStatus::Draining
                 | proto::TopMembershipStatus::Removed
                 | proto::TopMembershipStatus::Seeded
-                | proto::TopMembershipStatus::SelfAdded)
+                | proto::TopMembershipStatus::SelfAdded
+                | proto::TopMembershipStatus::ListExpired)
         ),
         "details.status",
     )?;
+    let expired = status == Ok(proto::TopMembershipStatus::ListExpired);
+    // SEAM-18 INV-TEL-54: (q163 = B) a bucket is named only by a LIST_EXPIRED record
+    if !expired {
+        ensure(m.expired_buckets.is_empty(), "details.expired_buckets")?;
+        ensure(!m.expired_all, "details.expired_all")?;
+        ensure(m.key_range == 0, "details.key_range")?;
+    }
     // (SKEW-STALE-READ, nv-stx3's R38) SEEDED and SELF_ADDED, a product node's own seed or self-add, take DECLARED's rules
     if matches!(
         status,
@@ -1259,7 +1271,37 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
             "details.final_counts",
         )?;
     }
+    if expired {
+        // SEAM-18 INV-TEL-54: (q163 = B) no count; the buckets, or every bucket, and the whole-bucket range
+        ensure(
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
+            "details.final_counts",
+        )?;
+        ensure(expired_buckets_ok(m), "details.expired_buckets")?;
+        ensure(
+            m.key_range == proto::TopMembershipKeyRange::WholeBucket as i32,
+            "details.key_range",
+        )?;
+    }
     Ok(())
+}
+
+/// (q163 = B) A LIST_EXPIRED record's buckets: 16-byte non-zero `BucketId`s, strictly ascending, at most 256; empty
+/// exactly when `expired_all` (every bucket).
+fn expired_buckets_ok(m: &proto::TopMembershipChanged) -> bool {
+    let b = &m.expired_buckets;
+    if m.expired_all {
+        return b.is_empty();
+    }
+    !b.is_empty()
+        && b.len().is_multiple_of(16)
+        && b.len() <= 256 * 16
+        && b.chunks(16).all(id16)
+        && b.chunks(16).zip(b.chunks(16).skip(1)).all(|(x, y)| x < y)
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -1640,6 +1682,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::AuzPrincipalCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
+        Details::AuzS3CredentialCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 3) the user and its added credential by their 16-byte IDs
             ensure(id16(&m.principal_id), "details.principal_id")?;
             ensure(id16(&m.credential_id), "details.credential_id")?;
             // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
