@@ -31,6 +31,9 @@ mod folder_tests;
 // S2.19 slice 4: `s3 bucket …`, likewise a child of this module
 #[path = "bucket_tests.rs"]
 mod bucket_tests;
+// S2.19 plan slice 5: `s3 principal|lock|object …`, likewise a child of this module
+#[path = "admin_b_tests.rs"]
+mod admin_b_tests;
 
 /// AWS's documented example credential (the SigV4 test suite's), never a real one.
 const AKID: &str = "AKIDEXAMPLE";
