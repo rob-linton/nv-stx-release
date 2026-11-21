@@ -284,6 +284,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
+        demote: None,
     }
 }
 
@@ -1405,6 +1406,7 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
     Join {
         pending: Some(Arc::new(move || a.pending_all())),
         windowless: Some(w),
+        demote: Some(super::bench_ack::demote_hook(ack)),
         ..join(store, &[], false)
     }
 }
@@ -1644,4 +1646,92 @@ fn skew_a_partitioned_windowless_node_stops_one_sync_within_its_lease() {
 fn skew_a_windowless_node_completes_two_sync() {
     assert!(!super::complete_sync::one_sync_membership(false, true));
     assert!(!super::complete_sync::one_sync_membership(false, false));
+}
+
+/// The S6.24 demotion WARN lines in `text` (`BenchAck::demote_lifted`).
+fn demote_warns(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            l.starts_with("WARN ")
+                && l.contains("S6.24: the Enabled buckets whose PUTs kept one-sync")
+        })
+        .count()
+}
+
+/// S6.24 slice 2 on a BED (the gap #3234 left: its demotion fired only on a windowless, product start). X starts as
+/// its bed source's single holder (its window kept) and lifts a bucket changed to Enabled at run time. PRESERVE: X's
+/// pass while alone keeps the lift. DENY: once Y joins the record (Joining, ack-capable), X's next pass puts the lifted
+/// bucket back on two-sync: listed two-sync and its PUT refused a place, while the same lease still admits an
+/// unversioned bucket's PUT (so the refusal is the bucket's state, not the lease), with one WARN. A later pass moves
+/// nothing and logs nothing (idempotent), and no later change lifts until the next start.
+#[test]
+fn s624_slice2_bed_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
+    use super::bench_ack::{OneSyncFallback, versioning_drain};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (xa, xl) = bed_lease(X, &clock);
+    // X's bed start: one holder (`meta_host::build`'s fallback over the bed source), its window kept, and the
+    // demotion hook `start_lease` sets on its join
+    assert!(starts_window(&xa, 1));
+    let _w = gated_window(&xa, &xl);
+    OneSyncFallback::of_holders(true, 1, "the bed source", true).apply(&xa);
+    let xj = Join {
+        demote: Some(super::bench_ack::demote_hook(&xa)),
+        ..join(&store, &[X], true)
+    };
+    assert_eq!(renew_and_join(&xl, &Grant(1), Some(&xj)), Renewal::Renewed);
+    assert_eq!(xl.ack_members(), Some(1), "X alone");
+    let b = bucket(0x43);
+    let change = || {
+        let soon =
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_millis(200));
+        rt.block_on(versioning_drain(Some(&xa), true, b, soon))
+            .unwrap()
+            .expect("a change to hold")
+    };
+    // the bucket changed to Enabled at run time, its commit known: lifted
+    assert!(change().lift(Versioning::Enabled), "X alone: lifted");
+    assert!(xa.puts_only(b) && !xa.two_sync_listed(b));
+    let t = xa
+        .admit(b, b"k")
+        .expect("X alone answers the lifted bucket one-sync");
+    xa.finish(&t);
+    // PRESERVE: X's pass while alone keeps the lift
+    assert_eq!(renew_and_join(&xl, &Grant(1), Some(&xj)), Renewal::Renewed);
+    assert!(!xa.two_sync_listed(b), "a lone pass demoted");
+    // Y's bed start joins the same record: its own Joining entry
+    let (_ya, yl) = bed_lease(Y, &clock);
+    assert_eq!(
+        renew_and_join(&yl, &Grant(1), Some(&join(&store, &[X, Y], true))),
+        Renewal::Renewed
+    );
+    assert!(yl.joined(), "Y joined");
+    assert_eq!(state_of(&store, Y), MemberState::Joining);
+    // DENY: X's next pass reads the record naming Y and demotes the lifted bucket
+    let (r, text) = super::tests::captured(|| renew_and_join(&xl, &Grant(1), Some(&xj)));
+    assert_eq!(r, Renewal::Renewed);
+    assert_eq!(xl.ack_members(), Some(2), "X and Y");
+    assert!(xa.two_sync_listed(b), "still lifted after Y joined");
+    assert!(
+        xa.admit(b, b"k2").is_none(),
+        "the lifted bucket's PUT still takes one-sync after Y joined"
+    );
+    let other = xa
+        .admit(bucket(0x44), b"k")
+        .expect("PRESERVE: the lease still admits an unversioned bucket's PUT");
+    xa.finish(&other);
+    assert_eq!(demote_warns(&text), 1, "one demotion WARN: {text}");
+    // a later pass: nothing moves, nothing is logged
+    let (_, text) = super::tests::captured(|| renew_and_join(&xl, &Grant(1), Some(&xj)));
+    assert_eq!(demote_warns(&text), 0, "a second demotion: {text}");
+    assert!(xa.two_sync_listed(b));
+    assert!(
+        !change().lift(Versioning::Enabled),
+        "a lift after the membership grew"
+    );
 }
