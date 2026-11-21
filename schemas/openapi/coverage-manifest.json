@@ -200,6 +200,9 @@
         "Tenant users (S3.6 slice 2, EN-D2-07): POST /v1/tenants/{tenant_id}/users creates a user and its first S3 key in a namespace of the tenant, for a system-home super administrator only (the tenant administrator's grant is deferred); the secret once, a replay with secret null;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, no binding, another tenant's namespace, an inactive one, no sealing key, initial_s3_credential not true;",
         "allow: the created key resolves through LookupCredential, and the replay.",
+        "Tenant user S3 keys (S3.6 slice 3): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials adds one S3 key to an existing user in a namespace it is an Active member of, for a system-home super administrator only (the tenant administrator's, namespace.admin's and the user's own grants are deferred); the secret once, a replay with secret null;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller on an absent user (the deny, not 404), a user of another tenant, an inactive member, a user absent from the namespace, another tenant's namespace, an access key or credential ID collision, no sealing key, an extra body field, the user create's Idempotency-Key;",
+        "allow: the super administrator's add, and the replay.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -211,7 +214,8 @@
         "system.accounts.create",
         "system.accounts.disable",
         "system.accounts.list",
-        "tenants.users.create"
+        "tenants.users.create",
+        "tenants.users.s3_credentials.create"
       ],
       "owner": {
         "provider": null,

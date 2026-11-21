@@ -59,6 +59,7 @@
         "mgmt:tenants.namespaces.list",
         "mgmt:namespaces.get",
         "mgmt:tenants.users.create",
+        "mgmt:tenants.users.s3_credentials.create",
         "mgmt:system.ingress_groups.read",
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",

@@ -879,6 +879,15 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzS3CredentialCreated(x)) => {
+                    let p = f.m("details.auz_s3_credential_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -978,6 +987,10 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                    // q163 = B: LIST_EXPIRED's buckets, every-bucket flag and key range
+                    f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
+                    f.t(&format!("{p}expired_all"), x.expired_all);
+                    f.e(&format!("{p}key_range"), x.key_range);
                 }
                 Some(Details::AdmBudgetGrantIssued(x)) => {
                     let p = f.m("details.adm_budget_grant_issued");

@@ -809,6 +809,15 @@ def validate_member(name, m):
         akid = m.get("access_key_id", "")
         need(len(akid) == 20 and akid.startswith("NX")
              and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_s3_credential_created":
+        # S3.6 slice 3: the user and its added credential by their 16-byte IDs and the access key ID (`NX` + 18
+        # base32); never the secret, its hash or the sealed blob
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        akid = m.get("access_key_id", "")
+        need(len(akid) == 20 and akid.startswith("NX")
+             and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -911,7 +920,13 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2, 3, 4, 5, 6, 7), "details.status")
+        need(st in (1, 2, 3, 4, 5, 6, 7, 8), "details.status")
+        # q163 = B: 8 LIST_EXPIRED, a Fenced member's expired pending bucket list, is the only status naming buckets
+        xb, xall, xr = m.get("expired_buckets", b""), m.get("expired_all", False), m.get("key_range", 0)
+        if st != 8:
+            need(xb == b"", "details.expired_buckets")
+            need(not xall, "details.expired_all")
+            need(xr == 0, "details.key_range")
         # (SKEW-STALE-READ, R38) 6 SEEDED and 7 SELF_ADDED, a product node's own seed and self-add, as DECLARED
         if st in (3, 4, 5, 6, 7):
             # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
@@ -928,6 +943,18 @@ def validate_member(name, m):
         if st == 1:
             need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0 and m.get("superseded", 0) == 0
                  and m.get("held_unresolved", 0) == 0, "details.final_counts")
+        if st == 8:
+            # q163 = B: the expiring member as released_by and its TSO, no count; the listed 16-byte BucketIds,
+            # strictly ascending, at most 256 (or none with expired_all: every bucket); the whole-bucket key range
+            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0
+                 and m.get("superseded", 0) == 0 and m.get("held_unresolved", 0) == 0, "details.final_counts")
+            ids = [xb[i:i + 16] for i in range(0, len(xb), 16)]
+            if xall:
+                need(xb == b"", "details.expired_buckets")
+            else:
+                need(xb != b"" and len(xb) % 16 == 0 and len(xb) <= 256 * 16 and all(id16(i) for i in ids)
+                     and all(a < b for a, b in zip(ids, ids[1:])), "details.expired_buckets")
+            need(xr == 1, "details.key_range")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -1408,6 +1435,10 @@ K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
 # S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
 K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
 NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
+# S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials's T1 record, action 147 (SEAM-17 MGT
+# audit_code)
+K_AUZ_S3_CREDENTIAL_CREATED, TENANTS_USERS_S3_CREDENTIALS_CREATE = 0x00010008, 147
+ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1808,6 +1839,20 @@ def goldens():
     ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
     ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
     g["top-membership-changed-self-added"] = ev
+    # q163 = B: LIST_EXPIRED, member NODE's list of the Fenced PEER expired after unblock_after_ms (action 111
+    # membership.release, CP-019 in the expiry's own transaction, storage's system actor on NODE): released_by the
+    # expiring member, release_tso the expiry's TSO, no count, the two listed buckets and the whole-bucket key range
+    ev = _copy(g["kind-top-membership-changed"])
+    ev.update(event_id=eid(30), occurred_unix_ns=T0 + 30)
+    ev["details"] = {"top_membership_changed": {
+        "member": PEER, "cluster_epoch": 5, "status": 8, "release_tso": 463_877_204_291_158_100, "released_by": NODE,
+        "expired_buckets": bytes([0x0B] * 16) + bytes([0x0C] * 16), "key_range": 1}}
+    g["top-membership-changed-list-expired"] = ev
+    # and the expiry of a pending_all list: every bucket, no bucket named
+    ev = _copy(ev)
+    ev.update(event_id=eid(31), occurred_unix_ns=T0 + 31)
+    ev["details"]["top_membership_changed"].update(expired_buckets=b"", expired_all=True)
+    g["top-membership-changed-list-expired-all"] = ev
     # S4.19 T3: adm.budget_grant.issued, CP-019 issuing a namespace's BudgetGrant at generation 3 in a namespace limits
     # PUT's infrastructure transaction: the infrastructure T2 stream (system scope, partition 0; no tenant or namespace
     # outside details), the PUT's principal as the actor, the grant as the target, action 122; details ids only
@@ -2574,6 +2619,20 @@ def goldens():
         "common": common("tenants.users.create", origin=2), "principal_id": REQ2,
         "credential_id": NEW_CREDENTIAL, "access_key_id": "NXABCDEFGHIJKLMNOP27"}}
     g["kind-auz-principal-created"] = ev
+    # S3.6 slice 3: CP-019 adds one S3 credential to an existing tenant user for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, its T1 record the add transaction's own audit.required
+    # event in the credential's namespace (outbox partition 0); actor the dispatch's principal, target the namespace,
+    # action 147
+    ev = base(90, K_AUZ_S3_CREDENTIAL_CREATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_USERS_S3_CREDENTIALS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"auz_s3_credential_created": {
+        "common": common("tenants.users.s3_credentials.create", origin=2), "principal_id": REQ2,
+        "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}}
+    g["kind-auz-s3-credential-created"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3165,6 +3224,15 @@ def refusals(g):
     mutate("refuse-auz-principal-created-akid-secret-sized", "kind-auz-principal-created",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][apc].update(access_key_id="NX" + "A" * 38))
+    # S3.6 slice 3: an added-credential record naming no user, a short credential, or an access key ID off its shape
+    acc = "auz_s3_credential_created"
+    mutate("refuse-auz-s3-credential-created-no-principal", "kind-auz-s3-credential-created",
+           "Invalid(details.principal_id)", lambda e: e["details"][acc].update(principal_id=bytes(16)))
+    mutate("refuse-auz-s3-credential-created-short-credential", "kind-auz-s3-credential-created",
+           "Invalid(details.credential_id)", lambda e: e["details"][acc].update(credential_id=b"\x01" * 15))
+    mutate("refuse-auz-s3-credential-created-akid-secret-sized", "kind-auz-s3-credential-created",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][acc].update(access_key_id="NX" + "A" * 38))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",
@@ -3744,9 +3812,42 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED; SKEW-STALE-READ R38: 6 SEEDED and 7 SELF_ADDED, so
-    # the first value the enum does not define is 8)
-    mutate("refuse-membership-status-8", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=8))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED; SKEW-STALE-READ R38: 6 SEEDED and 7 SELF_ADDED;
+    # q163 = B: 8 LIST_EXPIRED, so the first value the enum does not define is 9)
+    mutate("refuse-membership-status-9", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=9))
+    # q163 = B: only a LIST_EXPIRED record names a bucket, every bucket or a key range
+    mutate("refuse-membership-provisional-expired-buckets", mc, "Invalid(details.expired_buckets)",
+           lambda e: mcd(e).update(expired_buckets=bytes([0x0B] * 16)))
+    mutate("refuse-membership-provisional-expired-all", mc, "Invalid(details.expired_all)",
+           lambda e: mcd(e).update(expired_all=True))
+    mutate("refuse-membership-provisional-key-range", mc, "Invalid(details.key_range)",
+           lambda e: mcd(e).update(key_range=1))
+    mutate("refuse-membership-declared-expired-buckets", "top-membership-changed-declared",
+           "Invalid(details.expired_buckets)", lambda e: mcd(e).update(expired_buckets=bytes([0x0B] * 16)))
+    # q163 = B: a LIST_EXPIRED record names the expiring member and its TSO, no count, its buckets (16-byte, non-zero,
+    # strictly ascending), or every bucket with none named, and the whole-bucket key range
+    mx = "top-membership-changed-list-expired"
+    for case, reason, edit in [
+        ("no-released-by", "released_by", lambda m: m.pop("released_by")),
+        ("released-by-member", "released_by", lambda m: m.update(released_by=PEER)),
+        ("tso-zero", "release_tso", lambda m: m.update(release_tso=0)),
+        ("epoch-zero", "cluster_epoch", lambda m: m.update(cluster_epoch=0)),
+        ("pending-buckets", "final_counts", lambda m: m.update(pending_buckets=2)),
+        ("dropped", "final_counts", lambda m: m.update(dropped=1)),
+        ("no-bucket", "expired_buckets", lambda m: m.update(expired_buckets=b"")),
+        ("bucket-short", "expired_buckets", lambda m: m.update(expired_buckets=bytes([0x0B] * 15))),
+        ("bucket-zero", "expired_buckets", lambda m: m.update(expired_buckets=bytes(16))),
+        ("buckets-unordered", "expired_buckets",
+         lambda m: m.update(expired_buckets=bytes([0x0C] * 16) + bytes([0x0B] * 16))),
+        ("buckets-repeated", "expired_buckets", lambda m: m.update(expired_buckets=bytes([0x0B] * 32))),
+        ("buckets-257", "expired_buckets",
+         lambda m: m.update(expired_buckets=b"".join(i.to_bytes(16, "big") for i in range(1, 258)))),
+        ("all-with-a-bucket", "expired_buckets", lambda m: m.update(expired_all=True)),
+        ("no-key-range", "key_range", lambda m: m.pop("key_range")),
+        ("key-range-2", "key_range", lambda m: m.update(key_range=2)),
+    ]:
+        mutate(f"refuse-membership-list-expired-{case}", mx, f"Invalid(details.{reason})",
+               lambda e, edit=edit: edit(mcd(e)))
     # (R38) a SEEDED or SELF_ADDED record names no release either
     for st_name in ("seeded", "self-added"):
         mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",

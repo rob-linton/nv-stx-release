@@ -1599,8 +1599,10 @@ where
         match early {
             Early::Acked(c, job) => {
                 // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
-                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below
-                if put.publish_before_answer() {
+                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below. SEAM-05
+                // INV-IO-01 (q162 C2, condition 2): so too when the flag period this PUT's bucket was listed in ended
+                // before this answer (the windowless flag cleared, the entry released or its list shrunk)
+                if put.publish_before_answer() || !slot.listed_still() {
                     let unsent = slot.hold(job);
                     let publisher = &*bench.publisher;
                     let rt = a.rt;
