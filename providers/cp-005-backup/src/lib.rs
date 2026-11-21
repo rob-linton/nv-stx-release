@@ -19,6 +19,8 @@
 //!
 //! S4.18 T4-1c: `POST N/restores`, `GET N/restores/{restore_id}` and `POST N/restores/{restore_id}/abort`
 //! ([`restores`]): the owner plans a restore (storage reads, the kernel plans, CP-019 writes it), reads it and aborts it.
+//! S4.18 T5-1: `POST N/backups/{checkpoint_id}/export` and `GET .../exports/{export_id}` ([`exports`]); the kernel's
+//! `Export` runs the export builder ([`export_builder`]).
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
@@ -26,6 +28,8 @@ pub mod backup_policy_get;
 pub mod backup_verify;
 pub mod backups;
 pub mod builder;
+pub mod export_builder;
+pub mod exports;
 /// S4.18 T6-1: the builder's fault points (development builds only).
 #[cfg(feature = "failpoints")]
 pub mod failpoints;

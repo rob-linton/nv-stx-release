@@ -223,6 +223,14 @@ fn scope_for(
 #[cfg(feature = "test-doubles")]
 const S24_SCOPE_DEADLINE: Duration = Duration::from_secs(180);
 
+/// S24 on its own fresh scope, as the full run calls it (`clockstep`, WP-M0-11 task 4a: lease expiry and the GC
+/// safe-point candidate, CT-MD-24 with its paired valid-snapshot read, while PD's TSO leads the wall clock).
+#[cfg(feature = "test-doubles")]
+pub(crate) async fn s24_fresh(raw: &TransactionClient) -> Result<(), String> {
+    let fresh = scope_within(1, 2, None, S24_SCOPE_DEADLINE)?;
+    Box::pin(s24_mvcc_safe_point(raw, &fresh)).await
+}
+
 /// [`scope_for`] with a deadline `within` from now.
 fn scope_within(
     tenant: u8,

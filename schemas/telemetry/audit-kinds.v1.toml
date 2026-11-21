@@ -1888,6 +1888,20 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#BakRestoreFailed"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (restore); SEAM-24 §3.19 (audit)"
+# S4.18 T5-1 (SEAM-24 §3.16; nv-stx3's SEAM-18 allocation, 21 November 2026): a namespace export started by the
+# namespace owner's `POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export` (SEAM-17 audit code 151
+# `namespaces.backups.export`), written by CP-019 in the export open's own transaction (T1, partition 0) with the
+# ExportRecord `Open` row; the 202's AuditRef names this row. Details per SEAM-24 §3.19 (`bak.export.*`): the export,
+# its source checkpoint, the scope's digest, the named-bucket count, the trust class, the snapshot's TSO and the
+# Idempotency-Key's fingerprint; identifiers and numbers only. 0x00090007-0x00090009 are taken on open PR branches.
+[[kind]]
+code           = 0x0009000A
+name           = "bak.export.started"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakExportStarted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 (namespace export); SEAM-24 §3.19 L1130 (bak.export.*: export IDs, scope digest, counts, trust classes); MVP §16 L1091"
 
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104

@@ -140,17 +140,22 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
 /// compare-and-set), PolicyStripe 0x05 get and put (its bucket's stripes; its target's mirror read only),
 /// Idempotency 0x0B get and put, NamespaceRoleBinding 0x43 get and range read, OutboxEvent 0x70 put and
 /// OutboxPartitionHead 0x71 get and put. No delete, no other family. Its administrative reads are the profile scope's.
+/// (S4.19 PR-B) Plus, read only: BucketRecord 0x03 range read and UsageCounterShard 0x61 get (pinned to its bucket by
+/// `ScopeGate`) and range read; no 0x61 write.
 const BUCKET_OWNERSHIP_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x02, Get),
     (0x02, Put),
     (0x03, Get),
     (0x03, Put),
+    (0x03, Scan),
     (0x05, Get),
     (0x05, Put),
     (0x0B, Get),
     (0x0B, Put),
     (0x43, Get),
     (0x43, Scan),
+    (0x61, Get),
+    (0x61, Scan),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),

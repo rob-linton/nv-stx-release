@@ -271,6 +271,9 @@ pub const BAK_RESTORE_ABORTED: u32 = 0x0009_0008;
 /// `bak.restore.failed` (owner SEAM-24).
 pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 
+/// `bak.export.started` (owner SEAM-24).
+pub const BAK_EXPORT_STARTED: u32 = 0x0009_000A;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -1225,6 +1228,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakRestoreFailed",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_EXPORT_STARTED,
+        name: "bak.export.started",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakExportStarted",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

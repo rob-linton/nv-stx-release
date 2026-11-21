@@ -277,7 +277,11 @@ fn caps_and_tlv_rules_refuse() {
         signature: vec![1; 70],
     });
     refuse(trailer_only, ContainerError::TrailerRequired);
-    for kind in [ObjectKind::Manifest, ObjectKind::Seal] {
+    for kind in [
+        ObjectKind::Manifest,
+        ObjectKind::Seal,
+        ObjectKind::ExportManifest,
+    ] {
         let mut unsigned = plain();
         unsigned.header.kind = kind;
         refuse(unsigned, ContainerError::TrailerRequired);
