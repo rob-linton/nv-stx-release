@@ -67,7 +67,7 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BindingId, BucketId, NamespaceId, RequestId, TenantId};
+use nv_stx_types::id::{BindingId, BucketId, NamespaceId, PrincipalId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -787,8 +787,9 @@ pub(crate) fn outer_request_acting(
         let (chain, body) = membership_target(session, &cluster, input)?;
         (chain, Vec::new(), ActorScope::System, body)
     } else if acting == Acting::SystemOnTenantRow {
-        let chain = system_tenant_target(session, input)?;
-        (chain, Vec::new(), ActorScope::System, input.body.to_vec())
+        // (S3.6 slice 3) a user row's `{user_id}` rides as field 6, never in the chain
+        let (chain, path_params) = system_tenant_target(session, input)?;
+        (chain, path_params, ActorScope::System, input.body.to_vec())
     } else if acting == Acting::SystemRow {
         // SEAM-17 INV-MGT-08: (S5.8 slice 2) the session's own cluster, never a path, header or body field; the caller
         // checked the principal is system-home and fills the path parameters ([`system::system_call`])
@@ -961,14 +962,16 @@ fn membership_target(
 }
 
 /// (S4.2-B) The tenant limits change's chain for a system principal: `[the path's tenant]`, only on
-/// [`system::is_system_tenant_row`] and only for a system-home session (module docs).
+/// [`system::is_system_tenant_row`] and only for a system-home session (module docs). (S3.6 slice 3) A user row's
+/// `{user_id}` is no scope: it is returned as path parameter [`system::PARAM_USER_ID`] in its canonical
+/// `PrincipalId` text (field 6), and every other row carries none.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant (the same answer).
+/// `AUZ_DENIED` for any other row or principal and for an unparseable or missing tenant or user (the same answer).
 fn system_tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
-) -> Result<Vec<ScopeRef>, Refused> {
+) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
     // SEAM-03 INV-MD-02: the path's tenant, only after storage's System ALLOW for this row; an unparseable or missing
     // tenant is the same AUZ_DENIED. CP-019 decides again in the write's own transaction
     if session.principal_home != PrincipalHome::System || !system::is_system_tenant_row(input.row) {
@@ -977,15 +980,31 @@ fn system_tenant_target(
         );
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
-    let [("tenant_id", t)] = input.params else {
-        return Err(Refused::Code(auz::AUZ_DENIED));
+    let (t, user) = match input.params {
+        [("tenant_id", t)] => (*t, None),
+        // SEAM-14 INV-AUZ-15: (S3.6 slice 3) the user is a sub-resource of the tenant, never a scope of the chain
+        [("tenant_id", t), (system::PARAM_USER_ID, u)] => (*t, Some(*u)),
+        _ => return Err(Refused::Code(auz::AUZ_DENIED)),
     };
     let t =
         nv_stx_types::id::TenantId::parse_text(t).map_err(|_| Refused::Code(auz::AUZ_DENIED))?;
-    Ok(vec![ScopeRef {
-        kind: ScopeKind::Tenant as i32,
-        id: t.as_bytes().to_vec(),
-    }])
+    let path_params = match user {
+        None => Vec::new(),
+        // the canonical text of a PrincipalId, re-parsed by the handler; a text that is none is the same AUZ_DENIED
+        Some(u) => vec![dispatch::PathParam {
+            name: system::PARAM_USER_ID.to_owned(),
+            value: PrincipalId::parse_text(u)
+                .map_err(|_| Refused::Code(auz::AUZ_DENIED))?
+                .to_text(),
+        }],
+    };
+    Ok((
+        vec![ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: t.as_bytes().to_vec(),
+        }],
+        path_params,
+    ))
 }
 
 /// (S3.6 task 1; SEAM-14 owner nv-stx7's condition 1) The tenant reads whose resource another tenant's caller or a
@@ -1062,12 +1081,13 @@ fn system_grant_target(
 }
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
-/// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
+/// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6; S4.3: the rewrap row's
+/// `key_id`, field 6).
 ///
 /// # Errors
 /// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant (the concealed not-found on
-/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy or installation ID
-/// that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy, installation or key
+/// ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
 fn tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
@@ -1220,6 +1240,14 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S4.3 slices (a)+(b)) the rewrap row's `{key_id}` rides as field 6, as the policy ID does: a text that is no
+        // KeyId is the concealed not-found here, and a key of another namespace is CP-019's
+        [("namespace_id", ns), ("key_id", k)] => {
+            let chain = namespace_chain(ns)?;
+            let k = nv_stx_types::id::KeyId::parse_text(k)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("key_id", k.to_text())))
         }
         // (S4.18 T2-1d-3b) the backup GET's `{checkpoint_id}` rides as field 6 the same way: a text that is no
         // CheckpointId is the concealed not-found, a checkpoint of another namespace is the handler's

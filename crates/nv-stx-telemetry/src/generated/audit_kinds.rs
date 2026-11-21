@@ -25,6 +25,9 @@ pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
 /// `auz.principal.created` (owner SEAM-14).
 pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
 
+/// `auz.s3_credential.created` (owner SEAM-14).
+pub const AUZ_S3_CREDENTIAL_CREATED: u32 = 0x0001_0008;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -150,6 +153,9 @@ pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
 
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
 pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
+
+/// `mgt.namespace.key_rewrap_step` (owner SEAM-17).
+pub const MGT_NAMESPACE_KEY_REWRAP_STEP: u32 = 0x0007_001E;
 
 /// `mgt.devmode.test_clock_frontier_discarded` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
@@ -451,6 +457,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_S3_CREDENTIAL_CREATED,
+        name: "auz.s3_credential.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzS3CredentialCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
@@ -829,6 +844,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtSystemIngressGroupUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_NAMESPACE_KEY_REWRAP_STEP,
+        name: "mgt.namespace.key_rewrap_step",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtNamespaceKeyRewrapStep",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

@@ -1010,6 +1010,7 @@ fn p4d_either_refusal_alone_refuses_the_barrier() {
         gate: PeerGate::unread(),
         flaggable: false,
         settled: Arc::new(|| true),
+        list: super::membership::PendingList::default(),
     });
     ack.set_windowless(Arc::clone(&gate));
     assert!(ack.window_kept() && !ack.peers_clear());

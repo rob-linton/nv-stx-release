@@ -185,6 +185,62 @@ const UPLOAD_OPS: &[Op] = &[
 ];
 const DS: Arg = Arg::pos("session_id");
 const SEQ: Arg = Arg::pos("seq");
+/// `s3 bucket object-lock put`: no default retention, then each period with a mode (S2.19 slice 4).
+const OBJECT_LOCK_EXAMPLES: &[&[&str]] = &[
+    &[
+        "s3",
+        "bucket",
+        "object-lock",
+        "put",
+        "photos",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "s3",
+        "bucket",
+        "object-lock",
+        "put",
+        "photos",
+        "--mode",
+        "GOVERNANCE",
+        "--days",
+        "30",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+    &[
+        "s3",
+        "bucket",
+        "object-lock",
+        "put",
+        "photos",
+        "--mode",
+        "COMPLIANCE",
+        "--years",
+        "1",
+        "--endpoint",
+        "s3.example:9443",
+        "--sni",
+        "s3.example",
+        "--ca",
+        "/var/tmp/nv-stxctl-example",
+        "--credentials",
+        "/var/tmp/nv-stxctl-example.secret",
+    ],
+];
 
 /// Every command. Order is free: `schema` prints them by `id`.
 pub(crate) const COMMANDS: &[Command] = &[
@@ -1141,6 +1197,330 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes one of a namespace's role bindings (the tenant root only).",
     ),
+    // S2.19 slice 15: a bucket's plugin bindings, cluster authority only (CP-023 then CP-019 judge each; the bucket
+    // owner only)
+    cluster(
+        "bucket.plugin-bindings.create",
+        &["bucket", "plugin-bindings", "create"],
+        &[R("namespaces.buckets.plugin_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Binds a tenant installation to a bucket with the file's PluginBindingCreate document (no If-Match: a create has \
+         no revision).",
+    ),
+    cluster(
+        "bucket.plugin-bindings.show",
+        &["bucket", "plugin-bindings", "show"],
+        &[R("namespaces.buckets.plugin_bindings.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "One plugin binding of a bucket: its desired and effective state at its generation.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.enable",
+        &["bucket", "plugin-bindings", "enable"],
+        &[R("namespaces.buckets.plugin_bindings.enable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            KEY,
+        ],
+        "Enables a plugin binding of a bucket.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.disable",
+        &["bucket", "plugin-bindings", "disable"],
+        &[R("namespaces.buckets.plugin_bindings.disable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::opt("--teardown", "teardown"),
+            KEY,
+        ],
+        "Disables a plugin binding of a bucket; the body names the teardown, drain (the default) or cancel.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.show",
+        &["bucket", "plugin-bindings", "config", "show"],
+        &[R("namespaces.buckets.plugin_bindings.config.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "A plugin binding's configuration: its values, revision and schema digest.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.set",
+        &["bucket", "plugin-bindings", "config", "set"],
+        &[R("namespaces.buckets.plugin_bindings.config.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "binding_config_revision"),
+            KEY,
+        ],
+        "Changes a plugin binding's configuration with the file's PluginBindingConfigPatch document, at the revision \
+         config show reports.",
+    ),
+    // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups, cluster authority only
+    cluster(
+        "system.membership.show",
+        &["system", "membership", "show"],
+        &[R("system.membership.get")],
+        &[CLUSTER],
+        "The cluster's storage membership: its epoch, protocol floor, members and the record's ETag (r0 before the \
+         first declare).",
+    ),
+    cluster(
+        "system.membership.declare",
+        &["system", "membership", "declare"],
+        &[R("system.membership.members.declare")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Declares a storage node a member of the cluster, at the membership record's revision (0 creates the record).",
+    ),
+    cluster(
+        "system.membership.drain",
+        &["system", "membership", "drain"],
+        &[R("system.membership.members.drain")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Drains an active or joining storage member, at the membership record's revision.",
+    ),
+    cluster(
+        "system.membership.remove",
+        &["system", "membership", "remove"],
+        &[R("system.membership.members.remove")],
+        &[
+            CLUSTER,
+            Arg::pos("node_id"),
+            Arg::req("--if-match", "membership_revision"),
+            KEY,
+        ],
+        "Removes a drained, fenced or declared storage member for good (a tombstone), at the membership record's \
+         revision.",
+    ),
+    cluster(
+        "system.role-bindings.grant",
+        &["system", "role-bindings", "grant"],
+        &[R("system.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "system_role"),
+            Arg::opt("--not-after", "rfc3339_millis"),
+            KEY,
+        ],
+        "Grants a system-home principal a built-in system role at System scope (a super administrator, or the system \
+         root's first grant).",
+    ),
+    cluster(
+        "system.ingress-groups.show",
+        &["system", "ingress-groups", "show"],
+        &[R("system.ingress_groups.get")],
+        &[CLUSTER, Arg::pos("ingress_group_id")],
+        "One ingress group's network desired state and its record's ETag.",
+    ),
+    cluster(
+        "system.ingress-groups.frontend-config",
+        &["system", "ingress-groups", "frontend-config"],
+        &[R("system.ingress_groups.frontend_config")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--frontend", "frontend_token"),
+        ],
+        "The rendered HAProxy configuration of one customer-managed frontend of an ingress group, with its digest.",
+    ),
+    cluster(
+        "system.ingress-groups.apply",
+        &["system", "ingress-groups", "apply"],
+        &[R("system.ingress_groups.update")],
+        &[
+            CLUSTER,
+            Arg::pos("ingress_group_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "ingress_revision"),
+            KEY,
+        ],
+        "Creates or replaces an ingress group's network desired state with the file's document, at the record's \
+         revision (0 creates only).",
+    ),
+    // S2.19 slice 14: tenant, namespace and user limits, cluster authority only (CP-023 judges the caller, CP-019 the
+    // body)
+    cluster(
+        "tenant.limits.show",
+        &["tenant", "limits", "show"],
+        &[R("tenants.limits.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's configured limits; its etag \"r<n>\" gives `tenant limits set` its --if-match n.",
+    ),
+    cluster(
+        "tenant.limits.set",
+        &["tenant", "limits", "set"],
+        &[R("tenants.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "limits_revision"),
+            KEY,
+        ],
+        "Changes a tenant's configured limits with the file's LimitsPatch (a super administrator only).",
+    ),
+    cluster(
+        "namespace.limits.show",
+        &["namespace", "limits", "show"],
+        &[R("namespaces.limits.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's configured limits; its etag \"r<n>\" gives `namespace limits set` its --if-match n.",
+    ),
+    cluster(
+        "namespace.limits.set",
+        &["namespace", "limits", "set"],
+        &[R("namespaces.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "limits_revision"),
+            KEY,
+        ],
+        "Changes a namespace's configured limits with the file's LimitsPatch.",
+    ),
+    cluster(
+        "user.limits.show",
+        &["user", "limits", "show"],
+        &[R("tenants.users.limits.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+        ],
+        "A tenant user's per-namespace grants, each with its grant_generation.",
+    ),
+    cluster(
+        "user.limits.set",
+        &["user", "limits", "set"],
+        &[R("tenants.users.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "grant_revision"),
+            KEY,
+        ],
+        "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
+    ),
+    // S2.19 slice 16: the cluster's trusted-time policy, a bucket's integrity setting and a namespace's backup
+    // policies, cluster authority only (CP-023, CP-005 and storage judge each)
+    cluster(
+        "system.time-policy.show",
+        &["system", "time-policy", "show"],
+        &[R("system.time_policy.get")],
+        &[CLUSTER],
+        "The cluster's trusted-time policy; its ETag \"r<generation>\" names the generation `set --if-match` takes.",
+    ),
+    cluster(
+        "system.time-policy.set",
+        &["system", "time-policy", "set"],
+        &[R("system.time_policy.update")],
+        &[
+            CLUSTER,
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "time_policy_generation"),
+            KEY,
+        ],
+        "Replaces the cluster's trusted-time policy with the file's document (system.super-admin only).",
+    ),
+    cluster(
+        "bucket.integrity.show",
+        &["bucket", "integrity", "show"],
+        &[R("namespaces.buckets.integrity.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+        ],
+        "One bucket's \"requires whole SHA-256\" setting and its revision (the tenant root only).",
+    ),
+    cluster(
+        "bucket.integrity.set",
+        &["bucket", "integrity", "set"],
+        &[R("namespaces.buckets.integrity.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "integrity_revision"),
+            KEY,
+        ],
+        "Sets or clears one bucket's \"requires whole SHA-256\" setting from the file's document, at its revision.",
+    ),
+    cluster(
+        "namespace.backup-policies.create",
+        &["namespace", "backup-policies", "create"],
+        &[R("namespaces.backup_policies.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Creates a namespace's backup policy and its destination from the file's document.",
+    ),
+    cluster(
+        "namespace.backup-policies.show",
+        &["namespace", "backup-policies", "show"],
+        &[R("namespaces.backup_policies.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("backup_policy_id"),
+        ],
+        "One backup policy's public fields.",
+    ),
+    cluster(
+        "namespace.backup-policies.verify",
+        &["namespace", "backup-policies", "verify"],
+        &[R("namespaces.backup_policies.verify")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("backup_policy_id"),
+            Arg::req("--seq", "checkpoint_seq"),
+            Arg::req("--trust-anchor", "spki_base64"),
+        ],
+        "Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.",
+    ),
     node(
         "logout",
         &["logout"],
@@ -1566,6 +1946,183 @@ pub(crate) const COMMANDS: &[Command] = &[
             S3_OUTPUT,
         ],
         "Deletes a folder's security descriptor.",
+    ),
+    // S2.19 slice 4: the bucket operations over S3 (not the cluster authority's `bucket list|show`)
+    s3(
+        "s3.bucket.list",
+        &["s3", "bucket", "list"],
+        &[S("ListBuckets")],
+        &[
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "The caller's buckets of the endpoint's namespace (S3 ListBuckets).",
+    ),
+    s3(
+        "s3.bucket.create",
+        &["s3", "bucket", "create"],
+        &[S("CreateBucket")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::switch("--object-lock"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Creates a bucket, lock-enabled and versioned with --object-lock (the namespace owner only).",
+    ),
+    s3(
+        "s3.bucket.delete",
+        &["s3", "bucket", "delete"],
+        &[S("DeleteBucket")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Deletes a bucket.",
+    ),
+    s3(
+        "s3.bucket.policy.get",
+        &["s3", "bucket", "policy", "get"],
+        &[S("GetBucketPolicy")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "A bucket's policy document, as stored.",
+    ),
+    s3(
+        "s3.bucket.policy.put",
+        &["s3", "bucket", "policy", "put"],
+        &[S("PutBucketPolicy")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::req("--file", "path"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets a bucket's policy from a JSON file of at most 20 KiB.",
+    ),
+    s3(
+        "s3.bucket.policy.delete",
+        &["s3", "bucket", "policy", "delete"],
+        &[S("DeleteBucketPolicy")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Deletes a bucket's policy.",
+    ),
+    s3(
+        "s3.bucket.versioning.get",
+        &["s3", "bucket", "versioning", "get"],
+        &[S("GetBucketVersioning")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "A bucket's versioning state: Enabled, Suspended or Unversioned.",
+    ),
+    s3(
+        "s3.bucket.versioning.put",
+        &["s3", "bucket", "versioning", "put"],
+        &[S("PutBucketVersioning")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::req("--status", "versioning_status"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets a bucket's versioning to Enabled or Suspended.",
+    ),
+    s3(
+        "s3.bucket.object-lock.get",
+        &["s3", "bucket", "object-lock", "get"],
+        &[S("GetObjectLockConfiguration")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "A lock-enabled bucket's Object Lock configuration and default retention.",
+    ),
+    s3(
+        "s3.bucket.object-lock.put",
+        &["s3", "bucket", "object-lock", "put"],
+        &[S("PutObjectLockConfiguration")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::opt("--mode", "retention_mode").cond(),
+            Arg::opt("--days", "retention_days").cond(),
+            Arg::opt("--years", "retention_years").cond(),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Sets a lock-enabled bucket's default retention (--mode with --days or --years), or clears it (none).",
+    )
+    .ex(OBJECT_LOCK_EXAMPLES),
+    s3(
+        "s3.bucket.limits.get",
+        &["s3", "bucket", "limits", "get"],
+        &[S("GetBucketLimits")],
+        &[
+            Arg::pos("bucket_name"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "A bucket's limits view and its document generation (the owner only).",
+    ),
+    s3(
+        "s3.bucket.limits.put",
+        &["s3", "bucket", "limits", "put"],
+        &[S("PutBucketLimits")],
+        &[
+            Arg::pos("bucket_name"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "limits_generation"),
+            S3_ENDPOINT,
+            S3_SNI,
+            S3_CA,
+            S3_CREDENTIALS,
+            S3_OUTPUT,
+        ],
+        "Changes a bucket's limits from a JSON file of at most 4 KiB, conditional on the generation.",
     ),
     // --- the console authority (SEAM-23 §3.23) ---
     console(
@@ -2568,6 +3125,16 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
+        "backup_policy_id",
+        "a backup policy ID (bp_…)",
+        "bp_00000000000000000000000001",
+    ),
+    v(
+        "binding_config_revision",
+        "a plugin binding config's revision (config show's revision, the ETag r<n> without the r), a decimal, at least 1",
+        "3",
+    ),
+    v(
         "binding_id",
         "a console-binding ID (cb_…)",
         "cb_00000000000000000000000001",
@@ -2590,6 +3157,11 @@ pub(crate) const VALUES: &[Value] = &[
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",
         "observe",
+    ),
+    v(
+        "checkpoint_seq",
+        "a backup checkpoint's sequence, a decimal u64",
+        "7",
     ),
     v(
         "console_role",
@@ -2670,6 +3242,12 @@ pub(crate) const VALUES: &[Value] = &[
         "eg_00000000000000000000000001",
     ),
     v(
+        "grant_revision",
+        "a user's grant revision: every changing entry's grant_generation + 1 (1 for no grant yet), a decimal, at \
+         least 1; sent as the ETag r<n>",
+        "1",
+    ),
+    v(
         "group_id",
         "a device group ID (gp_…)",
         "gp_00000000000000000000000001",
@@ -2681,6 +3259,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("heartbeat", "driver or session", "driver"),
     v("hz", "samples per second, 1..=999 (default 99)", "99"),
+    v(
+        "frontend_token",
+        "a frontend name, a SEAM-12 token: 1-32 of [a-z0-9_-], starting with a letter",
+        "public",
+    ),
     v(
         "hex64",
         "64 lowercase hex digits",
@@ -2712,6 +3295,17 @@ pub(crate) const VALUES: &[Value] = &[
         "60",
     ),
     v(
+        "ingress_group_id",
+        "an ingress group ID (ig_…)",
+        "ig_00000000000000000000000001",
+    ),
+    v(
+        "ingress_revision",
+        "an ingress group record's revision (the ETag show reports, r<n> without the r), a decimal; 0 creates the \
+         group only if it is absent",
+        "1",
+    ),
+    v(
         "installation_id",
         "a plugin installation ID (in_…)",
         "in_00000000000000000000000001",
@@ -2720,6 +3314,12 @@ pub(crate) const VALUES: &[Value] = &[
         "installation_revision",
         "an installation's revision, the ETag installations show reports, a decimal",
         "2",
+    ),
+    v(
+        "integrity_revision",
+        "a bucket's integrity revision (its ETag r<n> without the r, bucket integrity show's revision), a decimal, \
+         at least 1",
+        "1",
     ),
     v("instance", "a provider instance name (cp-NNN)", "cp-023"),
     v(
@@ -2730,6 +3330,17 @@ pub(crate) const VALUES: &[Value] = &[
     v("key_prefix", "an object key prefix", "docs/"),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
+    v(
+        "limits_generation",
+        "a bucket limits document's generation, the N of its ETag \"lim-N\" (0: no document yet), a decimal",
+        "0",
+    ),
+    v(
+        "limits_revision",
+        "a tenant's or namespace's limits revision: n of the show's etag r<n> (configured_generation + 1; 1 before \
+         any document), a decimal, at least 1; sent as the ETag r<n>",
+        "2",
+    ),
     v("log_level", "error, warn or info", "warn"),
     v("login", "a login name", "admin"),
     v(
@@ -2738,6 +3349,12 @@ pub(crate) const VALUES: &[Value] = &[
         "group:gr_0123456789abcdefghjkmnpqrs",
     ),
     v("max_keys", "1..=256", "10"),
+    v(
+        "membership_revision",
+        "the membership record's revision (the ETag show reports, r<n> without the r), a decimal; 0 only on a \
+         declare before the record exists, otherwise at least 1",
+        "1",
+    ),
     v(
         "milliseconds",
         "a duration in milliseconds, a decimal",
@@ -2813,6 +3430,11 @@ pub(crate) const VALUES: &[Value] = &[
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
     v(
+        "plugin_binding_id",
+        "a plugin binding ID (bd_…)",
+        "bd_00000000000000000000000001",
+    ),
+    v(
         "principal_id",
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
@@ -2835,10 +3457,18 @@ pub(crate) const VALUES: &[Value] = &[
         "2",
     ),
     v(
+        "rfc3339_millis",
+        "an RFC 3339 UTC time with milliseconds, YYYY-MM-DDTHH:MM:SS.mmmZ",
+        "2026-12-31T00:00:00.000Z",
+    ),
+    v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
         "rq_0123456789abcdefghijklmnop",
     ),
+    v("retention_days", "1..=36500 days", "30"),
+    v("retention_mode", "GOVERNANCE or COMPLIANCE", "GOVERNANCE"),
+    v("retention_years", "1..=100 years", "1"),
     v("revision", "a console revision, 3 or r3", "3"),
     v(
         "role_binding_id",
@@ -2866,6 +3496,11 @@ pub(crate) const VALUES: &[Value] = &[
         "service_upgrade_kind",
         "native-dependency (the default) or data-service",
         "data-service",
+    ),
+    v(
+        "spki_base64",
+        "a P-256 public key's DER SubjectPublicKeyInfo in base64, 124 characters ending == (public, never a private key)",
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==",
     ),
     v(
         "session_id",
@@ -2901,6 +3536,11 @@ pub(crate) const VALUES: &[Value] = &[
     ),
     v("subject", "a ref-keypair subject", "alice"),
     v(
+        "system_role",
+        "a built-in system role: system.super-admin or system.infrastructure-admin",
+        "system.infrastructure-admin",
+    ),
+    v(
         "target_triple",
         "a target triple",
         "aarch64-unknown-linux-gnu",
@@ -2917,6 +3557,11 @@ pub(crate) const VALUES: &[Value] = &[
         "10.0.0.1:443",
     ),
     v("text", "free text, at most 256 bytes", "maintenance"),
+    v(
+        "time_policy_generation",
+        "the time policy's generation (its ETag r<n> without the r), a decimal; 0 when no policy is stored yet",
+        "3",
+    ),
     v("trust_anchor", "a trust anchor name", "nv-stx-dev-root"),
     v("unit", "a systemd unit", "nv-stx-agent.service"),
     v(
@@ -2939,6 +3584,7 @@ pub(crate) const VALUES: &[Value] = &[
         "verified or not_required_development",
         "not_required_development",
     ),
+    v("versioning_status", "Enabled or Suspended", "Enabled"),
     v(
         "wait_seconds",
         "the wait's limit in whole seconds, 1..=3600 (default 300); --wait alone takes the default",
@@ -3080,6 +3726,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.keys.rewrap", "KeyRewrapStepResult"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
     (
         "namespaces.backup_policies.verify",
@@ -3123,6 +3770,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.users.create", "TenantUserCreated"),
     ("tenants.users.limits.get", "UserLimitsView"),
     ("tenants.users.limits.update", "UserLimitsWritten"),
+    (
+        "tenants.users.s3_credentials.create",
+        "TenantUserS3CredentialCreated",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

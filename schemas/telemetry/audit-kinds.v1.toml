@@ -345,6 +345,22 @@ details_schema = "audit-event.v1.proto#AuzPrincipalCreated"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
 
+# S3.6 slice 3 (the SEAM-14 owner's ruling Q5 of 20 November 2026, the next free code of the SEAM-18 ledger):
+# `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials` (cluster authority, MGT audit_code 147) added one S3
+# credential to an existing tenant user. Written by CP-019 as the `audit.required` outbox event of the add's own
+# transaction (T1, outbox partition 0, the namespace the credential is for), so the rows and their record commit together
+# or not at all; never sampled. Actor the dispatch's principal, target the namespace, `action` 147, origin
+# http-cluster. Details: the user's and the credential's 16-byte IDs and the access key ID (`NX` and 18 base32
+# characters), never the secret, its hash or the sealed blob.
+[[kind]]
+code           = 0x00010008
+name           = "auz.s3_credential.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AuzS3CredentialCreated"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.
@@ -972,10 +988,10 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
 # `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
 # 0x0007001A-1B are held by open PR branches, 0x0007001C is reserved for nv-stx6's `mgt.namespace.job_requested`,
-# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below); 0x0007001E-22 are taken or reserved (SEAM-18
-# ledger, nv-stx3, 20 November 2026), among them 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock
-# slice (a), below; nv-stx3, 19 November 2026); 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below);
-# 0x00070024 is the next free code.
+# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below), 0x0007001E = `mgt.namespace.key_rewrap_step`
+# (S4.3, below); 0x0007001F-22 are taken or reserved (SEAM-18 ledger, nv-stx3, 20 November 2026), among them
+# 0x0007001F = `mgt.devmode.test_clock_frontier_discarded` (test-clock slice (a), below; nv-stx3, 19 November 2026);
+# 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1049,6 +1065,20 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
+# S4.3 slices (a)+(b): the admit of one key-rewrap step (`POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`, MGT
+# audit_code 139). Written by CP-019 as the `audit.required` outbox event of the step's admit transaction (T1, outbox
+# partition 0), BEFORE any rewrap work; never sampled. Actor the dispatch's principal, target the namespace's key
+# (`resource_kind` "key", resource_id the 16-byte KeyId); action 139; the request key's binding is field 15
+# `idempotency_digest` (never the key). Details: namespace_id, key_id and the version the step rewraps to (to_version);
+# never key or DEK bytes, never object keys or names. Code 0x0007001E: 0x0007001A-1D are held elsewhere (XO ledger).
+[[kind]]
+code           = 0x0007001E
+name           = "mgt.namespace.key_rewrap_step"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceKeyRewrapStep"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # Test-clock slice (a) (nv-stx3's SEAM-17/19/18 ruling of 19 November 2026, condition 4; nv-stx5's SEAM-03 condition 4,
 # the release_member form): a production re-entry discarded the stored test-clock TimeFrontier 0x16 (SEAM-06 §3.15.6).
@@ -1757,7 +1787,9 @@ arch_source    = "MVP §10 L678 (officer shares: approval quorum, never audited 
 # stream (families 0x12/0x13, partition 0) inside the release transaction itself, so the release and its record commit
 # together or not at all (bed-only in this slice). status PROVISIONAL at the release (MGT action 111
 # `membership.release`), FINAL at the member's return (M6b-2). Details the member, the releasing member, the cluster
-# epoch, the release TSO and counts only; never a bucket, key or ack.
+# epoch, the release TSO and counts only; never a key or ack, and never a bucket except in a LIST_EXPIRED record
+# (operator ruling q163 = B, 20 November 2026: the one record of a Fenced member's expired pending bucket list names
+# each affected 16-byte BucketId, or every bucket, and the key range, the whole bucket).
 [[kind]]
 code           = 0x00060001
 name           = "top.membership.changed"

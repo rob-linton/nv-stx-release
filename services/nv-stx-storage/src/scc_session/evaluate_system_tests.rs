@@ -1315,3 +1315,7 @@ mod ttp {
 // (S3.6 slice 2) The tenant user create end to end, over this store and these System bindings
 #[path = "tenant_user_tests.rs"]
 mod tenant_user;
+
+// (S3.6 slice 3) One more S3 key of a user the create made, over the same store and the create's fixtures
+#[path = "tenant_user_credential_tests.rs"]
+mod tenant_user_credential;

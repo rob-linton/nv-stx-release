@@ -115,6 +115,10 @@ mod repository_read;
 // (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
 mod recovery;
 
+// (S4.3 slices (a)+(b)) the SCC key-rewrap step through this server's GET engine, store and keys
+#[cfg(feature = "provider-cp-011")]
+mod key_rewrap;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -463,6 +467,37 @@ impl DataPath {
     /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
     fn allocated(&self, scope: &NamespaceScope) -> bool {
         allocated(&self.pools, scope)
+    }
+
+    /// (S4.18 T2-1e, the SEAM-04 owner's ruling (a)) The kernel READ store scopes of a backup's record read in `ns`:
+    /// one per open pool holding the namespace's allocation, under `capability`, never WRITE; a placement's locator
+    /// selects among them by allocation, as a GET's does. No context is minted: the backup writer's is write-only.
+    pub(crate) fn backup_read_scopes(
+        &self,
+        ns: &NamespaceScope,
+        capability: [u8; 16],
+    ) -> Vec<StoreScope> {
+        self.pools
+            .iter()
+            .filter_map(|p| {
+                let a = allocation_of(
+                    &p.allocations,
+                    *ns.tenant.as_bytes(),
+                    *ns.namespace.as_bytes(),
+                )?;
+                // SEAM-11 INV-TOP-12: a READ scope never doubles as a write grant
+                Some(StoreScope {
+                    capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability)
+                        .ok()?,
+                    tenant: ns.tenant,
+                    namespace: ns.namespace,
+                    allocation: AllocationId::from_bytes(a.id).ok()?,
+                    allocation_generation: a.generation,
+                    ops: StoreOps::READ,
+                    writer_epoch: None,
+                })
+            })
+            .collect()
     }
 
     /// S6.27: [`write_scopes`] over this node's pools.
@@ -860,6 +895,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     member_lease: (Option<[u8; 16]>, u32, u32),
     /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
     release_after_ms: u64,
+    /// q163 = B: `membership.unblock_after_ms` (checked at load: `super::membership::check_unblock_after`).
+    unblock_after_ms: u64,
     /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
@@ -1187,6 +1224,7 @@ impl<S: ExecSource> ExecHost<S> {
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            unblock_after_ms: super::membership::DEFAULT_UNBLOCK_AFTER_MS,
             product_membership: false,
             product_holders: Vec::new(),
             #[cfg(test)]
@@ -1493,6 +1531,12 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// q163 = B: `membership.unblock_after_ms`, the unblock observer's timeout (checked at load; default 24 h).
+    pub(crate) fn with_unblock_after(mut self, ms: u64) -> Self {
+        self.unblock_after_ms = ms;
+        self
+    }
+
     /// S6.23 M9-1: the product start read a ClusterMembership record naming this node (`declared`): this host fences
     /// its commits before its replay and runs the writer lease and the join after it (no window). Only with one-sync
     /// on (a `bench`); `false` changes nothing.
@@ -1783,21 +1827,28 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
+        let membership: Arc<dyn super::membership::MembershipPort> = Arc::new(MdMembership {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+            // q150 P3-3: the release list (activity and release read the same one), never the seed's
+            namespaces: release.to_vec(),
+            product: self.product_membership,
+            floor: std::sync::OnceLock::new(),
+        });
+        // q162 C2: a windowless process lists its buckets through the same port before its one-sync acks
+        if let Some(w) = bench.windowless() {
+            w.list.set_port(Arc::clone(&membership));
+        }
         let join = Join {
-            port: Arc::new(MdMembership {
-                meta: self.meta.clone(),
-                rt: self.rt.clone(),
-                // q150 P3-3: the release list (activity and release read the same one), never the seed's
-                namespaces: release.to_vec(),
-                product: self.product_membership,
-                floor: std::sync::OnceLock::new(),
-            }),
+            port: membership,
             holders,
             // q150 P3-3: the seed semantics from the start list only (a product start's is empty, as before)
             empty: start.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // q163 = B: how long a released member's kept list blocks its buckets before it expires
+            unblock_after: std::time::Duration::from_millis(self.unblock_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
@@ -4832,12 +4883,38 @@ pub(crate) enum MaterialRefused {
 pub(crate) fn mint_principal_material(
     created_at_ms: Option<u64>,
 ) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, None)
+}
+
+/// (S3.6 slice 3) Draws one more S3 key's identifiers and secret for the existing `principal` (the management
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, `scc_metadata::tenant_user_credential`): a new
+/// credential, the `CommitId`, the access key ID and the secret, by the same draw as [`mint_principal_material`]; the
+/// principal is the request's, never drawn.
+///
+/// # Errors
+/// As [`mint_principal_material`].
+pub(crate) fn mint_credential_material(
+    created_at_ms: Option<u64>,
+    principal: nv_stx_types::id::PrincipalId,
+) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, Some(principal))
+}
+
+/// The one draw behind [`mint_principal_material`] and [`mint_credential_material`]: `existing` is the principal a new
+/// credential joins, `None` draws a new one.
+fn draw_material(
+    created_at_ms: Option<u64>,
+    existing: Option<nv_stx_types::id::PrincipalId>,
+) -> Result<PrincipalMaterial, MaterialRefused> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
     // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for a tenant
-    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slice 2 shares
-    // it, never a second call site)
+    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slices 2 and 3
+    // share it, never a second call site)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
-        ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+        existing.map_or_else(
+            || ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+            Ok,
+        ),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {
@@ -8384,6 +8461,17 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
+                // SEAM-05 INV-IO-01: (q162 C2, condition 2) the flag period this Complete's bucket was listed in ended
+                // before its answer: the full two-sync path, published here before the answer (the session served
+                // meanwhile)
+                if !slot.listed_still() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = &self.host.rt;
+                    let published = serving(io, move || unsent.publish_inline(publisher, rt))
+                        .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    return Some(complete_answer(published.map(|()| outcome)));
+                }
                 let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
@@ -9591,6 +9679,7 @@ mod tests {
             gate: PeerGate::unread(),
             flaggable: true,
             settled: Arc::new(|| true),
+            list: super::super::membership::PendingList::default(),
         });
         product.set_windowless(Arc::clone(&w));
         for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {

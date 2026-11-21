@@ -30,6 +30,12 @@
 //!   declare (`TEL_AUDIT_RESERVE_FULL`, nothing written). S6.23 M9-2b (nv-stx3's R28; [`admin_event`]): a drain writes
 //!   the same form with status DRAINING and action 114 `membership.drain`, a remove REMOVED and 115
 //!   `membership.remove`. The node's own Draining -> Drained CAS writes no record (as its Joining and Active CASes).
+//! - **The LIST_EXPIRED** (q163 = B; [`list_expired_event`]): when a Fenced member that still lists pending buckets
+//!   stays absent past storage's `membership.unblock_after_ms`, an Active member's list expiry
+//!   (`TikvAuthority::expire_fenced_list`) appends, in its own transaction, the ONE record of that loss: every listed
+//!   bucket (or every bucket, for `pending_all`) and the key range, the whole bucket; action 111. The expiry's CAS on
+//!   the record (the Fenced entry still listing at the revision read) makes it once per listing: a retry or a second
+//!   member finds nothing to expire and writes no record.
 
 use nv_stx_errors::{NvStxError, err, tel};
 use nv_stx_metadata::authority::MdError;
@@ -171,10 +177,74 @@ pub fn release_event_unencoded(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> A
                 released_by: f.writer.to_vec(),
                 superseded: 0,
                 held_unresolved: 0,
+                ..Default::default()
             })),
         }),
         ..Default::default()
     }
+}
+
+/// q163 = B: one expired pending bucket list, as its LIST_EXPIRED record names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListExpiryFacts<'a> {
+    /// The expiring member (an Active survivor).
+    pub writer: &'a [u8; 16],
+    /// The Fenced member whose list expired.
+    pub victim: &'a [u8; 16],
+    /// The record's cluster epoch (unchanged by the expiry).
+    pub cluster_epoch: u64,
+    /// The listed 16-byte BucketIds (empty with `all`).
+    pub buckets: &'a [[u8; 16]],
+    /// The list was `pending_all`: every bucket.
+    pub all: bool,
+    /// The expiry transaction's start TSO.
+    pub expiry_tso: u64,
+}
+
+/// q163 = B (the operator's ruling of 20 November 2026): the encoded LIST_EXPIRED `top.membership.changed` record of
+/// `f`: the release's envelope (infrastructure T2, system scope, partition 0, source live `storage` on the expiring
+/// member, the system actor, the Fenced member as the target, action 111 `membership.release`: the expiry finishes its
+/// release), details the member, the record's cluster epoch, the expiring member as `released_by`, the expiry TSO as
+/// `release_tso`, no count, every listed bucket (`expired_buckets`, 16 bytes each in the list's ascending order) or
+/// `expired_all`, and `key_range` WHOLE_BUCKET (q162 C tracks buckets only).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault, such as an empty list without `all`, or a
+/// zero epoch or TSO): nothing expires without its record.
+pub fn list_expired_event(
+    f: &ListExpiryFacts<'_>,
+    ids: &ReleaseAuditIds,
+) -> Result<Vec<u8>, MdError> {
+    let mut ev = release_event_unencoded(
+        &ReleaseFacts {
+            writer: f.writer,
+            victim: f.victim,
+            cluster_epoch: f.cluster_epoch,
+            pending_buckets: 0,
+            release_tso: f.expiry_tso,
+        },
+        ids,
+    );
+    ev.details = Some(AuditDetails {
+        details: Some(Details::TopMembershipChanged(proto::TopMembershipChanged {
+            member: f.victim.to_vec(),
+            cluster_epoch: f.cluster_epoch,
+            status: proto::TopMembershipStatus::ListExpired as i32,
+            release_tso: f.expiry_tso,
+            released_by: f.writer.to_vec(),
+            expired_buckets: f.buckets.concat(),
+            expired_all: f.all,
+            key_range: proto::TopMembershipKeyRange::WholeBucket as i32,
+            ..Default::default()
+        })),
+    });
+    encode(&ev).map_err(|e| {
+        tracing::error!(
+            err.reason = e.reason(),
+            "q163: the LIST_EXPIRED top.membership.changed record was refused by its codec; the list does not expire"
+        );
+        NvStxError::builder(err::ERR_INTERNAL).build()
+    })
 }
 
 /// The encoded PROVISIONAL record of `f` (module doc).

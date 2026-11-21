@@ -550,16 +550,10 @@ pub struct Development {
     pub signature_policy: i32,
 }
 
-/// `AuditDetails`: member field number = kind code.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuditDetails {
-    /// The member.
-    #[prost(
-        oneof = "audit_details::Details",
-        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 589827, 589828, 589829, 589830, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
-    )]
-    pub details: Option<audit_details::Details>,
-}
+// `AuditDetails` (member field number = kind code) is generated: its oneof tag list is the code of every registry
+// kind whose details member is a message of audit-event.v1.proto and is not owed (`cargo xtask codegen`, generator
+// `audit-kinds`). A new member is a variant below plus its registry row.
+pub use crate::generated::audit_details::AuditDetails;
 
 /// `AuditDetails` members (65537 `s3.access.allowed`, 65538 `s3.access.denied` and 458753
 /// `mgt.session.bootstrap_consumed` are SEAM-14's and owed).
@@ -570,6 +564,9 @@ pub mod audit_details {
         /// 0x00010007 `auz.principal.created` (SEAM-14; S3.6 slice 2).
         #[prost(message, tag = "65543")]
         AuzPrincipalCreated(super::AuzPrincipalCreated),
+        /// 0x00010008 `auz.s3_credential.created` (SEAM-14; S3.6 slice 3).
+        #[prost(message, tag = "65544")]
+        AuzS3CredentialCreated(super::AuzS3CredentialCreated),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -729,6 +726,9 @@ pub mod audit_details {
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x0007001E `mgt.namespace.key_rewrap_step` (SEAM-17; S4.3).
+        #[prost(message, tag = "458782")]
+        MgtNamespaceKeyRewrapStep(super::MgtNamespaceKeyRewrapStep),
         /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
         #[prost(message, tag = "458783")]
         MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
@@ -1255,6 +1255,25 @@ pub struct AuzPrincipalCreated {
     pub access_key_id: String,
 }
 
+/// `AuzS3CredentialCreated` (S3.6 slice 3; the SEAM-14 owner's ruling Q5 of 20 November 2026): one more S3 credential of
+/// an existing tenant user, added by CP-019 in the add's own transaction (T1). The IDs and the access key ID only, never
+/// the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzS3CredentialCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the user, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the added credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
+}
+
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
 /// committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID
 /// and its record revisions only, never an address, hostname, alias or SNI of the body.
@@ -1322,6 +1341,22 @@ pub struct MgtSystemRoleBindingCreated {
     /// The binding's expiry, Unix ns on trusted time; 0: none.
     #[prost(uint64, tag = "5")]
     pub not_after_ns: u64,
+}
+
+/// `MgtNamespaceKeyRewrapStep` (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the
+/// step's admit transaction (T1) before any rewrap work. The key is the envelope's target (`resource_kind` "key", its
+/// KeyId). Identifiers and the target version only: never key or DEK bytes, never an object key or name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceKeyRewrapStep {
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the namespace's KeyId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_id: Vec<u8>,
+    /// >= 1: the key version the step rewraps to.
+    #[prost(uint64, tag = "3")]
+    pub to_version: u64,
 }
 
 /// `MgtDevmodeTestClockFrontierDiscarded` (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4): a
@@ -2182,10 +2217,26 @@ pub enum TopMembershipStatus {
     /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
     /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
     SelfAdded = 7,
+    /// (q163 = B) Written by another member when a Fenced member stayed absent past `membership.unblock_after_ms` and
+    /// its pending bucket list expired (action 111, a system actor): the one record naming every affected bucket
+    /// (`expired_buckets` or `expired_all`) and the key range, the whole bucket.
+    ListExpired = 8,
+}
+
+/// `TopMembershipKeyRange` (q163 = B): the key range a `ListExpired` record's buckets lost; closed and append-only, 0
+/// refused there and required unset in every other status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TopMembershipKeyRange {
+    /// Invalid in a `ListExpired` record; the only value of every other status.
+    Unspecified = 0,
+    /// Every key of each named bucket (q162 C tracks buckets only).
+    WholeBucket = 1,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
-/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a bucket, key or ack.
+/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a key or ack, and never a
+/// bucket outside a `ListExpired` record's `expired_buckets` (q163 = B).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopMembershipChanged {
     /// 16 bytes, the changed member's `NodeId`; required.
@@ -2222,6 +2273,16 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+    /// (q163 = B) `ListExpired` only: the expired list's 16-byte `BucketId`s, concatenated, strictly ascending, at most
+    /// 256; empty with `expired_all`, and in every other status.
+    #[prost(bytes = "vec", tag = "11")]
+    pub expired_buckets: Vec<u8>,
+    /// (q163 = B) `ListExpired` only: the expired list was `pending_all` (every bucket); `false` in every other status.
+    #[prost(bool, tag = "12")]
+    pub expired_all: bool,
+    /// (q163 = B) [`TopMembershipKeyRange`]: `WholeBucket` in a `ListExpired` record, unset in every other.
+    #[prost(enumeration = "TopMembershipKeyRange", tag = "13")]
+    pub key_range: i32,
 }
 
 /// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
