@@ -230,6 +230,8 @@ where
             audit_commit_order: at.commit_order,
             committed_unix_ms: w.committed_unix_ms,
             resource_id: pins.job.as_bytes().to_vec(),
+            // (S4.3 merge) no two-phase answer: a dedupe marker stores none
+            answer: Vec::new(),
         },
         None,
     )?;

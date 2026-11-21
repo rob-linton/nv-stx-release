@@ -574,6 +574,7 @@ fn record_outcome<T: GuardedTxn + Send>(
             audit_commit_order: o.audit.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: o.binding.as_bytes().to_vec(),
+            answer: Vec::new(),
         },
         None,
     )

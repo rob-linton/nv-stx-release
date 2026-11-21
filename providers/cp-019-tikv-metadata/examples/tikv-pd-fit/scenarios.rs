@@ -8309,6 +8309,7 @@ async fn s12_bed_seed_bucket_policy_state(
             security_domain: ids(SecurityDomainId::from_bytes(run_bytes(0xF2)?), "domain")?,
             created_at_ns: 1,
             policy_stripes: PolicyStripes::BED_DEFAULT,
+            compression: nv_stx_types::Selection::None,
         })
     };
     // DENY: U was never seeded; the bucket seed refuses and writes nothing there

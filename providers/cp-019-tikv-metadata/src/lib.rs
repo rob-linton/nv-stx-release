@@ -104,6 +104,9 @@ pub mod infra_assign;
 pub mod job_mint;
 /// S3.9 slice 5: one job request's idempotency record, T1 audit row and `job.requested` event (purpose 43).
 pub mod jobs_admin;
+/// S4.3 slices (a)+(b): one key-rewrap step's decision, admit (idempotency record and T1 audit row) and finish, under
+/// the kernel-minted `KeyRewrapAdmin` grant scope (purpose 48).
+pub mod key_rewrap;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

@@ -1593,6 +1593,12 @@ pub enum NamespaceAdminOp {
     /// (S3.9 slice 5) `metadata.namespace_job.create`: a job request's idempotency record, T1 audit row and one
     /// `job.requested` outbox event (ScopePurpose 43).
     JobRequest,
+    /// (S4.3 slices (a)+(b); the SEAM-02 owner's condition) `metadata.namespace_key.rewrap`, one key-rewrap step. Its
+    /// `KeyRewrapAdmin` metadata scope writes only its actor's Idempotency `0x0B` record (inserted in progress, then
+    /// finished by compare-and-set) and outbox partition 0 (`0x70`/`0x71`, the step's T1 audit row); it reads the
+    /// owner check's rows and the namespace's `0x43` bindings. The step's SupersedingEnvelope `0x26` rows are written
+    /// under per-version kernel-minted `KEY_REWRAP` contexts, never under this grant.
+    KeyRewrap,
     /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
     /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
     BucketIntegrity,

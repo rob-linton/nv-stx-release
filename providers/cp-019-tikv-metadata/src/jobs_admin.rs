@@ -278,6 +278,8 @@ where
             audit_commit_order: audit_at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: job.as_bytes().to_vec(),
+            // (S4.3 merge) no two-phase answer: a job request replays from its own audit and resource
+            answer: Vec::new(),
         },
         None,
     )?;

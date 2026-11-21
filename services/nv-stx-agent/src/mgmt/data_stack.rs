@@ -585,6 +585,42 @@ mod tests {
         assert!(role_status(&lb).reasons.is_empty());
     }
 
+    /// The SEAM-18 §3.7 "Failure" row (nv-stx2's MINOR): storage's `audit_spool_unavailable` advisory, in the STATUS
+    /// shape serve.rs writes (`acceptor::advisory_status` before the `data=` verdict), reaches `GET /v1/readiness`
+    /// `data.advisories`. DENY (visible): an active storage whose spool did not open names it, beside the feed's
+    /// advisory, and it is never a reason. ALLOW: a storage with its spool open names none.
+    #[test]
+    fn storage_audit_spool_unavailable_is_an_advisory_never_a_reason() {
+        let storage = |text: &str| {
+            Status(BTreeMap::from([
+                ("nv-stx-lb.service", show("active", "serving")),
+                ("nv-stx-storage.service", show("active", text)),
+            ]))
+        };
+        let base = "product nvrpc/1 acceptor; mode=production epoch=1; t2 ok";
+        let s = role_status(&storage(&format!(
+            "{base}; advisories: revocation_feed_stale, audit_spool_unavailable; data=ready"
+        )));
+        assert_eq!(
+            s.advisories,
+            vec![
+                AdvisoryCode::RevocationFeedStale,
+                AdvisoryCode::AuditSpoolUnavailable
+            ]
+        );
+        assert!(s.reasons.is_empty());
+        let s = role_status(&storage(&format!(
+            "{base}; advisories: audit_spool_unavailable; data=not_ready (pools_not_open)"
+        )));
+        assert_eq!(s.advisories, vec![AdvisoryCode::AuditSpoolUnavailable]);
+        assert_eq!(s.reasons, vec![ReasonCode::PoolsNotOpen]);
+        // ALLOW
+        assert_eq!(
+            role_status(&storage(&format!("{base}; data=ready"))),
+            RoleStatus::default()
+        );
+    }
+
     /// The fold decides the one verdict every reader shares (HELLO key 20.2, the live session, `GET /v1/readiness`).
     /// - DENY: units up and storage reporting `pools_not_open`: not ready, the reason kept; the change wakes a subscriber.
     /// - ALLOW: the pools open: ready again with no reason.

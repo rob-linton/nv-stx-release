@@ -36,6 +36,8 @@ mod login;
 mod broker;
 // S1.19 B5-09: metadata quorum loss at the cluster session resolve (SEAM-20 OD-ERR-18 interim (b); SEAM-14 §6)
 mod quorum;
+// S4.3 slices (a)+(b): the key rewrap step through the real listener, CP-023 and the stand-in storage
+mod keys_rewrap;
 
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
@@ -342,12 +344,21 @@ fn routed_host(
 
 /// [`routed_host`] whose storage answers the resolve with `resolve`.
 fn routed_host_with(d: &Path, last: u8, resolve: Answer) -> (Arc<ClaimHost>, Arc<Seen>) {
-    let profile = profile_storage();
+    routed_host_on(d, last, resolve, Arc::new(profile_storage()))
+}
+
+/// [`routed_host_with`] whose storage answers every relayed (non-resolve) request with `relayed`.
+fn routed_host_on(
+    d: &Path,
+    last: u8,
+    resolve: Answer,
+    relayed: Answer,
+) -> (Arc<ClaimHost>, Arc<Seen>) {
     let answer: Answer = Arc::new(move |req: &DispatchRequest| {
         if req.operation == OP_SESSION_RESOLVE {
             resolve(req)
         } else {
-            profile(req)
+            relayed(req)
         }
     });
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(

@@ -1127,10 +1127,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get and T2-1d-3b's backups create and get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
-    // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change (ProductAdmin),
-    // S3.9 slice 5's job request (ProductAdmin), S4.19 T3's GET and PATCH of /v1/tenants/{tenant_id}/users/{user_id}/limits
-    // and SEAM-06 §3.15.5's time policy read and change (ProductAdmin). By name, one "METHOD path" per line in byte
-    // order, as SERVED above.
+    // (ProductAdmin), S2.7's plugin binding create, enable, disable, read and config read and change
+    // (ProductAdmin), S3.9 slice 5's job request (ProductAdmin), S4.19 T3's GET and PATCH of
+    // /v1/tenants/{tenant_id}/users/{user_id}/limits, SEAM-06 §3.15.5's time policy read and change (ProductAdmin) and
+    // S4.3's key rewrap step (ProductAdmin; its served answers: cluster::keys_rewrap). By name, one "METHOD path" per
+    // line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         // S4.19 task 1 slice 4: the namespace get (ProductAdmin)
@@ -1183,6 +1184,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
         "POST /v1/namespaces/{namespace_id}/jobs",
+        "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",

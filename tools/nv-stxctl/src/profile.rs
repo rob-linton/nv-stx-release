@@ -521,8 +521,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
     // reprocess`, the S4.19 inventory verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11
     // namespace writes (security-profile set, role-bindings grant|revoke), the S2.19 slice 13 system verbs (membership
-    // show|declare|drain|remove, role-bindings grant, ingress-groups show|frontend-config|apply), `api call` of a
-    // cluster row, and the login that gives their session and the logout that ends it; anything else at cluster
+    // show|declare|drain|remove, role-bindings grant, ingress-groups show|frontend-config|apply), the S2.19 slice 14
+    // limits verbs (tenant, namespace and user limits show and set), `api call` of a cluster row, and the login that
+    // gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -545,6 +546,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                     ..
                 ]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
+                | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
                 | ["login" | "logout"]
                 | ["api", "call", ..]
         )
@@ -578,6 +580,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::IngressGroupShow { .. }
             | remote::Command::IngressGroupFrontendConfig { .. }
             | remote::Command::IngressGroupApply { .. }
+            | remote::Command::LimitsSet { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -605,6 +608,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::IngressGroupShow { .. }
             | remote::Command::IngressGroupFrontendConfig { .. }
             | remote::Command::IngressGroupApply { .. }
+            | remote::Command::LimitsSet { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -622,7 +626,8 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    `job reprocess`, the `tenant`, `namespace`, `bucket` and `user` show and list verbs, `namespace \
                                    security-profile set`, `namespace role-bindings grant|revoke`, `system membership \
                                    show|declare|drain|remove`, `system role-bindings grant`, `system ingress-groups \
-                                   show|frontend-config|apply` and `api call` of a cluster-authority route only";
+                                   show|frontend-config|apply`, the `tenant`, `namespace` and `user` limits show and \
+                                   set verbs and `api call` of a cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

@@ -18,6 +18,10 @@ pub mod kms_admin;
 pub mod ingress_groups;
 // S3.9 slice 5: the namespace job request (`POST /v1/namespaces/{namespace_id}/jobs`)
 pub mod jobs;
+/// S4.3 slices (a)+(b): `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`, one bounded rewrap step (CP-019
+/// decides and runs it).
+pub mod keys_rewrap;
+// (SEAM-06 §3.15.5) the cluster trusted-time policy read and change
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;

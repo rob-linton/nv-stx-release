@@ -334,10 +334,11 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
 }
 
 /// [`owner_check`] for the route whose catalogue action is `action`: the tenant's Active root, or an Active member at
-/// its session's generation granted `action` by a role binding of the scope's namespace, read locked in `txn`.
+/// its session's generation granted `action` by a role binding of the scope's namespace, read locked in `txn`. The
+/// tenant's Active root passes it for every action.
 ///
 /// (S3.9 slice 5b review HIGH, nv-stx7's SEAM-14 ruling of 19 November 2026) The job request decides
-/// `mgmt:namespaces.jobs.create` here ([`crate::jobs_admin`]).
+/// `mgmt:namespaces.jobs.create` here ([`crate::jobs_admin`]); (S4.3) the key-rewrap step decides its own action.
 ///
 /// # Errors
 /// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
@@ -394,7 +395,8 @@ pub(crate) async fn owner_check_for<T: GuardedTxn>(
         return Ok(());
     }
     tracing::info!(
-        "namespace profile update refused: the caller is neither this tenant's active root nor granted the update"
+        action,
+        "namespace admin refused: the caller is neither this tenant's active root nor granted the action"
     );
     Err(denied())
 }
@@ -456,10 +458,11 @@ const BINDINGS_SCANNED_MAX: u32 = nv_stx_metadata::authority::MAX_SCAN_READ;
 /// The most of the caller's own `Active` bindings the grant check locks: over it, nothing is granted.
 const OWN_BINDINGS_MAX: usize = 32;
 
-/// Whether a role binding of `scope`'s namespace grants `actor` the profile update, by SEAM-14's
-/// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
-/// update's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
-/// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
+/// Whether a role binding of `scope`'s namespace grants `actor` the SEAM-14 `action` (the profile update's, or (S4.3)
+/// the key-rewrap step's), by SEAM-14's [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this
+/// namespace's `0x43` rows in the update's own transaction and re-reads the caller's own `Active` ones locked, so a
+/// concurrent revoke conflicts with this commit instead of racing it. No trusted time reaches this check, so a
+/// time-bound binding grants nothing.
 async fn role_grants<T: GuardedTxn>(
     txn: &mut T,
     scope: &MetadataScope,
@@ -712,6 +715,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         },
         None,
     )?;

@@ -7,7 +7,7 @@
   "description": "A benchmark definition, written as TOML at tests/benchmarks/<profile>/**/benchmark.toml and described here as its JSON data model. Validated by `cargo xtask evidence validate` and the `xtask ci` step \"evidence validate (benchmarks)\" (CT-WS-45): every listed run plan exists, passes the runner's plan validation and has the benchmark's purpose and the same CT IDs or qualification references; a multi-card benchmark is refused over a one-card topology; a threshold is achieved only with a run record. A missing or unknown `schema` is rejected (CT-WS-40).",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "id", "profile", "cards", "nodes", "level", "metrics", "runs"],
+  "required": ["schema", "id", "profile", "nodes", "level", "metrics", "runs"],
   "properties": {
     "schema": { "const": "nv-stx.evidence.benchmark.v1" },
     "id": { "type": "string", "minLength": 1 },
@@ -15,9 +15,10 @@
     "ct_ids": { "type": "array", "items": { "type": "string", "pattern": "^CT-[A-Z0-9]+-[0-9]+$" }, "default": [] },
     "qualifies": { "type": "array", "items": { "type": "string", "pattern": "^(WP-|M0-F|OD-|EX-)[A-Z0-9-]+$" }, "default": [] },
     "profile": { "type": "string", "description": "The §3.20 methodology name, or `m0-lab` for M0 lab runs" },
-    "cards": { "type": "array", "minItems": 1, "items": { "enum": ["bf3", "bf4"] }, "description": "SKUs; BF3 and BF4 results are reported separately" },
+    "cards": { "type": "array", "items": { "enum": ["bf3", "bf4"] }, "default": [], "description": "SKUs; BF3 and BF4 results are reported separately. At least one for a card level; none for a generic-host level (§3.22, INV-WS-54)" },
+    "host_classes": { "type": "array", "items": { "enum": ["generic-x86_64-nvme", "generic-aarch64-nvme"] }, "default": [], "description": "Generic-host classes (§3.22): at least one for a generic-host or multi-host level, none for a card level; every run plan's target.host_class is one of them" },
     "nodes": { "type": "integer", "minimum": 1 },
-    "level": { "enum": ["real-card", "multi-card"] },
+    "level": { "enum": ["real-card", "multi-card", "generic-host", "multi-host"] },
     "metrics": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Metric names; their counting rules are SEAM-18's" },
     "thresholds": {
       "type": "array",
