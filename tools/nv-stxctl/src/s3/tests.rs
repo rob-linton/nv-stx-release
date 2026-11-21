@@ -28,6 +28,9 @@ mod identity_tests;
 #[path = "folder_tests.rs"]
 mod folder_tests;
 
+// S2.19 slice 4: `s3 bucket …`, likewise a child of this module
+#[path = "bucket_tests.rs"]
+mod bucket_tests;
 // S2.19 plan slice 5: `s3 principal|lock|object …`, likewise a child of this module
 #[path = "admin_b_tests.rs"]
 mod admin_b_tests;
