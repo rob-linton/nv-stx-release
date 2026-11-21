@@ -3499,7 +3499,11 @@ pub(crate) async fn run(
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
-    out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
+    // boxed: with the T3 and S3.6 slice 4 scope fields its future is past clippy's large_futures bound
+    out.push((
+        "s41_head_in_group",
+        Box::pin(s41_head_in_group(auth, raw)).await,
+    ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         // boxed: `MetadataScope`'s S4.19 user-grant `target_user` field, on top of `binding_bucket` and `budget_grant`,
