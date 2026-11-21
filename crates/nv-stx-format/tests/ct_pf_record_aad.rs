@@ -158,3 +158,146 @@ fn ct_pf_record_aad_excludes_physical_fields_and_binds_the_rest() {
         assert_ne!(aad(&h), reference, "{name} is bound into the AAD");
     }
 }
+
+/// S4.18 T2-1e-2 golden (the SEAM-04 owner's ruling of 17 November 2026, envelope option (D)): a sealed record split
+/// into its backup image (`record_image_v1`, no `WRAPPED_DEK`, no `SEGMENT_BINDING`) and its envelope
+/// (`record_envelope_v1`) and rebuilt by `record_from_image_v1` has the reference AAD (the independent oracle: the
+/// CP-011 vector's own bytes, never this crate's encoder) and the original's IN_AAD TLVs, with `WRAPPED_DEK` back at
+/// its canonical position (ascending TLV type) wherever the writer had put it.
+#[test]
+fn ct_pf_a_record_rebuilt_from_its_image_and_envelope_has_the_reference_aad() {
+    use nv_stx_format::record::{
+        TLV_SEGMENT_BINDING, record_envelope_v1, record_from_image_v1, record_image_v1,
+    };
+    let record_vectors: Vec<_> = vectors()
+        .into_iter()
+        .filter(|(case, _)| case != "aad-at-engine-limit")
+        .collect();
+    assert_eq!(record_vectors.len(), 4, "the file's four record vectors");
+    let tlv = |typ: u16, value: Vec<u8>| Tlv {
+        typ,
+        flags: TLV_CRITICAL,
+        value,
+    };
+    for (case, want) in record_vectors {
+        let base = header_of(&want);
+        let payload: Vec<u8> = (0..base.stored_length).map(|i| (i % 251) as u8).collect();
+        let dek = vec![0xD7; 72];
+        // the writer's order, and the same record with WRAPPED_DEK written last (after SEGMENT_BINDING)
+        for dek_last in [false, true] {
+            let mut h = base.clone();
+            h.allocation_id = [0xA1; 16];
+            h.allocation_generation = 3;
+            h.segment_generation = 4;
+            h.record_sequence = 9;
+            h.staging_lease_id = [0x5E; 16];
+            let params: Vec<u8> = [3u8; 28].into_iter().chain([0; 4]).collect();
+            h.tlvs.push(tlv(TLV_AEAD_PARAMS, params));
+            if !dek_last {
+                h.tlvs.push(tlv(TLV_WRAPPED_DEK, dek.clone()));
+            }
+            h.tlvs.push(tlv(TLV_SEGMENT_BINDING, vec![0xB1; 16]));
+            if dek_last {
+                h.tlvs.push(tlv(TLV_WRAPPED_DEK, dek.clone()));
+            }
+            assert_eq!(aad(&h), want, "{case}: harness, the stored record's AAD");
+            let image = record_image_v1(&h, &payload).unwrap();
+            let env = record_envelope_v1(&h).unwrap().unwrap();
+            assert_eq!(
+                env,
+                dek.as_slice(),
+                "{case}: the envelope is the WRAPPED_DEK value"
+            );
+            let (rebuilt, body) = record_from_image_v1(&image, Some(env)).unwrap();
+            assert_eq!(body, payload.as_slice(), "{case}");
+            assert_eq!(
+                aad(&rebuilt),
+                want,
+                "{case} (dek_last {dek_last}): the reference AAD"
+            );
+            let in_aad = |h: &RecordHeaderV1| -> Vec<Tlv> {
+                h.tlvs
+                    .iter()
+                    .filter(|t| t.flags & TLV_IN_AAD != 0)
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(in_aad(&rebuilt), in_aad(&h), "{case}");
+            let types: Vec<u16> = rebuilt.tlvs.iter().map(|t| t.typ).collect();
+            assert_eq!(
+                types,
+                [1, 2, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK],
+                "{case}: canonical order"
+            );
+            assert_eq!(
+                rebuilt.allocation_id, [0; 16],
+                "{case}: physical fields stay zero"
+            );
+            assert_eq!(
+                record_image_v1(&rebuilt, body).unwrap(),
+                image,
+                "{case}: round trip"
+            );
+            // DENY: no envelope for a sealed record is refused; another envelope rebuilds another record
+            assert!(record_from_image_v1(&image, None).is_err(), "{case}");
+            let (other, _) = record_from_image_v1(&image, Some(&[0xEE; 72])).unwrap();
+            assert_ne!(other, rebuilt, "{case}");
+        }
+    }
+}
+
+/// S4.18 T2-1e-2 DENY: a sealed header with `WRAPPED_DEK` missing or twice, an envelope for an unencrypted record, an
+/// image with a physical field or CRC set, a truncated image.
+#[test]
+fn ct_pf_record_envelope_and_rebuild_refuse_what_no_writer_wrote() {
+    use nv_stx_format::record::{
+        ENCRYPTION_NONE, record_envelope_v1, record_from_image_v1, record_image_v1,
+    };
+    let (_, reference) = vectors().into_iter().next().unwrap();
+    let mut h = header_of(&reference);
+    h.tlvs.push(Tlv {
+        typ: TLV_AEAD_PARAMS,
+        flags: TLV_CRITICAL,
+        value: vec![0; 32],
+    });
+    let payload = vec![0x11; h.stored_length as usize];
+    assert!(record_envelope_v1(&h).is_err(), "sealed, no WRAPPED_DEK");
+    let dek = Tlv {
+        typ: TLV_WRAPPED_DEK,
+        flags: TLV_CRITICAL,
+        value: vec![4; 72],
+    };
+    let mut twice = h.clone();
+    twice.tlvs.extend([dek.clone(), dek.clone()]);
+    assert!(record_envelope_v1(&twice).is_err(), "WRAPPED_DEK twice");
+    h.tlvs.push(dek);
+    assert!(record_envelope_v1(&h).unwrap().is_some());
+    // an unencrypted record: no envelope out, none accepted in
+    let mut plain = header_of(&reference);
+    plain.encryption_code = ENCRYPTION_NONE;
+    plain.tlvs.retain(|t| t.typ == 1);
+    assert_eq!(record_envelope_v1(&plain).unwrap(), None);
+    let pimage = record_image_v1(&plain, &payload).unwrap();
+    assert!(record_from_image_v1(&pimage, None).is_ok());
+    assert!(record_from_image_v1(&pimage, Some(&[4; 72])).is_err());
+    let mut wrapped_plain = plain.clone();
+    wrapped_plain.tlvs.push(h.tlvs.last().unwrap().clone());
+    assert!(
+        record_envelope_v1(&wrapped_plain).is_err(),
+        "unencrypted with WRAPPED_DEK"
+    );
+    // an image with a physical field or CRC set, or cut short
+    let image = record_image_v1(&h, &payload).unwrap();
+    let env = [4u8; 72];
+    assert!(record_from_image_v1(&image, Some(&env)).is_ok());
+    for (at, what) in [
+        (96, "allocation_id"),
+        (160, "record_sequence"),
+        (184, "prefix_crc32c"),
+    ] {
+        let mut bad = image.clone();
+        bad[at] = 1;
+        assert!(record_from_image_v1(&bad, Some(&env)).is_err(), "{what}");
+    }
+    assert!(record_from_image_v1(&image[..image.len() - 1], Some(&env)).is_err());
+}
