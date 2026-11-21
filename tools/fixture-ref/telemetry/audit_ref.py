@@ -841,6 +841,11 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("tenant_id", b"")), "details.tenant_id")
         need(id16(m.get("root_principal_id", b"")), "details.root_principal_id")
+    elif name == "mgt_tenant_namespace_created":
+        # S3.6 slice 1b: the tenant and the new namespace by their 16-byte IDs; never a name
+        common_ok(m.get("common"))
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
     elif name == "auz_principal_created":
         # S3.6 slice 2: the new principal and its credential by their 16-byte IDs and the access key ID (`NX` + 18
         # base32); never the secret, its hash or the sealed blob
@@ -1477,6 +1482,9 @@ BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 Gr
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 # S3.6 slice 1a: POST /v1/tenants's T2 record, action 141 (SEAM-17 MGT audit_code; SEAM-18 ledger row 141)
 K_TENANT_CREATED, TENANTS_CREATE = 0x00070020, 141
+# S3.6 slice 1b: POST /v1/tenants/{tenant_id}/namespaces's T2 record, action 142 (SEAM-17 MGT audit_code; SEAM-18
+# ledger row 142)
+K_TENANT_NAMESPACE_CREATED, TENANTS_NAMESPACES_CREATE = 0x00070021, 142
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 # S4.3: POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap's T1 record, action 139 (SEAM-17 MGT audit_code)
 K_NS_KEY_REWRAP_STEP, NAMESPACE_KEYS_REWRAP = 0x0007001E, 139
@@ -2705,6 +2713,20 @@ def goldens():
     ev["details"] = {"mgt_namespace_key_rewrap_step": {
         "namespace_id": NAMESPACE, "key_id": REWRAP_KEY, "to_version": 2}}
     g["kind-mgt-namespace-key-rewrap-step"] = ev
+    # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
+    # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
+    # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
+    # in field 15; the details name the tenant and the namespace by ID, never the namespace's name
+    ev = base(90, K_TENANT_NAMESPACE_CREATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE},
+                      "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_NAMESPACES_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_tenant_namespace_created": {
+        "common": common("tenants.namespaces.create", origin=2), "tenant_id": TENANT, "namespace_id": NAMESPACE}}
+    g["kind-mgt-tenant-namespace-created"] = ev
     # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
     # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
     # no details, no request ID
@@ -3382,6 +3404,12 @@ def refusals(g):
            "Invalid(details.key_id)", lambda e: e["details"][nkr].update(key_id=bytes(16)))
     mutate("refuse-key-rewrap-step-version-0", "kind-mgt-namespace-key-rewrap-step",
            "Invalid(details.to_version)", lambda e: e["details"][nkr].update(to_version=0))
+    # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
+    tnc = "mgt_tenant_namespace_created"
+    mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.tenant_id)", lambda e: e["details"][tnc].update(tenant_id=bytes(16)))
+    mutate("refuse-tenant-namespace-created-no-namespace", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.namespace_id)", lambda e: e["details"][tnc].update(namespace_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

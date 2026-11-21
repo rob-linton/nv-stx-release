@@ -2513,6 +2513,32 @@
       }
     },
     {
+      "operation": "tenants.namespaces.create",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/namespaces",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.namespaces.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 142,
+      "request_schema": "TenantNamespaceCreate",
+      "response_schema": "TenantNamespaceCreated",
+      "openapi": {
+        "summary": "Create a namespace in a tenant (S3.6 slice 1b, EN-D2-07; SEAM-03 NamespaceOwnership 0x02, NamespaceNameIndex 0x2E; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.namespaces.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create. The tenant comes from the path only: a body naming a tenant is refused 422, and an unknown tenant is the concealed 404. The namespace ID is drawn by the storage kernel, never taken from the request; the body names only the namespace's name (SEAM-02 NamespaceName), which is unique within the tenant (a taken name is 409); the same name may exist in another tenant. NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 administrative audit event (mgt.tenant.namespace_created) commit together, or nothing does. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The namespace as created: its ID, its tenant's ID and its name" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",

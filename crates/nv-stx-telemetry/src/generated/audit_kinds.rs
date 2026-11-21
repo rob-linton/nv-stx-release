@@ -169,6 +169,9 @@ pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
 /// `mgt.tenant.created` (owner SEAM-17).
 pub const MGT_TENANT_CREATED: u32 = 0x0007_0020;
 
+/// `mgt.tenant.namespace_created` (owner SEAM-17).
+pub const MGT_TENANT_NAMESPACE_CREATED: u32 = 0x0007_0021;
+
 /// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 
@@ -913,6 +916,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtTenantCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_TENANT_NAMESPACE_CREATED,
+        name: "mgt.tenant.namespace_created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtTenantNamespaceCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

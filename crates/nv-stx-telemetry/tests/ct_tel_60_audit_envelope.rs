@@ -997,6 +997,14 @@ impl Flat {
                     f.b(&format!("{p}tenant_id"), &x.tenant_id);
                     f.b(&format!("{p}root_principal_id"), &x.root_principal_id);
                 }
+                Some(Details::MgtTenantNamespaceCreated(x)) => {
+                    let p = f.m("details.mgt_tenant_namespace_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
                     if let Some(c) = &x.common {

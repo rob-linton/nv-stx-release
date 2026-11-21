@@ -36,6 +36,9 @@ pub mod system_role_bindings;
 /// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
 pub mod tenant_create;
 pub mod tenant_installation;
+/// S3.6 slice 1b: `POST /v1/tenants/{tenant_id}/namespaces`, one new namespace in the path's tenant (CP-019 decides and
+/// writes it).
+pub mod tenant_namespace_create;
 /// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
 pub mod tenant_namespaces;
 /// S3.6 slice 4: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`, the revoke of one
