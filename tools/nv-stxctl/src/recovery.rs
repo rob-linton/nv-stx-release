@@ -239,6 +239,11 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             }
             continue;
         }
+        // S2.19 D3: the SSM source runs on the operator host only; the recovery verbs run on the card's local socket,
+        // so `--token-ssm`, `--key-ssm` and every other `--<secret>-ssm` are refused
+        if crate::secrets::is_ssm_flag(flag) {
+            return Err(crate::secrets::no_helper(flag));
+        }
         let value = it
             .next()
             .copied()
