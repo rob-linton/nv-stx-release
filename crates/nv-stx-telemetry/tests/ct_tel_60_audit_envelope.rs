@@ -1016,6 +1016,15 @@ impl Flat {
                     f.u(&format!("{p}seal_state"), u64::from(x.seal_state));
                     f.b(&format!("{p}member_id"), &x.member_id);
                 }
+                Some(Details::MgtBucketOwnershipTransferred(x)) => {
+                    let p = f.m("details.mgt_bucket_ownership_transferred");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.b(&format!("{p}from_principal_id"), &x.from_principal_id);
+                    f.b(&format!("{p}to_principal_id"), &x.to_principal_id);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

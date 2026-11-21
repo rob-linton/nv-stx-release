@@ -1198,6 +1198,13 @@ impl<S: ExecSource> ExecHost<S> {
         self.s1_boot
     }
 
+    /// (S4.19 T3) This host's effective metering switch: the very value every PUT publisher of this host carries into
+    /// `capture_put` (`with_metering`, else `Disabled`), never a re-read of the configuration. The SCC bucket ownership
+    /// transfer refuses while it is `Enabled`.
+    pub(crate) fn metering(&self) -> nv_stx_kernel::resources::metering::Metering {
+        self.metering
+    }
+
     /// Option (A): the flag the start's crash replay sets when it finished, for the META host's object reads.
     pub(crate) fn replay_gate(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.replayed)
