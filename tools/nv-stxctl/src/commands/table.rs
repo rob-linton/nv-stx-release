@@ -1141,6 +1141,89 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes one of a namespace's role bindings (the tenant root only).",
     ),
+    // S2.19 slice 15: a bucket's plugin bindings, cluster authority only (CP-023 then CP-019 judge each; the bucket
+    // owner only)
+    cluster(
+        "bucket.plugin-bindings.create",
+        &["bucket", "plugin-bindings", "create"],
+        &[R("namespaces.buckets.plugin_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Binds a tenant installation to a bucket with the file's PluginBindingCreate document (no If-Match: a create has \
+         no revision).",
+    ),
+    cluster(
+        "bucket.plugin-bindings.show",
+        &["bucket", "plugin-bindings", "show"],
+        &[R("namespaces.buckets.plugin_bindings.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "One plugin binding of a bucket: its desired and effective state at its generation.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.enable",
+        &["bucket", "plugin-bindings", "enable"],
+        &[R("namespaces.buckets.plugin_bindings.enable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            KEY,
+        ],
+        "Enables a plugin binding of a bucket.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.disable",
+        &["bucket", "plugin-bindings", "disable"],
+        &[R("namespaces.buckets.plugin_bindings.disable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::opt("--teardown", "teardown"),
+            KEY,
+        ],
+        "Disables a plugin binding of a bucket; the body names the teardown, drain (the default) or cancel.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.show",
+        &["bucket", "plugin-bindings", "config", "show"],
+        &[R("namespaces.buckets.plugin_bindings.config.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "A plugin binding's configuration: its values, revision and schema digest.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.set",
+        &["bucket", "plugin-bindings", "config", "set"],
+        &[R("namespaces.buckets.plugin_bindings.config.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "binding_config_revision"),
+            KEY,
+        ],
+        "Changes a plugin binding's configuration with the file's PluginBindingConfigPatch document, at the revision \
+         config show reports.",
+    ),
     // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups, cluster authority only
     cluster(
         "system.membership.show",
@@ -2727,6 +2810,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
+        "binding_config_revision",
+        "a plugin binding config's revision (config show's revision, the ETag r<n> without the r), a decimal, at least 1",
+        "3",
+    ),
+    v(
         "binding_id",
         "a console-binding ID (cb_…)",
         "cb_00000000000000000000000001",
@@ -3004,6 +3092,11 @@ pub(crate) const VALUES: &[Value] = &[
         "pin",
         "sha256: and 64 lowercase hex digits: the SHA-256 of the console's TLS anchor certificate DER",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    ),
+    v(
+        "plugin_binding_id",
+        "a plugin binding ID (bd_…)",
+        "bd_00000000000000000000000001",
     ),
     v(
         "principal_id",

@@ -1636,6 +1636,9 @@ fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+// S2.19 slice 15: the bucket plugin-binding verbs, beside this module's TLS fixture and helpers
+#[path = "../plugin_bindings_tests.rs"]
+mod plugin_bindings_tests;
 // ------------------------------------------------------------------------------------------------ S2.19 slice 13
 
 const ND13: &str = "nd_00000000000000000000000001";

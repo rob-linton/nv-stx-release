@@ -1480,6 +1480,67 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19 slice 15: each bucket plugin-binding verb's request as run builds it
+        (
+            "bucket plugin-bindings create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings create --namespace {} --bucket-id bk_00000000000000000000000001 --file /b.json",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings show",
+            get(Command::PluginBindingShow {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "bucket plugin-bindings enable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings enable --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings disable",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings disable --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "bucket plugin-bindings config show",
+            get(Command::PluginBindingConfigShow {
+                namespace: namespace_text(),
+                bucket_id: "bk_00000000000000000000000001".to_owned(),
+                binding: "bd_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "bucket plugin-bindings config set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket plugin-bindings config set --namespace {} --bucket-id bk_00000000000000000000000001 bd_00000000000000000000000001 --file /c.json --if-match 3",
+                    namespace_text()
+                ),
+            ),
+        ),
         // S2.19 slice 13: each cluster system verb's request as run builds it
         ("system membership show", get(Command::MembershipShow)),
         (
