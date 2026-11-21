@@ -373,11 +373,21 @@ const BACKUP_READ_MINT: &str = "backup-read-mint";
 const BACKUP_READ_MINT_GRANTEE: &str = "nv-stx-storage";
 /// The grantee's one feature that may name it (development builds only; never in a production feature set).
 const BACKUP_READ_MINT_FEATURE: &str = "dev-gate";
-/// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
-const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
-/// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
-const BACKUP_READ_CALLERS: &[(&str, &str)] =
-    &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+/// `(package, file)` of storage's `repository.get` (0x0102) handler.
+const REPOSITORY_GET_HANDLER: (&str, &str) =
+    ("nv-stx-storage", "src/scc_metadata/repository_get.rs");
+/// `(package, file)` of storage's import admission handler (S4.18 T5-2; nv-stx5's ruling (f), nv-stx's condition 3).
+const IMPORT_ADMIT_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/imports.rs");
+/// The kernel functions of the backup read feature, each with its product callers: the repository mint only in the
+/// `repository.get` handler, the import package mint only in the import handler, and the decision acceptance both run.
+const BACKUP_READ_FNS: [(&str, &[(&str, &str)]); 3] = [
+    ("mint_backup_read_context", &[REPOSITORY_GET_HANDLER]),
+    ("mint_export_read_context", &[IMPORT_ADMIT_HANDLER]),
+    (
+        "accept_owner_read_decision",
+        &[REPOSITORY_GET_HANDLER, IMPORT_ADMIT_HANDLER],
+    ),
+];
 /// S4.20 slice 1 (XO, 16 November 2026, #2725's review M1): the package that defines the LbAdapter meter scope's
 /// constructor. Feature unification compiles it, behind `mint-lb-meter`, into every graph that holds CP-019 (storage
 /// included), so the `[mint]` grant alone does not keep it in CP-019: this call-site scan does.
@@ -4897,22 +4907,26 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
     v
 }
 
-/// S4.18 B3a (nv-stx's condition 2): the backup read mint and its decision acceptance ([`BACKUP_READ_FNS`]) are
-/// named in product code only by storage's `repository.get` handler ([`BACKUP_READ_CALLERS`]); the kernel, which
-/// defines them, a test target and a `#[cfg(test)]` item are not product callers.
+/// S4.18 B3a (nv-stx's condition 2): the backup read mint and its decision acceptance are named in product code only
+/// by storage's `repository.get` handler; (S4.18 T5-2) the import package mint only by storage's import handler, which
+/// also accepts its decision ([`BACKUP_READ_FNS`]). The kernel, which defines them, a test target and a `#[cfg(test)]`
+/// item are not product callers.
 fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
     let mut v = Vec::new();
-    if pkg == KERNEL || test || is_dev_target(rel) || BACKUP_READ_CALLERS.contains(&(pkg, rel)) {
+    if pkg == KERNEL || test || is_dev_target(rel) {
         return v;
     }
     let code = scan_code(text);
     let spans = cfg_test_spans(&code);
-    for f in BACKUP_READ_FNS {
+    for (f, callers) in BACKUP_READ_FNS {
+        if callers.contains(&(pkg, rel)) {
+            continue;
+        }
         if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
             for m in re.find_iter(&code) {
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
                     v.push(format!(
-                        "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                        "{pkg} {rel} names {f} outside its pinned storage handler (S4.18 B3a, T5-2; INV-WS-40)"
                     ));
                 }
             }
@@ -8711,6 +8725,34 @@ mod tests {
         );
         assert_eq!(
             backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
+            1
+        );
+    }
+
+    /// S4.18 T5-2 (nv-stx5's ruling (f), nv-stx's condition 3): the import package mint is named in product code only by
+    /// storage's import handler, which may also accept its decision. DENY: the import mint in the repository handler or
+    /// another storage file, the repository mint in the import handler.
+    #[test]
+    fn t52_the_import_package_mint_has_one_call_site() {
+        let export = "fn f() { let _ = authority::mint_export_read_context(a, b, c, d, e, f, g); }";
+        let repo = "fn f() { let _ = authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
+        let accept =
+            "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
+        let imports = "src/scc_metadata/imports.rs";
+        let repo_get = "src/scc_metadata/repository_get.rs";
+        assert!(backup_read_call_violations("nv-stx-storage", imports, export, false).is_empty());
+        assert!(backup_read_call_violations("nv-stx-storage", imports, accept, false).is_empty());
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", repo_get, export, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", imports, repo, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/scc_metadata.rs", export, false)
+                .len(),
             1
         );
     }
