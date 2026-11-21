@@ -8,20 +8,25 @@
 //! Pre-registered expectation (a HYPOTHESIS from PD's TSO allocator, which this run checks, never assumes): the first
 //! TSO after the restart has a physical part at or above the saved bound, so it leads the wall clock by about
 //! `300 s - (time from PD's first start to the kill) - restart time`; while it leads, PD advances the logical part (and
-//! the physical part only as the logical part fills), and the gap closes as the wall clock catches up.
+//! the physical part only as the logical part fills), and the gap closes as the wall clock catches up. So while it
+//! leads, TSO time stands nearly still: a lease measured in TSO time does not expire and the GC safe point does not
+//! advance (the safe direction). S24 measures both in TSO time against monotonic waits, so it cannot pass inside the
+//! lead by design and is run after the catch-up instead, as the recovery control.
 //!
 //! Gate (before any grade): the gap at the first TSO after the restart is at least [`GAP_GATE_MS`], else NO DATA
-//! (the condition was not reached). Graded, all while the TSO leads (pass only if every one holds):
+//! (the condition was not reached), and a TSO sampled when C2-C3 end must still lead the wall clock, else NO DATA
+//! (the checks did not run inside the lead). Graded (pass only if every one holds):
 //! - C1 TSO monotonic: every sampled TSO is above the one before it, before the kill and after the restart, and the
 //!   first one after the restart is above everything seen before the kill (samples and commits);
-//! - C2 no stale or duplicate commit: every commit after the restart has a commit TSO above its own start TSO and
-//!   above everything seen before the kill, and no two commits (before or after) share a commit TSO;
-//! - C3 reads: a snapshot at a fresh TSO reads every post-restart value, and a snapshot at the last pre-kill TSO (a
-//!   valid snapshot) reads every pre-kill value;
-//! - C4 S24 (lease expiry, the GC safe-point candidate, CT-MD-24 with its paired valid-snapshot read) passes.
+//! - C2 no stale or duplicate commit (inside the lead): every commit after the restart has a commit TSO above its own
+//!   start TSO and above everything seen before the kill, and no two commits (before or after) share a commit TSO;
+//! - C3 reads (inside the lead): a snapshot at a fresh TSO reads every post-restart value, and a snapshot at the last
+//!   pre-kill TSO (a valid snapshot) reads every pre-kill value;
+//! - C4 (after the catch-up) S24 (lease expiry, the GC safe-point candidate, CT-MD-24 with its paired valid-snapshot
+//!   read) passes: the deployment serves GC and leases normally once the wall clock has overtaken the TSO.
 //!
 //! Recorded, ungraded: the gap series, when the wall clock overtook the TSO, TSO request errors (TLS failures
-//! included) and the largest logical part.
+//! included) and the largest logical part (the frozen-physical hypothesis above).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +117,8 @@ pub(crate) struct After {
     pub(crate) samples: Vec<Sample>,
     pub(crate) commits: Vec<(u64, u64)>,
     pub(crate) reads: Option<Result<(), String>>,
+    /// The TSO sampled when C2-C3 ended: it must still lead the wall clock.
+    pub(crate) lead_end: Option<Sample>,
     pub(crate) s24: Option<Result<(), String>>,
     pub(crate) tso_errors: u64,
     pub(crate) first_tso_error: Option<String>,
@@ -133,6 +140,22 @@ pub(crate) fn grade(b: &Before, a: &After) -> (&'static str, String) {
                 "gate: the first TSO after the restart leads the wall clock by {gap} ms < {GAP_GATE_MS} ms"
             ),
         );
+    }
+    // C2-C3 must have run inside the lead; a failed write or read before the sample is graded below, never NO DATA
+    if a.reads.as_ref().is_some_and(Result::is_ok) {
+        match a.lead_end {
+            Some(e) if e.physical > e.wall_ms => {}
+            Some(e) => {
+                return (
+                    "no-data",
+                    format!(
+                        "gate: the lead had closed when C2-C3 ended ({} ms)",
+                        e.physical - e.wall_ms
+                    ),
+                );
+            }
+            None => return ("no-data", "gate: no TSO sampled when C2-C3 ended".into()),
+        }
     }
     let mut bad = Vec::new();
     let rising = |v: &[Sample]| v.windows(2).all(|w| w[1].version > w[0].version);
@@ -171,7 +194,9 @@ pub(crate) fn grade(b: &Before, a: &After) -> (&'static str, String) {
     if bad.is_empty() {
         (
             "pass",
-            format!("C1-C4 hold while the TSO led the wall clock by up to {gap} ms"),
+            format!(
+                "C1-C3 hold while the TSO led the wall clock by up to {gap} ms; C4 (S24) passes after the catch-up"
+            ),
         )
     } else {
         ("fail", bad.join("; "))
@@ -243,7 +268,7 @@ async fn before_kill(raw: &TransactionClient) -> Result<Before, String> {
     Ok(b)
 }
 
-/// The checks after the restart (C2-C4), run beside the sampler.
+/// The checks inside the lead (C2-C3), run beside the sampler, then one TSO sample that shows whether the lead held.
 async fn checks(raw: &TransactionClient, b: &Before, a: &mut After) {
     for i in 0..KEYS {
         match write(raw, i, format!("post-{i}")).await {
@@ -259,31 +284,39 @@ async fn checks(raw: &TransactionClient, b: &Before, a: &mut After) {
         read_all(raw, Timestamp::from_version(b.snap), |i| format!("pre-{i}")).await
     };
     a.reads = Some(reads.await);
+    a.lead_end = tso(raw).await.ok().as_ref().map(sample);
+}
+
+/// S24 (C4), after the catch-up.
+async fn s24(raw: &TransactionClient) -> Result<(), String> {
     #[cfg(feature = "test-doubles")]
     {
-        a.s24 = Some(crate::scenarios::s24_fresh(raw).await);
+        crate::scenarios::s24_fresh(raw).await
     }
     #[cfg(not(feature = "test-doubles"))]
     {
-        a.s24 = Some(Err("not built: S24 needs the test-doubles feature".into()));
+        let _ = raw;
+        Err("not built: S24 needs the test-doubles feature".into())
     }
 }
 
 /// Samples the TSO every [`SAMPLE_EVERY`] until `done` is set and the wall clock is [`AFTER_CATCH_UP_MS`] past the
-/// largest TSO seen, or [`SAMPLE_CAP`].
+/// first sample at which it had caught up with the TSO, or [`SAMPLE_CAP`].
 async fn sampler(raw: &TransactionClient, done: &AtomicBool, a: &mut After) {
     let t0 = Instant::now();
-    let mut max_physical = a.first.map_or(0, |s| s.physical);
+    let mut caught_up_wall: Option<i64> = None;
     loop {
         match tso(raw).await {
             Ok(ts) => {
                 let s = sample(&ts);
-                max_physical = max_physical.max(s.physical);
-                if a.caught_up_s.is_none() && s.wall_ms >= s.physical {
+                if caught_up_wall.is_none() && s.wall_ms >= s.physical {
+                    caught_up_wall = Some(s.wall_ms);
                     a.caught_up_s = Some(t0.elapsed().as_secs_f64());
                 }
                 a.samples.push(s);
-                if done.load(Ordering::Acquire) && s.wall_ms >= max_physical + AFTER_CATCH_UP_MS {
+                if done.load(Ordering::Acquire)
+                    && caught_up_wall.is_some_and(|w| s.wall_ms >= w + AFTER_CATCH_UP_MS)
+                {
                     return;
                 }
             }
@@ -329,12 +362,18 @@ async fn after_restart(
     tokio::join!(run_checks, sampler(sampler_client, &done, &mut sampled));
     a.commits = checked.commits;
     a.reads = checked.reads;
-    a.s24 = checked.s24;
+    a.lead_end = checked.lead_end;
     a.samples = sampled.samples;
     a.tso_errors = sampled.tso_errors;
     a.first_tso_error = sampled.first_tso_error;
     a.caught_up_s = sampled.caught_up_s;
     a.capped = sampled.capped;
+    // C4 after the catch-up only (the sampler returned once the wall clock was past the TSO, or at its cap)
+    a.s24 = Some(if a.caught_up_s.is_some() {
+        s24(raw).await
+    } else {
+        Err("the wall clock did not catch up with the TSO within the sampling cap".into())
+    });
     Ok(a)
 }
 
@@ -487,7 +526,7 @@ pub(crate) fn cmd_clockstep(
     let after = rt.block_on(async {
         let (raw, s) = (connect(&pd, &tls).await?, connect(&pd, &tls).await?);
         tokio::time::timeout(
-            SAMPLE_CAP + Duration::from_secs(240),
+            SAMPLE_CAP + Duration::from_secs(300),
             after_restart(&raw, &s, &before),
         )
         .await
@@ -526,6 +565,7 @@ pub(crate) fn cmd_clockstep(
                       "logical": s.logical, "wall_ms": s.wall_ms, "gap_ms": s.physical - s.wall_ms})),
                   "samples": after.samples.len(), "commits": after.commits,
                   "reads": after.reads.as_ref().map(|r| r.clone().err().unwrap_or_else(|| "ok".into())),
+                  "lead_end_gap_ms": after.lead_end.map(|s| s.physical - s.wall_ms),
                   "s24_mvcc_safe_point": after.s24.as_ref().map(|r| r.clone().err().unwrap_or_else(|| "pass".into())),
                   "tso_errors": after.tso_errors, "first_tso_error": after.first_tso_error,
                   "max_logical": after.samples.iter().map(|s| s.logical).max(),
@@ -568,6 +608,7 @@ mod tests {
                 .map(|i| (130 + 2 * i, 131 + 2 * i))
                 .collect(),
             reads: Some(Ok(())),
+            lead_end: Some(s(130, 400_001, 101_000)),
             s24: Some(Ok(())),
             ..After::default()
         }
@@ -610,6 +651,20 @@ mod tests {
         let mut a = after();
         a.commits[0] = (5, 59);
         assert!(grade(&before(), &a).1.contains("stale true"));
+    }
+
+    /// Gate: C2-C3 that ended after the lead closed (or with no closing sample) are NO DATA.
+    #[test]
+    fn checks_that_ended_after_the_lead_closed_are_no_data() {
+        let mut a = after();
+        a.lead_end = Some(s(130, 400_001, 400_001));
+        let (v, r) = grade(&before(), &a);
+        assert_eq!(v, "no-data", "{r}");
+        a.lead_end = None;
+        assert_eq!(grade(&before(), &a).0, "no-data");
+        // a failed write or read is graded (a fail), never hidden as NO DATA
+        a.reads = Some(Err("x".into()));
+        assert_eq!(grade(&before(), &a).0, "fail");
     }
 
     /// DENY C3/C4: a failed read or S24 fails; a missing one is never a pass.
