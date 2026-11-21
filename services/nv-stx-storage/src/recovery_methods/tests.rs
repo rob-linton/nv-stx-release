@@ -30,7 +30,10 @@ use nv_stx_backup::receipt::{ObjectReceipt, ReceiptScope, mac_input};
 use nv_stx_backup::recovery_family::{
     FETCH_RECORDS, HOST_METHODS, READ_EVENTS, READ_KEYS_AT_BARRIER, RENEW,
 };
-use nv_stx_backup::verify::{RepositoryReport, TrailerCrypto, TrustAnchor, seal_key, verify_seal};
+use nv_stx_backup::verify::{
+    ObjectRefused, RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, descriptor_body,
+    seal_key, verify_repository_object, verify_seal,
+};
 use nv_stx_backup::wire::{PutRepositoryObjectRequest, SignManifestAnswer};
 use nv_stx_cp_019_tikv_metadata::backup_accept::STALE;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::{RELEASE, proposal};
@@ -51,6 +54,10 @@ pub(crate) const CK: [u8; 16] = [0xC4; 16];
 pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
 pub(crate) const REPO: [u8; 16] = [0xB2; 16];
 const NODE: [u8; 16] = [0x0E; 16];
+/// The scripted Destination's `dest_id`.
+const DEST: [u8; 16] = [0xD5; 16];
+/// (S4.18) The repository descriptor, which only the kernel writes, at activation.
+pub(crate) const DESCRIPTOR: &str = "repository";
 pub(crate) const MF: &str = "ckpt/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf";
 pub(crate) const SNAP: &str = "snap/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp";
 pub(crate) const INV: &str = "inv/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.iv";
@@ -283,6 +290,16 @@ impl CheckpointPort for Fake {
     }
     fn read_stored(&self, _b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
         Ok(self.stored.lock().unwrap().get(key).cloned())
+    }
+    fn destination(
+        &self,
+        _b: &AttemptBinding,
+    ) -> Result<nv_stx_metadata::records::destination::Destination, ErrorCode> {
+        Ok(nv_stx_metadata::records::destination::Destination {
+            dest_id: DEST.to_vec(),
+            backup_profile: b"loopback profile".to_vec(),
+            ..Default::default()
+        })
     }
     fn accept(
         &self,
@@ -557,7 +574,7 @@ pub(crate) fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
 }
 
 /// The verifier's crypto (CP-005's and nv-stxctl's is the same aws-lc-rs).
-struct Crypto;
+pub(crate) struct Crypto;
 
 impl TrailerCrypto for Crypto {
     fn sha256(&self, b: &[u8]) -> [u8; 32] {
@@ -579,6 +596,55 @@ pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<Checkp
     let mut r = RepositoryReport::default();
     let ck = verify_seal(&mut r, &seal_key(1), stored, &anchor, &Crypto);
     (c.body, ck.map(|s| s.checkpoint))
+}
+
+/// (S4.18) `stored` verifies as `b`'s repository descriptor with `leaf` as the operator's trust anchor (the verify job's
+/// own reader): signed, counted as the descriptor, `NXBK` kind 1 at checkpoint_seq 0, its body naming the leaf as the
+/// writer. DENY: read as another namespace's or another repository's repository, it is `ForeignScope`.
+pub(crate) fn verified_descriptor(leaf: &[u8], stored: &[u8], b: &AttemptBinding) {
+    let anchor = TrustAnchor::from_spki_der(&leaf_spki(leaf).unwrap()).unwrap();
+    let repository = Id128::from_bytes(*b.view.as_ref().unwrap().repository.as_bytes()).unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository,
+    };
+    let mut r = RepositoryReport::default();
+    verify_repository_object(&mut r, DESCRIPTOR, stored, &scope, &anchor, &Crypto);
+    assert!(r.descriptor_present && r.refused.is_empty(), "{r:?}");
+    assert_eq!((r.objects, r.verified, r.signed), (1, 1, 1));
+    let c = container::decode(stored, &sha256).unwrap();
+    assert_eq!(
+        (c.header.kind, c.header.checkpoint_seq),
+        (ObjectKind::Repository, 0)
+    );
+    let d = descriptor_body(&c.header, &c.body).unwrap();
+    assert_eq!(
+        d.writer_spki_sha256,
+        leaf_spki_sha256(leaf).unwrap().to_vec()
+    );
+    let mut ns = *scope.namespace.as_bytes();
+    ns[0] ^= 0xFF;
+    let mut repo = *repository.as_bytes();
+    repo[0] ^= 0xFF;
+    for foreign in [
+        RepositoryScope {
+            namespace: NamespaceId::from_bytes(ns).unwrap(),
+            ..scope
+        },
+        RepositoryScope {
+            repository: Id128::from_bytes(repo).unwrap(),
+            ..scope
+        },
+    ] {
+        let mut r = RepositoryReport::default();
+        verify_repository_object(&mut r, DESCRIPTOR, stored, &foreign, &anchor, &Crypto);
+        assert_eq!(
+            r.refused,
+            vec![(DESCRIPTOR.to_owned(), ObjectRefused::ForeignScope)]
+        );
+        assert!(!r.descriptor_present);
+    }
 }
 
 // ---- OpenCheckpoint ------------------------------------------------------------------------------------------------
@@ -1006,6 +1072,91 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
         1,
         "nothing accepted twice"
     );
+}
+
+/// S4.18 ALLOW (SEAM-24 INV-BAK-22, INV-BAK-07): the repository's first accepted checkpoint activates it: after the
+/// A-commit the kernel stores `repository` before the seal, signed by the storage leaf and binding the ticket's scope,
+/// the Destination and the leaf; it verifies with the leaf as the anchor. A later acceptance (the resend that reaches
+/// CP-019's `Replayed`, and the next checkpoint's) finds it present: nothing is put and it stays byte-identical.
+#[test]
+fn s418_the_first_acceptance_writes_the_repository_descriptor_once() {
+    let (leaf, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    let held = m.attempts.get(&attempt()).unwrap();
+    assert!(!m.writer.stored.lock().unwrap().contains_key(DESCRIPTOR));
+    propose(&m, &p).unwrap();
+    let w = m.writer.writes();
+    assert_eq!(
+        w[w.len() - 3..],
+        [
+            "accept".to_string(),
+            format!("put {DESCRIPTOR}"),
+            format!("put {SEAL}")
+        ]
+    );
+    let stored = m.writer.stored.lock().unwrap()[DESCRIPTOR].clone();
+    verified_descriptor(&leaf, &stored, &held);
+    let c = container::decode(&stored, &sha256).unwrap();
+    let d = descriptor_body(&c.header, &c.body).unwrap();
+    assert_eq!(
+        (d.destination, d.destination_profile_sha256),
+        (DEST.to_vec(), sha256(b"loopback profile").to_vec())
+    );
+    // the resend that reaches CP-019 (`Replayed`): the descriptor is present, nothing is put
+    m.answered.lock().unwrap().clear();
+    m.attempts.insert(held.clone());
+    propose(&m, &p).unwrap();
+    // the next checkpoint's acceptance (another attempt at seq 2 of the same repository): present, nothing put
+    let mut next = held;
+    next.attempt = BackupAttemptId::from_bytes([0xBB; 16]).unwrap();
+    next.checkpoint = CheckpointId::from_bytes([0xC5; 16]).unwrap();
+    next.seq = 2;
+    m.store_descriptor(&next, m.sealer.as_deref().unwrap())
+        .unwrap();
+    let puts = m.writer.writes();
+    assert_eq!(
+        puts.iter()
+            .filter(|x| **x == format!("put {DESCRIPTOR}"))
+            .count(),
+        1
+    );
+    assert_eq!(m.writer.stored.lock().unwrap()[DESCRIPTOR], stored);
+}
+
+/// S4.18 DENY (SEAM-24 INV-BAK-22): an object at `repository` that is not this repository's descriptor (opaque bytes,
+/// or a descriptor the same leaf signed for another namespace's repository) is `BAK_REPOSITORY_INTEGRITY`: never
+/// overwritten, nothing sealed, the attempt kept.
+#[test]
+fn s418_another_object_at_the_descriptor_key_is_integrity_and_never_overwritten() {
+    for opaque in [true, false] {
+        let (_, _, sealer, _) = leaf();
+        let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+        let p = build(&m, |_| {});
+        let held = m.attempts.get(&attempt()).unwrap();
+        let foreign = if opaque {
+            b"not a descriptor".to_vec()
+        } else {
+            let mut other = held.clone();
+            other.ticket.scope = ns(3);
+            let dest = m.writer.destination(&held).unwrap();
+            descriptor_object(&other, m.sealer.as_deref().unwrap(), &dest).unwrap()
+        };
+        m.writer
+            .stored
+            .lock()
+            .unwrap()
+            .insert(DESCRIPTOR.into(), foreign.clone());
+        assert_eq!(
+            propose(&m, &p),
+            Err(nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY)
+        );
+        let stored = m.writer.stored.lock().unwrap().clone();
+        assert_eq!(stored[DESCRIPTOR], foreign, "never overwritten");
+        assert!(!stored.contains_key(SEAL), "nothing sealed");
+        assert!(m.attempts.get(&attempt()).is_some(), "the attempt stays");
+        assert!(m.answered.lock().unwrap().is_empty());
+    }
 }
 
 #[test]

@@ -382,7 +382,7 @@ impl<S: EncodedStore> Real<S> {
             seq: b.seq,
             policy: policy(),
             destination: dest,
-            seal: is_seal_key(rel),
+            seal: is_kernel_key(rel),
         };
         (ctx, key, rows)
     }
@@ -470,6 +470,9 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
             .block_on(read_current(&self.md, &ctx, bucket, &k))
             .map_err(|e| e.code())?;
         Ok(stored_bytes(head.as_ref(), version))
+    }
+    fn destination(&self, _b: &AttemptBinding) -> Result<Destination, ErrorCode> {
+        Ok(destination(profile_bytes(true)))
     }
     fn accept(
         &self,
@@ -720,7 +723,21 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         *w.answers.lock().unwrap().last().unwrap(),
         (rm::SEAL.to_string(), false)
     );
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    // (S4.18) the repository's first accepted checkpoint is its activation: the descriptor, then the seal
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits + 2,
+        "the descriptor and the seal"
+    );
+    assert_eq!(
+        w.answers.lock().unwrap()[6..],
+        [
+            (rm::DESCRIPTOR.to_string(), false),
+            (rm::SEAL.to_string(), false)
+        ]
+    );
+    let descriptor = w.read_stored(&b, rm::DESCRIPTOR).unwrap().unwrap();
+    rm::verified_descriptor(&leaf, &descriptor, &b);
     // (S4.18 T2-1d-3a) an NXBK kind-8 container: its body is the answer, its trailer verifies under the leaf
     let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
     let (body, ck) = rm::sealed_body(&leaf, &stored);
@@ -734,7 +751,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     // the identical resend replays the same bytes; one acceptance, one seal
     assert_eq!(rm::propose(&m, &p).unwrap(), out);
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
-    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 2);
     // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
     let seal = PutInput::seal(&b, stored.clone());
     w.put(&b, &seal).unwrap();
@@ -759,7 +776,7 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
     assert_eq!(w.put(&other, &foreign), Err(err::ERR_CONCEALED_NOT_FOUND));
     assert_eq!(
         w.md.markers.lock().unwrap().len(),
-        commits + 1,
+        commits + 2,
         "nothing published"
     );
     // and a provider's seal put never reaches the writer
