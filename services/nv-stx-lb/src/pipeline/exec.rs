@@ -3876,6 +3876,7 @@ mod place_tests {
     /// S6.29-AIS-L1 option C, ALLOW: a PutObject prefers the least-loaded own-node session while one is idle or
     /// another node has none idle; DENY of the preference: one target, the preference off, or no live own-node session
     /// keep today's pick, each with its reason (off: a pair in neither cache is probed first, `OffProbed`).
+    /// CT-RPC-40 (unit part): a session with no own node (unknown topology) is never scored as local (`RemoteNoLocal`).
     #[test]
     fn a_put_prefers_the_own_node_and_says_why_when_it_does_not() {
         let p = pool();
@@ -3942,6 +3943,7 @@ mod place_tests {
 
     /// The SEAM-08 owner's condition 3: a cached decline skips the local try for the namespace (and only it) until it
     /// lapses at 10 s or a session is re-established; the alternate is always another node's session.
+    /// CT-RPC-40 (unit part): re-establishing a session (a new instance generation) drops the cached locality.
     #[test]
     fn a_cached_decline_skips_the_local_try_until_it_lapses_or_a_session_returns() {
         let p = pool();

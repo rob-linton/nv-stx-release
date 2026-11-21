@@ -137,7 +137,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 14
+    // the route registry: 12
     allow(
         Registry,
         "system.kms.admin_requests.create",
@@ -153,6 +153,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.rotate",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.14 PR B added the route after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.revoke",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (with --idempotency-key); its nv-stxctl command comes in a later slice \
+         (S4.14 PR B added the route after slice 1)",
     ),
     allow(
         Registry,
@@ -177,6 +193,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "tenants.users.s3_credentials.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    // S3.6 slice 4: a tenant user's S3 key revoke, cluster authority only, reachable through `api call --authority
+    // cluster` until a later slice adds its verb
+    allow(
+        Registry,
+        "tenants.users.s3_credentials.revoke",
         ApiCallOnly,
         Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \

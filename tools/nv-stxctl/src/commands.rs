@@ -7,12 +7,15 @@
 //!   route), and its arguments.
 //! - `nv-stxctl schema` prints that table as one JSON document on stdout, `schema` member first. It needs no endpoint,
 //!   no credentials and no network, and reads no file. The order is fixed: commands by `id`, values by name.
-//! - The hand-written parsers still lex argv in this slice (slice 1b moves them onto the table). Until then the tests in
-//!   `commands/tests.rs` hold the two together: every command's example argv parses through the real parser of its
-//!   family, every declared option is accepted, and every command and option a usage text names is in the table.
+//! - The node remote grammar is lexed from this table (slice 1b, [`lex`]): `remote::parse_argv_with` accepts exactly
+//!   the flags the `agent.mgmt` rows declare, in the shape they declare, plus the connection options. The console,
+//!   local, S3 and offline parsers still lex argv by hand; the tests in `commands/tests.rs` hold them to the table:
+//!   every command's example argv parses through the real parser of its family, every declared option is accepted,
+//!   and every command and option a usage text names is in the table.
 //! - `commands/contract.rs` is the coverage contract: every operation the route registry, the dev OpenAPI, the agent's
 //!   local path constants and nv-stx-lb's `SERVED` array define has a command here or a reasoned allowlist entry.
 
+pub(crate) mod lex;
 mod table;
 
 #[cfg(test)]
@@ -409,6 +412,8 @@ pub(crate) const NODE_OPTIONS: &[Arg] = &[
     Arg::opt("--endpoint", "https_endpoint"),
     Arg::opt("--ca-file", "path"),
     Arg::opt("--token-file", "secret_file"),
+    // S2.19 slice 2: the session token through the profile's ssm_helper instead of a token file (not with it)
+    Arg::opt("--token-ssm", "ssm_parameter"),
     Arg::opt("--output", "output"),
 ];
 /// The console transport's options (S7-R8).
@@ -418,6 +423,8 @@ pub(crate) const CONSOLE_OPTIONS: &[Arg] = &[
     Arg::opt("--endpoint", "https_endpoint"),
     Arg::opt("--pin", "pin"),
     Arg::opt("--token-file", "secret_file"),
+    // S2.19 slice 2: the session token through the profile's ssm_helper instead of a token file (not with it)
+    Arg::opt("--token-ssm", "ssm_parameter"),
     Arg::opt("--output", "output"),
 ];
 
@@ -433,8 +440,9 @@ fn transports() -> Vec<TransportDoc> {
             "agent.mgmt",
             "the node's management listener over TLS pinned by --ca-file (the node's MK certificate); --endpoint and \
              --ca-file are needed unless a profile supplies them; the token is read from --token-file or the profile's \
-             token file. A command of authority cluster reaches the node's agent.mgmt.cluster listener the same way \
-             (--authority cluster, its endpoint, the node's MK file until a cluster certificate exists)",
+             token file, or with --token-ssm through the profile's ssm_helper on the operator host. A command of \
+             authority cluster reaches the node's agent.mgmt.cluster listener the same way (--authority cluster, its \
+             endpoint, the node's MK file until a cluster certificate exists)",
             NODE_OPTIONS,
         ),
         doc(
@@ -451,8 +459,8 @@ fn transports() -> Vec<TransportDoc> {
         ),
         doc(
             "s3",
-            "an S3 endpoint of the node's lb, SigV4-signed with the 0600 credentials file; each command takes its own \
-             connection options",
+            "an S3 endpoint of the node's lb, SigV4-signed with the 0600 credentials file (or --credentials-ssm, \
+             through the default profile's ssm_helper); each command takes its own connection options",
             &[],
         ),
         doc("none", "no connection: an offline or local effect", &[]),

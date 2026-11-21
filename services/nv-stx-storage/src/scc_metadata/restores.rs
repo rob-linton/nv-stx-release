@@ -230,8 +230,8 @@ fn draw_ids(
 
 /// One repository object read for a restore (module docs step 6): the policy's own Destination and repository, a key
 /// of `nv_stx_backup::verify`'s table, the restore's dispatch.
-// without dev-gate the store's read_object refuses before reading the ask (no backup read mint in that build)
-#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+// without backup-loopback the store's read_object refuses before reading the ask (no backup read mint in that build)
+#[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))]
 pub(crate) struct ObjectAsk<'a> {
     pub(crate) scope: NamespaceScope,
     pub(crate) principal: PrincipalContext,
@@ -1176,15 +1176,17 @@ impl RestoreOps for super::ProductHandler {
             )
             .map_err(|e| store_code(&e))
     }
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     fn read_object(&self, ask: &ObjectAsk<'_>) -> Result<Option<Vec<u8>>, ErrorCode> {
         use super::repository_get::{Deps, GetInput, authorize, read};
         let Some(reader) = self.repository.as_ref() else {
             tracing::warn!("SCC restore create: no data path here; refused");
             return Err(err::ERR_FEATURE_PLANNED);
         };
-        // nv-stx 4: storage's own development switch; off reads like a missing destination
-        if !self.backup_development {
+        // nv-stx 4 + SEAM-19 INV-DEP-14 (F1): storage's own development switch, read for this request; off reads like a
+        // missing destination
+        let development = self.backup_development.on();
+        if !development {
             return Err(err::ERR_CONCEALED_NOT_FOUND);
         }
         let deps = Deps {
@@ -1194,7 +1196,7 @@ impl RestoreOps for super::ProductHandler {
             local: &self.local,
             // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the mint
             admission: self.own.admitted_now().ok(),
-            development: self.backup_development,
+            development,
         };
         let input = GetInput::for_restore(
             ask.scope,
@@ -1212,7 +1214,7 @@ impl RestoreOps for super::ProductHandler {
             Err(c) => Err(c),
         }
     }
-    #[cfg(not(feature = "dev-gate"))]
+    #[cfg(not(feature = "backup-loopback"))]
     fn read_object(&self, _: &ObjectAsk<'_>) -> Result<Option<Vec<u8>>, ErrorCode> {
         // the backup read mint is a development build's only (check-layers): no restore reads here yet
         tracing::warn!("SCC restore create: no repository read in this build; refused");

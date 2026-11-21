@@ -2723,3 +2723,164 @@ fn s36c_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_add(
         assert!(h.seen.lock().unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S3.6 slice 4: a tenant user's S3 key revoke, the same tenant row a system principal acts on, with `{user_id}` and
+// `{credential_id}` carried as path parameters. Each DENY sends nothing to CP-023.
+
+const CREDENTIAL: [u8; 16] = [0x73; 16];
+
+fn revoke_path(tenant: &str, user: &str, credential: &str) -> String {
+    format!("/v1/tenants/{tenant}/users/{user}/s3-credentials/{credential}/revoke")
+}
+
+/// The agent's names are CP-023's and the registry's; the row is a system principal's tenant row with three path
+/// parameters (key required, cluster authority only), neither a System row nor the System grant.
+#[test]
+fn s36r_the_revoke_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANT_USERS_S3_CREDENTIALS_REVOKE,
+        nv_stx_cp_023_admin::tenant_user_credential_revoke::OPERATION
+    );
+    assert_eq!(
+        super::PARAM_CREDENTIAL_ID,
+        nv_stx_cp_023_admin::tenant_user_credential_revoke::PARAM_CREDENTIAL_ID
+    );
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let c = CredentialId::from_bytes(CREDENTIAL).unwrap().to_text();
+    let path = revoke_path(&t, &u, &c);
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(
+        row.operation.0,
+        super::OP_TENANT_USERS_S3_CREDENTIALS_REVOKE
+    );
+    assert_eq!(params.len(), 3);
+    assert!(super::is_system_tenant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_grant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:tenants.users.s3_credentials.revoke`,
+/// the row's own action) revokes a key on the path's tenant: the chain `[Tenant(path)]` only, the user and then the
+/// credential as path parameters in their canonical text (passed to CP-023), the body as sent. PRESERVE: the add on the
+/// same fixture still carries the user alone.
+#[test]
+fn s36r_allow_a_super_administrator_revokes_a_key_carrying_the_user_and_the_credential() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let c = CredentialId::from_bytes(CREDENTIAL).unwrap().to_text();
+    let path = revoke_path(&t, &u, &c);
+    let (r, h, s) = keys_run(&system_session(), &path, Some(KEY), vec![allow()]);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANT_USERS_S3_CREDENTIALS_REVOKE);
+    assert_eq!(
+        o.target_chain.len(),
+        1,
+        "neither the user nor the credential is a scope"
+    );
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!(o.path_params.len(), 2);
+    assert_eq!(o.path_param(super::PARAM_USER_ID), Some(u.as_str()));
+    assert_eq!(o.path_param(super::PARAM_CREDENTIAL_ID), Some(c.as_str()));
+    assert_eq!((o.if_match, o.body.as_slice()), (None, KEYS_BODY));
+    assert!(dispatch::check_request(o).is_ok());
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(
+        rq.action.as_str(),
+        "mgmt:tenants.users.s3_credentials.revoke"
+    );
+    assert_ne!(
+        rq.action.as_str(),
+        "mgmt:tenants.users.s3_credentials.create"
+    );
+    // PRESERVE: the add's dispatch carries the user alone
+    let (r, h, _) = keys_run(
+        &system_session(),
+        &keys_path(&t, &u),
+        Some(KEY),
+        vec![allow()],
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    assert_eq!(h.seen.lock().unwrap()[0].path_params.len(), 1);
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (this tenant's, its root
+/// included, or another's) before storage is asked; a system principal storage CONCEALs (an infrastructure
+/// administrator, a namespace administrator, the system-home root without a binding: no grant of the action), the same
+/// 403; no key, an unparseable tenant, user or credential before storage is asked. PRESERVE: the super administrator's
+/// revoke (above).
+#[test]
+fn s36r_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_revoke() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let c = CredentialId::from_bytes(CREDENTIAL).unwrap().to_text();
+    let path = revoke_path(&t, &u, &c);
+    for home in [TENANT, [0x62; 16]] {
+        let mut tenant = system_session();
+        tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
+        let (r, h, s) = keys_run(&tenant, &path, Some(KEY), vec![allow()]);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, s) = keys_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let other_tenant = revoke_path("tn_not-a-tenant", &u, &c);
+    let other_user = revoke_path(&t, "pr_not-a-user", &c);
+    let other_credential = revoke_path(&t, &u, "cr_not-a-credential");
+    let not_a_credential = revoke_path(&t, &u, &u);
+    for (p, key, want) in [
+        (
+            path.as_str(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            other_tenant.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            other_user.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            other_credential.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            not_a_credential.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+    ] {
+        let (r, h, s) = keys_run(&system_session(), p, key, vec![allow()]);
+        assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
+        assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}

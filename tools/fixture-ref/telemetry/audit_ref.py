@@ -862,6 +862,15 @@ def validate_member(name, m):
         akid = m.get("access_key_id", "")
         need(len(akid) == 20 and akid.startswith("NX")
              and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_s3_credential_revoked":
+        # S3.6 slice 4: the user and its revoked credential by their 16-byte IDs and the access key ID (`NX` + 18
+        # base32); `already_revoked` a plain flag (nv-stx7's amended Q1); never the secret, its hash or the sealed blob
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        akid = m.get("access_key_id", "")
+        need(len(akid) == 20 and akid.startswith("NX")
+             and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -1470,6 +1479,9 @@ NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
 # audit_code)
 K_AUZ_S3_CREDENTIAL_CREATED, TENANTS_USERS_S3_CREDENTIALS_CREATE = 0x00010008, 147
 ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
+# S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke's T1 record, action
+# 148 (SEAM-17 MGT audit_code)
+K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 148
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -2707,6 +2719,25 @@ def goldens():
         "common": common("tenants.users.s3_credentials.create", origin=2), "principal_id": REQ2,
         "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}}
     g["kind-auz-s3-credential-created"] = ev
+    # S3.6 slice 4: CP-019 revokes one S3 credential of a tenant user for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke, its T1 record the revoke
+    # transaction's own audit.required event in the credential's namespace (outbox partition 0); actor the dispatch's
+    # principal, target the namespace, action 148. Then the same route under a new key on the credential already
+    # Revoked: no credential write, this one event with already_revoked (nv-stx7's amended Q1)
+    for n, name, already in ((91, "kind-auz-s3-credential-revoked", False),
+                             (92, "kind-auz-s3-credential-revoked-already", True)):
+        ev = base(n, K_AUZ_S3_CREDENTIAL_REVOKED)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+                  action=TENANTS_USERS_S3_CREDENTIALS_REVOKE, request_id=REQ, trace_id=REQ)
+        member = {"common": common("tenants.users.s3_credentials.revoke", origin=2), "principal_id": REQ2,
+                  "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}
+        if already:
+            member["already_revoked"] = True
+        ev["details"] = {"auz_s3_credential_revoked": member}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3287,6 +3318,15 @@ def refusals(g):
     mutate("refuse-auz-s3-credential-created-akid-secret-sized", "kind-auz-s3-credential-created",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][acc].update(access_key_id="NX" + "A" * 38))
+    # S3.6 slice 4: a revoked-credential record naming no user, a short credential, or an access key ID off its shape
+    arv = "auz_s3_credential_revoked"
+    mutate("refuse-auz-s3-credential-revoked-no-principal", "kind-auz-s3-credential-revoked",
+           "Invalid(details.principal_id)", lambda e: e["details"][arv].update(principal_id=bytes(16)))
+    mutate("refuse-auz-s3-credential-revoked-short-credential", "kind-auz-s3-credential-revoked",
+           "Invalid(details.credential_id)", lambda e: e["details"][arv].update(credential_id=b"\x01" * 15))
+    mutate("refuse-auz-s3-credential-revoked-akid-secret-sized", "kind-auz-s3-credential-revoked-already",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][arv].update(access_key_id="NX" + "A" * 38))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",

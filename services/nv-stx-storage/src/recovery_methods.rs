@@ -18,7 +18,8 @@
 //! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
 //!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
 //!   `max_body`; a single row past it is `ERR_LIMIT_EXCEEDED`, never sent). Its cursor is tagged under the attempt's
-//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt. (S4.18 T2-1e) The page's
+//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt (T6-1b: the kernel abandons
+//!   it, `BAK_SNAPSHOT_FENCED`). (S4.18 T2-1e) The page's
 //!   `records` name each live RecordDirectory row it carries (CP-019 carries them without placements, R-e6), each with
 //!   a `record_ref` tagged under the attempt's key ([`seal::record_ref`]).
 //! - **`FetchRecords` (0x0216)**, S4.18 T2-1e: [`fetch`] (nv-stx6's SEAM-16 C1-C9).
@@ -51,8 +52,12 @@
 //!   CP-019's `Replayed`, and the stored seal if one landed). Past the kept answers, or after a restart, the attempt
 //!   is forgotten and the resend is the concealed `ERR_CONCEALED_NOT_FOUND`: CP-005 must open a new attempt (and reads
 //!   the accepted checkpoint from its seal).
-//!   Only `BAK_DESTINATION_NOT_QUALIFIED` and `BAK_REPOSITORY_INTEGRITY` are registered in `bak.v1.toml`, so a refusal
-//!   answers the registered SEAM-20 code of its class ([`refusal_code`]) and logs the §6.1 name.
+//!   Of the §6.1 acceptance codes only `BAK_SNAPSHOT_FENCED` is registered in `bak.v1.toml` (S4.18 T6-1b), so every
+//!   other refusal answers the registered SEAM-20 code of its class ([`refusal_code`]) and logs the §6.1 name.
+//! - **A fenced snapshot lease** (S4.18 T6-1b, the SEAM-24 owner's ruling D-3a): wherever the kernel finds the
+//!   attempt's lease fenced or expired (`ReadSnapshot`, `FetchRecords`, `ProposeCheckpoint`'s A4), it abandons the
+//!   attempt itself (CP-019's abandon with `BAK_SNAPSHOT_FENCED`), forgets it, and answers `BAK_SNAPSHOT_FENCED`. The
+//!   attempt is never continued from a newer snapshot: the next build needs the kernel's next ticket.
 //! - **`AbandonCheckpoint` (0x0218)**: `abandon_backup_ticket` (code `ERR_CANCELLED`), then the attempt is forgotten.
 //!
 //! Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
@@ -479,13 +484,14 @@ fn stored_acceptance(stored: &[u8]) -> Option<(Vec<u8>, Acceptance)> {
     Some((c.body, a))
 }
 
-/// The registered code a refusal is answered with (module docs): `bak.v1.toml` registers none of the §6.1 acceptance
-/// codes, so each answers its SEAM-20 class.
+/// The registered code a refusal is answered with (module docs): a §6.1 acceptance code `bak.v1.toml` registers
+/// (`BAK_SNAPSHOT_FENCED`, S4.18 T6-1b) answers itself; each other answers its SEAM-20 class.
 pub(crate) fn refusal_code(r: BakRefusal) -> ErrorCode {
     match r.code {
         BakCode::ScopeMismatch => err::ERR_CONCEALED_NOT_FOUND,
         BakCode::FeaturePlanned => err::ERR_FEATURE_PLANNED,
-        BakCode::SnapshotFenced => err::ERR_SNAPSHOT_EXPIRED,
+        // (S4.18 T6-1b) registered at its §6.1 ordinal 5: CP-005 receives the real code
+        BakCode::SnapshotFenced => nv_stx_errors::bak::BAK_SNAPSHOT_FENCED,
         BakCode::ProposalFenced | BakCode::ProposalStale => err::ERR_REVISION_CONFLICT,
         BakCode::PolicyPaused => err::ERR_FEATURE_DISABLED,
         // not durable yet (A9): retryable while the attempt stays open
@@ -550,6 +556,40 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)
     }
 
+    /// (S4.18 T6-1b, the SEAM-24 owner's ruling D-3a) `b`'s snapshot lease is found fenced or expired: the kernel
+    /// abandons the attempt itself (CP-019's abandon with `BAK_SNAPSHOT_FENCED`, its Checkpoint row `Abandoned` and the
+    /// `bak.checkpoint.abandoned` audit in one commit, then the lease released), then forgets it, and answers
+    /// `BAK_SNAPSHOT_FENCED`. An abandon that fails or finds the ticket closed is logged and changes no answer: the
+    /// attempt is forgotten either way, so nothing more is written or accepted under the old snapshot. A ticket the
+    /// failed abandon leaves open stays open: main has no production caller of CP-019's `Expired` abandon yet, so the
+    /// policy's next open finds it (CP-019's `TicketOpen::Busy`) until that ticket is closed (a residual, not a
+    /// regression).
+    fn snapshot_fenced(&self, b: &AttemptBinding) -> ErrorCode {
+        // SEAM-24 INV-BAK-05: an expired snapshot lease ends the attempt (abandoned by the kernel, D-3a); it is never
+        // continued from a newer snapshot: a retry is a new ticket at a new barrier
+        let code = nv_stx_cp_019_tikv_metadata::backup_ticket::CODE_SNAPSHOT_FENCED;
+        match self.writer.abandon(b, code) {
+            Ok(closed) => {
+                tracing::warn!(attempt = ?b.attempt, seq = b.seq, code, closed = ?closed, "recovery: the snapshot lease is fenced; the kernel abandons the attempt");
+            }
+            Err(e) => {
+                tracing::error!(attempt = ?b.attempt, seq = b.seq, code, abandon = ?e, "recovery: the snapshot lease is fenced and the kernel's abandon failed; the attempt is forgotten");
+            }
+        }
+        self.attempts.remove(&b.attempt);
+        nv_stx_errors::bak::BAK_SNAPSHOT_FENCED
+    }
+
+    /// A read's `code` under `b`: a fenced lease (`ERR_SNAPSHOT_EXPIRED` from CP-019) ends the attempt
+    /// ([`Self::snapshot_fenced`]); any other code is answered as it is.
+    fn read_refused(&self, b: &AttemptBinding, code: ErrorCode) -> ErrorCode {
+        if code == err::ERR_SNAPSHOT_EXPIRED {
+            self.snapshot_fenced(b)
+        } else {
+            code
+        }
+    }
+
     /// 0x0211 (module docs).
     fn open(&self, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
         let req = OpenCheckpointRequest::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
@@ -605,15 +645,12 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             0 => PAGE_ROWS,
             n => n.min(PAGE_ROWS),
         };
+        // (S4.18 T2-1d L4; T6-1b D-3a) a snapshot found expired ends the attempt, abandoned by the kernel (SEAM-24 §6.2:
+        // never a newer snapshot)
         let page = self
             .writer
             .snapshot_page(&b, after.as_deref(), limit, PAGE_BYTES)
-            .inspect_err(|code| {
-                // (S4.18 T2-1d L4) a snapshot found expired ends the binding (SEAM-24 §6: never a newer snapshot)
-                if *code == err::ERR_SNAPSHOT_EXPIRED {
-                    self.attempts.remove(&b.attempt);
-                }
-            })?;
+            .map_err(|code| self.read_refused(&b, code))?;
         let mut frames = Vec::new();
         for (k, v) in &page.rows {
             let (h, tuple) = nv_stx_metadata::key::read_header(k).map_err(|_| err::ERR_INTERNAL)?;
@@ -693,12 +730,12 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             .lock()
             .map_err(|_| err::ERR_INTERNAL)?
             .plan(&rid, req.offset, req.max_len)?;
-        let row = self.writer.record_at(&b, &key).inspect_err(|code| {
-            // SEAM-24 INV-BAK-05: a snapshot found expired ends the binding, never a newer snapshot
-            if *code == err::ERR_SNAPSHOT_EXPIRED {
-                self.attempts.remove(&b.attempt);
-            }
-        })?;
+        // SEAM-24 INV-BAK-05: a snapshot found expired ends the attempt (T6-1b D-3a: abandoned by the kernel), never a
+        // newer snapshot
+        let row = self
+            .writer
+            .record_at(&b, &key)
+            .map_err(|code| self.read_refused(&b, code))?;
         // SEAM-03 INV-MD-05: (C1) CP-019 read the row under the ticket's scope with its owner stamp checked in key and
         // value; the row is the record the reference names
         let row = row
@@ -1020,12 +1057,14 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             CheckpointAccept::Refused(refusal) => {
                 tracing::warn!(attempt = ?b.attempt, check = ?refusal.check, code = refusal.code.name(), ends = ends_attempt(refusal.code), "recovery: a proposal is refused; nothing written");
                 // (S4.18 T2-1d L4) a ticket found closed or a snapshot found expired ends the binding: nothing can
-                // be written or accepted under it any more
-                if matches!(
-                    refusal.code,
-                    BakCode::ProposalStale | BakCode::SnapshotFenced
-                ) {
-                    self.attempts.remove(&b.attempt);
+                // be written or accepted under it any more; (T6-1b D-3a) the open ticket of an expired snapshot is
+                // abandoned by the kernel first (A4 refused and wrote nothing, so the ticket is still open)
+                match refusal.code {
+                    BakCode::SnapshotFenced => return Err(self.snapshot_fenced(&b)),
+                    BakCode::ProposalStale => {
+                        self.attempts.remove(&b.attempt);
+                    }
+                    _ => {}
                 }
                 return Err(refusal_code(refusal));
             }

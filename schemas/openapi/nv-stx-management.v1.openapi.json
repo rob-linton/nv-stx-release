@@ -1117,6 +1117,17 @@
         "required": ["class", "source", "observed_at"],
         "type": "object"
       },
+      "KeyChanged": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (S4.14; SEAM-22 §3.19 ops 0x0220 RotateKey and 0x0222 RevokeKey): the change nv-stx-kms committed for this request, or committed earlier for the same Idempotency-Key (SEAM-22 RequestDedup), with the KMS audit index of that entry as a decimal string. The lineage's versions after the change are what GET /v1/namespaces/{namespace_id}/keys/{key_id} answers",
+        "properties": {
+          "audit_index": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "change": { "enum": ["rotated", "revoked"], "type": "string" },
+          "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["key_id", "change", "audit_index"],
+        "type": "object"
+      },
       "KeyDetail": {
         "additionalProperties": false,
         "description": "GET /v1/namespaces/{namespace_id}/keys/{key_id} (S4.14; SEAM-22 §3.19 op 0x0228 GetKey, GetKeyAnswer): one key lineage with its Active version (\"0\" when it has none), the next version it will create, both u64 as decimal strings as KeyList renders them, and its versions in ascending order from the first, at most 128, each with its SEAM-22 §3.7 state; nothing of any key's material, wrap or provider. more is true when versions follow the last one listed",
@@ -1165,6 +1176,27 @@
           "more": { "type": "boolean" }
         },
         "required": ["keys", "more"],
+        "type": "object"
+      },
+      "KeyRevoke": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke (S4.14; SEAM-22 §3.19 op 0x0222, RevokeKeyBody): the version to revoke, a u64 decimal string, and a SEAM-22 §3.11 reason (codes 1..7; billing and licensing are no reason to revoke, INV-KMS-21)",
+        "properties": {
+          "reason": {
+            "enum": [
+              "security_incident",
+              "key_compromised",
+              "admission_revoked",
+              "namespace_suspended",
+              "member_removed",
+              "policy_change",
+              "operator_request"
+            ],
+            "type": "string"
+          },
+          "version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["version", "reason"],
         "type": "object"
       },
       "KeyRewrapStep": {
@@ -4259,6 +4291,26 @@
         "required": ["credential_id", "access_key_id", "secret"],
         "type": "object"
       },
+      "TenantUserS3CredentialRevoke": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke (S3.6 slice 4, API-B03; SEAM-03 owner ruling 14a Q2): the namespace of the path's tenant the credential is for. No other field (400 otherwise)",
+        "properties": {
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id"],
+        "type": "object"
+      },
+      "TenantUserS3CredentialRevoked": {
+        "additionalProperties": false,
+        "description": "The revoked S3 credential of a tenant user (S3.6 slice 4, API-B03; SEAM-14 owner rulings Q1 as amended and Q4). The same answer for a credential that was already revoked; no secret is ever returned",
+        "properties": {
+          "access_key_id": { "pattern": "^NX[A-Z2-7]{18}$", "type": "string" },
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["revoked"], "type": "string" }
+        },
+        "required": ["credential_id", "access_key_id", "state"],
+        "type": "object"
+      },
       "TenantView": {
         "additionalProperties": false,
         "description": "One tenant as its Active root reads it (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01): exactly the tenant's ID, its canonical name (SEAM-02 §3.3 TenantName), its state by name, its root principal's ID and its state generation (a JSON decimal string). No other principal, secret reference, limit or usage",
@@ -6452,6 +6504,69 @@
         }
       ]
     },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}/revoke": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.keys.revoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/KeyRevoke" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyChanged" } }
+            },
+            "description": "The revocation committed: the key and the KMS audit index"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Revoke one version of a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0222 RevokeKey, §3.7 \"Revoke\", INV-KMS-06: never delayed, no approval; every later lease is refused). The body names the version (a decimal string) and a §3.11 reason (security_incident, key_compromised, admission_revoked, namespace_suspended, member_removed, policy_change, operator_request: codes 1..7; billing and licensing are no reason, INV-KMS-21); anything else is 422. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.revoke",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 256,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/namespaces/{namespace_id}/keys/{key_id}/rewrap": {
       "parameters": [
         {
@@ -6514,6 +6629,60 @@
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 256,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}/rotate": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.keys.rotate",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyChanged" } }
+            },
+            "description": "The rotation committed: the key and the KMS audit index"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Rotate a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0220 RotateKey, §3.7 \"Generate / Rotate\"; SEAM-17 §3.21.3 N/keys/{key_id}/rotate): the lineage's next version becomes Active and the previous one DecryptOnly. No body is read. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.rotate",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
@@ -10914,6 +11083,75 @@
         "security": [{ "session": [] }],
         "summary": "Add one S3 credential to an existing user of the path's tenant, in a namespace the user is an Active member of (S3.6 slice 3; SEAM-14 owner rulings Q1-Q5 of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.create through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the user is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the user's membership in it (another tenant's namespace, a user of another tenant, absent from the namespace or not an Active member are the concealed 404, nothing written), writes the credential and its index (never the user), the namespace's T1 audit event (auz.s3_credential.created) and the actor's idempotency record. The secret is returned once; a replay answers the same credential with secret null and secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
         "x-nv-stx-action": "mgmt:tenants.users.s3_credentials.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "credential_id",
+          "required": true,
+          "schema": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.s3_credentials.revoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserS3CredentialRevoke" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserS3CredentialRevoked" } }
+            },
+            "description": "The credential's ID, its access key ID and state revoked; the same for a credential already revoked"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Revoke one S3 credential of an existing user of the path's tenant, in the namespace the body names (S3.6 slice 4, EN-D2-07; SEAM-14 owner rulings Q1-Q6 of 20 November 2026 with Q1 as amended; SEAM-03 owner rulings 14a and 14d; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.revoke). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.revoke through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the credential is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the credential's index, the credential it names and the user's membership (another tenant's namespace, another user's credential, a credential not in the namespace, a user absent from it or not an Active member are the concealed 404, nothing written), moves the credential to revoked (never out of revoked), and writes the namespace's T1 audit event (auz.s3_credential.revoked) and the actor's idempotency record. A credential already revoked under a new Idempotency-Key writes no credential record and is audited once with already_revoked; the same key replays the original answer. New SigV4 requests with the key are refused within 5 s (the lb grant cache bound). Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.s3_credentials.revoke",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

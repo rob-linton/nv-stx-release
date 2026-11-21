@@ -473,9 +473,13 @@ fn the_producer_refuses_a_dist_output_it_must_not_release() {
 }
 
 /// DENY (XO ruling on #2577): a dist whose recorded features hold a bed-only or development feature is refused with
-/// the named error, for each listed feature, beside release features, and for an unlisted `bed-*`/`dev-*` one.
+/// the named error, for each listed feature, beside release features, and for an unlisted `bed-*`/`dev-*` one. (S4.18
+/// F1, nv-stx's ruling) storage's `backup-loopback` is listed, so it is refused as `dev-gate` is.
 #[test]
 fn deny_a_dist_recording_a_bed_only_or_dev_feature_is_refused_by_name() {
+    for feat in ["dev-gate", "backup-loopback"] {
+        assert!(BED_ONLY_FEATURES.contains(&feat), "{feat} is not listed");
+    }
     let mut feats: Vec<&str> = BED_ONLY_FEATURES.to_vec();
     feats.extend(["bed-files", "dev-new-signers"]);
     for feat in feats {

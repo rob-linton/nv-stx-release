@@ -214,6 +214,50 @@ fn cluster() -> Option<ClusterId> {
     Some(ClusterId::from_bytes(CLUSTER).unwrap())
 }
 
+/// (S4.14 PR B, SEAM-14 INV-AUZ-22) storage mints only for the op of the action it decided. DENY: an allowed key read
+/// (`mgmt:namespaces.keys.list`) asked to mint for `RotateKey` 0x0220 or `RevokeKey` 0x0222, a rotation asked for a
+/// revocation, and an action outside the key table, mint nothing. ALLOW: a rotation's own 0x0220 and a revocation's own
+/// 0x0222 mint what the KMS verifies for that op.
+#[test]
+fn s414_an_assertion_is_minted_only_for_the_op_of_its_action() {
+    let m = TestMinter::valid();
+    let with = |action: &str, op: u16| {
+        let (mut rq, mut kms) = request(OP_BODY);
+        rq.action = action.parse().unwrap();
+        kms.op = op;
+        rq.kms_op = Some(kms);
+        mint(
+            Some(&m),
+            &rq,
+            &kms,
+            key_admin(),
+            cluster(),
+            Some(&QUALIFIED),
+            false,
+        )
+    };
+    for (action, op) in [
+        ("mgmt:namespaces.keys.list", 0x0220),
+        ("mgmt:namespaces.keys.get", 0x0222),
+        ("mgmt:namespaces.keys.rotate", 0x0222),
+        ("mgmt:namespaces.keys.revoke", 0x0228),
+        ("mgmt:namespaces.security_profile.update", 0x0220),
+    ] {
+        assert_eq!(
+            with(action, op).unwrap_err(),
+            NoMint::OpNotForAction,
+            "{action} {op:#06x}"
+        );
+    }
+    for (action, op) in [
+        ("mgmt:namespaces.keys.rotate", 0x0220u16),
+        ("mgmt:namespaces.keys.revoke", 0x0222),
+    ] {
+        let bytes = with(action, op).unwrap();
+        kms_verifies(&m.ca, &bytes, op, OP_BODY, scope()).unwrap();
+    }
+}
+
 #[test]
 fn s414_a_qualified_reading_mints_what_the_kms_verifies() {
     let m = TestMinter::valid();
