@@ -246,6 +246,57 @@ pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> Str
     )
 }
 
+/// The key of the repository descriptor (`NXBK` kind 1) under the repository root (SEAM-24 §3.10.1).
+pub const DESCRIPTOR_KEY: &str = "repository";
+
+/// The [`crate::wire::RepositoryDescriptor`] a kind-1 container of header `h` carries in `body`, when the body is its
+/// one canonical protobuf form, names the header's own tenant, namespace and repository, and this codec's `NXBK` major.
+///
+/// # Errors
+/// `ForeignScope` for a body naming another tenant, namespace or repository than the header; `Object(Container(
+/// BodyMismatch))` for a header of another kind, a body that is not one canonical descriptor, or another major.
+pub fn descriptor_body(
+    h: &container::ContainerHeader,
+    body: &[u8],
+) -> Result<crate::wire::RepositoryDescriptor, ObjectRefused> {
+    use prost::Message as _;
+    let mismatch = ObjectRefused::Object(Refused::Container(ContainerError::BodyMismatch));
+    if h.kind != ObjectKind::Repository {
+        return Err(mismatch);
+    }
+    let d = crate::wire::RepositoryDescriptor::decode(body).map_err(|_| mismatch.clone())?;
+    if d.encode_to_vec() != body || d.format_major != u32::from(container::FORMAT_MAJOR) {
+        return Err(mismatch);
+    }
+    // SEAM-24 INV-BAK-07: the descriptor binds the one repository of one namespace its header names
+    if d.tenant.as_slice() != h.tenant.as_bytes().as_slice()
+        || d.namespace.as_slice() != h.namespace.as_bytes().as_slice()
+        || d.repository.as_slice() != h.subject.as_bytes().as_slice()
+    {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    Ok(d)
+}
+
+/// (S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17 November 2026) The key of envelope part `part` of `checkpoint` at
+/// `seq`: `env/<seq:016x>/<ck:032x>/<part:08x>.ev`, in the attempt's prefix.
+#[must_use]
+pub fn envelope_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> String {
+    format!(
+        "env/{seq:016x}/{:032x}/{part:08x}.ev",
+        u128::from_be_bytes(*checkpoint.as_bytes())
+    )
+}
+
+/// The sequence and checkpoint of the `<seq:016x>` and `<ck:032x>` segments of an `env/` key.
+fn env_attempt_of(seq: &str, ck: &str) -> Option<(u64, CheckpointId)> {
+    let ck = u128::from_str_radix(lower_hex(ck, 32)?, 16).ok()?;
+    Some((
+        seq_of(seq)?,
+        CheckpointId::from_bytes(ck.to_be_bytes()).ok()?,
+    ))
+}
+
 /// (S4.18 T2-1e, the SEAM-24 owner's ruling R-e2) The key of part `part` of record `record_id`'s DataRecord image:
 /// `rec/<rid_hex[0..2]>/<rid_hex>/<part:08x>.rc`, repository-wide (never under an attempt's prefix), written once and
 /// reused by every later checkpoint that holds the record.
@@ -271,9 +322,9 @@ pub fn data_record_of(key: &str) -> Option<([u8; 16], u32)> {
 }
 
 /// The kind a key under the repository root holds (SEAM-24 §3.10.1), the checkpoint sequence the key names when it
-/// names one (`ckpt/`, `snap/`, `inv/`), and the attempt's `CheckpointId` when it names one (the manifest, snapshot and
-/// inventory keys; never the seal, which is per accepted sequence). `None` for a key outside the table, including the
-/// per-sequence `ckpt/<seq>.mf`, `snap/<seq>/` and `inv/<seq>/` forms an attempt never writes.
+/// names one (`ckpt/`, `snap/`, `inv/`, `env/`), and the attempt's `CheckpointId` when it names one (the manifest,
+/// snapshot, inventory and envelope keys; never the seal, which is per accepted sequence). `None` for a key outside the
+/// table, including the per-sequence `ckpt/<seq>.mf`, `snap/<seq>/` and `inv/<seq>/` forms an attempt never writes.
 #[must_use]
 pub fn key_kind(key: &str) -> Option<RepositoryKey> {
     let parts: Vec<&str> = key.split('/').collect();
@@ -298,6 +349,12 @@ pub fn key_kind(key: &str) -> Option<RepositoryKey> {
             part_of(f, ".iv")?;
             let (seq, ck) = attempt_of(s)?;
             Some((ObjectKind::InventoryPart, Some(seq), Some(ck)))
+        }
+        // (S4.18 T2-1e-2) an EnvelopePart is per attempt: its sequence and checkpoint are path segments
+        ["env", s, c, f] => {
+            part_of(f, ".ev")?;
+            let (seq, ck) = env_attempt_of(s, c)?;
+            Some((ObjectKind::EnvelopePart, Some(seq), Some(ck)))
         }
         // (S4.18 T2-1e, R-e2) a DataRecord is stored in parts, each under its record's key
         ["rec", ..] => data_record_of(key).map(|_| (ObjectKind::DataRecord, None, None)),
@@ -444,6 +501,11 @@ fn repository_object(
     // SEAM-24 INV-BAK-07: one namespace per repository; an object of another scope is never part of it
     if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
         return Err(ObjectRefused::ForeignScope);
+    }
+    // SEAM-24 INV-BAK-07: (S4.18) a signed descriptor, as the storage kernel writes it, binds the same scope in its
+    // signed body; trailer bit 1 stays optional on kind 1 (container rules), so an unsigned one is not decoded here
+    if kind == ObjectKind::Repository && v.signed {
+        descriptor_body(&c.header, &c.body)?;
     }
     if kind != ObjectKind::Manifest {
         return Ok((v, None));
