@@ -437,6 +437,11 @@ pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
 /// [`ScopePurpose::NamespaceAuditSeal`] scope reads or writes batches of.
 const STREAM_T1: u8 = 1;
 
+/// (S4.32 S6r, P8) SEAM-03 §3.4.4 StripeDescriptor `0x25` (`authority::FAMILY_STRIPE_DESCRIPTOR`, which exists only
+/// under `ec-provisional`): the one family a `ProtectionCensus` scope point-gets besides `0x22`. The gate names the
+/// family in every build; only an `ec-provisional` build has a record type to read it with.
+const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
+
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
 /// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
@@ -789,9 +794,13 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.32 S6r, nv-stx-6e's P1, purpose 57) read only: its own namespace's RecordDirectory 0x22
         // rows (plain, and grouped under 0xE7, whose logical family this is), point get and range read; never 0x24,
         // 0x26 or 0x2B, no write, no delete, no marker, no other family or domain
+        // SEAM-03 INV-MD-02: (P8) and point gets of its own namespace's StripeDescriptor 0x25 rows (an EC stripe's m),
+        // keyed by the stripe a 0x22 row of the same snapshot names; never a 0x25 range read or write
         return domain == DomainClass::Namespace
-            && family == FAMILY_RECORD_DIRECTORY
-            && matches!(op, Get | Scan);
+            && matches!(
+                (family, op),
+                (FAMILY_RECORD_DIRECTORY, Get | Scan) | (STRIPE_DESCRIPTOR_FAMILY, Get)
+            );
     }
     if purpose == ScopePurpose::IngressGroups {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure

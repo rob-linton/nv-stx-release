@@ -11,10 +11,12 @@ use crate::authority::{
 use crate::records::record_directory::{RecordDirectoryEntry, RecordOwner, SupersedingEnvelope};
 use nv_stx_types::id::RecordId;
 
-/// The purpose's whole table (P1): 0x22 point get and range read, namespace domain. Nothing else in any domain.
+/// The purpose's whole table (P1, P8): 0x22 point get and range read, 0x25 point get, namespace domain. Nothing else
+/// in any domain.
 const ALLOWS: &[(DomainClass, u8, FamilyOp)] = &[
     (DomainClass::Namespace, 0x22, Get),
     (DomainClass::Namespace, 0x22, Scan),
+    (DomainClass::Namespace, 0x25, Get),
 ];
 
 fn census(n: u8) -> MetadataScope {
@@ -136,6 +138,40 @@ fn s432_s6r_the_snapshot_takes_the_directory_census_only() {
     // PRESERVE: RetireCensus keeps its StagingLease range
     let retire = MetadataScope::for_test_retire_census(tenant(), ns(2), deadline());
     staging_lease_range(&retire, None, 1, now).unwrap();
+}
+
+/// P8. ALLOW: a point get of its own namespace's StripeDescriptor 0x25 row, in the gate and in the snapshot. DENY: a
+/// 0x25 range read, a 0x25 put and delete, and another namespace's 0x25 key.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn s432_s6r_a_stripe_descriptor_is_a_point_get_only() {
+    use crate::authority::StripeDescriptorKey;
+    use crate::records::record_directory::StripeDescriptorBody;
+    let key = StripeDescriptorKey {
+        stripe: nv_stx_types::id::EcGroupId::from_bytes([0x57; 16]).unwrap(),
+    };
+    let s = census(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = key.encode(&s).unwrap();
+    g.get::<StripeDescriptorBody>(&own).unwrap();
+    scope_violation(g.scan_of::<StripeDescriptorBody>(), "0x25 range read");
+    let body = StripeDescriptorBody::new(b"NVSTXSTR".to_vec()).unwrap();
+    scope_violation(g.put(&own, &body, Some(None)), "0x25 insert");
+    scope_violation(g.delete::<StripeDescriptorBody>(&own), "0x25 delete");
+    scope_violation(
+        g.get::<StripeDescriptorBody>(&key.encode(&census(3)).unwrap()),
+        "another namespace's 0x25",
+    );
+    let now = Instant::now();
+    let snap = snapshot_scope(&census(2), None, now).unwrap();
+    assert_eq!(
+        snapshot_key::<StripeDescriptorBody>(&snap, &key, now).unwrap(),
+        own
+    );
+    scope_violation(
+        snapshot_range::<StripeDescriptorBody>(&snap, &ScopedRange::family(), 8, now).map(|_| ()),
+        "census 0x25 range",
+    );
 }
 
 /// P4. The two census purposes stay apart: a ProtectionCensus scope is never a RetireCensus one, so it gets none of
