@@ -1703,6 +1703,20 @@ details_schema = "audit-event.v1.proto#BakCheckpointAbandoned"
 owner_seam     = "SEAM-24"
 arch_source    = "SEAM-24 §3.3 (checkpoint states); SEAM-24 §3.19 (bak.checkpoint.abandoned); MVP §16 L1091"
 
+# S4.18 T2-1d-3b (SEAM-24 §3.7.2, §3.18): a checkpoint ticket opened by the namespace owner's
+# `POST /v1/namespaces/{namespace_id}/backups` (SEAM-17 audit code 118 `namespaces.backups.create`), written by CP-019
+# in the open's own transaction (T1, partition 0) with the Checkpoint `Open` row and the 0x0B record; the 202's
+# AuditRef names this row. Details the checkpoint, the policy, its seq and kind, the barrier's TSO and the
+# Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x00090006
+name           = "bak.checkpoint.opened"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointOpened"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (backup checkpoints recorded in the namespace's security audit); SEAM-24 §3.7.2 (ticket)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),
@@ -1743,7 +1757,9 @@ arch_source    = "MVP §10 L678 (officer shares: approval quorum, never audited 
 # stream (families 0x12/0x13, partition 0) inside the release transaction itself, so the release and its record commit
 # together or not at all (bed-only in this slice). status PROVISIONAL at the release (MGT action 111
 # `membership.release`), FINAL at the member's return (M6b-2). Details the member, the releasing member, the cluster
-# epoch, the release TSO and counts only; never a bucket, key or ack.
+# epoch, the release TSO and counts only; never a key or ack, and never a bucket except in a LIST_EXPIRED record
+# (operator ruling q163 = B, 20 November 2026: the one record of a Fenced member's expired pending bucket list names
+# each affected 16-byte BucketId, or every bucket, and the key range, the whole bucket).
 [[kind]]
 code           = 0x00060001
 name           = "top.membership.changed"

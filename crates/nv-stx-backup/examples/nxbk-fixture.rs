@@ -158,7 +158,7 @@ impl Signer {
 
     /// The trailer over `container::signing_input` of `h` (with bit 1 set) and `body`.
     fn trailer(&self, h: &ContainerHeader, body: &[u8]) -> Result<SignedTrailer, String> {
-        let input = container::signing_input(h, body).map_err(|e| e.to_string())?;
+        let input = container::signing_input(h, body, &sha256).map_err(|e| e.to_string())?;
         let sig = self
             .key
             .sign(&self.rng, &input)

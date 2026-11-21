@@ -1518,3 +1518,276 @@ fn a_full_audit_reserve_refuses_the_local_core_update_with_nothing_written() {
     assert!(upgrade_records(&h).is_empty());
     assert_eq!(queued(&d.0), 0);
 }
+
+/// [`core_session`]'s result: the HELLO's key 16, the card's frames after the HELLO, the close, the final core facts.
+type CoreSession = (
+    u64,
+    Vec<(nv_stx_console_proto::frame::FrameHeader, Vec<u8>)>,
+    crate::mgmt::console_channel::Close,
+    ([u8; 32], Option<u64>),
+);
+
+/// When a core upgrade's completion lands in [`core_session`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Completes {
+    /// Before the session, after its HELLO was read (row 26r3 attempt 6's order: the HELLO at 00:18:57.707Z, the
+    /// completion at the console's GET at 00:18:58.087Z).
+    BeforeTheSession,
+    /// Inside the live session (the readiness driver; a console GET of the view completes it the same way).
+    InTheSession,
+    /// Never: the upgrade stays `committing` (the paired control).
+    Never,
+}
+
+/// Row 26r3 attempt 6 (MAJOR): one console session of a card whose core upgrade is `committing` to `core()`, against an
+/// h2 console double that answers the POST and HELLO, waits for the card to be connected and then collects every frame
+/// the card sends until its body ends (2 s at most, then the console ends its own stream). The HELLO is read before the
+/// completion in every case (the target carries key 16 = 0). Returns the HELLO's key 16, the card's frames after it,
+/// the close and the store's core facts at the end.
+fn core_session(tag: &str, when: Completes) -> CoreSession {
+    use bytes::Bytes;
+    use nv_stx_console_proto::binding::ConsoleRole;
+    use nv_stx_console_proto::frame::{DEFAULT_MAX_FRAME_BODY, FrameHeader, FrameType, HEADER_LEN};
+    use nv_stx_console_proto::hello::{
+        ChannelLimits, CredentialStatus, FeatureSet, Hello, HelloAck, ModeCode,
+    };
+    use nv_stx_console_proto::session::{CHANNEL_CONTENT_TYPE, CHANNEL_SUFFIX};
+    use nv_stx_identity::tls::console::ConsolePin;
+    use nv_stx_types::id::{ChannelSessionId, ConsoleId};
+    use std::num::NonZeroU64;
+
+    use crate::mgmt::console::renew::RenewStore;
+    use crate::mgmt::console_channel::{ChannelState, ChannelTarget, exchange_over_state};
+    use crate::mgmt::console_double::mk_store;
+
+    fn frame(t: FrameType, body: &[u8]) -> Bytes {
+        let h = FrameHeader {
+            frame_type: t,
+            flags: 0,
+            stream_id: 0,
+            body_len: u32::try_from(body.len()).unwrap(),
+        };
+        let mut v = h.to_bytes().to_vec();
+        v.extend_from_slice(body);
+        Bytes::from(v)
+    }
+
+    /// The next whole frame of the card's body other than a PING; `None` once the body ended.
+    async fn next(recv: &mut h2::RecvStream, buf: &mut Vec<u8>) -> Option<(FrameHeader, Vec<u8>)> {
+        loop {
+            if buf.len() >= HEADER_LEN {
+                let mut h = [0u8; HEADER_LEN];
+                h.copy_from_slice(&buf[..HEADER_LEN]);
+                let header = FrameHeader::decode(&h, DEFAULT_MAX_FRAME_BODY).unwrap();
+                let end = HEADER_LEN + usize::try_from(header.body_len).unwrap();
+                if buf.len() >= end {
+                    let body = buf[HEADER_LEN..end].to_vec();
+                    buf.drain(..end);
+                    if header.frame_type == FrameType::Ping {
+                        continue;
+                    }
+                    return Some((header, body));
+                }
+            }
+            let chunk = recv.data().await?.ok()?;
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    let to = core();
+    let (d, _) = started(tag);
+    let h = upgrade_host(&d.0, after_install(Loaded::Known(to.0)));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    p.reconcile_upgrades(true);
+    // the HELLO's keys 15-16 are read now: the target core is running, its upgrade still committing (generation 0)
+    assert_eq!(p.core_facts(), (to.0, Some(0)));
+    if when == Completes::BeforeTheSession {
+        p.set_management_ready();
+        assert_eq!(
+            p.core_facts(),
+            (to.0, Some(1)),
+            "completed before the session"
+        );
+    }
+    let now_ms = NOW_MS;
+    let t = ChannelTarget {
+        binding_id: ConsoleBindingId::from_bytes([0x41; 16]).unwrap(),
+        node_id: node(),
+        console_id: ConsoleId::from_bytes([0x43; 16]).unwrap(),
+        console_url: "https://console.test:8443".to_owned(),
+        pin: ConsolePin {
+            anchor_sha256: [7; 32],
+            spki_sha256: None,
+            identity: "console.test".to_owned(),
+        },
+        g: NonZeroU64::MIN,
+        credential_generation: NonZeroU64::MIN,
+        // the RN-7 renewal point is days away: no renewal in this session
+        credential_not_before: now_ms / 1000,
+        credential_not_after: now_ms / 1000 + 7 * 86_400,
+        delegation_revision: 1,
+        delegated_actions: vec![ActionGroup::Observe, ActionGroup::CoreUpgrade],
+        revoked_credential_floor: None,
+        desired_state_revision_seen: None,
+        key_epoch: 1,
+        chain: Vec::new(),
+        journal_high_seq: 0,
+        console_role: ConsoleRole::Production,
+        mode: ModeCode::Production,
+        development_epoch: NonZeroU64::MIN,
+        loaded_core: to.0,
+        core_generation: 0,
+        data_ready: false,
+    };
+    let keys = mk_store(&d.0.join("mk"));
+    let renew_journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0.join("renew"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let renew = Arc::new(RenewStore::new(
+        renew_journal,
+        Arc::clone(&keys),
+        std::time::Instant::now(),
+        now_ms,
+    ));
+    let ack = HelloAck {
+        proto_minor: 0,
+        features_required: FeatureSet::EMPTY,
+        console_id: t.console_id,
+        console_role: ConsoleRole::Production,
+        session_id: ChannelSessionId::from_bytes([0x44; 16]).unwrap(),
+        binding_generation: t.g,
+        credential_status: CredentialStatus::Ok,
+        limits: ChannelLimits::DEFAULT,
+        heartbeat_ms: NonZeroU64::new(30_000).unwrap(),
+        renew_nonce: [5; 32],
+        console_time_ms: 0,
+        features_enabled: None,
+        critical_keys: Vec::new(),
+    };
+    let state = Arc::new(ChannelState::default());
+    let packages = Some(Arc::clone(&p));
+    let (hello_gen, frames, close) = rt().block_on(async move {
+        let (card_io, console_io) = tokio::io::duplex(1 << 20);
+        let st = Arc::clone(&state);
+        let pc = Arc::clone(&p);
+        let console = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(console_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            assert!(req.uri().path().ends_with(CHANNEL_SUFFIX), "{}", req.uri());
+            let mut recv = req.into_body();
+            let ok = http::Response::builder()
+                .status(200)
+                .header(http::header::CONTENT_TYPE, CHANNEL_CONTENT_TYPE)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(ok, false).unwrap();
+            let mut buf = Vec::new();
+            let (h, body) = next(&mut recv, &mut buf).await.unwrap();
+            assert_eq!(h.frame_type, FrameType::Hello);
+            let hello = Hello::decode(&body).unwrap();
+            send.send_data(frame(FrameType::HelloAck, &ack.encode().unwrap()), false)
+                .unwrap();
+            let up = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !st.is_connected() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            let mut got = Vec::new();
+            if up.is_ok() {
+                if when == Completes::InTheSession {
+                    // the readiness driver's pass, as set_management_ready runs it; a GET of the view is the same pass
+                    pc.set_management_ready();
+                }
+                while let Ok(Some(f)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    next(&mut recv, &mut buf),
+                )
+                .await
+                {
+                    got.push(f);
+                }
+            }
+            // the card's stream may already be reset: ending this side then fails, harmlessly
+            let _ = send.send_data(Bytes::new(), true);
+            (hello.core_generation, got)
+        });
+        let (client, conn) = h2::client::handshake(card_io).await.unwrap();
+        tokio::spawn(conn);
+        let close = exchange_over_state(client, &t, &keys, renew, packages, &state).await;
+        let (g, got) = console.await.unwrap();
+        (g, got, close)
+    });
+    let facts = h.packages.as_ref().unwrap().core_facts();
+    (hello_gen, frames, close, facts)
+}
+
+/// Row 26r3 attempt 6 (MAJOR, DENY): a core upgrade that completes inside a live console session moves the journal's
+/// core_generation (0 -> 1) away from the session's HELLO key 16, which the console plans the next upgrade from
+/// (`expected_core_generation`), so a second upgrade in that session (the as-found undo) was refused
+/// `ERR_REVISION_CONFLICT` twice on fsp01-bf3 (00:19:41Z, 00:20:38Z). The card must end that session at once with
+/// `GOAWAY(CON_SESSION_SUPERSEDED)` (`Close::CoreChanged`), so its reconnect HELLO carries generation 1.
+#[test]
+fn a_core_upgrade_completing_in_a_live_session_ends_it_for_a_new_hello() {
+    use nv_stx_console_proto::frame::FrameType;
+    use nv_stx_console_proto::session::GoAway;
+    let (sent, frames, close, facts) =
+        core_session("upgrade-rehello-live", Completes::InTheSession);
+    assert_eq!(sent, 0, "the HELLO was read before the completion");
+    assert_eq!(facts, (core().0, Some(1)), "the upgrade completed");
+    assert_eq!(
+        format!("{close:?}"),
+        "CoreChanged",
+        "the card must close for a new HELLO"
+    );
+    // nothing but the card's GOAWAY(CON_SESSION_SUPERSEDED) may reach the console; as on the mode and data-stack
+    // closes, h2 may discard that queued frame with the stream's RST_STREAM(CANCEL), which the console reads as the end
+    assert!(
+        frames.len() <= 1,
+        "{:?}",
+        frames.iter().map(|f| f.0.frame_type).collect::<Vec<_>>()
+    );
+    for (h, body) in &frames {
+        assert_eq!(h.frame_type, FrameType::GoAway);
+        assert_eq!(
+            GoAway::decode(body).unwrap().reason,
+            con::CON_SESSION_SUPERSEDED.get()
+        );
+    }
+}
+
+/// Row 26r3 attempt 6's replay (MAJOR, DENY): the order on the card, the HELLO built at the restart before the commit
+/// completed at the console's first GET of its view. A session whose HELLO key 16 is already stale when it starts ends at
+/// once, before any request can be planned from it.
+#[test]
+fn a_session_whose_hello_predates_a_completed_upgrade_ends_at_once() {
+    use nv_stx_console_proto::frame::FrameType;
+    let (sent, frames, close, facts) =
+        core_session("upgrade-rehello-stale", Completes::BeforeTheSession);
+    assert_eq!(
+        (sent, facts.1),
+        (0, Some(1)),
+        "a stale HELLO: key 16 = 0, the journal at 1"
+    );
+    assert_eq!(format!("{close:?}"), "CoreChanged");
+    assert!(
+        frames.iter().all(|f| f.0.frame_type == FrameType::GoAway),
+        "only the GOAWAY"
+    );
+}
+
+/// Row 26r3 attempt 6 (ALLOW, the paired control): a session whose core facts did not change since its HELLO stays open
+/// and sends nothing (no reconnect churn); it ends only when the console ends its stream.
+#[test]
+fn a_session_whose_core_facts_did_not_change_stays_open() {
+    let (sent, frames, close, facts) = core_session("upgrade-rehello-quiet", Completes::Never);
+    assert_eq!((sent, facts), (0, (core().0, Some(0))));
+    assert!(
+        frames.is_empty(),
+        "the card sent {:?}",
+        frames.iter().map(|f| f.0.frame_type).collect::<Vec<_>>()
+    );
+    assert_eq!(format!("{close:?}"), "Ended");
+}

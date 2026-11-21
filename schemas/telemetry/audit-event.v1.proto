@@ -305,6 +305,7 @@ message AuditDetails {
     BakCheckpointAccepted bak_checkpoint_accepted = 589827;           // 0x00090003, SEAM-24 (S4.18 T2-1b)
     BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
     BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -522,6 +523,18 @@ message BakCheckpointAbandoned {
   uint64 seq = 3;                               // >= 1
   uint32 attempt = 4;                           // >= 1
   string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+}
+
+// bak.checkpoint.opened (S4.18 T2-1d-3b; SEAM-24 §3.7.2): the namespace owner's POST N/backups opened a checkpoint
+// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+message BakCheckpointOpened {
+  MgtCommon common = 1;                         // required
+  bytes checkpoint_id = 2;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  uint32 kind = 5;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 6;                        // the barrier's PD TSO, >= 1
+  bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
@@ -1122,12 +1135,23 @@ enum TopMembershipStatus {
                                                 // catalog's holders[] (action 133, system actor); field rules as DECLARED
   TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
                                                 // 134, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_LIST_EXPIRED = 8;       // q163 = B: a Fenced member stayed absent past unblock_after_ms and
+                                                // another member expired its pending bucket list (action 111, system
+                                                // actor): the listed buckets serve again, their dead-disk writes lost
+}
+
+// The key range a LIST_EXPIRED record's buckets lost (q163 = B): closed and append-only, 0 refused there and required
+// unset everywhere else. q162 C tracks buckets only, so the only range is the whole bucket.
+enum TopMembershipKeyRange {
+  TOP_MEMBERSHIP_KEY_RANGE_UNSPECIFIED = 0;
+  TOP_MEMBERSHIP_KEY_RANGE_WHOLE_BUCKET = 1;    // every key of each named bucket (every bucket with expired_all)
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
 // DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
-// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
-// ack. Field rules by status:
+// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never an object key or ack, and
+// never a bucket outside LIST_EXPIRED's expired_buckets. Field rules by status (expired_buckets, expired_all and
+// key_range are unset in every status but LIST_EXPIRED):
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
 //   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
@@ -1140,6 +1164,11 @@ enum TopMembershipStatus {
 // - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
 //   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
 //   member's own Draining -> Drained change writes no record.
+// - LIST_EXPIRED (q163 = B, the operator's ruling of 20 November 2026): the one record of a Fenced member's pending
+//   bucket list expiring, written by CP-019 in the expiry's own transaction on the expiring member (source.live.node_id),
+//   action 111. member, the record's cluster_epoch (>= 1, unchanged by the expiry), released_by the expiring member
+//   (never member) and release_tso the expiry transaction's start TSO (>= 1); every count 0; expired_buckets the listed
+//   BucketIds, or expired_all with expired_buckets empty (every bucket); at least one of them; key_range WHOLE_BUCKET.
 message TopMembershipChanged {
   bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
   uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1
@@ -1156,6 +1185,10 @@ message TopMembershipChanged {
   uint32 held_unresolved = 10;                  // FINAL only: covered acks held unpublished because their key's head
                                                 // was emptied by a DELETE with no order stamp (an older binary's), so
                                                 // they cannot be ordered against it; else 0
+  bytes expired_buckets = 11;                   // LIST_EXPIRED only: 16 B per BucketId, strictly ascending, at most
+                                                // 256 (4096 B); empty with expired_all; else empty
+  bool expired_all = 12;                        // LIST_EXPIRED only: the list was pending_all (every bucket); else false
+  TopMembershipKeyRange key_range = 13;         // LIST_EXPIRED only: WHOLE_BUCKET (required); else unset
 }
 
 // --- SEAM-16 members ---

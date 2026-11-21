@@ -9,12 +9,18 @@
 //! SEAM-05 and SEAM-02) decide every step, in this order; a refusal before the publication writes nothing:
 //! 1. **Request** ([`check_request`]): the body at most `HARD_MAX_BODY` and the bytes at most [`object_bound`] (960 KiB
 //!    and never above the engine's inline bound B4, which is never raised for it), else `ERR_LIMIT_EXCEEDED`, never
-//!    truncated; a 16-byte attempt, a 32-byte SHA-256 and a normalised key of SEAM-24 §3.10.1's `snap/`, `inv/`,
-//!    `ckpt/<seq>.mf` or `ckpt/<seq>.seal` (never `rec/`, no `..`, no empty segment, no leading `/`, length-bounded),
-//!    else `ERR_MALFORMED_MESSAGE`; the SHA-256 of the bytes equal to the one carried, else `BAK_REPOSITORY_INTEGRITY`.
+//!    truncated; a 16-byte attempt, a 32-byte SHA-256 and a normalised key of SEAM-24 §3.10.1's per-attempt objects
+//!    (S4.18 T2-1d, M1): `snap/<seq>-<ck>/<part>.sp`, `inv/<seq>-<ck>/<part>.iv` or `ckpt/<seq>-<ck>.mf` (never
+//!    `ckpt/<seq>.seal`, which only the kernel writes, never `rec/`, no `..`, no empty segment, no leading `/`,
+//!    length-bounded), else `ERR_MALFORMED_MESSAGE`; the SHA-256 of the bytes equal to the one carried, else
+//!    `BAK_REPOSITORY_INTEGRITY`.
 //! 2. **Ticket**: the attempt is one the kernel holds open ([`AttemptBinding`], filled by `OpenCheckpoint`) and the
-//!    key's sequence is its checkpoint's; another attempt's or an unknown one is the concealed
-//!    `ERR_CONCEALED_NOT_FOUND`. CP-005 names no bucket and no namespace: both come from the ticket.
+//!    key's sequence and CheckpointId are its checkpoint's; another attempt's or an unknown one is the concealed
+//!    `ERR_CONCEALED_NOT_FOUND`. CP-005 names no bucket and no namespace: both come from the ticket. An attempt that
+//!    ended without acceptance leaves its objects under its own CheckpointId, so the next attempt at the same sequence
+//!    writes its own keys. **Seal** (step 2a, M2): after acceptance the storage kernel itself puts `ckpt/<seq>.seal`
+//!    (the signed acceptance) through the same writer; its publication is admitted on [`TicketRows`]' seal branch (the
+//!    Checkpoint row Accepted with this attempt, BackupState.accepted at this sequence), never on the closed ticket.
 //! 3. **Destination**: the ticket's policy, its Destination and that Destination's bucket in the ticket's own namespace,
 //!    in one snapshot (CP-019 `read_backup_write_target`; another namespace's bucket is concealed). A Destination that
 //!    is not a `DevelopmentLoopback` this storage qualifies is `BAK_DESTINATION_NOT_QUALIFIED`.
@@ -49,8 +55,8 @@ use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kernel::resources::metering::Metering;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{
-    BackupPolicyKey, BackupStateKey, DestinationKey, MetadataAuthority, MetadataScope,
-    ObjectHeadKey, ObjectVersionKey, ScopePurpose, TxnOptions,
+    BackupPolicyKey, BackupStateKey, CheckpointKey, DestinationKey, MetadataAuthority,
+    MetadataScope, ObjectHeadKey, ObjectVersionKey, ScopePurpose, TxnOptions,
 };
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
 use nv_stx_metadata::records::destination::Destination;
@@ -133,7 +139,13 @@ pub(crate) struct AttemptBinding {
     pub(crate) mac: Arc<dyn ReceiptMac + Send + Sync>,
     /// (T2-1c-2) The ticket as `OpenCheckpoint` adopted it (`None` only in a test binding made without one).
     pub(crate) view: Option<Arc<nv_stx_backup::proposal::CheckpointTicket>>,
+    /// (S4.18 T2-1d-3a, nv-stx6's condition 3) The one manifest this attempt signed: the SHA-256 of its body and the
+    /// `SignManifest` answer, shared by every clone of the binding, so a retry answers the same trailer.
+    pub(crate) signed_manifest: Arc<Mutex<Option<SignedManifest>>>,
 }
+
+/// The manifest an attempt signed: the SHA-256 of its body and the `SignManifest` answer.
+pub(crate) type SignedManifest = ([u8; 32], Vec<u8>);
 
 impl core::fmt::Debug for AttemptBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -175,6 +187,7 @@ impl AttemptBinding {
             seq,
             mac,
             view: None,
+            signed_manifest: Arc::default(),
         })
     }
 
@@ -196,16 +209,25 @@ pub(crate) struct OpenAttempts {
 }
 
 impl OpenAttempts {
-    /// Holds `b` open (`OpenCheckpoint`).
+    /// Holds `b` open (`OpenCheckpoint`). (S4.18 T2-1d L4) A policy has at most one open ticket, so a binding of
+    /// another attempt of the same policy is replaced: its ticket is closed.
     pub(crate) fn insert(&self, b: AttemptBinding) {
         if let Ok(mut m) = self.held.lock() {
+            m.retain(|_, h| h.policy != b.policy);
             m.insert(*b.attempt.as_bytes(), b);
         }
     }
-    /// Forgets `attempt` (accepted, rejected or abandoned).
+    /// Forgets `attempt` (accepted, rejected or abandoned, or found closed or expired).
     pub(crate) fn remove(&self, attempt: &BackupAttemptId) {
         if let Ok(mut m) = self.held.lock() {
             m.remove(attempt.as_bytes());
+        }
+    }
+    /// (S4.18 T2-1d L4) Forgets every binding of `policy` other than `keep`: the policy's ticket was found closed
+    /// (`keep` `None`) or open for `keep` only.
+    pub(crate) fn retain_policy(&self, policy: &BackupPolicyId, keep: Option<&BackupAttemptId>) {
+        if let Ok(mut m) = self.held.lock() {
+            m.retain(|_, h| h.policy != *policy || keep == Some(&h.attempt));
         }
     }
     /// The open attempt `attempt`, if held.
@@ -240,13 +262,41 @@ pub(crate) struct PutInput {
     pub(crate) key: String,
     /// Its checkpoint sequence.
     pub(crate) seq: u64,
+    /// Its checkpoint attempt's CheckpointId (the key's, or for the kernel's seal the binding's).
+    pub(crate) checkpoint: CheckpointId,
     pub(crate) bytes: Vec<u8>,
     pub(crate) sha256: [u8; 32],
 }
 
-/// The checkpoint sequence of a repository-relative `key` the loopback put may write (module docs step 1); `None` for
-/// any other key.
-pub(crate) fn key_seq(key: &str) -> Option<u64> {
+impl PutInput {
+    /// The kernel's own seal put of `binding`'s accepted checkpoint: the signed acceptance `bytes` at
+    /// `ckpt/<seq:016x>.seal` (module docs step 2a).
+    pub(crate) fn seal(binding: &AttemptBinding, bytes: Vec<u8>) -> Self {
+        let sha256 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        let mut d = [0u8; 32];
+        d.copy_from_slice(sha256.as_ref());
+        Self {
+            attempt: binding.attempt,
+            key: nv_stx_backup::verify::seal_key(binding.seq),
+            seq: binding.seq,
+            checkpoint: binding.checkpoint,
+            bytes,
+            sha256: d,
+        }
+    }
+}
+
+/// Whether `key` is a seal key (`ckpt/<seq:016x>.seal`), which only the kernel writes (module docs step 2a).
+pub(crate) fn is_seal_key(key: &str) -> bool {
+    matches!(
+        nv_stx_backup::verify::key_kind(key),
+        Some((nv_stx_backup::container::ObjectKind::Seal, ..))
+    )
+}
+
+/// The checkpoint sequence and CheckpointId of a repository-relative `key` the loopback put may write (module docs
+/// step 1); `None` for any other key, the seal included.
+pub(crate) fn key_seq(key: &str) -> Option<(u64, CheckpointId)> {
     use nv_stx_backup::container::ObjectKind;
     // nv-stx6's condition: normalised and bounded, never a path a reader would navigate
     if key.is_empty()
@@ -260,12 +310,11 @@ pub(crate) fn key_seq(key: &str) -> Option<u64> {
     }
     match nv_stx_backup::verify::key_kind(key)? {
         (
-            ObjectKind::SnapshotPart
-            | ObjectKind::InventoryPart
-            | ObjectKind::Manifest
-            | ObjectKind::Seal,
+            ObjectKind::SnapshotPart | ObjectKind::InventoryPart | ObjectKind::Manifest,
             Some(seq),
-        ) => Some(seq),
+            Some(ck),
+        ) => Some((seq, ck)),
+        // SEAM-24 INV-BAK-04: (S4.18 T2-1d M2) never the seal from a provider: the kernel writes it after acceptance;
         // never rec/ (nor a segment, the ledger or the repository descriptor) through this method
         _ => None,
     }
@@ -291,7 +340,7 @@ pub(crate) fn check_request(body: &[u8], inline_max: u64) -> Result<PutInput, Er
         return Err(err::ERR_LIMIT_EXCEEDED);
     }
     let sha256 = <[u8; 32]>::try_from(req.sha256.as_slice()).map_err(|_| bad)?;
-    let seq = key_seq(&req.key).ok_or(bad)?;
+    let (seq, checkpoint) = key_seq(&req.key).ok_or(bad)?;
     // nv-stx6's condition: the SHA-256 travels with the bytes and is checked before any write
     let got = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &req.bytes);
     if got.as_ref() != sha256.as_slice() {
@@ -301,6 +350,7 @@ pub(crate) fn check_request(body: &[u8], inline_max: u64) -> Result<PutInput, Er
         attempt,
         key: req.key,
         seq,
+        checkpoint,
         bytes: req.bytes,
         sha256,
     })
@@ -326,6 +376,7 @@ pub(crate) fn loopback(
 
 /// The rows a repository publication is admitted on (SEAM-05 `PublishBackup`): the ticket must still be this attempt's,
 /// open and unexpired; the policy and Destination exactly as the pre-read named them; no binding set on the bucket.
+/// The kernel's seal (`seal`, module docs step 2a) is admitted on the accepted checkpoint instead of the open ticket.
 #[derive(Debug)]
 pub(crate) struct TicketRows {
     pub(crate) policy_id: BackupPolicyId,
@@ -334,6 +385,8 @@ pub(crate) struct TicketRows {
     pub(crate) seq: u64,
     pub(crate) policy: BackupPolicy,
     pub(crate) destination: Destination,
+    /// The object is the seal of this attempt's accepted checkpoint ([`is_seal_key`]).
+    pub(crate) seal: bool,
 }
 
 impl TicketRows {
@@ -341,9 +394,13 @@ impl TicketRows {
     ///
     /// # Errors
     /// `ERR_CONCEALED_NOT_FOUND` for a ticket that is closed, another attempt's or expired, or a policy or Destination
-    /// that changed; `BAK_DESTINATION_NOT_QUALIFIED` for a bucket with a binding set.
+    /// that changed (for the seal: a checkpoint not Accepted with this attempt, or an accepted sequence not this one);
+    /// `BAK_DESTINATION_NOT_QUALIFIED` for a bucket with a binding set.
     pub(crate) fn decide(&self, rows: &BackupRows<'_>) -> Result<(), ErrorCode> {
         let gone = err::ERR_CONCEALED_NOT_FOUND;
+        if self.seal {
+            return self.decide_seal(rows);
+        }
         // SEAM-24 INV-BAK-01: only the live ticket of this attempt authorises the write (the ticket is the revocation
         // point: a close committed before this read refuses, one racing it conflicts)
         let open = rows.state.and_then(|s| s.open.as_ref()).ok_or(gone)?;
@@ -374,6 +431,38 @@ impl TicketRows {
         }
         Ok(())
     }
+
+    /// The seal's decision (module docs step 2a): the Checkpoint row Accepted with this attempt, checkpoint, policy and
+    /// sequence, and the policy's BackupState.accepted at this sequence; the policy and Destination as named.
+    fn decide_seal(&self, rows: &BackupRows<'_>) -> Result<(), ErrorCode> {
+        use nv_stx_metadata::records::backup_state::CheckpointState;
+        let gone = err::ERR_CONCEALED_NOT_FOUND;
+        // SEAM-24 INV-BAK-04: (S4.18 T2-1d M2) only an accepted checkpoint is sealed, and only by the attempt that
+        // the acceptance committed: a rejected, abandoned or open attempt, or another attempt's acceptance, refuses
+        let ck = rows.checkpoint.ok_or(gone)?;
+        if ck.state != CheckpointState::Accepted as i32
+            || ck.attempt.as_slice() != self.attempt.as_bytes()
+            || ck.checkpoint_id.as_slice() != self.checkpoint.as_bytes()
+            || ck.policy_id.as_slice() != self.policy_id.as_bytes()
+            || ck.seq != self.seq
+        {
+            return Err(gone);
+        }
+        let state = rows.state.ok_or(gone)?;
+        if state.policy_id.as_slice() != self.policy_id.as_bytes()
+            || state.accepted.as_ref().map(|a| a.seq) != Some(self.seq)
+        {
+            return Err(gone);
+        }
+        if rows.policy != Some(&self.policy) || rows.destination != Some(&self.destination) {
+            return Err(gone);
+        }
+        // SEAM-05 INV-IO-31: (condition 4) as for every repository object, a bucket with any binding refuses
+        if rows.binding_head.is_some() {
+            return Err(bak::BAK_DESTINATION_NOT_QUALIFIED);
+        }
+        Ok(())
+    }
 }
 
 impl PublishBackup for TicketRows {
@@ -393,6 +482,11 @@ impl PublishBackup for TicketRows {
             dest_id.copy_from_slice(b);
         }
         DestinationKey { dest_id }
+    }
+    fn checkpoint(&self) -> Option<CheckpointKey> {
+        self.seal.then_some(CheckpointKey {
+            checkpoint: self.checkpoint,
+        })
     }
     fn admit(&self, rows: &BackupRows<'_>) -> Result<(), NvStxError> {
         self.decide(rows).map_err(|code| {
@@ -908,6 +1002,7 @@ where
             seq: binding.seq,
             policy: view.policy,
             destination: view.destination,
+            seal: is_seal_key(&input.key),
         };
         let publisher = MdPublisher(
             self.meta.authority(),
@@ -947,5 +1042,6 @@ where
     }
 }
 
+// (S4.18 T2-1d-3b) crate-visible: the M3 e2e (`recovery_host::e2e_tests`) reuses its real-writer port
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

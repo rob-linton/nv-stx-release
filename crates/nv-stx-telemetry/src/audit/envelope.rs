@@ -353,6 +353,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_ACCEPTED, &LEAF),
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
+        (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -488,6 +489,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointAccepted(_) => kinds::BAK_CHECKPOINT_ACCEPTED,
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
+        Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1202,7 +1204,9 @@ fn tenant_installation_created_ok(
 /// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
 /// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
 /// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
-/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove. LIST_EXPIRED (q163 = B) names the
+/// expiring member as `released_by` and its transaction's TSO, no count, and the only buckets any status names: the
+/// expired list (or `expired_all`) with `key_range` WHOLE_BUCKET; every other status leaves those three unset.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
@@ -1215,10 +1219,18 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
                 | proto::TopMembershipStatus::Draining
                 | proto::TopMembershipStatus::Removed
                 | proto::TopMembershipStatus::Seeded
-                | proto::TopMembershipStatus::SelfAdded)
+                | proto::TopMembershipStatus::SelfAdded
+                | proto::TopMembershipStatus::ListExpired)
         ),
         "details.status",
     )?;
+    let expired = status == Ok(proto::TopMembershipStatus::ListExpired);
+    // SEAM-18 INV-TEL-54: (q163 = B) a bucket is named only by a LIST_EXPIRED record
+    if !expired {
+        ensure(m.expired_buckets.is_empty(), "details.expired_buckets")?;
+        ensure(!m.expired_all, "details.expired_all")?;
+        ensure(m.key_range == 0, "details.key_range")?;
+    }
     // (SKEW-STALE-READ, nv-stx3's R38) SEEDED and SELF_ADDED, a product node's own seed or self-add, take DECLARED's rules
     if matches!(
         status,
@@ -1255,7 +1267,37 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
             "details.final_counts",
         )?;
     }
+    if expired {
+        // SEAM-18 INV-TEL-54: (q163 = B) no count; the buckets, or every bucket, and the whole-bucket range
+        ensure(
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
+            "details.final_counts",
+        )?;
+        ensure(expired_buckets_ok(m), "details.expired_buckets")?;
+        ensure(
+            m.key_range == proto::TopMembershipKeyRange::WholeBucket as i32,
+            "details.key_range",
+        )?;
+    }
     Ok(())
+}
+
+/// (q163 = B) A LIST_EXPIRED record's buckets: 16-byte non-zero `BucketId`s, strictly ascending, at most 256; empty
+/// exactly when `expired_all` (every bucket).
+fn expired_buckets_ok(m: &proto::TopMembershipChanged) -> bool {
+    let b = &m.expired_buckets;
+    if m.expired_all {
+        return b.is_empty();
+    }
+    !b.is_empty()
+        && b.len().is_multiple_of(16)
+        && b.len() <= 256 * 16
+        && b.chunks(16).all(id16)
+        && b.chunks(16).zip(b.chunks(16).skip(1)).all(|(x, y)| x < y)
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -1572,6 +1614,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::BakCheckpointAbandoned(m) => {
             checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointOpened(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the key's 8-byte fingerprint, never the key
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;

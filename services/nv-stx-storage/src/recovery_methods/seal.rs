@@ -8,13 +8,16 @@
 //!   `svc` leaf signs the `CheckpointAcceptance` over `"nv-stx backup-seal v1"` ‖ the seal input inside its key store
 //!   (only the input and the signature cross, the `audit_sealer` pattern), and the answer carries the chain
 //!   `[leaf DER, svc-issuing CA DER]`. There is no fallback key: without both certificates the sealer is not built,
-//!   and `ProposeCheckpoint` is refused before any acceptance, never answered unsigned.
+//!   and `ProposeCheckpoint` is refused before any acceptance, never answered unsigned. The same leaf signs a held
+//!   attempt's manifest (`SignManifest`, S4.18 T2-1d-3a) over `"nv-stx backup-manifest v1"` ‖ its commitment, and the
+//!   stored seal's `NXBK` trailer carries the acceptance's own signature.
 
 use std::sync::Arc;
 
-use nv_stx_backup::manifest::seal_signing_input;
+use nv_stx_backup::container::{SIG_ALG_ECDSA_P256_SHA256, SignedTrailer};
+use nv_stx_backup::manifest::{manifest_signing_input, seal_signing_input};
 use nv_stx_backup::receipt::{ReceiptMac, mac_matches};
-use nv_stx_backup::wire::Acceptance;
+use nv_stx_backup::wire::{Acceptance, SignManifestAnswer};
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_types::topology::ServiceRole;
@@ -128,5 +131,40 @@ impl BackupSealer {
             })?;
         a.chain.clone_from(&self.chain);
         Ok(a)
+    }
+
+    /// The `NXBK` trailer of a seal this sealer signed (`signature` over the seal signing input of its acceptance).
+    pub(crate) fn trailer(&self, signature: Vec<u8>) -> SignedTrailer {
+        SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: self.spki_sha256,
+            signature,
+        }
+    }
+
+    /// (S4.18 T2-1d-3a, `SignManifest`) The manifest trailer over `"nv-stx backup-manifest v1"` ‖ `commitment` (nv-stx6's
+    /// conditions 1 and 5: the kernel's own commitment, never caller bytes; the answer carries the signature, its
+    /// algorithm, the signer digest and the chain, never the key).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the key store does not sign (never an unsigned answer).
+    pub(crate) fn sign_manifest(
+        &self,
+        commitment: &[u8; 32],
+    ) -> Result<SignManifestAnswer, ErrorCode> {
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        let signature = self
+            .store
+            .sign(self.name, &manifest_signing_input(commitment))
+            .map_err(|_| {
+                tracing::error!("recovery: the svc leaf key did not sign a backup manifest");
+                err::ERR_INTERNAL
+            })?;
+        Ok(SignManifestAnswer {
+            alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
+            signer_spki_sha256: self.spki_sha256.to_vec(),
+            signature,
+            chain: self.chain.clone(),
+        })
     }
 }

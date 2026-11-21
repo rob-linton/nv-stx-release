@@ -862,7 +862,7 @@ impl MembershipPort for Port {
                     old.created_on_empty,
                     now.lease.is_some(),
                     now.windows.iter().any(Option::is_some),
-                    nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
+                    nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(
                         &old,
                         victim.as_bytes(),
                     ),
@@ -1352,6 +1352,8 @@ impl World {
             // the sim's own T (harness hook, never product config): twice the TTL, above the TTL stretched by the
             // slowest clock (900 per mille), the B2 rule at the sim's drift
             release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),
+            // q163 = B: the sim keeps no pending bucket list, so nothing is ever due; its own (never product) timeout
+            unblock_after: Duration::MAX,
             // the sim drains nobody
             pending: None,
             windowless: None,

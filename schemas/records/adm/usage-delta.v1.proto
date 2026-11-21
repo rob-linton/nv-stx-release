@@ -11,12 +11,15 @@
 // insert-if-absent, keyed by the commit's own CommitId, and reads or writes no UsageCounterShard 0x61 row, so two
 // commits never write one key. A bucket's usage is the sum of its 0x61 shards and its 0x64 deltas, read in one
 // transaction; storage's reclaimer folds the deltas into shard 0 (shard 0 += sum, the rows deleted, one transaction).
-// A negative net change never writes a delta.
+// A metered DECREMENT of an exactly counted unlimited bucket (a DELETE, an unversioned overwrite by a smaller object)
+// whose shards, or shards plus a complete read of its deltas, cover it writes ONE row too, the same way, with a
+// negative delta (SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)); any other decrement stays on
+// the shards. Negative rows are read, sealed and folded exactly as positive ones, and every sum is signed.
 //
 // Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
 // - scope_kind 0x02..=0x06 with a non-zero 16-byte scope_id (this release writes 0x04 Bucket), dimension 1..=0xFFFF,
 //   commit_id a non-zero 16-byte id; all equal to the key's.
-// - delta > 0.
+// - delta != 0 (a writer never stores i64::MIN).
 syntax = "proto3";
 
 package nvstx.adm.v1;

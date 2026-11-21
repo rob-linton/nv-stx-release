@@ -837,6 +837,18 @@ impl Flat {
                     f.u(&format!("{p}attempt"), u64::from(x.attempt));
                     f.s(&format!("{p}code"), &x.code);
                 }
+                Some(Details::BakCheckpointOpened(x)) => {
+                    let p = f.m("details.bak_checkpoint_opened");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -956,6 +968,10 @@ impl Flat {
                     f.b(&format!("{p}released_by"), &x.released_by);
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
+                    // q163 = B: LIST_EXPIRED's buckets, every-bucket flag and key range
+                    f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
+                    f.t(&format!("{p}expired_all"), x.expired_all);
+                    f.e(&format!("{p}key_range"), x.key_range);
                 }
                 Some(Details::AdmBudgetGrantIssued(x)) => {
                     let p = f.m("details.adm_budget_grant_issued");

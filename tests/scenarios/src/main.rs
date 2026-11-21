@@ -465,6 +465,10 @@ const SCENARIO_VALUE_FLAGS: &[&str] = &[
     "--probes",
     "--fault-controller",
     "--nvstxctl",
+    "--instance-type",
+    "--host-class",
+    "--virtualization",
+    "--write-cache",
     // taken out with its value before this check (`scenario_cmd`): its value is nv-stxctl's, never this command's
     "--nvstxctl-arg",
 ];
@@ -763,8 +767,11 @@ fn run_set_cmd(args: &[String]) -> ExitCode {
 }
 
 const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --endpoint <ip:port> [--host <sni>] \
-     --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir> [--region <r>] [--level real-card|unit] \
+     --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir> [--region <r>] [--level real-card|unit|generic-host] \
      [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]\n       \
+     --level generic-host needs --instance-type <t> --host-class <c> --virtualization metal|virtual \
+     --write-cache enabled|disabled|not-exposed (the bed's facts, stated) and --dev-limitation crash-consistency-only \
+     (D35.4), plus virtualized-host when virtual; these four flags are refused at any other level\n       \
      nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
      --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
      --creds or --bucket)\n       \
@@ -951,7 +958,12 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
         let level = match arg(args, "--level").as_deref() {
             None | Some("real-card") => Level::RealCard,
             Some("unit") => Level::Unit,
-            Some(v) => return Err(format!("--level `{v}` is not real-card or unit")),
+            Some("generic-host") => Level::GenericHost,
+            Some(v) => {
+                return Err(format!(
+                    "--level `{v}` is not real-card, unit or generic-host"
+                ));
+            }
         };
         let mut dev_limitations = Vec::new();
         for (i, a) in args.iter().enumerate() {
@@ -963,6 +975,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 dev_limitations.push(v.clone());
             }
         }
+        // S1.21 EX-D0-09: the generic-host target and its D35.4 check, before any request is sent
+        let target = scenario_generic_target(args, level, &dev_limitations)?;
         let source_revision = arg(args, "--source-revision")
             .or_else(|| option_env!("NV_STX_SOURCE_REVISION").map(str::to_owned))
             .ok_or("--source-revision is required when the binary was not built with NV_STX_SOURCE_REVISION")?;
@@ -1118,6 +1132,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
         };
         let opts = run::Options {
             level,
+            target,
             source_revision,
             dev_limitations,
             step_timeout,
@@ -1429,7 +1444,8 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = cloud_instance_limitation(&plan, facts.instance_type.as_deref()) {
+    if let Err(e) = cloud_instance_limitation(&plan.dev_limitations, facts.instance_type.as_deref())
+    {
         eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
         return ExitCode::from(2);
     }
@@ -1443,18 +1459,86 @@ const CRASH_CONSISTENCY_ONLY: &str = "crash-consistency-only";
 /// or its record could never be published. This mirrors `evidence::generic_host_errors` (evidence.rs:722), which keys
 /// on the record's `target.instance_type`; the preflight has already refused a bed whose type differs from the plan's,
 /// and the runner never adds this label (`evidence::required_dev_limitations`), so the plan's list is the record's.
-fn cloud_instance_limitation(plan: &RunPlan, instance_type: Option<&str>) -> Result<(), String> {
-    if instance_type.is_some()
-        && !plan
-            .dev_limitations
-            .iter()
-            .any(|d| d == CRASH_CONSISTENCY_ONLY)
-    {
+/// `scenario run --level generic-host` applies the same check to its `--dev-limitation` list.
+fn cloud_instance_limitation(
+    dev_limitations: &[String],
+    instance_type: Option<&str>,
+) -> Result<(), String> {
+    if instance_type.is_some() && !dev_limitations.iter().any(|d| d == CRASH_CONSISTENCY_ONLY) {
         return Err(format!(
             "plan lacks dev_limitation {CRASH_CONSISTENCY_ONLY} (D35.4: a cloud-instance record must carry it)"
         ));
     }
     Ok(())
+}
+
+/// `scenario run`'s generic-host flags, which state the bed's facts: the S3 driver cannot observe them.
+const SCENARIO_GENERIC_FLAGS: [&str; 4] = [
+    "--instance-type",
+    "--host-class",
+    "--virtualization",
+    "--write-cache",
+];
+
+/// `scenario run`'s record target (S1.21 EX-D0-09), checked before any request. At `generic-host` every flag of
+/// [`SCENARIO_GENERIC_FLAGS`] is required and in its registered vocabulary, an instance type is a cloud instance so the
+/// run must carry `crash-consistency-only` (run-host's D35.4 check, [`cloud_instance_limitation`]), and a virtual host
+/// must carry `virtualized-host` (`evidence::generic_host_errors`' rule). At any other level the flags are refused and
+/// the target stays `None`, so the real-card and unit records are unchanged and never carry generic-host facts
+/// (SEAM-01 INV-WS-54).
+fn scenario_generic_target(
+    args: &[String],
+    level: nv_stx_testkit::evidence::Level,
+    dev_limitations: &[String],
+) -> Result<Option<nv_stx_testkit::evidence::TargetProfile>, String> {
+    use nv_stx_testkit::evidence::{
+        HOST_CLASSES, Level, TargetProfile, VIRTUALIZATION, WRITE_CACHE,
+    };
+    if level != Level::GenericHost {
+        if let Some(f) = SCENARIO_GENERIC_FLAGS
+            .iter()
+            .find(|f| args.iter().any(|a| a == *f))
+        {
+            return Err(format!(
+                "{f} is for --level generic-host only (SEAM-01 INV-WS-54: no generic-host facts on card or unit evidence)"
+            ));
+        }
+        return Ok(None);
+    }
+    let stated = |flag: &str, vocab: &[&str]| -> Result<String, String> {
+        let v = arg(args, flag).ok_or_else(|| format!("--level generic-host needs {flag}"))?;
+        if !vocab.is_empty() && !vocab.contains(&v.as_str()) {
+            return Err(format!("{flag} `{v}` is not one of {}", vocab.join(", ")));
+        }
+        Ok(v)
+    };
+    let instance_type = stated("--instance-type", &[])?;
+    if instance_type.is_empty()
+        || instance_type.len() > 64
+        || !instance_type
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return Err(format!(
+            "--instance-type `{instance_type}` is not an instance type (1-64 of [a-z0-9.-])"
+        ));
+    }
+    cloud_instance_limitation(dev_limitations, Some(&instance_type))?;
+    let host_class = stated("--host-class", HOST_CLASSES)?;
+    let virtualization = stated("--virtualization", VIRTUALIZATION)?;
+    let write_cache = stated("--write-cache", WRITE_CACHE)?;
+    if virtualization == "virtual" && !dev_limitations.iter().any(|d| d == "virtualized-host") {
+        return Err(
+            "a virtual generic host must carry dev_limitation `virtualized-host`".to_owned(),
+        );
+    }
+    Ok(Some(TargetProfile {
+        host_class: Some(host_class),
+        instance_type: Some(instance_type),
+        virtualization: Some(virtualization),
+        write_cache: Some(write_cache),
+        ..TargetProfile::default()
+    }))
 }
 
 /// Applies `--guard-device` (when given) and re-validates the plan, before any connection. Returns the
@@ -2497,7 +2581,8 @@ mod tests {
         };
         let facts = host_preflight(&mut lacking, &mut bed).unwrap();
         assert_eq!(facts.instance_type.as_deref(), Some(it.as_str()));
-        let e = cloud_instance_limitation(&lacking, facts.instance_type.as_deref()).unwrap_err();
+        let e = cloud_instance_limitation(&lacking.dev_limitations, facts.instance_type.as_deref())
+            .unwrap_err();
         assert_eq!(
             e,
             "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
@@ -2512,10 +2597,94 @@ mod tests {
         };
         let facts = host_preflight(&mut carrying, &mut bed).unwrap();
         assert_eq!(
-            cloud_instance_limitation(&carrying, facts.instance_type.as_deref()),
+            cloud_instance_limitation(&carrying.dev_limitations, facts.instance_type.as_deref()),
             Ok(())
         );
-        assert_eq!(cloud_instance_limitation(&lacking, None), Ok(()));
+        assert_eq!(
+            cloud_instance_limitation(&lacking.dev_limitations, None),
+            Ok(())
+        );
+    }
+
+    /// S1.21 EX-D0-09: `scenario run --level generic-host`'s target, checked before any request. DENY: no instance
+    /// type, a cloud instance type without `crash-consistency-only` (run-host's exact D35.4 wording), a virtual host
+    /// without `virtualized-host`, an unregistered host class, and a generic-host flag at a card or unit level.
+    /// PRESERVE: the card and unit levels without the flags keep `target: None`.
+    #[test]
+    fn scenario_generic_target_states_the_bed_and_refuses_a_cloud_run_without_crash_consistency_only()
+     {
+        use nv_stx_testkit::evidence::Level;
+        let argv = |extra: &[&str]| -> Vec<String> {
+            ["scenario", "run", "s.toml"]
+                .iter()
+                .chain(extra)
+                .map(|s| (*s).to_owned())
+                .collect()
+        };
+        let full = argv(&[
+            "--instance-type",
+            "i7ie.2xlarge",
+            "--host-class",
+            "generic-x86_64-nvme",
+            "--virtualization",
+            "virtual",
+            "--write-cache",
+            "not-exposed",
+        ]);
+        let both: Vec<String> = vec![CRASH_CONSISTENCY_ONLY.into(), "virtualized-host".into()];
+        // DENY: no instance type
+        let no_type = argv(&[
+            "--host-class",
+            "generic-x86_64-nvme",
+            "--virtualization",
+            "metal",
+            "--write-cache",
+            "enabled",
+        ]);
+        assert_eq!(
+            scenario_generic_target(&no_type, Level::GenericHost, &both).unwrap_err(),
+            "--level generic-host needs --instance-type"
+        );
+        // DENY: a cloud instance without crash-consistency-only, in run-host's words
+        assert_eq!(
+            scenario_generic_target(&full, Level::GenericHost, &["virtualized-host".into()])
+                .unwrap_err(),
+            "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
+        );
+        // DENY: virtual without virtualized-host; an unregistered host class
+        assert!(
+            scenario_generic_target(&full, Level::GenericHost, &[CRASH_CONSISTENCY_ONLY.into()])
+                .unwrap_err()
+                .contains("virtualized-host")
+        );
+        let mut riscv = full.clone();
+        riscv[6] = "generic-riscv".into();
+        assert!(
+            scenario_generic_target(&riscv, Level::GenericHost, &both)
+                .unwrap_err()
+                .contains("--host-class `generic-riscv`")
+        );
+        // DENY: generic-host facts never go on a card or unit record
+        for level in [Level::RealCard, Level::Unit] {
+            assert!(
+                scenario_generic_target(&full, level, &both)
+                    .unwrap_err()
+                    .contains("--level generic-host only")
+            );
+        }
+        // ALLOW: the stated facts become the record's target
+        let t = scenario_generic_target(&full, Level::GenericHost, &both)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.instance_type.as_deref(), Some("i7ie.2xlarge"));
+        assert_eq!(t.host_class.as_deref(), Some("generic-x86_64-nvme"));
+        assert_eq!(t.virtualization.as_deref(), Some("virtual"));
+        assert_eq!(t.write_cache.as_deref(), Some("not-exposed"));
+        assert_eq!(t.card_model, None);
+        // PRESERVE: the card and unit levels, without the flags, are unchanged
+        for level in [Level::RealCard, Level::Unit] {
+            assert_eq!(scenario_generic_target(&argv(&[]), level, &[]), Ok(None));
+        }
     }
 
     /// D35.4: every committed dev0 generic plan runs on a cloud instance and carries `crash-consistency-only`, so a
