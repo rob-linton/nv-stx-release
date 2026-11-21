@@ -2199,6 +2199,10 @@ mod tenant_user;
 #[path = "tests_tenant_user_credential.rs"]
 mod tenant_user_credential;
 
+// (S3.6 slice 4) the revoke-credential PrincipalAdmin arm: three locked gets from the grant, one 0x08 compare-and-set
+#[path = "tests_tenant_user_credential_revoke.rs"]
+mod tenant_user_credential_revoke;
+
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
 /// range). DENY: ParityScrub with no operation or any other operation; OP_PARITY_SCRUB or OP_SCRUB_OPEN under every

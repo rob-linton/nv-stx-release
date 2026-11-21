@@ -1805,6 +1805,65 @@ mod tests {
         }
     }
 
+    /// S3.6 slice 4 (SEAM-14 owner nv-stx7's ruling 14b Q4 of 20 November 2026; SEAM-14 §3.18, INV-AUZ-30; CT-S3-49):
+    /// a key revoked through `POST .../s3-credentials/{credential_id}/revoke` (after which `LookupCredential` answers
+    /// `AUZ_CREDENTIAL_REVOKED`, SEAM-03 §3.16) stops signing new requests once [`MAX_STALENESS_NS`] has passed since its
+    /// grant was fetched: no invalidation class, the time bound alone. DENY: past the window the request on the revoked
+    /// key is refused exactly as a never-issued key on the same endpoint (one S3 rendering, `InvalidAccessKeyId` 403;
+    /// one kind, retry class, effect and message; one `ErrorStatus` but for the internal code and message_id, which
+    /// SEAM-14 §6 0.21 keeps distinct and never renders), and nothing stays cached.
+    /// PRESERVE: up to the bound itself the cached grant still serves (the ruled ≤ 5 s window, not a stricter one).
+    #[test]
+    fn s36r_a_revoked_key_is_refused_like_an_unknown_one_once_the_window_passed() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "NXREVOKEDKEY").is_ok());
+        // the revoke commits: from now on the C2 lookup answers AUZ_CREDENTIAL_REVOKED
+        d.set(Reply::Revoked);
+        clock.advance(MAX_STALENESS_NS);
+        assert!(
+            ask(&p, &endpoint(2), "NXREVOKEDKEY").is_ok(),
+            "within the 5 s bound"
+        );
+        clock.advance(1);
+        let revoked = ask(&p, &endpoint(2), "NXREVOKEDKEY").unwrap_err();
+        assert_eq!(revoked.0.code(), auz::AUZ_CREDENTIAL_REVOKED);
+        assert_eq!(p.counters().0, 0, "nothing cached for the revoked key");
+        // a key never issued, on the same endpoint
+        d.set(Reply::Unknown);
+        let unknown = ask(&p, &endpoint(2), "NXNEVERISSUED").unwrap_err();
+        let s3 = |e: &SigningKeyError| {
+            nv_stx_errors::map::s3::to_s3(&e.0, nv_stx_errors::map::s3::S3Resource::Object)
+        };
+        assert_eq!(s3(&revoked), s3(&unknown), "one S3 rendering");
+        assert_eq!(
+            (s3(&unknown).code, s3(&unknown).http),
+            ("InvalidAccessKeyId", 403)
+        );
+        let (r, u) = (revoked.0.entry().unwrap(), unknown.0.entry().unwrap());
+        assert_eq!(
+            (r.message(), r.kind(), r.retry(), r.effect()),
+            (u.message(), u.kind(), u.retry(), u.effect())
+        );
+        // the code and its message_id stay distinct internally and are never rendered on S3 (SEAM-14 §6 0.21)
+        let (mut rs, mut us) = (revoked.0.to_status(), unknown.0.to_status());
+        assert_ne!(rs.message_id, us.message_id, "two internal message_ids");
+        (rs.code, us.code) = (0, 0);
+        (rs.message_id, us.message_id) = (String::new(), String::new());
+        assert_eq!(
+            rs, us,
+            "one ErrorStatus but for the internal code and message_id"
+        );
+        // and the next request on the revoked key is looked up again, refused the same way
+        d.set(Reply::Revoked);
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXREVOKEDKEY")),
+            auz::AUZ_CREDENTIAL_REVOKED
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 4);
+    }
+
     /// PRESERVE: an outage refetch returns the uncached path's 503 and evicts nothing, so a validly signed request on
     /// the cached grant is still served within the 5 s deadline.
     #[test]
