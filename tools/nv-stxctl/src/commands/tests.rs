@@ -791,14 +791,29 @@ fn a_bad_command_fails_the_contract() {
             "command health.bite: a s3 operation over transport agent.mgmt",
         ]
     );
+    // S2.19 slice 9: `operations.get` is also the poll of the three installation verbs' `--wait`, so every command
+    // reaching it goes, and each of their operations is left uncovered
+    let gone = [
+        "operations.show",
+        "plugins.install",
+        "plugins.installations.set-state",
+        "plugins.installations.revoke",
+    ];
     let without: Vec<Command> = COMMANDS
         .iter()
-        .filter(|c| c.id != "operations.show")
+        .filter(|c| !gone.contains(&c.id))
         .copied()
         .collect();
+    let mut found = contract::check(&served, &without, ALLOWLIST);
+    found.sort();
     assert_eq!(
-        contract::check(&served, &without, ALLOWLIST),
-        ["uncovered: Registry operations.get has no command and no allowlist entry"]
+        found,
+        [
+            "uncovered: Registry operations.get has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.create has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.revoke has no command and no allowlist entry",
+            "uncovered: Registry system.plugin_installations.update has no command and no allowlist entry",
+        ]
     );
 }
 
