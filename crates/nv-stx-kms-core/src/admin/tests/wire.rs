@@ -892,6 +892,8 @@ fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_aft
         a.nonce = nonce;
         let mut m = request_msg(sign(&pki.key, pki.chain(), &a), body, scope_a());
         m.op = wire::OP_REVOKE_KEY;
+        // two distinct requests: each its own request_id, or the second is the first's RequestDedup reuse
+        m.request_id = nonce.to_vec();
         m.encode_body().unwrap().to_vec()
     };
     let applied = revoke(3, [0x31; 16]);
