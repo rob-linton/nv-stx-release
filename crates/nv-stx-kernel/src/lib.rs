@@ -27,6 +27,10 @@ pub mod protection;
 // WP-D2-03 task 2: required-receipt aggregation and the release decision (SEAM-05 §3.13; SEAM-16 §3.16.3)
 #[cfg(feature = "object")]
 pub mod publication;
+// S3.6 slice 1a (nv-stx's SEAM-02 rulings Q1 and Q2): the tenant-create funnel, the one product draw site of a later
+// TenantId (and its root PrincipalId), beside the bootstrap funnel and never sharing its draw
+#[cfg(feature = "tenant-create-mint")]
+pub mod tenant_create;
 // `audit-spool` enables `buffers`, so `resources::audit` is compiled exactly when this module is
 #[cfg(feature = "buffers")]
 pub mod resources;

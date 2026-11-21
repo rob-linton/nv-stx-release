@@ -111,16 +111,6 @@ const fn allow(
     }
 }
 
-const fn s3_admin(op: &'static str, slice: &'static str) -> Allow {
-    allow(
-        Source::S3,
-        op,
-        Reason::PendingSlice,
-        Some(slice),
-        "an S3-served admin operation with no nv-stxctl command yet; any SigV4 client reaches it (plan §1.3)",
-    )
-}
-
 const fn s3_data(op: &'static str) -> Allow {
     allow(
         Source::S3,
@@ -202,6 +192,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
+    // S3.6 slice 1a: the super administrator's tenant create, cluster authority only (421 on agent.mgmt), reachable
+    // through `api call --authority cluster` until a later slice adds its verb
+    allow(
+        Registry,
+        "tenants.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     // S3.6 slice 2: the tenant user's create, cluster authority only (421 on agent.mgmt), reachable through `api call
     // --authority cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
     allow(
@@ -245,6 +245,38 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.restores.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.restores.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.restores.abort",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.9 G3's binding config \
+         options query, landed after slice 1)",
     ),
     allow(
         Registry,
@@ -294,17 +326,8 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "the supervision profile's readiness probe (SEAM-19 §3.7 core.readiness), read by supervision tooling as root; \
          an operator reads readiness with `readiness show`",
     ),
-    // S3-served admin and configuration: 10 (slice 4 typed the 12 bucket operations as `s3 bucket …`)
-    s3_admin("CreateTenantPrincipal", "slice 5"),
-    s3_admin("WriterLockAcquire", "slice 5"),
-    s3_admin("WriterLockHeartbeat", "slice 5"),
-    s3_admin("WriterLockRelease", "slice 5"),
-    s3_admin("WriterLockReconcile", "slice 5"),
-    s3_admin("WriterLockBreak", "slice 5"),
-    s3_admin("PutObjectLegalHold", "slice 5"),
-    s3_admin("GetObjectLegalHold", "slice 5"),
-    s3_admin("PutObjectRetention", "slice 5"),
-    s3_admin("GetObjectRetention", "slice 5"),
+    // S3-served admin and configuration: none (slice 4 typed the 12 bucket operations as `s3 bucket …`, slice 5
+    // the 10 principal, writer-lock and object-lock operations as `s3 principal|lock|object …`)
     // the S3 data plane: 21
     s3_data("GetObject"),
     s3_data("HeadObject"),

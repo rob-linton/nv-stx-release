@@ -1,0 +1,332 @@
+//! S4.18 T4-1b: RestoreRecord `0x034F` and RestoreHead `0x0350`. ALLOW: a Planned, a Failed and an Aborted record and a
+//! head with and without an open restore round-trip through the record codec byte for byte. DENY: each v1 rule refused
+//! by `encode_body` (and so by every writer). Self-key: a record naming another restore, or a head under another
+//! namespace's id, is not the key it is stored under.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use super::*;
+use crate::authority::{NamespaceKey as _, Record, RestoreHeadKey, RestoreRecordKey};
+use crate::records::publication::{decode_body, encode_body};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, RestoreId, TenantId};
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+fn planned() -> RestoreRecord {
+    RestoreRecord {
+        restore_id: vec![0xD6; 16],
+        operation_id: Vec::new(),
+        policy_id: vec![0xB1; 16],
+        dest_id: vec![0xD1; 16],
+        repository_id: vec![0xB2; 16],
+        selector: Some(RestoreSelectorBody {
+            kind: SELECTOR_SEQ,
+            requested_seq: 3,
+        }),
+        resolved_seq: 3,
+        allow_unsealed: false,
+        target_mode: TARGET_REPLACE,
+        scope: SCOPE_NAMESPACE,
+        trust_anchor_spki: vec![0x30; 91],
+        trust_anchor_sha256: vec![0xA5; 32],
+        checkpoint_id: vec![0xC4; 16],
+        manifest_digest: vec![0xD9; 32],
+        base_seq: 3,
+        plan_digest: vec![0x9D; 32],
+        stage_generation: 0,
+        state: RestoreRecordState::Planned as i32,
+        failure_code: String::new(),
+        dependencies: Some(RestoreDependenciesBody::default()),
+        requested_by: vec![0x5A; 16],
+    }
+}
+
+fn failed() -> RestoreRecord {
+    RestoreRecord {
+        selector: Some(RestoreSelectorBody {
+            kind: SELECTOR_LATEST,
+            requested_seq: 0,
+        }),
+        checkpoint_id: Vec::new(),
+        manifest_digest: Vec::new(),
+        plan_digest: Vec::new(),
+        base_seq: 0,
+        state: RestoreRecordState::Failed as i32,
+        failure_code: "BAK_SCHEMA_UNSUPPORTED".into(),
+        dependencies: Some(RestoreDependenciesBody {
+            unsupported_schemas: vec!["checkpoint kind incremental".into()],
+            ..RestoreDependenciesBody::default()
+        }),
+        ..planned()
+    }
+}
+
+/// Encodes `r` through the record codec and decodes it back.
+fn round_trip<R: Record + PartialEq + core::fmt::Debug>(r: &R) {
+    let mut body = Vec::new();
+    r.encode_body(&mut body).unwrap();
+    let back = R::decode_body(&body, RESTORE_SCHEMA_VERSION).unwrap();
+    assert_eq!(&back, r);
+    let mut again = Vec::new();
+    back.encode_body(&mut again).unwrap();
+    assert_eq!(again, body, "one encoding per body");
+}
+
+#[test]
+fn t41_restore_record_round_trips() {
+    assert_eq!(
+        (
+            <RestoreRecord as Record>::SCHEMA_ID,
+            <RestoreHead as Record>::SCHEMA_ID
+        ),
+        (0x034F, 0x0350)
+    );
+    round_trip(&planned());
+    round_trip(&failed());
+    let aborted = RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        ..planned()
+    };
+    round_trip(&aborted);
+    round_trip(&RestoreHead { open: None });
+    round_trip(&RestoreHead {
+        open: Some(vec![0xD6; 16]),
+    });
+    // the generic body codec agrees, and a newer schema version is refused, never read
+    assert_eq!(
+        decode_body::<RestoreRecord>(&encode_body(&planned()).unwrap()).unwrap(),
+        planned()
+    );
+    let mut body = Vec::new();
+    planned().encode_body(&mut body).unwrap();
+    assert!(RestoreRecord::decode_body(&body, 2).is_err());
+    // SEAM-03 INV-MD-38: a reserved field (22, protection_outcome) is never stripped: the body is refused
+    let mut reserved = body.clone();
+    reserved.extend_from_slice(&[0xB0, 0x01, 0x01]);
+    assert!(RestoreRecord::decode_body(&reserved, 1).is_err());
+}
+
+#[test]
+fn t41_restore_record_v1_rules_are_refused() {
+    let p = planned;
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "zero restore_id",
+            RestoreRecord {
+                restore_id: vec![0; 16],
+                ..p()
+            },
+        ),
+        (
+            "short policy_id",
+            RestoreRecord {
+                policy_id: vec![1; 15],
+                ..p()
+            },
+        ),
+        (
+            "operation_id set",
+            RestoreRecord {
+                operation_id: vec![1; 16],
+                ..p()
+            },
+        ),
+        (
+            "no selector",
+            RestoreRecord {
+                selector: None,
+                ..p()
+            },
+        ),
+        (
+            "latest with a seq",
+            RestoreRecord {
+                selector: Some(RestoreSelectorBody {
+                    kind: SELECTOR_LATEST,
+                    requested_seq: 2,
+                }),
+                ..p()
+            },
+        ),
+        (
+            "unknown selector",
+            RestoreRecord {
+                selector: Some(RestoreSelectorBody {
+                    kind: 3,
+                    requested_seq: 0,
+                }),
+                ..p()
+            },
+        ),
+        (
+            "resolved 0",
+            RestoreRecord {
+                resolved_seq: 0,
+                ..p()
+            },
+        ),
+        (
+            "unsealed",
+            RestoreRecord {
+                allow_unsealed: true,
+                ..p()
+            },
+        ),
+        (
+            "mode 3",
+            RestoreRecord {
+                target_mode: 3,
+                ..p()
+            },
+        ),
+        ("bucket scope", RestoreRecord { scope: 2, ..p() }),
+        (
+            "no anchor",
+            RestoreRecord {
+                trust_anchor_spki: Vec::new(),
+                ..p()
+            },
+        ),
+        (
+            "long anchor",
+            RestoreRecord {
+                trust_anchor_spki: vec![0x30; MAX_ANCHOR_LEN + 1],
+                ..p()
+            },
+        ),
+        (
+            "anchor digest 31",
+            RestoreRecord {
+                trust_anchor_sha256: vec![1; 31],
+                ..p()
+            },
+        ),
+        (
+            "staged generation",
+            RestoreRecord {
+                stage_generation: 1,
+                ..p()
+            },
+        ),
+        (
+            "Planning (never durable in v1)",
+            RestoreRecord {
+                state: RestoreRecordState::Planning as i32,
+                ..p()
+            },
+        ),
+        (
+            "Validated (a later slice's)",
+            RestoreRecord {
+                state: RestoreRecordState::Validated as i32,
+                ..p()
+            },
+        ),
+        ("state 0", RestoreRecord { state: 0, ..p() }),
+        (
+            "planned without ck",
+            RestoreRecord {
+                checkpoint_id: Vec::new(),
+                ..p()
+            },
+        ),
+        (
+            "planned without digest",
+            RestoreRecord {
+                plan_digest: Vec::new(),
+                ..p()
+            },
+        ),
+        ("planned not Full", RestoreRecord { base_seq: 2, ..p() }),
+        (
+            "planned with a code",
+            RestoreRecord {
+                failure_code: "BAK_X".into(),
+                ..p()
+            },
+        ),
+        (
+            "failed without a code",
+            RestoreRecord {
+                failure_code: String::new(),
+                ..failed()
+            },
+        ),
+        (
+            "failed lowercase code",
+            RestoreRecord {
+                failure_code: "bak_x".into(),
+                ..failed()
+            },
+        ),
+        (
+            "no dependencies",
+            RestoreRecord {
+                dependencies: None,
+                ..p()
+            },
+        ),
+        (
+            "empty dependency",
+            RestoreRecord {
+                dependencies: Some(RestoreDependenciesBody {
+                    missing_keys: vec![String::new()],
+                    ..RestoreDependenciesBody::default()
+                }),
+                ..p()
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+    assert!(
+        encode_body(&RestoreHead {
+            open: Some(vec![0; 16])
+        })
+        .is_err()
+    );
+    assert!(
+        encode_body(&RestoreHead {
+            open: Some(vec![1; 15])
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn t41_restore_head_under_another_namespace_is_refused() {
+    let (a, b) = (ns(2), ns(3));
+    // SEAM-24 INV-BAK-12: a namespace's head is stored under its own id only
+    let own = RestoreHeadKey {
+        namespace: a.namespace,
+    }
+    .encode_in(&a)
+    .unwrap();
+    let head = RestoreHead {
+        open: Some(vec![0xD6; 16]),
+    };
+    assert_eq!(head.self_key_in(&a).unwrap(), Some(own.clone()));
+    // a head row under namespace B's id inside namespace A is not A's head (CP-019's read refuses it)
+    let foreign = RestoreHeadKey {
+        namespace: b.namespace,
+    }
+    .encode_in(&a)
+    .unwrap();
+    assert_ne!(head.self_key_in(&a).unwrap(), Some(foreign));
+    // SEAM-03 INV-MD-38: a record naming another restore than its key is refused the same way
+    let key = RestoreRecordKey {
+        restore: RestoreId::from_bytes([0xD6; 16]).unwrap(),
+    }
+    .encode_in(&a)
+    .unwrap();
+    let mut r = planned();
+    assert_eq!(r.self_key_in(&a).unwrap(), Some(key.clone()));
+    r.restore_id = vec![0xD7; 16];
+    assert_ne!(r.self_key_in(&a).unwrap(), Some(key));
+}

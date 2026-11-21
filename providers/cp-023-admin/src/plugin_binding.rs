@@ -28,6 +28,10 @@
 //! that carries its `If-Match` (required: `ERR_PRECONDITION_REQUIRED` without it) and forwards
 //! `metadata.plugin_bindings.config.update`; [`config_get`] serves `GET …/config`, a read with no key, forwarding
 //! `metadata.plugin_bindings.config.get`. Settings, schema and values are CP-019's and storage's to judge.
+//!
+//! S2.9 G3: [`config_options`] serves `POST …/config-options/{field_id}/queries`, a read like [`config_get`] whose field
+//! 6 names the binding then the field, forwarding `metadata.plugin_bindings.config_options.query` with the body
+//! verbatim; the field's choices are storage's to resolve.
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
@@ -171,6 +175,13 @@ pub const CONFIG_GET_OPERATION: &str = "namespaces.buckets.plugin_bindings.confi
 pub const CONFIG_UPDATE_OPERATION: &str = "namespaces.buckets.plugin_bindings.config.update";
 /// (S2.7 task 3 slice 4) The inner operation CP-019 serves for the config read.
 pub const INNER_CONFIG_GET: &str = "metadata.plugin_bindings.config.get";
+/// (S2.9 G3) The config options query's operation (SEAM-17 registry row).
+pub const CONFIG_OPTIONS_OPERATION: &str =
+    "namespaces.buckets.plugin_bindings.config_options.query";
+/// (S2.9 G3) The inner operation storage serves for the config options query.
+pub const INNER_CONFIG_OPTIONS: &str = "metadata.plugin_bindings.config_options.query";
+/// (S2.9 G3) The options route's second path parameter, as the agent names it in field 6.
+pub const FIELD_ID: &str = "field_id";
 
 /// Which of the binding's keyed routes a dispatch is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +473,90 @@ pub fn config_get(request: &DispatchRequest, forward: &dyn MetadataForward) -> D
         Forwarded::Answered(r) => r,
         // a read wrote nothing whatever became of it: retry
         Forwarded::NotSent | Forwarded::Unknown => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id),
+    }
+}
+
+/// (S2.9 G3) Handles the owner's `POST …/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries`, a read,
+/// as [`config_get`] handles the config read: the chain is `[tenant, namespace, bucket]` and the dispatch carries fields
+/// 3, 4 and 14 (malformed otherwise), field 6 names the binding then the field (a malformed or missing binding, or no
+/// field, is the concealed not-found), the caller is a principal of the target's own tenant (anyone else is the
+/// concealed not-found), no `If-Match` (412). The inner `metadata.plugin_bindings.config_options.query` carries fields 4
+/// and 14, no field 9, the binding's canonical text and the field as sent (storage checks its bounds and the pinned
+/// descriptor), and the body verbatim; nothing is forwarded for a refusal. Storage's answer passes through (a read
+/// carries no ETag); a read wrote nothing, so an unanswered forward is `ERR_DEPENDENCY_UNAVAILABLE`.
+pub fn config_options(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request refuses it first; never reached
+        return DispatchResponse {
+            status: 400,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+    };
+    let (Some(target), Some(principal)) = (target_of(&request.target_chain), reader_of(request))
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket, and a malformed ID names no binding
+    let named = match request.path_params.as_slice() {
+        [b, f] if f.name == FIELD_ID && !f.value.is_empty() => {
+            binding_of(std::slice::from_ref(b)).map(|bd| (bd, f.value.clone()))
+        }
+        _ => None,
+    };
+    let Some((binding, field)) = named else {
+        tracing::info!(
+            "cp-023: binding config options refused: field 6 names no well-formed plugin binding and field"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    };
+    // SEAM-14 INV-AUZ-62: only a principal of the bucket's own tenant can own it; anyone else sees an absent binding
+    let home = matches!(
+        principal.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == target.0
+    );
+    if !home {
+        tracing::info!(
+            "cp-023: binding config options refused: the caller is not of the bucket's tenant"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    if request.if_match.is_some() {
+        return refuse(err::ERR_REVISION_CONFLICT, &id);
+    }
+    let inner = DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: INNER_CONFIG_OPTIONS.to_owned(),
+        target_chain: request.target_chain.clone(),
+        path_params: vec![
+            PathParam {
+                name: PLUGIN_BINDING_ID.to_owned(),
+                value: binding.to_text(),
+            },
+            PathParam {
+                name: FIELD_ID.to_owned(),
+                value: field,
+            },
+        ],
+        principal: request.principal.clone(),
+        if_match: None,
+        idempotency: None,
+        body: request.body.clone(),
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) => r,
+        // a read wrote nothing whatever became of it: retry
+        Forwarded::NotSent | Forwarded::Unknown => {
+            tracing::warn!("cp-023: binding config options not answered; nothing was written");
+            refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
+        }
     }
 }
 
@@ -1042,5 +1137,114 @@ mod tests {
         req.if_match = Some(2);
         let a = change(&req, &foreign, Verb::ConfigUpdate);
         assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"));
+    }
+
+    /// (S2.9 G3) The options query as the agent dispatches it: the bucket chain, the binding then `field` as field 6,
+    /// fields 3, 4 and 14, no key, `body`.
+    fn options_request(home: [u8; 16], tenant: [u8; 16], field: &str) -> DispatchRequest {
+        let mut r = get_request(home, tenant);
+        r.operation = CONFIG_OPTIONS_OPERATION.into();
+        r.path_params.push(param(FIELD_ID, field));
+        r.body = br#"{"search":"obs","page_size":20}"#.to_vec();
+        r
+    }
+
+    fn options_page() -> DispatchResponse {
+        DispatchResponse {
+            status: 200,
+            body: br#"{"next_cursor":null,"options":[{"available":true,"label":"Enforce","value":"enforce"}]}"#
+                .to_vec(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        }
+    }
+
+    /// S2.9 G3, ALLOW (tenancy): the owner's options query is forwarded once as
+    /// `metadata.plugin_bindings.config_options.query` with the bucket chain, the binding's canonical text then the
+    /// field as field 6, fields 4 and 14, no key, no If-Match and the body verbatim, and storage's 200 page is answered
+    /// as it is; a refusal passes through.
+    #[test]
+    fn s29_g3_the_owners_options_query_is_forwarded_and_answered() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(options_page()),
+        };
+        let request = options_request(TENANT, TENANT, "mode");
+        let r = config_options(&request, &fwd);
+        assert_eq!(r, options_page(), "{:?}", code_of(&r));
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, INNER_CONFIG_OPTIONS);
+        assert_eq!(sent[0].target_chain, chain(TENANT));
+        assert_eq!(
+            sent[0].path_params,
+            [param(PLUGIN_BINDING_ID, &bd()), param(FIELD_ID, "mode")]
+        );
+        assert!(sent[0].idempotency.is_none() && sent[0].if_match.is_none());
+        assert!(sent[0].authority.is_none());
+        assert_eq!(sent[0].body, request.body);
+        assert_eq!(sent[0].principal, request.principal);
+        assert_eq!(
+            sent[0].principal_state_generation,
+            request.principal_state_generation
+        );
+        drop(sent);
+        // storage's refusal passes through
+        let refusal = DispatchResponse {
+            status: 503,
+            body: br#"{"code":"dependency_unavailable"}"#.to_vec(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+        let refused = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(refusal.clone()),
+        };
+        assert_eq!(config_options(&request, &refused), refusal);
+        // an unanswered read wrote nothing: retry
+        let silent = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: None,
+        };
+        assert_eq!(config_options(&request, &silent).status, 503);
+    }
+
+    /// S2.9 G3, DENY (tenancy): another tenant's principal and a system principal, field 6 naming no well-formed binding
+    /// or no field, are the one concealed 404; an If-Match is 412; a missing field 14 or another chain is malformed.
+    /// Nothing is forwarded for any of them.
+    #[test]
+    fn s29_g3_options_queries_refuse_other_tenants_and_bad_params_unforwarded() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(options_page()),
+        };
+        for home in [OTHER_TENANT, [0; 16]] {
+            let a = config_options(&options_request(home, TENANT, "mode"), &fwd);
+            assert_eq!((a.status, code_of(&a).as_deref()), (404, Some("not_found")));
+        }
+        for params in [
+            vec![param(PLUGIN_BINDING_ID, &bd())],
+            vec![param(PLUGIN_BINDING_ID, &bd()), param(FIELD_ID, "")],
+            vec![param(PLUGIN_BINDING_ID, &bd()), param("field", "mode")],
+            vec![param(FIELD_ID, "mode"), param(PLUGIN_BINDING_ID, &bd())],
+            vec![
+                param(PLUGIN_BINDING_ID, &bd().replacen("bd_", "cb_", 1)),
+                param(FIELD_ID, "mode"),
+            ],
+        ] {
+            let mut r = options_request(TENANT, TENANT, "mode");
+            r.path_params = params;
+            assert_eq!(config_options(&r, &fwd).status, 404, "{:?}", r.path_params);
+        }
+        let mut r = options_request(TENANT, TENANT, "mode");
+        r.if_match = Some(3);
+        assert_eq!(config_options(&r, &fwd).status, 412);
+        let mut r = options_request(TENANT, TENANT, "mode");
+        r.principal_state_generation = 0;
+        assert_eq!(config_options(&r, &fwd).status, 400);
+        let mut r = options_request(TENANT, TENANT, "mode");
+        r.target_chain.pop();
+        assert_eq!(config_options(&r, &fwd).status, 400);
+        assert!(fwd.sent.borrow().is_empty());
     }
 }
