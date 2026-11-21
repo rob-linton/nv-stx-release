@@ -77,6 +77,14 @@
 //!   included) `AUZ_DENIED` with nothing sent. Storage decides `mgmt:tenants.create` (super administrators only) on the
 //!   System rows CP-019 locks in the create's own transaction, where the tenant and its root are written with its T2
 //!   event; the agent asks no evaluate first.
+//! - **(S3.6 slice 1b) The tenant namespace create.** `tenants.namespaces.create`
+//!   (`POST /v1/tenants/{tenant_id}/namespaces`, also [`is_system_grant_row`]) is built the same way
+//!   (`Acting::SystemGrant`, field 9 bound to the system actor, no evaluate first: CP-019 decides
+//!   `mgmt:tenants.namespaces.create` on the System rows it locks in the create's own transaction), except its target:
+//!   the path parameters must be exactly `tenant_id`, whose text must parse as a `tn_` ID and round-trip to the very
+//!   text sent (anything else is the concealed not-found with nothing sent), and the chain is `[Tenant(the path's
+//!   tenant)]`, never a body value. A tenant-home principal (its own tenant or another) is `AUZ_DENIED` with nothing
+//!   sent, before the path is read.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
@@ -214,12 +222,16 @@ pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.cr
 /// `POST /v1/tenants` (CP-023's `tenant_create::OPERATION`): a super administrator's tenant create (S3.6 slice 1a).
 pub(crate) const OP_TENANTS_CREATE: &str = "tenants.create";
 
+/// `POST /v1/tenants/{tenant_id}/namespaces` (CP-023's `tenant_namespace_create::OPERATION`): a super administrator's
+/// namespace create in the path's tenant (S3.6 slice 1b).
+pub(crate) const OP_TENANTS_NAMESPACES_CREATE: &str = "tenants.namespaces.create";
+
 /// Whether `row` is a System row a system principal writes and CP-019 alone decides (module docs, "The System
-/// super-admin grant" and "The tenant create").
+/// super-admin grant", "The tenant create" and "The tenant namespace create").
 pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
     matches!(
         row.operation.0,
-        OP_SYSTEM_ROLE_BINDINGS_CREATE | OP_TENANTS_CREATE
+        OP_SYSTEM_ROLE_BINDINGS_CREATE | OP_TENANTS_CREATE | OP_TENANTS_NAMESPACES_CREATE
     )
 }
 

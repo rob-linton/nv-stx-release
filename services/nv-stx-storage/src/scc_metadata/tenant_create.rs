@@ -94,8 +94,8 @@ fn system_scope() -> nv_stx_telemetry::audit::proto::TelemetryScope {
     }
 }
 
-/// The system's T2 administrative stream: partition 0 of its System scope (SEAM-18 §3.7).
-fn system_t2_stream() -> nv_stx_telemetry::audit::proto::AuditStreamRef {
+/// The system's T2 administrative stream: partition 0 of its System scope (SEAM-18 §3.7); the namespace create's too.
+pub(super) fn system_t2_stream() -> nv_stx_telemetry::audit::proto::AuditStreamRef {
     use nv_stx_telemetry::audit::proto;
     proto::AuditStreamRef {
         scope: Some(system_scope()),
@@ -221,7 +221,7 @@ impl CreateEvent {
     }
 }
 
-fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
         .unwrap_or(DispatchResponse {

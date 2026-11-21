@@ -111,7 +111,8 @@ bootstrap-mint = ["object"]
 # the sealed grant one CP-023-forwarded `metadata.tenant.create` writes under. The storage marker admits TenantKind
 # under this feature too; its draw fn is not the bootstrap funnel's. Granted to nv-stx-storage alone in SEAM-01
 # `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses any other enabler, draw site
-# and caller
+# and caller. (S3.6 slice 1b, nv-stx's Q1 YES) The same funnel draws a later NamespaceId 0x0002, in its own draw fn, for
+# one forwarded `metadata.tenant.namespace.create`; the storage marker admits NamespaceKind under this feature too
 tenant-create-mint = ["object"]
 
 [dependencies]

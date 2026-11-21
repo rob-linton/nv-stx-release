@@ -379,6 +379,15 @@ const TENANT_CREATE_FUNNEL_FNS: [&str; 1] = ["mint_tenant_create_grant"];
 /// `(package, file)` of its one product caller: storage's `metadata.tenant.create` handler.
 const TENANT_CREATE_CALLERS: &[(&str, &str)] =
     &[("nv-stx-storage", "src/scc_metadata/tenant_create.rs")];
+/// (S3.6 slice 1b, nv-stx's SEAM-02 Q1 YES) The tenant-create funnel's one NamespaceId draw function: the only place in
+/// [`TENANT_CREATE_FUNNEL`] that may draw a NamespaceKind, and it never draws a TenantKind (one draw fn per kind, never
+/// shared with the tenant draw or the bootstrap funnel).
+const NAMESPACE_CREATE_DRAW_FN: &str = "draw_namespace";
+/// The funnel's namespace-create public function: the grant mint that draws the namespace.
+const NAMESPACE_CREATE_FUNNEL_FNS: [&str; 1] = ["mint_namespace_create_grant"];
+/// `(package, file)` of its one product caller: storage's `metadata.tenant.namespace.create` handler.
+const NAMESPACE_CREATE_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/namespace_create.rs")];
 /// S4.18 B3a (nv-stx's condition 2, 15 November 2026): the kernel feature of the backup read mint, granted to
 /// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`] (S4.18 F1,
 /// nv-stx's ruling of 21 November 2026: `backup-loopback`, which `dev-gate` implies; a check-layers row under the grant
@@ -5047,6 +5056,10 @@ fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec
 /// (S3.6 slice 1a, nv-stx's Q1 ruling) The kernel's [`TENANT_CREATE_FUNNEL`] may draw the TenantKind, never the
 /// NamespaceKind (every other rule above holds there too), and its [`TENANT_CREATE_FUNNEL_FNS`] are named in product code
 /// only by [`TENANT_CREATE_CALLERS`].
+///
+/// (S3.6 slice 1b, nv-stx's Q1 YES) The funnel may also draw the NamespaceKind, but only inside its one
+/// [`NAMESPACE_CREATE_DRAW_FN`], which never draws a TenantKind; its [`NAMESPACE_CREATE_FUNNEL_FNS`] are named in product
+/// code only by [`NAMESPACE_CREATE_CALLERS`].
 fn bootstrap_pair_violations(
     pkg: &str,
     rel: &str,
@@ -5058,14 +5071,14 @@ fn bootstrap_pair_violations(
     if pkg == KERNEL && rel == BOOTSTRAP_FUNNEL {
         return v;
     }
-    // SEAM-02 INV-DM-32: (S3.6 slice 1a) the tenant-create funnel draws a tenant, never a namespace
+    // SEAM-02 INV-DM-32: (S3.6 slice 1a) the tenant-create funnel draws a tenant, and (S3.6 slice 1b) a namespace in
+    // its one namespace draw fn only (checked below)
     let tenant_funnel = pkg == KERNEL && rel == TENANT_CREATE_FUNNEL;
-    let refused: &[&str] = if tenant_funnel {
-        &["NamespaceKind"]
-    } else {
-        &BOOTSTRAP_KINDS
-    };
+    let refused: &[&str] = if tenant_funnel { &[] } else { &BOOTSTRAP_KINDS };
     let code = scan_code(text);
+    if tenant_funnel {
+        v.extend(funnel_draw_fn_violations(rel, &code));
+    }
     if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
         for m in re.find_iter(&code) {
             let named = turbofish_at(&code, m.end()).is_some_and(|args| {
@@ -5106,7 +5119,80 @@ fn bootstrap_pair_violations(
     if !tenant_funnel && !TENANT_CREATE_CALLERS.contains(&(pkg, rel)) {
         names(&TENANT_CREATE_FUNNEL_FNS, "S3.6 slice 1a");
     }
+    if !tenant_funnel && !NAMESPACE_CREATE_CALLERS.contains(&(pkg, rel)) {
+        names(&NAMESPACE_CREATE_FUNNEL_FNS, "S3.6 slice 1b");
+    }
     v
+}
+
+/// (S3.6 slice 1b) In the tenant-create funnel's scanned `code`: an `ids::mint` naming the NamespaceKind outside the
+/// body of [`NAMESPACE_CREATE_DRAW_FN`], and one naming the TenantKind inside it (one draw fn per kind; a missing or
+/// second namespace draw fn leaves every namespace draw outside a span, so it fails closed).
+fn funnel_draw_fn_violations(rel: &str, code: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let span = fn_body_spans(code, NAMESPACE_CREATE_DRAW_FN);
+    let one = match span.as_slice() {
+        [s] => Some(*s),
+        _ => None,
+    };
+    let inside = |at: usize| one.is_some_and(|(s, e)| s <= at && at <= e);
+    let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") else {
+        return v;
+    };
+    for m in re.find_iter(code) {
+        let Some(args) = turbofish_at(code, m.end()) else {
+            continue;
+        };
+        let names = |k: &str| args.iter().any(|a| last_segment(a) == Some(k));
+        if names("NamespaceKind") && !inside(m.start()) {
+            v.push(format!(
+                "{KERNEL} {rel} draws a NamespaceKind outside its one {NAMESPACE_CREATE_DRAW_FN} (S3.6 slice 1b, \
+                 INV-DM-32)"
+            ));
+        }
+        if names("TenantKind") && inside(m.start()) {
+            v.push(format!(
+                "{KERNEL} {rel} draws a TenantKind inside {NAMESPACE_CREATE_DRAW_FN} (S3.6 slice 1b, INV-DM-32)"
+            ));
+        }
+    }
+    v
+}
+
+/// The `(open, close)` brace offsets of every `fn name` body in scanned `code` (a declaration without a body has none).
+fn fn_body_spans(code: &str, name: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(&format!(r"\bfn\s+{name}\b")) else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for m in re.find_iter(code) {
+        let Some(open) = b[m.end()..]
+            .iter()
+            .position(|&c| c == b'{' || c == b';')
+            .map(|p| m.end() + p)
+        else {
+            continue;
+        };
+        if b[open] != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        out.push((open, k));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// (9b-2, #1769 review M1) In the kernel outside the funnel and in nv-stx-storage, whose marker admits the pair under
@@ -9086,11 +9172,11 @@ mod tests {
         assert!(
             bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, draw, false, &l).is_empty()
         );
-        // DENY: the funnel never draws a namespace (the draw and its turbofish both refused)
+        // DENY: the funnel never draws a namespace in its tenant draw (S3.6 slice 1b: only in its namespace draw fn)
         let ns = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); }";
         assert_eq!(
             bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, ns, false, &l).len(),
-            2
+            1
         );
         // DENY (the XO's test): a TenantKind or NamespaceKind mint outside the two funnels still fails, in the kernel
         // and in storage, product and test code alike
@@ -9154,6 +9240,99 @@ mod tests {
                 TENANT_CREATE_MINT_GRANTEE,
                 "src/scc_metadata/tenant_create.rs",
                 boot,
+                false,
+                &l
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// S3.6 slice 1b (nv-stx's SEAM-02 Q1 YES): the tenant-create funnel draws a NamespaceKind only in its one
+    /// `draw_namespace`, which never draws a TenantKind; a NamespaceKind draw anywhere else (the kernel outside the
+    /// funnels, storage's handlers, tests) still fails; only storage's namespace-create handler names the namespace mint,
+    /// and the tenant-create handler does not.
+    #[test]
+    fn s36b_the_namespace_draw_has_one_fn_and_one_caller() {
+        let l = layers();
+        // ALLOW: the funnel's tenant draw and its one namespace draw fn
+        let ok = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, TenantKind>(e); } \
+                  fn draw_namespace(e: &mut E) -> R { ids::mint::<Storage, NamespaceKind>(e) }";
+        let v = bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, ok, false, &l);
+        assert!(v.is_empty(), "{v:?}");
+        // DENY: a tenant draw inside the namespace draw fn; a namespace draw in a second fn of that name (two spans,
+        // so none is the one fn); a namespace draw in another fn
+        for (src, n) in [
+            (
+                "fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, TenantKind>(e); let _ = ids::mint::<Storage, NamespaceKind>(e); }",
+                1,
+            ),
+            (
+                "fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); } \
+                 mod m { fn draw_namespace(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); } }",
+                2,
+            ),
+            (
+                "fn other(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); }",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, src, false, &l).len(),
+                n,
+                "{src}"
+            );
+        }
+        // DENY: the funnel stays closed: a NamespaceKind draw in the kernel elsewhere and in storage's new handler
+        let namespace =
+            "fn f(e: &mut E) { let _ = nv_stx_kernel::ids::mint::<Storage, NamespaceKind>(e); }";
+        for (pkg, rel) in [
+            (KERNEL, "src/authority.rs"),
+            (
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+            ),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(pkg, rel, namespace, false, &l).len(),
+                2,
+                "{pkg} {rel}"
+            );
+        }
+        // the namespace mint: named by storage's namespace handler only; the tenant handler is refused, a test is not
+        let call = "fn g() { let _ = nv_stx_kernel::tenant_create::mint_namespace_create_grant(a, b, t, &mut e, d); }";
+        assert!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+                call,
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                call,
+                false,
+                &l
+            )
+            .len(),
+            1
+        );
+        assert!(
+            bootstrap_pair_violations(TENANT_CREATE_MINT_GRANTEE, "tests/t.rs", call, true, &l)
+                .is_empty()
+        );
+        // and the tenant mint stays refused in the namespace handler
+        let tenant = "fn g() { let _ = mint_tenant_create_grant(a, b, &mut e, d); }";
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/namespace_create.rs",
+                tenant,
                 false,
                 &l
             )

@@ -4228,6 +4228,31 @@
         "required": ["tenants"],
         "type": "object"
       },
+      "TenantNamespaceCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/namespaces (S3.6 slice 1b, API-B14; SEAM-03 NamespaceOwnership 0x02 and NamespaceNameIndex 0x2E): the new namespace's name, the SEAM-02 §3.3 NamespaceName (the TenantName rule: lowercase, never folded), unique within the tenant. The tenant is the path's only (a body naming a tenant is refused); the namespace ID is drawn by the storage kernel, never by the client",
+        "properties": {
+          "name": {
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      },
+      "TenantNamespaceCreated": {
+        "additionalProperties": false,
+        "description": "A namespace as created (S3.6 slice 1b, API-B14): its ID, the ID of the tenant that owns it (the path's) and its name",
+        "properties": {
+          "name": { "maxLength": 63, "minLength": 1, "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "tenant_id", "name"],
+        "type": "object"
+      },
       "TenantUserCreate": {
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
@@ -10481,7 +10506,54 @@
           "required": true,
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
-      ]
+      ],
+      "post": {
+        "operationId": "tenants.namespaces.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantNamespaceCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantNamespaceCreated" } }
+            },
+            "description": "The namespace as created: its ID, its tenant's ID and its name"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a namespace in a tenant (S3.6 slice 1b, EN-D2-07; SEAM-03 NamespaceOwnership 0x02, NamespaceNameIndex 0x2E; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, any tenant's root included, is 403. A super administrator only (mgmt:tenants.namespaces.create through an Active System-scope system.super-admin binding), decided inside the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create. The tenant comes from the path only: a body naming a tenant is refused 422, and an unknown tenant is the concealed 404. The namespace ID is drawn by the storage kernel, never taken from the request; the body names only the namespace's name (SEAM-02 NamespaceName), which is unique within the tenant (a taken name is 409); the same name may exist in another tenant. NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 administrative audit event (mgt.tenant.namespace_created) commit together, or nothing does. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.namespaces.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/plugin-installations": {
       "get": {
