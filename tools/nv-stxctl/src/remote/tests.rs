@@ -1728,6 +1728,49 @@ fn cli_calls_resolve_to_their_operations() {
             "trust update",
             client.trust_update_head(7, key, None, 2).unwrap(),
         ),
+        // S2.19 slice C18: the tenant user's create, the namespace's key reads and the racks fast-session ticket
+        (
+            "user create",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user create --tenant {} --namespace {} --secret-out /s.out",
+                    tenant_text(),
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "namespace keys list",
+            get(Command::KeyList {
+                namespace: namespace_text(),
+            }),
+        ),
+        (
+            "namespace keys show",
+            get(Command::KeyShow {
+                namespace: namespace_text(),
+                key_id: "ky_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        ("racks sessions create", {
+            let c = Command::RacksSessionCreate {
+                namespace: namespace_text(),
+                publisher: None,
+                ticket_out: PathBuf::from("/t.out"),
+            };
+            let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+            client
+                .route_head_tagged(
+                    method,
+                    &path,
+                    if_match.as_deref(),
+                    None,
+                    body.as_ref().map(Vec::len),
+                )
+                .unwrap()
+        }),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
