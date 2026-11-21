@@ -200,6 +200,9 @@
         "Tenant users (S3.6 slice 2, EN-D2-07): POST /v1/tenants/{tenant_id}/users creates a user and its first S3 key in a namespace of the tenant, for a system-home super administrator only (the tenant administrator's grant is deferred); the secret once, a replay with secret null;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, no binding, another tenant's namespace, an inactive one, no sealing key, initial_s3_credential not true;",
         "allow: the created key resolves through LookupCredential, and the replay.",
+        "Tenant user S3 keys (S3.6 slice 3): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials adds one S3 key to an existing user in a namespace it is an Active member of, for a system-home super administrator only (the tenant administrator's, namespace.admin's and the user's own grants are deferred); the secret once, a replay with secret null;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller on an absent user (the deny, not 404), a user of another tenant, an inactive member, a user absent from the namespace, another tenant's namespace, an access key or credential ID collision, no sealing key, an extra body field, the user create's Idempotency-Key;",
+        "allow: the super administrator's add, and the replay.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -211,7 +214,8 @@
         "system.accounts.create",
         "system.accounts.disable",
         "system.accounts.list",
-        "tenants.users.create"
+        "tenants.users.create",
+        "tenants.users.s3_credentials.create"
       ],
       "owner": {
         "provider": null,
@@ -899,13 +903,19 @@
         "The feature stays planned (a ProductDispatch row never makes its feature implemented;",
         "the served document omits it) until CP-005's create handler and a bed run land.",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id} (namespaces.backup_policies.get, S4.18 B5): CP-005 forwards storage's owner-checked metadata.backup_policy.get and answers the public fields only.",
+        "POST /v1/namespaces/{namespace_id}/backups and GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id} (namespaces.backups.create, .get, S4.18 T2-1d-3b): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.backup.open (storage opens the ticket and starts the build on the recovery session) and metadata.backup.get.",
+        "Backups cover inline, unencrypted namespaces;",
+        "others are refused until slice e.",
         "Planned: list, update, delete, pause, resume, status;",
-        "backups and restores."
+        "backup listing and restores."
       ],
       "operations": [
         "namespaces.backup_policies.create",
         "namespaces.backup_policies.get",
-        "namespaces.backup_policies.verify"
+        "namespaces.backup_policies.verify",
+        "namespaces.backups.create",
+        "namespaces.backups.get"
       ],
       "requirement_refs": [
         "COV API-B21",
@@ -923,9 +933,11 @@
         "s418_b4_only_cp005_names_the_backup_policy_create",
         "s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin",
         "s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only",
+        "s418_t21d3b_an_inner_backup_operation_is_relayed_only_inside_its_own_route",
         "the_backup_policy_create_row_is_a_cluster_backup_dispatch",
         "the_backup_policy_get_row_is_a_cluster_backup_read",
-        "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch"
+        "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch",
+        "the_backups_rows_are_cluster_backup_dispatches"
       ],
       "title": "backup and coherent recovery checkpoints"
     },

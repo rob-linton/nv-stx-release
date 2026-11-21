@@ -860,6 +860,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     member_lease: (Option<[u8; 16]>, u32, u32),
     /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
     release_after_ms: u64,
+    /// q163 = B: `membership.unblock_after_ms` (checked at load: `super::membership::check_unblock_after`).
+    unblock_after_ms: u64,
     /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
@@ -1187,6 +1189,7 @@ impl<S: ExecSource> ExecHost<S> {
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            unblock_after_ms: super::membership::DEFAULT_UNBLOCK_AFTER_MS,
             product_membership: false,
             product_holders: Vec::new(),
             #[cfg(test)]
@@ -1493,6 +1496,12 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// q163 = B: `membership.unblock_after_ms`, the unblock observer's timeout (checked at load; default 24 h).
+    pub(crate) fn with_unblock_after(mut self, ms: u64) -> Self {
+        self.unblock_after_ms = ms;
+        self
+    }
+
     /// S6.23 M9-1: the product start read a ClusterMembership record naming this node (`declared`): this host fences
     /// its commits before its replay and runs the writer lease and the join after it (no window). Only with one-sync
     /// on (a `bench`); `false` changes nothing.
@@ -1783,21 +1792,28 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
+        let membership: Arc<dyn super::membership::MembershipPort> = Arc::new(MdMembership {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+            // q150 P3-3: the release list (activity and release read the same one), never the seed's
+            namespaces: release.to_vec(),
+            product: self.product_membership,
+            floor: std::sync::OnceLock::new(),
+        });
+        // q162 C2: a windowless process lists its buckets through the same port before its one-sync acks
+        if let Some(w) = bench.windowless() {
+            w.list.set_port(Arc::clone(&membership));
+        }
         let join = Join {
-            port: Arc::new(MdMembership {
-                meta: self.meta.clone(),
-                rt: self.rt.clone(),
-                // q150 P3-3: the release list (activity and release read the same one), never the seed's
-                namespaces: release.to_vec(),
-                product: self.product_membership,
-                floor: std::sync::OnceLock::new(),
-            }),
+            port: membership,
             holders,
             // q150 P3-3: the seed semantics from the start list only (a product start's is empty, as before)
             empty: start.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // q163 = B: how long a released member's kept list blocks its buckets before it expires
+            unblock_after: std::time::Duration::from_millis(self.unblock_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
@@ -3039,6 +3055,32 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             if let Some(feed) = self.committed.as_ref() {
                 feed.scan_idle(&scopes);
             }
+            // B5-18 M1 (design S1): every namespace this node serves (an allocation on one of its open pools) is handed
+            // to the T1 sealer with no context; the sealer mints one per pass through this port (the kernel's
+            // `mint_audit_seal_context`, from the live view read then), so committed audit events of a namespace no
+            // carrier names (versioned-only, carriers below the replay floor or refused) are sealed on the first tick
+            // with no later write. A refused mint is a warn, never a failed start
+            if let Some(cluster) = self.cluster {
+                let port = HostSealMint {
+                    live: HostGrantLive {
+                        reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+                        local: self.service,
+                        admitted: self.admitted.clone(),
+                    },
+                    cluster,
+                    served: scopes.clone(),
+                };
+                if !self.sealer.set_mint(Box::new(port)) {
+                    tracing::debug!("exec: the audit sealer's mint port was already set");
+                }
+                for s in &scopes {
+                    self.sealer.resume_namespace(*s);
+                }
+            } else {
+                tracing::warn!(
+                    "exec: no admitted cluster; the audit sealer resumes only namespaces a carrier or a PUT names"
+                );
+            }
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
@@ -3477,6 +3519,137 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
                         "exec: the kernel refused a stripe's scrub-open context"
                     );
                     None
+                }
+            }
+        })
+    }
+}
+
+/// B5-18 M1: how long one pass's audit-seal context lives (a pass of a namespace's queued partitions; a seal past it
+/// fails and its partition is sealed under the next pass's fresh mint).
+const SEAL_MINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// B5-18 M1: a recovery live view that also says whether this node serves the namespace: `served` is whether the
+/// namespace has an allocation on one of this node's open pools (the start's replay scopes).
+struct ServedLive<'a> {
+    inner: &'a super::bench_replay::RecoveryLive,
+    served: bool,
+}
+
+impl nv_stx_kernel::authority::LiveAuthority for ServedLive<'_> {
+    fn admission(
+        &self,
+        s: &nv_stx_types::topology::ServiceInstanceRef,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        self.inner.admission(s)
+    }
+    fn namespace(&self, s: &NamespaceScope) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        self.inner.namespace(s)
+    }
+    fn endpoint(
+        &self,
+        s: &NamespaceScope,
+        e: nv_stx_types::id::EndpointId,
+    ) -> Option<nv_stx_types::generation::EndpointGeneration> {
+        self.inner.endpoint(s, e)
+    }
+    fn bucket(
+        &self,
+        s: &NamespaceScope,
+        b: BucketId,
+    ) -> Option<nv_stx_types::context::BucketContext> {
+        self.inner.bucket(s, b)
+    }
+    fn serves(&self, s: &NamespaceScope) -> bool {
+        self.served && *s == self.inner.scope
+    }
+}
+
+/// B5-18 M1 (design S1; SEAM-14 owner nv-stx7's conditions 1 and 5): the T1 sealer's mint port over this node's served
+/// namespaces. Each mint reads the namespace's live view now (`ExecReads::recovery_live`, no bucket, as the scrub's
+/// does) and asks the kernel for this pass's audit-seal context (`mint_audit_seal_context`) under this instance's own
+/// admission and admitted cluster, with a fresh request ID and a [`SEAL_MINT_DEADLINE`]. A namespace not in `served` is
+/// answered `NotServed` from this list before any read (final: the sealer drops it; never inferred from the kernel's
+/// concealed `ScopeMismatch`). A view not read is logged and retried next pass; any kernel refusal is logged with the
+/// namespace and the reason and answered `Refused` (retryable: not `Active` yet, a stale admission generation; pilot
+/// review M1 of #2873).
+struct HostSealMint<T> {
+    live: HostGrantLive<T>,
+    cluster: nv_stx_types::id::ClusterId,
+    served: Vec<NamespaceScope>,
+}
+
+impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::audit_sealer::SealMint
+    for HostSealMint<T>
+{
+    fn mint(&self, scope: NamespaceScope) -> super::audit_sealer::SealMinted<'_> {
+        use super::audit_sealer::Minted;
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            // SEAM-14 INV-AUZ-55: a namespace this node does not serve is never sealed from here (final, from our list)
+            if !self.served.contains(&scope) {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    "audit sealer: this node does not serve the namespace; it is not sealed from here"
+                );
+                return Minted::NotServed;
+            }
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "audit sealer: no seal context this pass (the live view was not read)"
+                    );
+                    return Minted::Unavailable;
+                }
+            };
+            let view = ServedLive {
+                inner: &live,
+                served: self.served.contains(&scope),
+            };
+            // SEAM-14 INV-AUZ-13: (nv-stx7's condition 5) a fresh request ID per mint, a bounded deadline
+            let mut request = [0u8; 16];
+            let request = match super::entropy::OsEntropy::new()
+                .fill(&mut request)
+                .ok()
+                .and_then(|()| nv_stx_types::id::RequestId::from_bytes(request).ok())
+            {
+                Some(r) => r,
+                None => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        "audit sealer: no seal context this pass (no entropy for its request ID)"
+                    );
+                    return Minted::Unavailable;
+                }
+            };
+            let deadline =
+                nv_stx_errors::Deadline::after(std::time::Instant::now(), SEAL_MINT_DEADLINE);
+            match nv_stx_kernel::authority::mint_audit_seal_context(
+                &view,
+                &local,
+                scope,
+                self.cluster,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Minted::Context(ctx),
+                Err(e) => {
+                    // SEAM-18 INV-TEL-03: a namespace whose events this node cannot seal now is named, never dropped quietly
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        reason = ?e,
+                        "audit sealer: the kernel refused this pass's seal context; the namespace stays queued and is retried"
+                    );
+                    Minted::Refused
                 }
             }
         })
@@ -4675,12 +4848,38 @@ pub(crate) enum MaterialRefused {
 pub(crate) fn mint_principal_material(
     created_at_ms: Option<u64>,
 ) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, None)
+}
+
+/// (S3.6 slice 3) Draws one more S3 key's identifiers and secret for the existing `principal` (the management
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, `scc_metadata::tenant_user_credential`): a new
+/// credential, the `CommitId`, the access key ID and the secret, by the same draw as [`mint_principal_material`]; the
+/// principal is the request's, never drawn.
+///
+/// # Errors
+/// As [`mint_principal_material`].
+pub(crate) fn mint_credential_material(
+    created_at_ms: Option<u64>,
+    principal: nv_stx_types::id::PrincipalId,
+) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, Some(principal))
+}
+
+/// The one draw behind [`mint_principal_material`] and [`mint_credential_material`]: `existing` is the principal a new
+/// credential joins, `None` draws a new one.
+fn draw_material(
+    created_at_ms: Option<u64>,
+    existing: Option<nv_stx_types::id::PrincipalId>,
+) -> Result<PrincipalMaterial, MaterialRefused> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
     // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for a tenant
-    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slice 2 shares
-    // it, never a second call site)
+    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slices 2 and 3
+    // share it, never a second call site)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
-        ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+        existing.map_or_else(
+            || ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+            Ok,
+        ),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {
@@ -8227,6 +8426,17 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
+                // SEAM-05 INV-IO-01: (q162 C2, condition 2) the flag period this Complete's bucket was listed in ended
+                // before its answer: the full two-sync path, published here before the answer (the session served
+                // meanwhile)
+                if !slot.listed_still() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = &self.host.rt;
+                    let published = serving(io, move || unsent.publish_inline(publisher, rt))
+                        .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    return Some(complete_answer(published.map(|()| outcome)));
+                }
                 let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
@@ -9434,6 +9644,7 @@ mod tests {
             gate: PeerGate::unread(),
             flaggable: true,
             settled: Arc::new(|| true),
+            list: super::super::membership::PendingList::default(),
         });
         product.set_windowless(Arc::clone(&w));
         for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {

@@ -190,6 +190,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (B5-18 M1) the namespace audit sealer's scope always carries its paired operation, as `for_audit_seal` builds it
+    if purpose == ScopePurpose::NamespaceAuditSeal {
+        return MetadataScope::for_test_paired(
+            purpose,
+            Some(crate::authority::OP_AUDIT_SEAL),
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
     // builds it
     if purpose == ScopePurpose::TenantInventoryRead {
@@ -1607,6 +1618,7 @@ every_purpose! {
     LimitsAdmin,
     Management,
     MeteringReconcile,
+    NamespaceAuditSeal,
     NamespaceAuthzRead,
     NamespaceProfileAdmin,
     ObjectIo,
@@ -2118,6 +2130,10 @@ mod limits_scan;
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
 
+// (B5-18 M1) the NamespaceAuditSeal scope (purpose 33): its table, exact keys, bounded ranges and operation pairing
+#[path = "tests_namespace_audit_seal.rs"]
+mod namespace_audit_seal;
+
 // (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
 #[path = "tests_feed_audit.rs"]
 mod feed_audit;
@@ -2158,6 +2174,10 @@ mod system_root;
 // (S3.6 slice 2) the one PrincipalAdmin arm: the grant-built scope's exact 0x0F point get, the S3 context unchanged
 #[path = "tests_tenant_user.rs"]
 mod tenant_user;
+
+// (S3.6 slice 3) the add-credential PrincipalAdmin arm: one locked mirror get, inserts of 0x08 + 0x45, no 0x08 scan
+#[path = "tests_tenant_user_credential.rs"]
+mod tenant_user_credential;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

@@ -56,17 +56,29 @@ fn good(key: &str, bytes: &[u8]) -> Vec<u8> {
 
 const INLINE: u64 = 1 << 20;
 
+/// The attempt's segment `<seq:016x>-<ck:032x>` of [`CHECKPOINT`] at [`SEQ`].
+const SEG: &str = "0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
+/// This attempt's manifest key.
+const MF: &str = "ckpt/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf";
+
 #[test]
-fn an_in_prefix_snapshot_inventory_manifest_or_seal_key_is_accepted_with_its_sequence() {
-    for (key, seq) in [
-        ("snap/0000000000000002/p0000.sp", 2),
-        ("inv/0000000000000002/i0000.iv", 2),
-        ("ckpt/0000000000000002.mf", 2),
-        ("ckpt/000000000000000a.seal", 10),
+fn an_in_prefix_snapshot_inventory_or_manifest_key_is_accepted_with_its_sequence_and_checkpoint() {
+    let other = "000000000000000a-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5";
+    for (key, seq, ck) in [
+        (format!("snap/{SEG}/00000000.sp"), 2, CHECKPOINT),
+        (format!("inv/{SEG}/00000000.iv"), 2, CHECKPOINT),
+        (MF.to_owned(), 2, CHECKPOINT),
+        (format!("ckpt/{other}.mf"), 10, [0xC5; 16]),
     ] {
+        let key = key.as_str();
         let got = check_request(&good(key, b"part bytes"), INLINE).unwrap();
         assert_eq!(got.key, key);
         assert_eq!(got.seq, seq, "{key}");
+        assert_eq!(
+            got.checkpoint,
+            CheckpointId::from_bytes(ck).unwrap(),
+            "{key}"
+        );
         assert_eq!(got.attempt, attempt());
         assert_eq!(got.bytes, b"part bytes");
         assert_eq!(got.sha256, sha(b"part bytes"));
@@ -75,8 +87,17 @@ fn an_in_prefix_snapshot_inventory_manifest_or_seal_key_is_accepted_with_its_seq
 
 #[test]
 fn a_key_outside_the_writable_grammar_is_malformed_and_never_reaches_a_read() {
-    let long = format!("snap/0000000000000002/{}.sp", "p".repeat(KEY_MAX));
+    let long = format!("snap/{SEG}/{}.sp", "0".repeat(KEY_MAX));
+    let seg_seal = format!("ckpt/{SEG}.seal");
     for key in [
+        // S4.18 T2-1d M2: never a seal from a provider (the kernel writes it after acceptance)
+        "ckpt/0000000000000002.seal",
+        "ckpt/000000000000000a.seal",
+        seg_seal.as_str(),
+        // M1: never the per-sequence forms (an attempt's objects carry its CheckpointId)
+        "ckpt/0000000000000002.mf",
+        "snap/0000000000000002/00000000.sp",
+        "inv/0000000000000002/00000000.iv",
         // never rec/, nor a segment, the ledger, sync or the repository descriptor
         "rec/0000000000000002/r.rc",
         "seg/0000000000000002/s.sg",
@@ -84,19 +105,21 @@ fn a_key_outside_the_writable_grammar_is_malformed_and_never_reaches_a_read() {
         "sync/0000000000000002/s.ss",
         "repository",
         // navigation and normalisation
-        "/snap/0000000000000002/p0000.sp",
-        "snap/../snap/0000000000000002/p0000.sp",
-        "snap/0000000000000002/../p0000.sp",
-        "snap/./0000000000000002/p0000.sp",
-        "snap//0000000000000002/p0000.sp",
-        "snap/0000000000000002/p0000.sp/",
-        "snap\\0000000000000002\\p0000.sp",
-        "snap/0000000000000002/p 0.sp",
+        "/snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        "snap/../snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        "snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/../00000000.sp",
+        "snap/./0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        "snap//0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        "snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp/",
+        "snap\\0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4\\00000000.sp",
+        "snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/0000 000.sp",
         // the full repository path (CP-005 names no namespace or repository root)
-        "nvstx-bak/v1/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/snap/0000000000000002/p0000.sp",
-        // a sequence not as the writer formats it
-        "ckpt/2.mf",
-        "ckpt/000000000000000A.mf",
+        "nvstx-bak/v1/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        // a sequence or checkpoint not as the writer formats it
+        "ckpt/2-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf",
+        "ckpt/000000000000000A-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf",
+        "ckpt/0000000000000002-C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4.mf",
+        "ckpt/0000000000000002-00000000000000000000000000000000.mf",
         "",
         long.as_str(),
     ] {
@@ -110,7 +133,7 @@ fn a_key_outside_the_writable_grammar_is_malformed_and_never_reaches_a_read() {
 
 #[test]
 fn a_body_over_the_bound_is_limit_exceeded_never_truncated() {
-    let key = "snap/0000000000000002/p0000.sp";
+    let key = &format!("snap/{SEG}/00000000.sp");
     // the object bound: 960 KiB, and never above B4
     let at = vec![7u8; OBJECT_MAX];
     assert!(check_request(&good(key, &at), INLINE).is_ok());
@@ -137,7 +160,7 @@ fn a_body_over_the_bound_is_limit_exceeded_never_truncated() {
 
 #[test]
 fn a_digest_mismatch_is_integrity_and_a_bad_digest_or_attempt_is_malformed() {
-    let key = "ckpt/0000000000000002.mf";
+    let key = MF;
     let mut wrong = sha(b"manifest");
     wrong[0] ^= 1;
     assert_eq!(
@@ -291,6 +314,7 @@ fn rows() -> TicketRows {
         seq: SEQ,
         policy: policy(),
         destination: destination(profile_bytes(true)),
+        seal: false,
     }
 }
 
@@ -316,6 +340,7 @@ fn the_live_ticket_of_this_attempt_admits_and_every_changed_row_refuses() {
             destination: dest,
             binding_head: head,
             start_ts: ts(ms),
+            checkpoint: None,
         })
     };
     // ALLOW: the open ticket of this attempt, before expiry, its policy and Destination as read
@@ -394,9 +419,119 @@ fn the_live_ticket_of_this_attempt_admits_and_every_changed_row_refuses() {
             destination: Some(&d),
             binding_head: None,
             start_ts: ts(1),
+            checkpoint: None,
         })
         .unwrap_err();
     assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+}
+
+/// S4.18 T2-1d M2: the seal's admission. ALLOW: the Checkpoint row Accepted with this attempt and BackupState.accepted
+/// at this sequence, the ticket closed. DENY: a checkpoint not Accepted (open, rejected, abandoned), another attempt's
+/// or checkpoint's acceptance, no row, an accepted sequence not this one; and any key other than the seal after the
+/// accept (the ordinary branch on the closed ticket).
+#[test]
+fn only_the_seal_of_this_attempts_accepted_checkpoint_is_admitted_after_the_accept() {
+    use nv_stx_metadata::records::backup_state::{AcceptedRefBody, Checkpoint, CheckpointState};
+    let seal = TicketRows {
+        seal: true,
+        ..rows()
+    };
+    assert_eq!(
+        seal.checkpoint().unwrap().checkpoint,
+        CheckpointId::from_bytes(CHECKPOINT).unwrap()
+    );
+    assert!(
+        rows().checkpoint().is_none(),
+        "no Checkpoint row read for an ordinary object"
+    );
+    let accepted = Checkpoint {
+        checkpoint_id: CHECKPOINT.to_vec(),
+        attempt: ATTEMPT.to_vec(),
+        policy_id: POLICY.to_vec(),
+        seq: SEQ,
+        state: CheckpointState::Accepted as i32,
+        ..Checkpoint::default()
+    };
+    let after = BackupState {
+        accepted: Some(AcceptedRefBody {
+            seq: SEQ,
+            ..AcceptedRefBody::default()
+        }),
+        ..state(None)
+    };
+    let p = policy();
+    let d = destination(profile_bytes(true));
+    let at = |r: &TicketRows, st: Option<&BackupState>, ck: Option<&Checkpoint>| {
+        r.decide(&BackupRows {
+            state: st,
+            policy: Some(&p),
+            destination: Some(&d),
+            binding_head: None,
+            start_ts: ts(EXPIRES_MS + 1),
+            checkpoint: ck,
+        })
+    };
+    // ALLOW: after the accept (the ticket closed, past its expiry), only the seal
+    assert_eq!(at(&seal, Some(&after), Some(&accepted)), Ok(()));
+    let gone = Err(err::ERR_CONCEALED_NOT_FOUND);
+    // DENY: any other key after the accept, on the same rows
+    assert_eq!(at(&rows(), Some(&after), Some(&accepted)), gone);
+    // DENY: the seal of a checkpoint not accepted, or of another attempt's or checkpoint's acceptance, or no row
+    for (why, ck) in [
+        (
+            "open",
+            Checkpoint {
+                state: CheckpointState::Open as i32,
+                ..accepted.clone()
+            },
+        ),
+        (
+            "rejected",
+            Checkpoint {
+                state: CheckpointState::Rejected as i32,
+                ..accepted.clone()
+            },
+        ),
+        (
+            "abandoned",
+            Checkpoint {
+                state: CheckpointState::Abandoned as i32,
+                ..accepted.clone()
+            },
+        ),
+        (
+            "another attempt",
+            Checkpoint {
+                attempt: vec![0xBB; 16],
+                ..accepted.clone()
+            },
+        ),
+        (
+            "another sequence",
+            Checkpoint {
+                seq: SEQ + 1,
+                ..accepted.clone()
+            },
+        ),
+    ] {
+        assert_eq!(at(&seal, Some(&after), Some(&ck)), gone, "{why}");
+    }
+    assert_eq!(at(&seal, Some(&after), None), gone, "no Checkpoint row");
+    // DENY: BackupState not accepted at this sequence (none yet, or a later one), or no state row
+    let none = state(None);
+    let later = BackupState {
+        accepted: Some(AcceptedRefBody {
+            seq: SEQ + 1,
+            ..AcceptedRefBody::default()
+        }),
+        ..state(None)
+    };
+    assert_eq!(at(&seal, Some(&none), Some(&accepted)), gone);
+    assert_eq!(at(&seal, Some(&later), Some(&accepted)), gone);
+    assert_eq!(at(&seal, None, Some(&accepted)), gone);
+    // DENY: the seal on the still-open ticket (before the accept)
+    let open = state(Some(ticket()));
+    assert_eq!(at(&seal, Some(&open), None), gone);
 }
 
 fn head(kind: EntryKind, current: [u8; 16]) -> ObjectHead {
@@ -496,14 +631,14 @@ fn the_receipt_carries_the_attempts_kernel_mac_over_the_canonical_input() {
         writer_principal(&scope(1, 2), &attempt()).unwrap()
     );
     let repo = RepositoryId::from_bytes([0xB2; 16]).unwrap();
-    let input = check_request(&good("ckpt/0000000000000002.mf", b"mf"), INLINE).unwrap();
+    let input = check_request(&good(MF, b"mf"), INLINE).unwrap();
     let stored = Stored {
         generation: vec![0x61; 16],
         etag: b"\"e1\"".to_vec(),
         replayed: false,
     };
     let r = receipt(&b, repo, &input, &stored);
-    assert_eq!(r.key, "ckpt/0000000000000002.mf");
+    assert_eq!(r.key, MF);
     assert_eq!(r.size, 2);
     assert_eq!(r.sha256, sha(b"mf").to_vec());
     assert_eq!(r.etag, "\"e1\"");
@@ -541,6 +676,35 @@ fn open_attempts_hold_and_forget_by_attempt() {
     assert_eq!(held.get(&attempt()).unwrap().seq, SEQ);
     held.remove(&attempt());
     assert!(held.get(&attempt()).is_none());
+}
+
+/// S4.18 T2-1d L4: a binding of the policy found closed is dropped; a new attempt of the policy replaces the old one;
+/// another policy's binding stays.
+#[test]
+fn open_attempts_drop_a_binding_found_closed_or_replaced() {
+    let held = OpenAttempts::default();
+    held.insert(binding(1));
+    let next = BackupAttemptId::from_bytes([0xBC; 16]).unwrap();
+    let mut replaced = binding(2);
+    replaced.attempt = next;
+    let mut other_policy = binding(3);
+    other_policy.attempt = BackupAttemptId::from_bytes([0xBD; 16]).unwrap();
+    other_policy.policy = BackupPolicyId::from_bytes([0xB9; 16]).unwrap();
+    held.insert(other_policy.clone());
+    held.insert(replaced);
+    assert!(
+        held.get(&attempt()).is_none(),
+        "replaced by the policy's next attempt"
+    );
+    assert!(held.get(&next).is_some());
+    held.retain_policy(&BackupPolicyId::from_bytes(POLICY).unwrap(), Some(&next));
+    assert!(held.get(&next).is_some(), "the open ticket's attempt stays");
+    held.retain_policy(&BackupPolicyId::from_bytes(POLICY).unwrap(), None);
+    assert!(held.get(&next).is_none(), "the ticket found closed");
+    assert!(
+        held.get(&other_policy.attempt).is_some(),
+        "another policy's stays"
+    );
 }
 
 /// T2-1c-2: the bucket key is the repository root (`<prefix>/nvstx-bak/v1/<repository_id>/`, the B3a reader's) and
@@ -602,4 +766,4 @@ fn a_moved_epoch_is_stale_and_any_other_mint_refusal_is_concealed() {
 
 // S4.18 T2-1c-2: Open → Put → Propose → Accepted through the real writer path, on a store double and a real CP-014 pool
 #[cfg(test)]
-mod e2e;
+pub(crate) mod e2e;

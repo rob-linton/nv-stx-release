@@ -40,10 +40,14 @@ pub const ABANDON_CHECKPOINT: u16 = 0x0218;
 /// Host method `PutRepositoryObject` → `Receipt` (S4.18 T2-1c, the loopback put; nv-stx6's SEAM-16 YES of 16 November
 /// 2026). Free in SEAM-24's family registry: §3.6 numbers no method, and `0x0219` is the next after `0x0218` here.
 pub const PUT_REPOSITORY_OBJECT: u16 = 0x0219;
+/// Host method `SignManifest` → the manifest's signed trailer (S4.18 T2-1d-3a; the SEAM-24 owner's ruling and nv-stx6's
+/// SEAM-16 YES of 17 November 2026): storage's service leaf signs `"nv-stx backup-manifest v1"` ‖ the commitment of a
+/// manifest naming the held attempt's own ticket, once per attempt. The next free number after `0x0219`.
+pub const SIGN_MANIFEST: u16 = 0x021A;
 
 /// The family's `host_methods[]` (the SEAM-24 §3.6 `RecoveryHost` methods of S4.18 T2), in that order. A provider
 /// `REQUEST` for any other method is refused by the host.
-pub const HOST_METHODS: [u16; 9] = [
+pub const HOST_METHODS: [u16; 10] = [
     OPEN_CHECKPOINT,
     RENEW,
     READ_EVENTS,
@@ -53,6 +57,7 @@ pub const HOST_METHODS: [u16; 9] = [
     PROPOSE_CHECKPOINT,
     ABANDON_CHECKPOINT,
     PUT_REPOSITORY_OBJECT,
+    SIGN_MANIFEST,
 ];
 
 #[cfg(test)]
@@ -62,7 +67,7 @@ mod tests {
     #[test]
     fn host_methods_are_distinct_and_clear_of_the_dispatch_and_0x01xx_ranges() {
         for (i, m) in HOST_METHODS.iter().enumerate() {
-            assert!((0x0211..=0x0219).contains(m), "{m:#06x}");
+            assert!((0x0211..=0x021A).contains(m), "{m:#06x}");
             assert!(
                 !HOST_METHODS.iter().take(i).any(|x| x == m),
                 "{m:#06x} twice"

@@ -328,14 +328,29 @@ fn the_merkle_root_follows_the_tree_rule() {
     );
 }
 
+/// A manifest body naming the test header's tenant, namespace, repository and sequence.
+fn manifest_body() -> crate::wire::Manifest {
+    crate::wire::Manifest {
+        repository: R.to_vec(),
+        checkpoint_id: vec![0xC4; 16],
+        seq: 7,
+        kind: 1,
+        tenant: T.to_vec(),
+        namespace: N.to_vec(),
+        created_tso: 0x5EED,
+        ..crate::wire::Manifest::default()
+    }
+}
+
 /// A manifest signed over `signing_input` with a real ES256 key, encoded and decoded.
 fn signed_manifest() -> (Container, Vec<u8>) {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use prost::Message as _;
     let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
     let mut h = header(ObjectKind::Manifest);
     h.flags = FLAG_SIGNED_TRAILER;
-    let body = b"manifest body".to_vec();
-    let input = signing_input(&h, &body).unwrap();
+    let body = manifest_body().encode_to_vec();
+    let input = signing_input(&h, &body, &sha).unwrap();
     let sig = kp
         .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
         .unwrap();
@@ -361,8 +376,10 @@ fn a_signed_manifest_round_trips_and_its_signature_verifies_after_decode() {
     let back = decode(&bytes, &sha).unwrap();
     assert_eq!(back, c);
     let t = back.trailer.as_ref().unwrap();
-    let input = signing_input(&back.header, &back.body).unwrap();
-    assert!(input.starts_with(SIGNING_CONTEXT));
+    let input = signing_input(&back.header, &back.body, &sha).unwrap();
+    // S4.18 T2-1d-3a: exactly the domain-tagged input over the manifest digest (without the advisory created_tso)
+    let digest = crate::manifest::commitment(&crate::manifest::strip(&manifest_body()), &sha);
+    assert_eq!(input, crate::manifest::manifest_signing_input(&digest));
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &point)
         .verify(&input, &t.signature)
         .unwrap();
@@ -382,6 +399,82 @@ fn a_signed_manifest_round_trips_and_its_signature_verifies_after_decode() {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &point)
             .verify(&input, &bad.trailer.unwrap().signature)
             .is_err()
+    );
+}
+
+/// S4.18 T2-1d-3a (nv-stx6's condition 7c): the trailer input of a manifest is `"nv-stx backup-manifest v1"` ‖ its
+/// commitment and of a seal `"nv-stx backup-seal v1"` ‖ its acceptance, never the generic `SIGNING_CONTEXT` form nor a
+/// bare commitment, so a manifest signature verifies only under its domain tag. DENY: a manifest or seal body that is
+/// not canonical, or names another tenant, namespace, repository or sequence than the header, has no signing input.
+#[test]
+fn manifest_and_seal_trailers_sign_exactly_the_domain_tagged_inputs() {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    use prost::Message as _;
+    let (c, point) = signed_manifest();
+    let sig = &c.trailer.as_ref().unwrap().signature;
+    let verifies = |msg: &[u8]| {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &point)
+            .verify(msg, sig)
+            .is_ok()
+    };
+    let digest = crate::manifest::commitment(&crate::manifest::strip(&manifest_body()), &sha);
+    assert!(verifies(&crate::manifest::manifest_signing_input(&digest)));
+    // only under the domain tag: the bare commitment, and the generic context form over the same bytes, fail
+    assert!(!verifies(&digest));
+    let mut generic = SIGNING_CONTEXT.to_vec();
+    generic.extend_from_slice(&header_bytes(&c.header).unwrap());
+    generic.extend_from_slice(&c.body);
+    assert!(!verifies(&generic));
+    // DENY: a non-canonical body (a field the decode drops) and a body naming another scope or sequence
+    let mut trailing = c.body.clone();
+    trailing.extend_from_slice(&[0xF8, 0x07, 0x01]);
+    assert_eq!(
+        signing_input(&c.header, &trailing, &sha),
+        Err(ContainerError::BodyMismatch)
+    );
+    for edit in [
+        (|m: &mut crate::wire::Manifest| m.tenant = vec![0x12; 16])
+            as fn(&mut crate::wire::Manifest),
+        |m| m.namespace = vec![0x23; 16],
+        |m| m.repository = vec![0x34; 16],
+        |m| m.seq = 8,
+    ] {
+        let mut m = manifest_body();
+        edit(&mut m);
+        assert_eq!(
+            signing_input(&c.header, &m.encode_to_vec(), &sha),
+            Err(ContainerError::BodyMismatch)
+        );
+    }
+    assert_eq!(
+        signing_input(&c.header, b"manifest body", &sha),
+        Err(ContainerError::BodyMismatch)
+    );
+    // a seal: the seal input of its acceptance, at the header's sequence only
+    let mut h = header(ObjectKind::Seal);
+    h.flags = FLAG_SIGNED_TRAILER;
+    let a = crate::wire::Acceptance {
+        checkpoint_id: vec![0xC4; 16],
+        seq: 7,
+        signature: vec![0x30; 8],
+        ..crate::wire::Acceptance::default()
+    };
+    assert_eq!(
+        signing_input(&h, &a.encode_to_vec(), &sha).unwrap(),
+        crate::manifest::seal_signing_input(&a)
+    );
+    let other = crate::wire::Acceptance { seq: 8, ..a };
+    assert_eq!(
+        signing_input(&h, &other.encode_to_vec(), &sha),
+        Err(ContainerError::BodyMismatch)
+    );
+    // PRESERVE: any other kind keeps the generic context form
+    let mut seg = header(ObjectKind::Segment);
+    seg.flags = FLAG_SIGNED_TRAILER;
+    assert!(
+        signing_input(&seg, b"frames", &sha)
+            .unwrap()
+            .starts_with(SIGNING_CONTEXT)
     );
 }
 

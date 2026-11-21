@@ -138,6 +138,8 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // 116-117 are on open PR branches; S4.18 T2-1d takes 118 (its plan, 17 November 2026)
+    (118, "namespaces.backups.create"),
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
@@ -194,6 +196,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
     // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
     (146, "tenants.users.create"),
+    // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
+    // open PR branches above 146, re-scan of 20 November 2026)
+    (147, "tenants.users.s3_credentials.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

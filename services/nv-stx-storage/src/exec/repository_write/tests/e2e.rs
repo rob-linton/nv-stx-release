@@ -40,7 +40,7 @@ use crate::recovery_methods::{
 };
 
 /// Counts the writes reaching `inner`.
-struct Counted<S> {
+pub(crate) struct Counted<S> {
     inner: Arc<S>,
     writes: AtomicUsize,
 }
@@ -73,7 +73,7 @@ impl<S: EncodedStore> EncodedStore for Counted<S> {
 }
 
 /// The in-memory store double: refuses every write and read, so any record the path wrote would fail the test.
-struct Refuse;
+pub(crate) struct Refuse;
 
 impl EncodedStore for Refuse {
     async fn write_records(
@@ -102,16 +102,53 @@ impl EncodedStore for Refuse {
 }
 
 /// The port: real puts and readback over `md` and `store`, the rest scripted by `fake`.
-struct Real<S> {
+pub(crate) struct Real<S> {
     fake: rm::Fake,
-    md: Mem,
+    pub(crate) md: Mem,
     store: Counted<S>,
     scope: StoreScope,
     rt: tokio::runtime::Runtime,
     /// What the methods handed the writer, by key (the bytes CP-005 sent).
-    sent: Mutex<HashMap<String, Vec<u8>>>,
+    pub(crate) sent: Mutex<HashMap<String, Vec<u8>>>,
     /// Each put's (key, replayed) as the real path answered it.
-    answers: Mutex<Vec<(String, bool)>>,
+    pub(crate) answers: Mutex<Vec<(String, bool)>>,
+    /// (S4.18 T2-1d-3b) The binding of the last put (the M3 e2e reads back through it after the attempt ended).
+    pub(crate) binding: Mutex<Option<AttemptBinding>>,
+}
+
+impl<S: EncodedStore> Real<S> {
+    /// The port over `store` under WRITE scope `scope`, seeded with namespace `s`'s open ticket, policy and
+    /// Destination, the ticket scripted by [`rm::Fake::with_ticket`].
+    pub(crate) fn seeded(store: Arc<S>, scope: StoreScope, s: NamespaceScope) -> Self {
+        Self {
+            fake: rm::Fake::with_ticket(s),
+            md: seeded(&rm::ticket(s)),
+            store: Counted {
+                inner: store,
+                writes: AtomicUsize::new(0),
+            },
+            scope,
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+            sent: Mutex::new(HashMap::new()),
+            answers: Mutex::new(Vec::new()),
+            binding: Mutex::new(None),
+        }
+    }
+}
+
+impl Real<Refuse> {
+    /// (S4.18 T2-1d-3b) [`Real::seeded`] for the home context's namespace on the store double that refuses every
+    /// write, under the home WRITE scope of a bed named `tag` (a repository object is inline: no pool is ever touched,
+    /// so the bed is not kept).
+    pub(crate) fn in_memory(tag: &str) -> Self {
+        let bed = bed(tag);
+        let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+        Self::seeded(Arc::new(Refuse), home, *home_ctx().scope())
+    }
 }
 
 fn service() -> LocalService {
@@ -181,6 +218,7 @@ impl<S: EncodedStore> Real<S> {
             seq: b.seq,
             policy: policy(),
             destination: dest,
+            seal: is_seal_key(rel),
         };
         (ctx, key, rows)
     }
@@ -195,6 +233,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             .lock()
             .unwrap()
             .insert(input.key.clone(), input.bytes.clone());
+        *self.binding.lock().unwrap() = Some(b.clone());
         let (ctx, key, rows) = self.target(b, &input.key);
         let publisher = MdPublisher(&self.md, None, None, None, None, None, Metering::Disabled);
         let mut entropy = OsEntropy::new();
@@ -258,7 +297,13 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         p: &CheckpointProposal,
         k: &KernelAcceptance<'_>,
     ) -> Result<CheckpointAccept, ErrorCode> {
-        self.fake.accept(b, p, k)
+        let out = self.fake.accept(b, p, k)?;
+        // the rows CP-019's A-commit leaves (T2-1d M2): the ticket closed, BackupState.accepted at the sequence and the
+        // Checkpoint Accepted with this attempt, which the kernel's seal put is admitted on
+        if let CheckpointAccept::Accepted { .. } = out {
+            accepted_rows(&self.md, b);
+        }
+        Ok(out)
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
         self.fake.abandon(b, code)
@@ -273,6 +318,57 @@ fn put_row<R: Record>(md: &Mem, s: &MetadataScope, k: &R::Key, v: &R) {
         .lock()
         .unwrap()
         .insert(k.encode(s).unwrap(), (1, body));
+}
+
+/// The A-commit's rows for `b` (module docs: CP-019's `accept` is scripted here).
+fn accepted_rows(md: &Mem, b: &AttemptBinding) {
+    use nv_stx_metadata::records::backup_state::{
+        AcceptedRefBody, BarrierBody, Checkpoint, CheckpointState,
+    };
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let t = b.view.as_deref().unwrap();
+    let barrier = Some(BarrierBody {
+        barrier_ts: t.barrier.barrier_ts,
+        partitions: u32::from(t.barrier.partitions),
+        last_order: t.barrier.last_order.clone(),
+    });
+    put_row(
+        md,
+        &s,
+        &BackupStateKey { policy: b.policy },
+        &BackupState {
+            policy_id: b.policy.as_bytes().to_vec(),
+            accepted: Some(AcceptedRefBody {
+                seq: b.seq,
+                barrier: barrier.clone(),
+                manifest_digest: vec![0x4D; 32],
+                accepted_commit_ts: rm::COMMIT_TS,
+            }),
+            open: None,
+            builder_fence: t.builder_fence,
+        },
+    );
+    put_row(
+        md,
+        &s,
+        &CheckpointKey {
+            checkpoint: b.checkpoint,
+        },
+        &Checkpoint {
+            checkpoint_id: b.checkpoint.as_bytes().to_vec(),
+            attempt: b.attempt.as_bytes().to_vec(),
+            policy_id: b.policy.as_bytes().to_vec(),
+            seq: b.seq,
+            kind: KIND_FULL,
+            base_seq: b.seq,
+            barrier,
+            manifest_digest: Some(vec![0x4D; 32]),
+            state: CheckpointState::Accepted as i32,
+            bytes: Some(1),
+            accepted_commit_ts: Some(rm::COMMIT_TS),
+            ..Checkpoint::default()
+        },
+    );
 }
 
 /// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
@@ -324,22 +420,7 @@ fn seeded(t: &CheckpointTicket) -> Mem {
 fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) -> usize {
     let (leaf, ca, sealer, _) = rm::leaf();
     let s = *home_ctx().scope();
-    let real = Real {
-        fake: rm::Fake::with_ticket(s),
-        md: seeded(&rm::ticket(s)),
-        store: Counted {
-            inner: store,
-            writes: AtomicUsize::new(0),
-        },
-        scope,
-        rt: tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-        sent: Mutex::new(HashMap::new()),
-        answers: Mutex::new(Vec::new()),
-    };
+    let real = Real::seeded(store, scope, s);
     let attempts = Arc::new(OpenAttempts::default());
     attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
     let m = StorageRecoveryMethods::new(attempts, real, RELEASE, Some(Arc::new(sealer)));
@@ -421,9 +502,60 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         m.attempts.get(&rm::attempt()).is_none(),
         "accepted: the attempt ends"
     );
-    // the identical resend replays the same bytes; one acceptance
+    // S4.18 T2-1d M2 ALLOW: the kernel stored the seal through the real publication, admitted on the accepted
+    // checkpoint (the ticket closed): it reads back equal to the answer, and names the accepted attempt's checkpoint
+    // and sequence
+    assert_eq!(
+        *w.answers.lock().unwrap().last().unwrap(),
+        (rm::SEAL.to_string(), false)
+    );
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    // (S4.18 T2-1d-3a) an NXBK kind-8 container: its body is the answer, its trailer verifies under the leaf
+    let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
+    let (body, ck) = rm::sealed_body(&leaf, &stored);
+    assert_eq!(body, out);
+    assert_eq!(ck, Some(b.checkpoint));
+    let sealed = Acceptance::decode(&*body).unwrap();
+    assert_eq!(
+        (sealed.checkpoint_id.as_slice(), sealed.seq),
+        (b.checkpoint.as_bytes().as_slice(), b.seq)
+    );
+    // the identical resend replays the same bytes; one acceptance, one seal
     assert_eq!(rm::propose(&m, &p).unwrap(), out);
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
+    // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
+    let seal = PutInput::seal(&b, stored.clone());
+    w.put(&b, &seal).unwrap();
+    assert_eq!(
+        *w.answers.lock().unwrap().last().unwrap(),
+        (rm::SEAL.to_string(), true)
+    );
+    // M2 DENY through the real publication: after the accept any other key of the attempt is refused (the ticket is
+    // closed), and the seal of an attempt the acceptance did not commit is refused
+    let late = PutInput {
+        key: "snap/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000001.sp".into(),
+        ..seal.clone()
+    };
+    assert_eq!(w.put(&b, &late), Err(err::ERR_CONCEALED_NOT_FOUND));
+    let mut other = b.clone();
+    other.attempt = BackupAttemptId::from_bytes([0xBB; 16]).unwrap();
+    let foreign = PutInput {
+        key: "ckpt/0000000000000001.seal".into(),
+        attempt: other.attempt,
+        ..seal.clone()
+    };
+    assert_eq!(w.put(&other, &foreign), Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits + 1,
+        "nothing published"
+    );
+    // and a provider's seal put never reaches the writer
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &rm::put_body(rm::SEAL, b"seal")),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
     w.store.writes.load(Ordering::SeqCst)
 }
 
