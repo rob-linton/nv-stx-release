@@ -12697,21 +12697,21 @@ fn s432_instance(b: u8) -> nv_stx_types::topology::InstanceRef {
 /// Dispatch is lost before any answer and the GET answers today's 503, never the second holder's read.
 #[test]
 fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
-    let (h1, h2, h3) = (
+    let (holder1, holder2, holder3) = (
         s432_instance(0xC1),
         s432_instance(0xC2),
         s432_instance(0xC3),
     );
-    let plan = || Arc::new(world().serving_plan_holders(vec![h1, h2, h3]));
+    let plan = || Arc::new(world().serving_plan_holders(vec![holder1, holder2, holder3]));
     // the first holder refused at connect: its one place is marked lost (ended)
     let run = d503_run_with(
         "s432-walk-lost",
         plan(),
-        h2,
+        holder2,
         vec![
-            (1, D503Place::Dead(h1)),
+            (1, D503Place::Dead(holder1)),
             (0, D503Place::Live),
-            (2, D503Place::Dead(h3)),
+            (2, D503Place::Dead(holder3)),
         ],
         vec![(0, true)],
         None,
@@ -12732,8 +12732,8 @@ fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
     let run = d503_run_with(
         "s432-walk-absent",
         plan(),
-        h2,
-        vec![(0, D503Place::Live), (1, D503Place::Dead(h3))],
+        holder2,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(holder3))],
         Vec::new(),
         None,
         1,
@@ -12746,8 +12746,8 @@ fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
     let run = d503_run_with(
         "s432-walk-unmarked",
         plan(),
-        h2,
-        vec![(1, D503Place::Dead(h1)), (0, D503Place::Live)],
+        holder2,
+        vec![(1, D503Place::Dead(holder1)), (0, D503Place::Live)],
         Vec::new(),
         None,
         1,
@@ -12773,7 +12773,7 @@ fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
 /// read. And a plan whose candidates are no session of this lb at all answers today's `DEP_NOT_READY` 503.
 #[test]
 fn s432_s3_no_live_read_candidate_answers_todays_503() {
-    let (h1, h2, h3) = (
+    let (holder1, holder2, holder3) = (
         s432_instance(0xC1),
         s432_instance(0xC2),
         s432_instance(0xC3),
@@ -12785,9 +12785,9 @@ fn s432_s3_no_live_read_candidate_answers_todays_503() {
             Arc::new(world().serving_plan_holders(holders)),
             other,
             vec![
-                (1, D503Place::Dead(h1)),
-                (2, D503Place::Dead(h2)),
-                (3, D503Place::Dead(h3)),
+                (1, D503Place::Dead(holder1)),
+                (2, D503Place::Dead(holder2)),
+                (3, D503Place::Dead(holder3)),
                 (0, D503Place::Live),
             ],
             vec![(0, true), (1, true), (2, true)],
@@ -12797,8 +12797,8 @@ fn s432_s3_no_live_read_candidate_answers_todays_503() {
             |sc| sc,
         )
     };
-    let three = all_lost("s432-all-lost", vec![h1, h2, h3]);
-    let alone = all_lost("s432-all-lost-alone", vec![h1]);
+    let three = all_lost("s432-all-lost", vec![holder1, holder2, holder3]);
+    let alone = all_lost("s432-all-lost-alone", vec![holder1]);
     let (a, written) = &three.answers[0];
     assert_eq!(a.response.status, 503, "{:?}", a.code.name());
     assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
@@ -12820,7 +12820,7 @@ fn s432_s3_no_live_read_candidate_answers_todays_503() {
     // no candidate is a session of this lb
     let run = d503_run_with(
         "s432-none-here",
-        Arc::new(world().serving_plan_holders(vec![h1, h2, h3])),
+        Arc::new(world().serving_plan_holders(vec![holder1, holder2, holder3])),
         other,
         vec![(1, D503Place::Dead(d503_holder())), (0, D503Place::Live)],
         Vec::new(),
@@ -12849,12 +12849,12 @@ fn s432_s3_a_failure_after_the_head_never_moves_to_the_next_holder() {
     use nv_stx_rpc::proto::exec as px;
     use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
     use prost::Message as _;
-    let (h1, h2) = (s432_instance(0xC1), s432_instance(0xC2));
+    let (holder1, holder2) = (s432_instance(0xC1), s432_instance(0xC2));
     let run = d503_run_with(
         "s432-mid-stream",
-        Arc::new(world().serving_plan_holders(vec![h1, h2])),
-        h1,
-        vec![(0, D503Place::Live), (1, D503Place::Dead(h2))],
+        Arc::new(world().serving_plan_holders(vec![holder1, holder2])),
+        holder1,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(holder2))],
         Vec::new(),
         None,
         1,
