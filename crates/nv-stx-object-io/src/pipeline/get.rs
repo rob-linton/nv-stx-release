@@ -2807,6 +2807,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                     .await?;
             }
             (Entries::Part(parts), true) => {
+                // the parts the served range touches, in object order: (entry index, part start, piece [a, b), manifest)
+                let mut touched = Vec::new();
                 for (index, part) in parts.iter().enumerate() {
                     // the part's object range [lo, hi) and the served range's piece of it, checked u64 (INV-IO-40)
                     let (lo, hi) = (part.logical_start, part.logical_end);
@@ -2817,18 +2819,32 @@ impl<M: SnapshotSource> GetEngine<M> {
                     }
                     let part_manifest = ManifestId::from_bytes(part.part_manifest_id)
                         .map_err(|_| bad(Integrity::ManifestMismatch))?;
-                    let bytes = snap
-                        .get::<ManifestPageBody>(&ManifestPageKey {
-                            // D37 K2: a part's pages sit in the upload's object group, the object Complete published
-                            bucket: req.bucket,
-                            key: req.key.clone(),
-                            manifest: part_manifest,
-                            page: 0,
-                        })
-                        .await
-                        .map_err(md)?
-                        .ok_or_else(|| bad(Integrity::ManifestMissing))?
-                        .record;
+                    touched.push((index, lo, a, b, part_manifest));
+                }
+                // S4.3 max-object GET: every touched part's root page in one batch read of this GET's snapshot (SEAM-05
+                // INV-IO-28: the same timestamp; CP-019 splits it by answer size), not one round trip per part (a
+                // 6158-part GET planned for 19-21 s before its first byte)
+                let keys: Vec<ManifestPageKey> = touched
+                    .iter()
+                    .map(|&(_, _, _, _, manifest)| ManifestPageKey {
+                        // D37 K2: a part's pages sit in the upload's object group, the object Complete published
+                        bucket: req.bucket,
+                        key: req.key.clone(),
+                        manifest,
+                        page: 0,
+                    })
+                    .collect();
+                let bodies = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    snap.get_many::<ManifestPageBody>(&keys).await.map_err(md)?
+                };
+                if bodies.len() != touched.len() {
+                    return Err(GetError::Internal);
+                }
+                let mut pieces = Vec::with_capacity(touched.len());
+                for (&(index, lo, a, b, part_manifest), body) in touched.iter().zip(bodies) {
+                    let bytes = body.ok_or_else(|| bad(Integrity::ManifestMissing))?.record;
                     // SEAM-05 INV-IO-24: the part's manifest is reached only through the assembly's entry, and its root
                     // page is checked against the entry's digest, owner and range before it is interpreted
                     let part_page = verify_part(
@@ -2843,22 +2859,30 @@ impl<M: SnapshotSource> GetEngine<M> {
                     // pinned version, never another generation's
                     let rel = |x: u64| x.checked_sub(lo).ok_or(GetError::Internal);
                     let in_part = ByteRange::new(rel(a)?, rel(b)?).ok_or(GetError::Internal)?;
+                    pieces.push((part_page, part_manifest, in_part));
+                }
+                // the leaf parts' directory entries in one batch read per run of leaf parts; a paged part (more leaves
+                // than one page) plans on its own, in its place, so the reads stay in object order
+                let mut run = Vec::new();
+                for (part_page, part_manifest, in_part) in &pieces {
                     if let Entries::Leaf(leaves) = &part_page.entries {
-                        self.plan_leaves(snap, req, leaves, &in_part, generation, reads)
-                            .await?;
+                        touched_leaves(leaves, in_part, generation, &mut run)?;
                     } else {
+                        self.plan_touched(snap, req, std::mem::take(&mut run), generation, reads)
+                            .await?;
                         self.plan_part_leaves(
                             snap,
                             req,
-                            part_page,
-                            part_manifest,
-                            &in_part,
+                            part_page.clone(),
+                            *part_manifest,
+                            in_part,
                             generation,
                             reads,
                         )
                         .await?;
                     }
                 }
+                self.plan_touched(snap, req, run, generation, reads).await?;
             }
             // the descent hands only level-0 pages here
             (Entries::Interior(_), _) => return Err(GetError::Internal),
@@ -2879,16 +2903,24 @@ impl<M: SnapshotSource> GetEngine<M> {
         generation: &InternalGenerationId,
         reads: &mut Vec<PlannedRead>,
     ) -> Result<(), GetError> {
-        // the leaves `range` touches, with their pieces `[a, b)` and record IDs, in object order
         let mut touched = Vec::new();
-        for leaf in leaves {
-            let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
-            let Some((a, b)) = overlap(leaf, range).map_err(at_leaf)? else {
-                continue;
-            };
-            let record = RecordId::from_bytes(leaf.record_id)
-                .map_err(|_| at_leaf(GetError::Integrity(Integrity::DirectoryMismatch)))?;
-            touched.push((leaf, a, b, record));
+        touched_leaves(leaves, range, generation, &mut touched)?;
+        self.plan_touched(snap, req, touched, generation, reads)
+            .await
+    }
+
+    /// The record reads of `touched` (leaves with their pieces `[a, b)`, each in its own page's offsets, and record
+    /// IDs, in object order; from one leaf page or from a run of leaf parts), appended to `reads` in order.
+    async fn plan_touched<Sn: ReadSnapshot>(
+        &self,
+        snap: &mut Sn,
+        req: &GetRequest,
+        touched: Vec<(&LeafEntry, u64, u64, RecordId)>,
+        generation: &InternalGenerationId,
+        reads: &mut Vec<PlannedRead>,
+    ) -> Result<(), GetError> {
+        if touched.is_empty() {
+            return Ok(());
         }
         // SEAM-05 INV-IO-14: the directory is read under the request's own scope; another namespace's record is absent.
         // D36: every touched record's entry in one batch read of this GET's snapshot (SEAM-05 INV-IO-28: the same
@@ -3728,6 +3760,26 @@ impl GetSession {
         self.emitted = self.emitted.saturating_add(v.lease.buf().len());
         Some(Ok(v))
     }
+}
+
+/// The leaves of one leaf page that `range` (in the page's own offsets: the object's, or a part's) touches, with their
+/// pieces `[a, b)` and record IDs, appended to `out` in object order.
+fn touched_leaves<'l>(
+    leaves: &'l [LeafEntry],
+    range: &ByteRange,
+    generation: &InternalGenerationId,
+    out: &mut Vec<(&'l LeafEntry, u64, u64, RecordId)>,
+) -> Result<(), GetError> {
+    for leaf in leaves {
+        let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
+        let Some((a, b)) = overlap(leaf, range).map_err(at_leaf)? else {
+            continue;
+        };
+        let record = RecordId::from_bytes(leaf.record_id)
+            .map_err(|_| at_leaf(GetError::Integrity(Integrity::DirectoryMismatch)))?;
+        out.push((leaf, a, b, record));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -30,7 +30,9 @@
 //!   `access_key_id=` and `secret_access_key=` lines, so the file is itself a `--credentials` file. The secret never
 //!   reaches stdout, stderr, the agent envelope or a log, and there is no way to print it.
 //! - **Lock tokens** are capabilities (SEAM-06 INV-LK-40). One is read only from `--lock-token-file`, a 0600 file the
-//!   caller owns (never argv), holding the 280-character text form. Acquire and reconcile return one: it is the
+//!   caller owns (never argv), holding the 280-character text form, or (S2.19 slice 2) from `--lock-token-ssm <name>`,
+//!   the same text through the `default_profile`'s `ssm_helper` over a pipe ([`crate::secrets`]); exactly one of the
+//!   two. `--credentials-ssm` is the credentials' twin likewise ([`super::credentials_source`]). Acquire and reconcile return one: it is the
 //!   documented result on stdout, or with `--lock-token-out F` it goes only to F (new, mode 0600, reserved before the
 //!   request is sent), in the form `--lock-token-file` reads. A token is never in an error line.
 //! - A break names the fencing counter it breaks (`--expected-counter`, a canonical decimal ≥ 1) and a reason
@@ -61,18 +63,18 @@ use zeroize::Zeroizing;
 
 use super::{
     Answer, Credentials, REGION, SERVICE, ToSign, USER_AGENT, amz_date, canonical_query,
-    client_config, endpoint, exchange, load_credentials, refused_exit, s3_code, sha256_hex,
+    client_config, endpoint, exchange, load_credentials_from, refused_exit, s3_code, sha256_hex,
     sign_v4, uri_encode,
 };
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, OwnerCheck, read_secret_file, transport_exit};
-use crate::secrets::SecretOut;
+use crate::secrets::{SecretOut, SecretSource};
 
 /// The usage lines.
 pub(crate) const USAGE: &str = "usage: nv-stxctl s3 principal create --secret-out <new file> <connection>\n       \
      nv-stxctl s3 lock acquire <bucket> <key> [--lock-token-out <new file>] <connection>\n       \
-     nv-stxctl s3 lock heartbeat <bucket> <key> --lock-token-file <file> <connection>\n       \
-     nv-stxctl s3 lock release <bucket> <key> --lock-token-file <file> <connection>\n       \
-     nv-stxctl s3 lock reconcile <bucket> <key> --lock-token-file <file> [--lock-token-out <new file>] <connection>\n       \
+     nv-stxctl s3 lock heartbeat <bucket> <key> (--lock-token-file <file> | --lock-token-ssm <parameter>) <connection>\n       \
+     nv-stxctl s3 lock release <bucket> <key> (--lock-token-file <file> | --lock-token-ssm <parameter>) <connection>\n       \
+     nv-stxctl s3 lock reconcile <bucket> <key> (--lock-token-file <file> | --lock-token-ssm <parameter>) [--lock-token-out <new file>] <connection>\n       \
      nv-stxctl s3 lock break <bucket> <key> --expected-counter <n> --reason <text> <connection>\n       \
      nv-stxctl s3 object legal-hold get <bucket> <key> [--version-id <id>] <connection>\n       \
      nv-stxctl s3 object legal-hold put <bucket> <key> --status <ON|OFF> [--version-id <id>] <connection>\n       \
@@ -82,7 +84,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl s3 principal create --secret-ou
      (--secret-out: the new principal's credential, written to a new 0600 file in the --credentials form; \
      --lock-token-file: a 0600 file holding a lock token; --lock-token-out: a new 0600 file the returned token goes \
      to instead of stdout; --until: YYYY-MM-DDTHH:MM:SS[.fraction]Z; --credentials: a 0600 file of access_key_id= and \
-     secret_access_key= lines)";
+     secret_access_key= lines; --credentials-ssm <parameter> for --credentials and --lock-token-ssm for \
+     --lock-token-file: the same text through the default profile's ssm_helper on the operator host)";
 
 /// The SEAM-06 §3.8 lock token's text length (nv-stx-locks `token::TOKEN_TEXT_LEN`; CP-021 renders no other).
 pub(crate) const LOCK_TOKEN_LEN: usize = 280;
@@ -127,13 +130,14 @@ pub(crate) enum AdminOp {
     PrincipalCreate { secret_out: PathBuf },
     /// WriterLockAcquire; the token to `token_out` when given, else to stdout.
     LockAcquire { token_out: Option<PathBuf> },
-    /// WriterLockHeartbeat with the token in `token_file`.
-    LockHeartbeat { token_file: PathBuf },
-    /// WriterLockRelease with the token in `token_file`.
-    LockRelease { token_file: PathBuf },
-    /// WriterLockReconcile with the old token in `token_file`; the new one as acquire's.
+    /// WriterLockHeartbeat with the token `token_file` names (`--lock-token-file`, or S2.19 slice 2's
+    /// `--lock-token-ssm`).
+    LockHeartbeat { token_file: SecretSource },
+    /// WriterLockRelease with the token `token_file` names.
+    LockRelease { token_file: SecretSource },
+    /// WriterLockReconcile with the old token `token_file` names; the new one as acquire's.
     LockReconcile {
-        token_file: PathBuf,
+        token_file: SecretSource,
         token_out: Option<PathBuf>,
     },
     /// WriterLockBreak of the lock at `expected_counter`, for `reason`.
@@ -202,8 +206,8 @@ impl AdminOp {
         }
     }
 
-    /// The file the presented token is read from, if any.
-    fn token_file(&self) -> Option<&Path> {
+    /// The source the presented token is read from, if any.
+    fn token_file(&self) -> Option<&SecretSource> {
         match self {
             Self::LockHeartbeat { token_file }
             | Self::LockRelease { token_file }
@@ -230,7 +234,8 @@ pub(crate) struct AdminCall {
     pub(crate) port: u16,
     pub(crate) sni: String,
     pub(crate) ca: PathBuf,
-    pub(crate) credentials: PathBuf,
+    /// `--credentials <file>` or `--credentials-ssm <name>` (S2.19 slice 2).
+    pub(crate) credentials: SecretSource,
     /// The bucket and the key; `None` for `principal create` (the service path).
     pub(crate) target: Option<(String, String)>,
     pub(crate) op: AdminOp,
@@ -278,8 +283,8 @@ impl Verb {
         match self {
             Self::PrincipalCreate => &["--secret-out"],
             Self::LockAcquire => &["--lock-token-out"],
-            Self::LockHeartbeat | Self::LockRelease => &["--lock-token-file"],
-            Self::LockReconcile => &["--lock-token-file", "--lock-token-out"],
+            Self::LockHeartbeat | Self::LockRelease => &["--lock-token-file", "--lock-token-ssm"],
+            Self::LockReconcile => &["--lock-token-file", "--lock-token-ssm", "--lock-token-out"],
             Self::LockBreak => &["--expected-counter", "--reason"],
             Self::LegalHoldGet | Self::RetentionGet => &["--version-id"],
             Self::LegalHoldPut => &["--status", "--version-id"],
@@ -301,7 +306,14 @@ impl Verb {
     }
 }
 
-const COMMON: [&str; 5] = ["--endpoint", "--sni", "--ca", "--credentials", "--output"];
+const COMMON: [&str; 6] = [
+    "--endpoint",
+    "--sni",
+    "--ca",
+    "--credentials",
+    "--credentials-ssm",
+    "--output",
+];
 
 /// A canonical decimal of at least 1 that fits a `u64` (no sign, no leading zero): CP-021's `expected_counter` rule.
 fn counter(s: &str) -> Option<u64> {
@@ -377,12 +389,21 @@ pub(crate) fn is_retain_until(s: &str) -> bool {
     zone == b"Z" && y >= 1970 && (1..=days).contains(&d) && h <= 23 && mi <= 59 && sec <= 59
 }
 
+/// [`parse_argv_with`] with no SSM helper.
+///
+/// # Errors
+/// A usage message; nothing is read or sent.
+#[cfg(test)]
+pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
+    parse_argv_with(argv, None)
+}
+
 /// Parses `s3 principal|lock|object …`. No file is read: [`run`] reads the token file and reserves the output files
 /// before any connection.
 ///
 /// # Errors
 /// A usage message that never echoes the bucket, the key or the reason; nothing is read or sent.
-pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
+pub(crate) fn parse_argv_with(argv: &[&str], helper: Option<&Path>) -> Result<AdminCall, String> {
     let (verb, rest) = match argv {
         ["s3", "principal", "create", rest @ ..] => (Verb::PrincipalCreate, rest),
         ["s3", "lock", "acquire", rest @ ..] => (Verb::LockAcquire, rest),
@@ -465,6 +486,22 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
                 })
         })
         .transpose()?;
+    // S2.19 slice 2: the presented lock token from a 0600 file or the operator host's SSM helper, exactly one
+    let lock_token = || -> Result<SecretSource, String> {
+        crate::secrets::source(
+            "--lock-token-file",
+            find("--lock-token-file"),
+            "--lock-token-ssm",
+            find("--lock-token-ssm"),
+            helper,
+        )
+        .map_err(|e| format!("{label}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "{label}: --lock-token-file is required (a 0600 file), or --lock-token-ssm <parameter> instead"
+            )
+        })
+    };
     let op = match verb {
         Verb::PrincipalCreate => AdminOp::PrincipalCreate {
             secret_out: PathBuf::from(get("--secret-out")?),
@@ -473,13 +510,13 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
             token_out: find("--lock-token-out").map(PathBuf::from),
         },
         Verb::LockHeartbeat => AdminOp::LockHeartbeat {
-            token_file: PathBuf::from(get("--lock-token-file")?),
+            token_file: lock_token()?,
         },
         Verb::LockRelease => AdminOp::LockRelease {
-            token_file: PathBuf::from(get("--lock-token-file")?),
+            token_file: lock_token()?,
         },
         Verb::LockReconcile => AdminOp::LockReconcile {
-            token_file: PathBuf::from(get("--lock-token-file")?),
+            token_file: lock_token()?,
             token_out: find("--lock-token-out").map(PathBuf::from),
         },
         Verb::LockBreak => AdminOp::LockBreak {
@@ -551,7 +588,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
         port,
         sni: sni.to_owned(),
         ca: PathBuf::from(get("--ca")?),
-        credentials: PathBuf::from(get("--credentials")?),
+        credentials: super::credentials_source(
+            label,
+            find("--credentials"),
+            find("--credentials-ssm"),
+            helper,
+        )?,
         target,
         op,
         json,
@@ -565,13 +607,36 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<AdminCall, String> {
 /// A message naming the file, never its content.
 pub(crate) fn load_lock_token(path: &Path, owned: &OwnerCheck) -> Result<Secret, String> {
     let text = Zeroizing::new(read_secret_file(path, owned)?);
-    let token = text.strip_suffix('\n').unwrap_or(&text);
+    lock_token_text(&text, &path.display().to_string())
+}
+
+/// The lock token `src` names: [`load_lock_token`] for a file; for `--lock-token-ssm` (S2.19 slice 2) the profile's
+/// `ssm_helper` reads it over a pipe ([`crate::secrets::fetch`]), under the same content rule.
+///
+/// # Errors
+/// A message naming the file or the parameter, never its content.
+pub(crate) fn load_lock_token_from(
+    src: &SecretSource,
+    owned: &OwnerCheck,
+) -> Result<Secret, String> {
+    match src {
+        SecretSource::File(path) => load_lock_token(path, owned),
+        SecretSource::Ssm(r) => {
+            let value = crate::secrets::fetch(r)?;
+            // `fetch` holds the value to UTF-8
+            lock_token_text(std::str::from_utf8(&value.0).unwrap_or(""), &src.shown())
+        }
+    }
+}
+
+/// The lock token `text` holds, one trailing newline allowed; `shown` names its source in the refusal.
+fn lock_token_text(text: &str, shown: &str) -> Result<Secret, String> {
+    let token = text.strip_suffix('\n').unwrap_or(text);
     if is_lock_token(token) {
         Ok(Secret::new(token))
     } else {
         Err(format!(
-            "{} must hold one lock token ({LOCK_TOKEN_LEN} base64url characters)",
-            path.display()
+            "{shown} must hold one lock token ({LOCK_TOKEN_LEN} base64url characters)"
         ))
     }
 }
@@ -1052,14 +1117,14 @@ pub(crate) fn run(
         Ok(cfg) => cfg,
         Err(e) => return usage(err, &e),
     };
-    let creds = match load_credentials(&c.credentials, owned) {
+    let creds = match load_credentials_from(&c.credentials, owned) {
         Ok(creds) => creds,
         Err(e) => return usage(err, &e),
     };
     let token = match c
         .op
         .token_file()
-        .map(|p| load_lock_token(p, owned))
+        .map(|p| load_lock_token_from(p, owned))
         .transpose()
     {
         Ok(t) => t,
@@ -1148,9 +1213,14 @@ pub(crate) fn run(
     0
 }
 
-/// `main`'s entry: parse, then run.
-pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match parse_argv(argv) {
+/// `main`'s entry: parse, then run; `helper` is the default profile's `ssm_helper` (S2.19 slice 2).
+pub(crate) fn cli(
+    argv: &[&str],
+    helper: Option<&Path>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match parse_argv_with(argv, helper) {
         Ok(c) => run(&c, &crate::remote::process_owns, out, err),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}\n{USAGE}");
