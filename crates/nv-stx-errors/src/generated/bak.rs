@@ -23,8 +23,13 @@ pub const BAK_DESTINATION_NOT_QUALIFIED: ErrorCode = ErrorCode::registered(DOMAI
 /// Source: \[ARCH\] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18
 pub const BAK_REPOSITORY_INTEGRITY: ErrorCode = ErrorCode::registered(DOMAIN, 17);
 
+/// A repository or export object uses a format, schema or capability this build does not support. Kind `unsupported_feature`.
+///
+/// Source: \[PROPOSED\] SEAM-24 §6.1 row 18 (unsupported_feature, no) and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18
+pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 2] = [
+pub(crate) static ENTRIES: [CodeEntry; 3] = [
     CodeEntry::new(
         BAK_DESTINATION_NOT_QUALIFIED,
         "BAK_DESTINATION_NOT_QUALIFIED",
@@ -47,6 +52,18 @@ pub(crate) static ENTRIES: [CodeEntry; 2] = [
         &[],
         "bak.repository_integrity",
         "A repository object failed verification: its signature, digest, checksum or format did not verify.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_SCHEMA_UNSUPPORTED,
+        "BAK_SCHEMA_UNSUPPORTED",
+        ErrorKind::UnsupportedFeature,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.schema_unsupported",
+        "A repository or export object uses a format, schema or capability this build does not support.",
         CodeStatus::Active,
     ),
 ];

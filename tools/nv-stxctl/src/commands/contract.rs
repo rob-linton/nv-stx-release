@@ -288,6 +288,20 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.backups.export",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (S4.18 T5-1); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.backups.exports.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (S4.18 T5-1); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.integrity.get",
         ApiCallOnly,
         Some("a later slice"),

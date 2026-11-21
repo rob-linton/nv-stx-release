@@ -852,6 +852,128 @@ impl TryFrom<&Proposal> for CheckpointProposal {
     }
 }
 
+// ---- S4.18 T5-1: namespace export (SEAM-24 §3.6 `begin_export`/`export_read`, §3.16) ----
+
+/// `Export` (kernel → CP-005 `DISPATCH`) request: build the package of the export the kernel opened.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub operation_id: Vec<u8>,
+}
+
+/// `Export` reply: what CP-005 stored; the kernel records it only after its own readback of the manifest.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportReport {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    /// SHA-256 of the kind-12 body.
+    #[prost(bytes = "vec", tag = "2")]
+    pub manifest_digest: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub objects: u64,
+    #[prost(uint64, tag = "4")]
+    pub bytes: u64,
+}
+
+/// `BeginExport` request.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BeginExportRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+}
+
+/// `ExportTicket`, the `BeginExport` reply: the export as the kernel opened it, under its `Export` snapshot lease.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportTicket {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace: Vec<u8>,
+    /// Provenance: the source checkpoint.
+    #[prost(bytes = "vec", tag = "4")]
+    pub checkpoint_id: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    pub seq: u64,
+    #[prost(uint64, tag = "6")]
+    pub barrier_ts: u64,
+    /// The live snapshot the objects are read at.
+    #[prost(uint64, tag = "7")]
+    pub snapshot_ts: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub profile_id: Vec<u8>,
+    #[prost(uint64, tag = "9")]
+    pub profile_version: u64,
+    /// SEAM-02 §3.16 code.
+    #[prost(uint32, tag = "10")]
+    pub trust_class: u32,
+    #[prost(uint64, tag = "11")]
+    pub expires_at_tso_ms: u64,
+    /// The storage node whose service leaf signs the manifest.
+    #[prost(bytes = "vec", tag = "12")]
+    pub node: Vec<u8>,
+}
+
+/// `ExportRead` request; an empty cursor is the start.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportReadRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub cursor: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+
+/// `ExportRead` page: decoded logical objects only (INV-BAK-20).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportPage {
+    #[prost(message, repeated, tag = "1")]
+    pub objects: Vec<crate::export::ExportObject>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub next_cursor: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    pub done: bool,
+}
+
+/// `SignExportManifest` request; the reply is a [`SignManifestAnswer`] over the export tag.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SignExportManifestRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub manifest_body: Vec<u8>,
+}
+
+/// `PutExportObject` request: one package object at `path` under the export's root.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct PutExportObjectRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub export_id: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub bytes: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub sha256: Vec<u8>,
+}
+
+/// `PutExportObject` reply.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExportPut {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(uint64, tag = "2")]
+    pub size: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub sha256: Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub etag: String,
+}
+
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 mod tests;

@@ -167,4 +167,33 @@ impl BackupSealer {
             chain: self.chain.clone(),
         })
     }
+
+    /// (S4.18 T5-1) The leaf's SubjectPublicKeyInfo (DER): the anchor the kernel verifies its own export packages under.
+    pub(crate) fn leaf_spki(&self) -> Option<Vec<u8>> {
+        nv_stx_identity::peer_binding::leaf_spki(self.chain.first()?)
+    }
+
+    /// (S4.18 T5-1, `SignExportManifest`) The export manifest trailer over `"nv-stx export-manifest v1"` ‖ `digest`
+    /// (SHA-256 of a manifest body the kernel checked; its own domain, so neither a backup manifest's nor a seal's
+    /// signature verifies as it, nor it as them). The answer carries what [`Self::sign_manifest`]'s does, never the key.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the key store does not sign (never an unsigned answer).
+    pub(crate) fn sign_export_manifest(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<SignManifestAnswer, ErrorCode> {
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        let input = nv_stx_backup::export::manifest_signing_input(digest);
+        let signature = self.store.sign(self.name, &input).map_err(|_| {
+            tracing::error!("recovery: the svc leaf key did not sign an export manifest");
+            err::ERR_INTERNAL
+        })?;
+        Ok(SignManifestAnswer {
+            alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
+            signer_spki_sha256: self.spki_sha256.to_vec(),
+            signature,
+            chain: self.chain.clone(),
+        })
+    }
 }

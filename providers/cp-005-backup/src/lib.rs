@@ -16,6 +16,9 @@
 //!
 //! S4.18 T2-1d-3b: `POST N/backups` and `GET N/backups/{checkpoint_id}` ([`backups`]): the owner opens a checkpoint
 //! (storage's kernel opens the ticket and starts the build) and reads its state.
+//!
+//! S4.18 T5-1: `POST N/backups/{checkpoint_id}/export` and `GET .../exports/{export_id}` ([`exports`]); the kernel's
+//! `Export` runs the export builder ([`export_builder`]).
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
@@ -23,6 +26,8 @@ pub mod backup_policy_get;
 pub mod backup_verify;
 pub mod backups;
 pub mod builder;
+pub mod export_builder;
+pub mod exports;
 pub mod provider;
 pub mod route;
 pub mod trust_anchor;

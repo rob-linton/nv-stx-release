@@ -923,6 +923,8 @@
         "CP-005 forwards metadata.backup.open (storage opens the ticket and starts the build on the recovery session) and metadata.backup.get.",
         "Backups cover inline, unencrypted namespaces;",
         "others are refused until slice e.",
+        "POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export and GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id} (namespaces.backups.export, .exports.get, S4.18 T5-1): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.backup.export (storage opens the export and starts it on the recovery session) and metadata.backup.export_get.",
         "Planned: list, update, delete, pause, resume, status;",
         "backup listing and restores."
       ],
@@ -931,6 +933,8 @@
         "namespaces.backup_policies.get",
         "namespaces.backup_policies.verify",
         "namespaces.backups.create",
+        "namespaces.backups.export",
+        "namespaces.backups.exports.get",
         "namespaces.backups.get"
       ],
       "requirement_refs": [
@@ -950,6 +954,11 @@
         "s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin",
         "s418_b5_the_policy_get_is_relayed_inside_verify_or_get_only",
         "s418_t21d3b_an_inner_backup_operation_is_relayed_only_inside_its_own_route",
+        "s418_t51_an_inner_export_operation_is_relayed_only_inside_its_own_route",
+        "s418_t51_the_export_202_names_the_export_in_location",
+        "s418_t51_the_export_get_refuses_another_tenant_and_another_role",
+        "s418_t51_the_export_get_relays_the_owners_own_export_on_the_backup_role",
+        "the_backup_export_rows_are_cluster_backup_dispatches",
         "the_backup_policy_create_row_is_a_cluster_backup_dispatch",
         "the_backup_policy_get_row_is_a_cluster_backup_read",
         "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch",

@@ -88,7 +88,8 @@
 //! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
 //! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
 //! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
-//! November 2026) and `0x0C` BackupCoverage (point get; insert-if-absent or compare-and-set, never a plain put), its
+//! November 2026), `0x0C` BackupCoverage and (S4.18 T5-1) `0x07` ExportRecord (point get; insert-if-absent or
+//! compare-and-set, never a plain put), its
 //! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
 //! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
@@ -284,6 +285,7 @@ use crate::admin_audit::{
 // One name per `use`, so that two changes importing a new name touch different lines.
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
+use crate::authority::BACKUP_KIND_EXPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BACKUP_KIND_STATE;
@@ -1699,12 +1701,15 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
             // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
             // policy and destination read only
+            // SEAM-24 INV-BAK-20: (S4.18 T5-1) and the ExportRecord 0x07 the export open and close write, under the same
+            // point-get-then-compare-and-set rules (the SEAM-03 owner's ruling Q2, 21 November 2026)
             FAMILY_BACKUP_RECORD => match tail.first().copied() {
                 Some(
                     BACKUP_KIND_STATE
                     | BACKUP_KIND_CHECKPOINT
                     | BACKUP_KIND_KEY_DEPENDENCY
-                    | BACKUP_KIND_COVERAGE,
+                    | BACKUP_KIND_COVERAGE
+                    | BACKUP_KIND_EXPORT,
                 ) => true,
                 Some(BACKUP_KIND_POLICY) => !write,
                 _ => false,
