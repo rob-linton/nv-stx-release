@@ -121,6 +121,15 @@ impl Systemctl for Sysusers {
                         .push_str(&format!("{}:x:{uid}:{gid}::/:/usr/sbin/nologin\n", f[1]));
                     self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
                 }
+                // (EX-D0-08) a role fragment's `g` line: a group that exists already is left as it is
+                "g" if self
+                    .group
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{}:", f[1]))) => {}
+                "g" => {
+                    let gid = 2000 + u32::try_from(self.group.lines().count()).unwrap();
+                    self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
+                }
                 "m" => {
                     let mut out = String::new();
                     for l in self.group.lines() {
@@ -133,7 +142,7 @@ impl Systemctl for Sysusers {
                     }
                     self.group = out;
                 }
-                other => panic!("the stand-in applies u and m lines only, not {other}"),
+                other => panic!("the stand-in applies u, g and m lines only, not {other}"),
             }
         }
         self.write();
@@ -529,4 +538,346 @@ fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
     let d = stage_with(&b, "cp-005", None);
     executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
     assert!(s.calls.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// EX-D0-08 (the XO's q134: a fresh node runs its data services with no operator step; nv-stx3's SEAM-19 ruling option
+// (2)): a data-service role release brings its role account as `share/sysusers.d/nv-stx-role.conf`, which
+// InstallRelease checks line by line against the compiled role row and applies by its installed path; the role's
+// activation then passes `role_eligible`, which refused it on the fresh node.
+
+/// The role fragment's path in a release, spelled out.
+const ROLE_FRAGMENT: &str = "share/sysusers.d/nv-stx-role.conf";
+
+/// A data-service role, spelled out (not read from the compiled rows): its role, entrypoint, unit, unit file path in
+/// the release, shipped fragment, account, the groups the account joins and the groups the fragment creates.
+struct RoleCase {
+    role: nv_stx_types::topology::ServiceRole,
+    ep: &'static str,
+    unit: &'static str,
+    unit_path: &'static str,
+    packaging: &'static str,
+    account: &'static str,
+    joins: &'static [&'static str],
+    creates: &'static [&'static str],
+}
+
+const STORAGE_ROLE: RoleCase = RoleCase {
+    role: nv_stx_types::topology::ServiceRole::Storage,
+    ep: "nv-stx-storage",
+    unit: "nv-stx-storage.service",
+    unit_path: "units/nv-stx-storage.service",
+    packaging: "storage/sysusers.d/nv-stx-storage.conf",
+    account: "nvstx-storage",
+    joins: &["nvstx-svcadmit"],
+    creates: &["nvstx-lb"],
+};
+
+const LB_ROLE: RoleCase = RoleCase {
+    role: nv_stx_types::topology::ServiceRole::Lb,
+    ep: "nv-stx-lb",
+    unit: "nv-stx-lb.service",
+    unit_path: "units/nv-stx-lb.service",
+    packaging: "lb/sysusers.d/nv-stx-lb.conf",
+    account: "nvstx-lb",
+    joins: &["nvstx-svcadmit"],
+    creates: &[],
+};
+
+/// The shipped `packaging/<role>/sysusers.d/` fragment of `c`.
+fn shipped_role(c: &RoleCase) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../packaging/{}", c.packaging));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Stages a release of `(kind, class)` with `c`'s entrypoint, listing `units` (each with `c`'s unit file) in
+/// `units[]`, carrying `fragment` at `ROLE_FRAGMENT` with mode `fmode` when given.
+fn stage_role_as(
+    b: &Bed,
+    (kind, class): (&str, &str),
+    c: &RoleCase,
+    units: &[&str],
+    fragment: Option<(&[u8], &'static str)>,
+) -> ArtifactDigest {
+    let mut fs = files(c.ep);
+    let text = format!("[Unit]\nDescription={}\n", c.ep).into_bytes();
+    fs.push((c.unit_path, text.clone(), "0444"));
+    if let Some((f, fmode)) = fragment {
+        fs.push((ROLE_FRAGMENT, f.to_vec(), fmode));
+    }
+    let mut v: Value = serde_json::from_slice(&manifest(kind, class, c.ep, &fs)).unwrap();
+    v["units"] = Value::Array(
+        units
+            .iter()
+            .map(|u| json!({"unit": u, "path": c.unit_path, "sha256": hex(&sha256(&text))}))
+            .collect(),
+    );
+    let m = jcs(&v).unwrap();
+    stage_as(b, &m, &fs)
+}
+
+fn stage_role(b: &Bed, c: &RoleCase, fragment: Option<&[u8]>) -> ArtifactDigest {
+    stage_role_as(b, DATA, c, &[c.unit], fragment.map(|f| (f, "0444")))
+}
+
+/// A data-service release's (kind, class).
+const DATA: (&str, &str) = ("data-service", "data-service");
+
+/// A fresh node's account files after the core's `prepare`: the agent, and the core groups (`nvstx-svcadmit` among
+/// them); no role account.
+fn fresh_node(b: &Bed) -> Sysusers {
+    let mut s = Sysusers::new(b);
+    s.group
+        .push_str("nvstx-svcadmit:x:993:nvstx-agent\nnvstx-admin:x:994:nvstx-agent\n");
+    s.write();
+    s
+}
+
+/// `install::role_eligible` for `c`'s compiled row, on the bed's `/etc/passwd`.
+fn eligible(b: &Bed, c: &RoleCase) -> Result<(), String> {
+    let row = crate::unit_control::role_row(c.role).unwrap();
+    let o = Owners {
+        root_uid: b.uid,
+        root_gid: b.gid,
+        agent_uid: b.uid,
+    };
+    crate::install::role_eligible(&b.host.root, &o, row).map_err(|e| e.detail)
+}
+
+/// ALLOW: on a fresh node (no role account) the storage and lb roles are not eligible (`role_eligible` refuses, the
+/// check behind the data-service activation's `ERR_FAILED_PREREQUISITE`); InstallRelease of the role's data-service
+/// release carrying the shipped fragment runs `systemd-sysusers` once, on the installed file by its release path (never
+/// a `sysusers.d` directory the boot service reads), and the role is then eligible, its account in exactly the groups
+/// the seam's table gives it and the groups its fragment creates present. A second InstallRelease of the same release
+/// re-applies it and changes nothing.
+#[test]
+fn ex_d0_08_a_data_service_release_brings_its_role_account_and_the_role_becomes_eligible() {
+    for c in [&STORAGE_ROLE, &LB_ROLE] {
+        let b = bed();
+        let mut s = fresh_node(&b);
+        let before = eligible(&b, c).unwrap_err();
+        assert!(
+            before.contains(&format!("the {} account", c.account))
+                && before.contains("is not in /etc/passwd"),
+            "{before}"
+        );
+        let d = stage_role(&b, c, Some(&shipped_role(c)));
+        executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+        assert_eq!(s.calls, [Call::RoleSysusers(d)], "{}", c.account);
+        let argv = Call::RoleSysusers(d).argv();
+        assert_eq!(
+            argv,
+            [
+                "/usr/bin/systemd-sysusers".to_owned(),
+                format!("/var/lib/nv-stx/releases/{}/{ROLE_FRAGMENT}", hex(&d.0))
+            ]
+        );
+        // nv-stx3's condition (a): applied only by its release path, never through a directory systemd-sysusers.service
+        // reads at boot, and nothing is written to one
+        for dir in ["/etc/sysusers.d", "/usr/lib/sysusers.d", "/run/sysusers.d"] {
+            assert!(!argv[1].starts_with(dir), "{}", argv[1]);
+            assert!(!b.dir.join(dir.trim_start_matches('/')).exists(), "{dir}");
+        }
+        assert_eq!(eligible(&b, c), Ok(()), "{}", c.account);
+        for g in ["nvstx-svcadmit", "nvstx-admin"] {
+            let member = s
+                .members(g)
+                .is_some_and(|m| m.iter().any(|x| x == c.account));
+            assert_eq!(member, c.joins.contains(&g), "{} in {g}", c.account);
+        }
+        for g in c.creates {
+            assert!(s.members(g).is_some(), "{g} was not created");
+        }
+        let installed = release(&b, &d).join(ROLE_FRAGMENT);
+        assert_eq!(std::fs::read(&installed).unwrap(), shipped_role(c));
+        assert_eq!(perm(&installed), 0o444);
+        // idempotent: the same release again re-applies the same file and changes no account
+        let (passwd, group) = (s.passwd.clone(), s.group.clone());
+        executed(&b, &op(2), run_sys(&b, &op(2), &install(&d), &mut s));
+        assert_eq!(s.calls, [Call::RoleSysusers(d), Call::RoleSysusers(d)]);
+        assert_eq!((s.passwd.clone(), s.group.clone()), (passwd, group));
+        assert_eq!(eligible(&b, c), Ok(()));
+    }
+}
+
+/// DENY (nv-stx3's condition 2): a storage release fragment that adds the account to `sudo`, `wheel`, `adm` or `root`,
+/// declares `root` or another role's account, pins a uid or gid (0 included), gives a login shell or a home, creates a
+/// group outside the row, or carries any other line type, is refused `DEP_HELPER_REFUSED` naming the rule; one such
+/// line among the shipped good lines refuses the whole fragment. Nothing is applied: `systemd-sysusers` never runs, the
+/// account files are unchanged and the role stays ineligible. PRESERVE: the shipped fragment on the same bed applies.
+#[test]
+fn ex_d0_08_deny_a_role_fragment_beyond_its_row_applies_nothing() {
+    let shipped = String::from_utf8(shipped_role(&STORAGE_ROLE)).unwrap();
+    let cases: Vec<(String, &str)> = vec![
+        (
+            "u nvstx-storage - - - -\nm nvstx-storage sudo\n".into(),
+            "unknown_account",
+        ),
+        (
+            "u nvstx-storage - - - -\nm nvstx-storage wheel\n".into(),
+            "unknown_account",
+        ),
+        (
+            "u nvstx-storage - - - -\nm nvstx-storage adm\n".into(),
+            "unknown_account",
+        ),
+        (
+            "u nvstx-storage - - - -\nm nvstx-storage root\n".into(),
+            "unknown_account",
+        ),
+        (
+            "u nvstx-storage - - - -\nm nvstx-storage nvstx-admin\n".into(),
+            "unknown_account",
+        ),
+        ("u root - - - -\n".into(), "unknown_account"),
+        ("u nvstx-lb - - - -\n".into(), "unknown_account"),
+        ("u nvstx-storage 0 - - -\n".into(), "id_pinned"),
+        ("u nvstx-storage 0:0 - - -\n".into(), "id_pinned"),
+        ("u nvstx-storage 991 - - -\n".into(), "id_pinned"),
+        ("u nvstx-storage - - - /bin/bash\n".into(), "shell"),
+        ("u nvstx-storage - - /root -\n".into(), "home"),
+        (
+            "u nvstx-storage - - - -\ng nvstx-lb 0\n".into(),
+            "id_pinned",
+        ),
+        (
+            "u nvstx-storage - - - -\ng sudo -\n".into(),
+            "unknown_account",
+        ),
+        (
+            "u nvstx-storage - - - -\ng nvstx-admin -\n".into(),
+            "unknown_account",
+        ),
+        ("u nvstx-storage - - - -\nr - 1-100\n".into(), "line_type"),
+        (
+            format!("{shipped}m nvstx-storage sudo\n"),
+            "unknown_account",
+        ),
+        (format!("{shipped}u root - - - -\n"), "unknown_account"),
+    ];
+    let b = bed();
+    let mut s = fresh_node(&b);
+    let (passwd, group) = (s.passwd.clone(), s.group.clone());
+    for (n, (text, rule)) in (1u32..).zip(&cases) {
+        let d = stage_role(&b, &STORAGE_ROLE, Some(text.as_bytes()));
+        let r = run_sys(&b, &op(n), &install(&d), &mut s);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", rule);
+        assert!(s.calls.is_empty(), "{text:?}: systemd-sysusers ran");
+        assert_eq!((&s.passwd, &s.group), (&passwd, &group), "{text:?}");
+        assert!(eligible(&b, &STORAGE_ROLE).is_err(), "{text:?}");
+    }
+    // PRESERVE
+    let d = stage_role(&b, &STORAGE_ROLE, Some(shipped.as_bytes()));
+    executed(&b, &op(50), run_sys(&b, &op(50), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::RoleSysusers(d)]);
+    assert_eq!(eligible(&b, &STORAGE_ROLE), Ok(()));
+}
+
+/// DENY, manifest half (checked before anything is written): the role fragment in a kms-service or provider release,
+/// listed 0555, or in a data-service release whose `units[]` names no role unit with a compiled account, or two, is
+/// refused and writes no release; `systemd-sysusers` never runs. PRESERVE: a data-service release without the
+/// fragment installs inertly and runs nothing (an older release still installs).
+#[test]
+fn ex_d0_08_deny_a_role_fragment_outside_one_data_service_role_writes_nothing() {
+    let b = bed();
+    let mut s = fresh_node(&b);
+    let frag = shipped_role(&STORAGE_ROLE);
+    let ro = Some((&frag[..], "0444"));
+    let cases: [(ArtifactDigest, &str); 5] = [
+        (
+            stage_role_as(
+                &b,
+                ("kms-service", "kms-service"),
+                &STORAGE_ROLE,
+                &["nv-stx-kms.service"],
+                ro,
+            ),
+            "data-service release",
+        ),
+        (
+            stage_role_as(
+                &b,
+                ("provider", "product-service-provider"),
+                &STORAGE_ROLE,
+                &[],
+                ro,
+            ),
+            "data-service release",
+        ),
+        (
+            stage_role_as(
+                &b,
+                DATA,
+                &STORAGE_ROLE,
+                &[STORAGE_ROLE.unit],
+                Some((&frag, "0555")),
+            ),
+            "0444 file",
+        ),
+        (
+            stage_role_as(&b, DATA, &STORAGE_ROLE, &[], ro),
+            "not exactly one",
+        ),
+        (
+            stage_role_as(
+                &b,
+                DATA,
+                &STORAGE_ROLE,
+                &[STORAGE_ROLE.unit, LB_ROLE.unit],
+                ro,
+            ),
+            "not exactly one",
+        ),
+    ];
+    for (n, (d, cause)) in (1u32..).zip(&cases) {
+        let r = run_sys(&b, &op(n), &install(d), &mut s);
+        let e = r.unwrap_err();
+        assert!(e.detail.contains(cause), "{cause}: {}", e.detail);
+        no_release(&b, d);
+        assert!(s.calls.is_empty(), "{cause}: systemd-sysusers ran");
+    }
+    assert!(eligible(&b, &STORAGE_ROLE).is_err());
+    // PRESERVE
+    let d = stage_role(&b, &STORAGE_ROLE, None);
+    executed(&b, &op(9), run_sys(&b, &op(9), &install(&d), &mut s));
+    assert!(s.calls.is_empty());
+}
+
+/// The compiled role table agrees with the role units: every `ROLE_ACCOUNTS` row is a data-service `ROLE_UNITS` row
+/// running as the row's account, the storage and lb rows are the ones written out here, and no row lets a fragment
+/// name `root`, `wheel`, `sudo`, `adm`, the agent or a core administration group.
+#[test]
+fn ex_d0_08_the_role_account_table_is_the_role_units_and_names_no_privileged_group() {
+    use nv_stx_config::core_layout::ROLE_ACCOUNTS;
+    const PRIVILEGED: [&str; 8] = [
+        "root",
+        "wheel",
+        "sudo",
+        "adm",
+        "nvstx-agent",
+        "nvstx-admin",
+        "nvstx-recovery",
+        "nvstx-mdadmin",
+    ];
+    for row in &ROLE_ACCOUNTS {
+        let unit = crate::unit_control::role_unit(row.unit).unwrap();
+        assert_eq!(
+            unit.kind,
+            nv_stx_package::manifest::ArtifactKind::DataService
+        );
+        assert_eq!(unit.account, row.account);
+        for g in row.member_of.iter().chain(row.creates) {
+            assert!(!PRIVILEGED.contains(g), "{}: {g}", row.unit);
+        }
+        assert!(!PRIVILEGED.contains(&row.account));
+    }
+    let written: Vec<_> = [&STORAGE_ROLE, &LB_ROLE]
+        .iter()
+        .map(|c| (c.unit, c.account, c.joins, c.creates))
+        .collect();
+    let compiled: Vec<_> = ROLE_ACCOUNTS
+        .iter()
+        .map(|r| (r.unit, r.account, r.member_of, r.creates))
+        .collect();
+    assert_eq!(compiled, written);
 }

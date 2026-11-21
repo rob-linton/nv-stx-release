@@ -21,6 +21,9 @@
 //! A provider release's own `sysusers.d` fragment ([`RELEASE_SYSUSERS`], §3.4 "every other account comes with the
 //! release that uses it") has a narrower subset, [`parse_release_sysusers`]: one `u` line for the account the caller
 //! derived from the verified manifest, `m` lines of that account into the groups the caller allows, nothing else.
+//!
+//! A data-service role release's fragment ([`RELEASE_ROLE_SYSUSERS`]) has the same subset for the account of its
+//! [`ROLE_ACCOUNTS`] row, plus `g` lines for exactly the groups that row lets it create: [`parse_role_sysusers`].
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -576,11 +579,98 @@ pub fn parse_release_sysusers(
     account: &str,
     allowed: &[&str],
 ) -> Result<ReleaseAccount, FragmentError> {
+    account_fragment(bytes, account, allowed, &[]).map(|(a, _)| a)
+}
+
+/// A role release's `sysusers.d` fragment, relative to its release tree (SEAM-19 §3.4 "every other account comes with
+/// the release that uses it"): the role account its role unit runs as. `nv-stx-helper`'s InstallRelease checks it with
+/// [`parse_role_sysusers`] against the [`ROLE_ACCOUNTS`] row of the unit the verified manifest names, then applies it
+/// by this fixed path below the installed release; `cargo xtask package-service` packs it.
+pub const RELEASE_ROLE_SYSUSERS: &str = "share/sysusers.d/nv-stx-role.conf";
+
+/// The account a role release may bring (SEAM-19 §3.4 accounts table, as shipped in `packaging/<role>/sysusers.d/`):
+/// the role unit it runs (the row's key, matched against the verified manifest's `units[]`), its account, the
+/// supplementary groups the account may join and the groups the fragment may create. Never read from a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleAccountRow {
+    /// The role unit (`User=` [`Self::account`]), as the release's manifest lists it in `units[]`.
+    pub unit: &'static str,
+    /// The account the role unit runs as; its primary group is the one of its name the `u` line creates.
+    pub account: &'static str,
+    /// The supplementary groups an `m` line may add the account to.
+    pub member_of: &'static [&'static str],
+    /// The groups a `g <name> -` line may create (no pinned id).
+    pub creates: &'static [&'static str],
+}
+
+/// The role accounts a data-service release brings (SEAM-19 §3.4; the XO's q134: a fresh node has them after the
+/// release's InstallRelease, with no operator step). Each row is the shipped fragment's ceiling: storage's account
+/// joins `nvstx-svcadmit` (the agent's service-admission socket) and its fragment creates group `nvstx-lb` (the group
+/// of `/run/nv-stx/storage`, which the lb reaches); the lb's account joins `nvstx-svcadmit`. No row names `root`,
+/// `wheel`, `sudo`, `adm` or any core administration group, and a fragment names nothing outside its row.
+pub const ROLE_ACCOUNTS: [RoleAccountRow; 2] = [
+    RoleAccountRow {
+        unit: "nv-stx-storage.service",
+        account: "nvstx-storage",
+        member_of: &["nvstx-svcadmit"],
+        creates: &["nvstx-lb"],
+    },
+    RoleAccountRow {
+        unit: "nv-stx-lb.service",
+        account: "nvstx-lb",
+        member_of: &["nvstx-svcadmit"],
+        creates: &[],
+    },
+];
+
+/// The [`ROLE_ACCOUNTS`] row of `unit`, or `None`.
+#[must_use]
+pub fn role_account(unit: &str) -> Option<&'static RoleAccountRow> {
+    ROLE_ACCOUNTS.iter().find(|r| r.unit == unit)
+}
+
+/// Parses a role release's `sysusers.d` fragment ([`RELEASE_ROLE_SYSUSERS`]) against its compiled `row`: the subset of
+/// [`parse_release_sysusers`] for `row.account` and `row.member_of`, plus `g <group> -` lines for the groups of
+/// `row.creates`, each at most once (no pinned id). Returns the account and the groups the fragment creates, in file
+/// order. Any other user, group, line type or field refuses the whole fragment.
+///
+/// # Errors
+/// [`FragmentError`] naming the first line that breaks a rule; line 0 for the size, the encoding or a missing `u`
+/// line.
+pub fn parse_role_sysusers(
+    bytes: &[u8],
+    row: &RoleAccountRow,
+) -> Result<(ReleaseAccount, Vec<String>), FragmentError> {
+    account_fragment(bytes, row.account, row.member_of, row.creates)
+}
+
+/// The shared body of [`parse_release_sysusers`] and [`parse_role_sysusers`]: one `u` line for `account`, `m` lines of
+/// `account` into `allowed`, and `g <group> -` lines for `creates` (empty for a provider release, so a `g` line is
+/// refused there as before).
+fn account_fragment(
+    bytes: &[u8],
+    account: &str,
+    allowed: &[&str],
+    creates: &[&str],
+) -> Result<(ReleaseAccount, Vec<String>), FragmentError> {
     let mut user: Option<Option<String>> = None;
     let mut groups: Vec<String> = Vec::new();
+    let mut created: Vec<String> = Vec::new();
     for (number, fields) in lines(bytes)? {
         let at = |rule| refuse(number, rule);
         match fields.first().map(|f| (f.text, f.quoted)) {
+            Some(("g", false)) if !creates.is_empty() => {
+                let [_, name, id] = exact::<3>(&fields).map_err(at)?;
+                let name = plain(&name).map_err(at)?;
+                if !creates.contains(&name) {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                id_is_dash(&id).map_err(at)?;
+                if created.iter().any(|g| g == name) {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+                created.push(name.to_owned());
+            }
             Some(("u", false)) => {
                 let [_, name, id, gecos, home, shell] = exact::<6>(&fields).map_err(at)?;
                 if plain(&name).map_err(at)? != account {
@@ -623,9 +713,12 @@ pub fn parse_release_sysusers(
         line: 0,
         rule: FragmentRule::UserMissing,
     })?;
-    Ok(ReleaseAccount {
-        name: account.to_owned(),
-        gecos,
-        groups,
-    })
+    Ok((
+        ReleaseAccount {
+            name: account.to_owned(),
+            gecos,
+            groups,
+        },
+        created,
+    ))
 }
