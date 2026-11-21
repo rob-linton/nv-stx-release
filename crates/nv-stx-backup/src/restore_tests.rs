@@ -514,7 +514,8 @@ fn ct_bak_28_deny_an_unknown_format_or_capability_is_schema_unsupported() {
             }),
             "encryption 0x0202",
         ),
-        (repatched(&good.descriptor, |b| b[4] = 13), "object kind 13"),
+        // main's #3614 took kind 13 (EnvelopePart): 14 is the first unknown kind
+        (repatched(&good.descriptor, |b| b[4] = 14), "object kind 14"),
     ];
     for (descriptor, item) in cases {
         let r = Repo {
