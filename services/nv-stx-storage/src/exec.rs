@@ -254,6 +254,9 @@ pub(crate) mod repository_write;
 // S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
 #[cfg(feature = "data-path")]
 pub(crate) mod ec;
+// S4.32 slice S2: the SEAM-08 C4 PEER target (StageProtected / AbandonStage / StageStatus into this node's allocation)
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_stage;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;
