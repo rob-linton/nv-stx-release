@@ -8,6 +8,12 @@
 //!   never in any environment, nv-stxctl's or the child's. A helper failure is exit 2 with nothing sent, and the
 //!   message names the parameter, never a value. A card-side profile has no `ssm_helper`, and the local verbs refuse
 //!   the flag always, so it is refused on the card before anything is sent.
+//! - **The flags** ([`SecretSource`], [`source`]): each takes exactly one of its two sources, and both given is a usage
+//!   error. `--password-ssm` (`login --username`, `accounts create`), `--token-ssm` (the session token of every node,
+//!   cluster and console verb but `login` and `logout`, which write and remove the token file), `--key-ssm` (`login
+//!   --subject`'s PEM PKCS#8 Ed25519 key, the text the key file holds), and the S3 verbs' `--credentials-ssm` (the
+//!   `access_key_id=`/`secret_access_key=` lines the credentials file holds) and `--lock-token-ssm` (the writer lock
+//!   token). The S3 verbs take no profile, so their helper is the `default_profile`'s `ssm_helper`.
 //! - **`--secret-out <path>`** ([`SecretOut`]): a command that would print a secret (`node claim-info`) writes it to a
 //!   new file instead, never to stdout and never into the agent envelope. The file is created mode 0600 with
 //!   `O_CREAT|O_EXCL` before anything is sent, so an existing path (a symlink included) is refused with
@@ -37,6 +43,74 @@ pub(crate) struct SsmRef {
     pub(crate) helper: PathBuf,
     /// The parameter name.
     pub(crate) name: String,
+}
+
+/// Where one secret input comes from (S2.19 slice 2, plan §2 rule 6): exactly one of its `--<secret>-file <path>` and
+/// `--<secret>-ssm <name>` flags ([`source`]). Each reader keeps its file's own rules for [`SecretSource::File`] and runs
+/// the same content check on the bytes [`fetch`] returns for [`SecretSource::Ssm`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SecretSource {
+    /// `--<secret>-file <path>`: a regular 0600 file the caller owns (`remote::read_secret_file`'s rules).
+    File(PathBuf),
+    /// `--<secret>-ssm <name>`: the operator host's SSM helper, over a pipe ([`fetch`]).
+    Ssm(SsmRef),
+}
+
+impl From<PathBuf> for SecretSource {
+    fn from(p: PathBuf) -> Self {
+        Self::File(p)
+    }
+}
+
+impl From<&str> for SecretSource {
+    fn from(p: &str) -> Self {
+        Self::File(PathBuf::from(p))
+    }
+}
+
+impl SecretSource {
+    /// What a message calls the source: the file's path, or the SSM parameter's name (never a value).
+    pub(crate) fn shown(&self) -> String {
+        match self {
+            Self::File(p) => p.display().to_string(),
+            Self::Ssm(r) => format!("SSM parameter {}", r.name),
+        }
+    }
+}
+
+/// The one source a secret input names: `file` (given as `file_flag`) or `ssm` (given as `ssm_flag`), `helper` the
+/// profile's `ssm_helper`; `None` when neither flag was given (the caller decides whether the input is required).
+///
+/// # Errors
+/// A usage message, never echoing an argument: both flags, `ssm_flag` without a helper (a card-side profile, or none),
+/// or a malformed parameter name.
+pub(crate) fn source(
+    file_flag: &str,
+    file: Option<&str>,
+    ssm_flag: &str,
+    ssm: Option<&str>,
+    helper: Option<&Path>,
+) -> Result<Option<SecretSource>, String> {
+    match (file, ssm) {
+        (Some(_), Some(_)) => Err(format!(
+            "{file_flag} and {ssm_flag} are two sources of one secret: give exactly one"
+        )),
+        (Some(f), None) => Ok(Some(SecretSource::File(PathBuf::from(f)))),
+        // SEAM-17 INV-MGT-37: the SSM source runs on the operator host only (S2.19 D3); no helper, no source
+        (None, Some(name)) => {
+            let helper = helper.ok_or_else(|| no_helper(ssm_flag))?;
+            Ok(Some(SecretSource::Ssm(SsmRef {
+                helper: helper.to_owned(),
+                name: ssm_name(ssm_flag, name)?,
+            })))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Whether `flag` is a `--<secret>-ssm` flag: the local verbs, which run on the card, refuse every one ([`no_helper`]).
+pub(crate) fn is_ssm_flag(flag: &str) -> bool {
+    flag.starts_with("--") && flag.ends_with("-ssm")
 }
 
 /// The refusal of `--<secret>-ssm` where no helper exists (a card-side profile, no profile, or a local verb).
@@ -82,7 +156,7 @@ pub(crate) fn fetch(r: &SsmRef) -> Result<Wiped, String> {
 pub(crate) fn fetch_within(r: &SsmRef, limit: Duration) -> Result<Wiped, String> {
     let name = &r.name;
     if !r.helper.is_absolute() {
-        return Err(no_helper("--password-ssm"));
+        return Err(no_helper("--<secret>-ssm"));
     }
     let spawn = || {
         Command::new(&r.helper)
@@ -233,3 +307,7 @@ impl Drop for SecretOut {
 
 #[cfg(test)]
 mod tests;
+
+/// S2.19 slice 2, the deferred families: `--token-ssm`, `--key-ssm`, `--credentials-ssm` and `--lock-token-ssm`.
+#[cfg(test)]
+mod ssm_more_tests;

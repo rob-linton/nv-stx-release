@@ -288,6 +288,18 @@
 //! event its audit `emit` writes; its own fence's point get. No range read (so no `0x08` scan), no other principal's
 //! mirror or stripe, no mirror write, no delete, no other family, and no untyped operation. The administrative domain
 //! keeps the three arms above, unchanged; the user create's and the S3 CreatePrincipal's scopes are untouched.
+//!
+//! (S3.6 slice 4; SEAM-03 owner nv-stx's rulings 14a Q1-Q3 of 20 November 2026) A sixth `PrincipalAdmin` arm, for the
+//! grant-built revoke-credential scope of `POST .../users/{user_id}/s3-credentials/{credential_id}/revoke` only
+//! ([`MetadataScope::for_tenant_user_s3_credential_revoke`]): it closes the namespace domain to exactly three point
+//! reads besides its own fence's, each keyed from the grant: the S3CredentialById `0x45` at (t, ns, credential_id); the
+//! S3Credential `0x08` at the access key ID that `0x45` named (learned from that read, [`ScopeGate::read`]; refused
+//! before it, and never any other `0x08`); the principal's mirror at stripe 0. Its writes are one compare-and-set of
+//! that `0x08` (never an insert, a blind put or a second put), plus (nv-stx's ruling 14d A1, SEAM-03 §3.6.11 R18) one
+//! compare-and-set re-put of the grant credential's `0x45` whose body is byte for byte the body read (only the
+//! codec-moved header fields differ), and the outbox head and event its audit `emit` writes. No range read, no other
+//! `0x45` write, no mirror write, no delete, no marker (the commit is self-marked), no other family, never a `0x45` of
+//! another credential or namespace. The administrative domain keeps the three arms above, unchanged.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -354,6 +366,7 @@ use crate::authority::LimitsConfigKey;
 use crate::authority::MarkerPut;
 use crate::authority::MdError;
 use crate::authority::MetadataScope;
+use crate::authority::NamespaceKey;
 use crate::authority::OP_AUDIT_SEAL;
 use crate::authority::OP_PARITY_SCRUB;
 use crate::authority::OP_SCRUB_OPEN;
@@ -365,6 +378,8 @@ use crate::authority::PrincipalMirrorKey;
 use crate::authority::PublicationMarkerKey;
 use crate::authority::Record;
 use crate::authority::RecordKey;
+use crate::authority::S3CredentialByIdKey;
+use crate::authority::S3CredentialKey;
 use crate::authority::STRIPE_SCOPE_BUCKET;
 use crate::authority::STRIPE_SCOPE_NAMESPACE;
 use crate::authority::ScopePurpose;
@@ -377,6 +392,7 @@ use crate::outbox::EventClass;
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
+use crate::records::credential::{CredentialState, S3CredentialBody};
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::infra_audit::{FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD};
@@ -384,6 +400,7 @@ use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::job::{Job, JobState};
 use crate::records::limits_changed::LimitsChanged;
 use crate::records::outbox::{OutboxConsumer, OutboxEvent, class_of};
+use crate::records::policy_state::S3CredentialById;
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
@@ -1115,6 +1132,35 @@ pub struct ScopeGate {
     /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
     /// `Some` marks the gate as that scope's ([`ScopeGate::principal_admin_credential`]); `None` for every other.
     credential_mirror: Option<Vec<u8>>,
+    /// (S3.6 slice 4) A grant-built revoke-credential `PrincipalAdmin` scope
+    /// ([`MetadataScope::tenant_user_credential_revoke`]): its three exact keys and its two writes. `Some` marks the gate
+    /// as that scope's ([`ScopeGate::principal_admin_revoke`]); `None` for every other (boxed, as `feed_audit`).
+    credential_revoke: Option<Box<RevokeArm>>,
+}
+
+/// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q2) The revoke-credential arm's keys, each built by the codec under
+/// the verified scope from the grant alone, and what the transaction did with them.
+#[derive(Debug)]
+struct RevokeArm {
+    /// The scope's own namespace: the `0x08` key is built under it once the `0x45` named its access key ID.
+    ns: nv_stx_types::NamespaceScope,
+    /// The S3CredentialById `0x45` key of the grant's credential.
+    by_id: Vec<u8>,
+    /// The grant principal's mirror key at stripe 0.
+    mirror: Vec<u8>,
+    /// The S3Credential `0x08` key at the access key ID the `0x45` read named (`None` before that read, or when it
+    /// answered absent or undecodable: no `0x08` is reachable then).
+    credential: Option<Vec<u8>>,
+    /// That `0x08` row as this transaction point-read it, with its revision: the base its one compare-and-set must
+    /// move from (`None` before the read, or absent or undecodable).
+    seen: Option<(S3CredentialBody, u64)>,
+    /// Whether the one `0x08` compare-and-set was admitted (a second is refused).
+    written: bool,
+    /// (nv-stx's 14d A1) The `0x45` row as this transaction point-read it, with its revision: its one R18 re-put must
+    /// carry this body byte for byte, at this revision (`None` before the read, or absent or undecodable).
+    by_id_seen: Option<(S3CredentialById, u64)>,
+    /// Whether the one `0x45` re-put was admitted (a second is refused).
+    by_id_written: bool,
 }
 
 /// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
@@ -1630,6 +1676,28 @@ impl ScopeGate {
             }
             _ => None,
         };
+        // SEAM-03 INV-MD-02: (S3.6 slice 4, nv-stx's 14a Q2) a revoke scope's 0x45 and mirror keys, built by the codec
+        // under the verified scope from the grant's credential and principal alone; its 0x08 key is learned from the
+        // 0x45 read. Every other scope gets none
+        let credential_revoke = match (scope.purpose(), scope.tenant_user_credential_revoke()) {
+            (ScopePurpose::PrincipalAdmin, Some((principal, credential))) => {
+                let (Some(tenant), Some(namespace)) = (scope.tenant_id(), scope.namespace_id())
+                else {
+                    return Err(violation());
+                };
+                Some(Box::new(RevokeArm {
+                    ns: nv_stx_types::NamespaceScope { tenant, namespace },
+                    by_id: S3CredentialByIdKey { credential }.encode(scope)?,
+                    mirror: PrincipalMirrorKey { principal }.encode(scope)?,
+                    credential: None,
+                    seen: None,
+                    written: false,
+                    by_id_seen: None,
+                    by_id_written: false,
+                }))
+            }
+            _ => None,
+        };
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -1675,6 +1743,7 @@ impl ScopeGate {
             limits_emitted: false,
             feed_audit: None,
             credential_mirror,
+            credential_revoke,
         })
     }
 
@@ -2385,6 +2454,64 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's rulings 14a Q2 and Q3 of 20 November 2026) The revoke-credential arm:
+    /// under a grant-built revoke-credential `PrincipalAdmin` scope (`credential_revoke` is `Some`; every other scope is
+    /// unchanged), the namespace domain is closed to all but:
+    /// - S3CredentialById `0x45`: exactly the grant credential's key, by point get, and (nv-stx's 14d A1, SEAM-03
+    ///   §3.6.11 R18) ONE compare-and-set re-put of it ([`ScopeGate::reputs_by_id`]: the body read, byte for byte, at the
+    ///   revision read; only the codec-moved header fields differ); never an insert, a blind put, a changed body, a
+    ///   second put, a delete or a range read, never another credential's or another namespace's;
+    /// - S3Credential `0x08`: exactly the key at the access key ID the `0x45` read named, by point get, and ONE
+    ///   compare-and-set put of it ([`ScopeGate::revokes_credential`]: the row read, not `Revoked`, moved to `Revoked`
+    ///   at generation + 1 at the revision read, nothing else changed); refused before that read, and never an insert,
+    ///   a blind put, a second put, a delete, a range read or any other access key ID;
+    /// - PolicyStripe `0x05`: exactly the grant principal's mirror at stripe 0, by point get; never a write;
+    /// - the outbox's partition head and event (the audit row's `emit`): point get and put, no range read or delete;
+    /// - NamespaceFence `0x0F`: point get only, its key left to [`ScopeGate::principal_admin_fence`];
+    /// - every other namespace family, the publication marker included (the commit is self-marked): refused.
+    ///
+    /// `cas` is set only by [`ScopeGate::put`], for a put that [`ScopeGate::revokes_credential`] (a `0x08`) or
+    /// [`ScopeGate::reputs_by_id`] (a `0x45`). The administrative domain is the allow and idempotency arms', unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's 14a Q2, 14d A1) three locked point gets from the grant, one 0x08 Put and its R18
+    // 0x45 re-put, nothing else
+    fn principal_admin_revoke(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        op: FamilyOp,
+        key: Option<&[u8]>,
+        cas: bool,
+    ) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::PrincipalAdmin || domain != DomainClass::Namespace {
+            return Ok(());
+        }
+        let Some(arm) = self.credential_revoke.as_deref() else {
+            return Ok(());
+        };
+        let is = |k: &Vec<u8>| key.is_some_and(|got| got == k.as_slice());
+        let ok = match (family, op) {
+            (FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Get) => is(&arm.by_id),
+            // SEAM-03 INV-MD-38: (nv-stx's 14d A1) the R18-coupled re-put, its body unchanged; [`ScopeGate::put`]
+            // marks it written once every check passed
+            (FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Put) => {
+                cas && !arm.by_id_written && is(&arm.by_id)
+            }
+            (FAMILY_S3_CREDENTIAL, FamilyOp::Get) => arm.credential.as_ref().is_some_and(is),
+            // [`ScopeGate::put`] marks it written once every check passed
+            (FAMILY_S3_CREDENTIAL, FamilyOp::Put) => {
+                cas && !arm.written && arm.credential.as_ref().is_some_and(is)
+            }
+            (FAMILY_POLICY_STRIPE, FamilyOp::Get) => is(&arm.mirror),
+            (FAMILY_OUTBOX_PARTITION_HEAD | FAMILY_OUTBOX_EVENT, FamilyOp::Get | FamilyOp::Put) => {
+                key.is_some()
+            }
+            // the fence arm judges which 0x0F key (its one exact point get)
+            (FAMILY_NAMESPACE_FENCE, FamilyOp::Get) => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     /// Whether this gate restricts anything (module doc).
     pub fn restricted(&self) -> bool {
         restricts(self.purpose)
@@ -2427,6 +2554,7 @@ impl ScopeGate {
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
         self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
+        self.principal_admin_revoke(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -2528,6 +2656,30 @@ impl ScopeGate {
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
     /// the base its compare-and-set must move forward from.
     pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        // (S3.6 slice 4) a revoke gate learns its one 0x08 key from its grant credential's 0x45 read, and remembers that
+        // 0x08 row as read: its compare-and-set's base
+        if R::DOMAIN == DomainClass::Namespace
+            && let Some(arm) = self.credential_revoke.as_deref_mut()
+        {
+            if R::FAMILY == FAMILY_S3_CREDENTIAL_BY_ID && key == arm.by_id.as_slice() {
+                // SEAM-03 INV-MD-02: built by the codec under the scope's namespace; an absent, undecodable or
+                // malformed access key ID leaves no 0x08 reachable
+                let read = got.and_then(|v| by_id_of(&v.record).map(|b| (b, v.revision)));
+                arm.credential = read.as_ref().and_then(|(b, _)| {
+                    S3CredentialKey {
+                        access_key_id: b.access_key_id.clone(),
+                    }
+                    .encode_in(&arm.ns)
+                    .ok()
+                });
+                // SEAM-03 INV-MD-38: (nv-stx's 14d A1) the body its one R18 re-put must carry unchanged
+                arm.by_id_seen = read;
+                arm.seen = None;
+            } else if R::FAMILY == FAMILY_S3_CREDENTIAL && arm.credential.as_deref() == Some(key) {
+                arm.seen = got.and_then(|v| credential_of(&v.record).map(|b| (b, v.revision)));
+            }
+            return;
+        }
         // (S4.21 task 5) an LbAdapter gate remembers each 0x0B row it point-read: the retention bound's delete base
         if self.purpose == ScopePurpose::LbAdapter
             && R::DOMAIN == DomainClass::Namespace
@@ -2599,7 +2751,15 @@ impl ScopeGate {
         }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)?;
         // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope range-reads nothing, by name either
-        self.principal_admin_credential(DomainClass::Namespace, family, FamilyOp::Scan, None, false)
+        self.principal_admin_credential(
+            DomainClass::Namespace,
+            family,
+            FamilyOp::Scan,
+            None,
+            false,
+        )?;
+        // SEAM-03 INV-MD-02: (S3.6 slice 4) nor a revoke scope
+        self.principal_admin_revoke(DomainClass::Namespace, family, FamilyOp::Scan, None, false)
     }
 
     /// Before a typed range read of `R` (`GuardedTxn::scan`), by the record's own domain and family. Its bounds are
@@ -2641,6 +2801,7 @@ impl ScopeGate {
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_revoke(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -2682,6 +2843,7 @@ impl ScopeGate {
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_revoke(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -2911,6 +3073,26 @@ impl ScopeGate {
             Some(key),
             expected == Some(None),
         )?;
+        // SEAM-03 INV-MD-02: (S3.6 slice 4) a revoke scope's one 0x08 write is exactly its revoke of the row it read,
+        // and (nv-stx's 14d A1) its one 0x45 write the R18 re-put of the row it read, unchanged
+        let revoke = self.credential_revoke.is_some()
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_S3_CREDENTIAL;
+        let reput = self.credential_revoke.is_some()
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_S3_CREDENTIAL_BY_ID;
+        self.principal_admin_revoke(
+            R::DOMAIN,
+            R::FAMILY,
+            FamilyOp::Put,
+            Some(key),
+            (revoke && self.revokes_credential(key, v, expected))
+                || (reput && self.reputs_by_id(key, v, expected)),
+        )?;
+        if let Some(arm) = self.credential_revoke.as_deref_mut() {
+            arm.written |= revoke;
+            arm.by_id_written |= reput;
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's rows are written only for what this transaction expects (insert
@@ -3227,6 +3409,59 @@ impl ScopeGate {
             && new == want
     }
 
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's rulings 14a Q2 (b) and Q3) Under a revoke-credential scope: whether
+    /// writing `v` at `key` with compare-and-set `expected` is exactly the revoke of the `0x08` row this transaction
+    /// read there (the one the grant's `0x45` named): that row not `Revoked` at revision `r`, `expected`
+    /// `Some(Some(r))`, and `v` the same row with state `Revoked` and `credential_generation` + 1, nothing else changed
+    /// (`Revoked` is terminal: it never moves, and nothing else is rewritten).
+    fn revokes_credential<R: Record>(
+        &self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> bool {
+        let Some(arm) = self.credential_revoke.as_deref() else {
+            return false;
+        };
+        let (Some(at), Some((old, revision))) = (arm.credential.as_ref(), arm.seen.as_ref()) else {
+            return false;
+        };
+        let (Some(new), Some(next)) = (credential_of(v), old.credential_generation.checked_add(1))
+        else {
+            return false;
+        };
+        let mut want = old.clone();
+        want.state = CredentialState::Revoked as i32;
+        want.credential_generation = next;
+        at.as_slice() == key
+            && old.state != CredentialState::Revoked as i32
+            && expected == Some(Some(*revision))
+            && new == want
+    }
+
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14d A1 of 20 November 2026, SEAM-03 §3.6.11 R18) Under a
+    /// revoke-credential scope: whether writing `v` at `key` with compare-and-set `expected` is exactly the R18-coupled
+    /// re-put of the grant credential's `0x45` row this transaction read: `key` that row's, `expected` `Some(Some(r))` at
+    /// the revision read, and `v`'s body byte for byte the body read (the access key ID unchanged). Only the header
+    /// fields the codec moves on a write (revision, generation) may differ; any other byte difference is refused.
+    fn reputs_by_id<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        let Some(arm) = self.credential_revoke.as_deref() else {
+            return false;
+        };
+        let Some((old, revision)) = arm.by_id_seen.as_ref() else {
+            return false;
+        };
+        let (mut new_body, mut old_body) = (Vec::new(), Vec::new());
+        if R::DOMAIN != DomainClass::Namespace
+            || R::FAMILY != FAMILY_S3_CREDENTIAL_BY_ID
+            || v.encode_body(&mut new_body).is_err()
+            || old.encode_body(&mut old_body).is_err()
+        {
+            return false;
+        }
+        arm.by_id.as_slice() == key && expected == Some(Some(*revision)) && new_body == old_body
+    }
+
     /// Before a delete of `R` at `key`.
     ///
     /// # Errors
@@ -3238,6 +3473,7 @@ impl ScopeGate {
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
         self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
+        self.principal_admin_revoke(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
@@ -3279,7 +3515,9 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` under either grant purpose.
     pub fn unchecked(&self) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope names every key it reaches; an untyped one is refused
-        if self.restricted() || self.credential_mirror.is_some() {
+        // (S3.6 slice 4) so does a revoke scope
+        if self.restricted() || self.credential_mirror.is_some() || self.credential_revoke.is_some()
+        {
             return Err(violation());
         }
         Ok(())
@@ -3292,6 +3530,11 @@ impl ScopeGate {
     /// a commit that wrote no admitted row (no standalone marker write).
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S3.6 slice 4) a revoke scope's commit is self-marked (its CommitId is in the 0x0B record):
+        // it writes no marker row
+        if self.credential_revoke.is_some() {
+            return Err(violation());
+        }
         match self.purpose {
             // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row; a metering
             // reconciliation (S4.2 task 8a) is read-only
@@ -3569,6 +3812,30 @@ fn idempotency_of<R: Record>(v: &R) -> Option<IdempotencyRecord> {
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
     <IdempotencyRecord as Record>::decode_body(&body, <IdempotencyRecord as Record>::SCHEMA_VERSION)
+        .ok()
+}
+
+/// (S3.6 slice 4) The body of a namespace S3Credential `0x08` record, through its own codec (`None` for any other record
+/// or a body that fails it).
+fn credential_of<R: Record>(v: &R) -> Option<S3CredentialBody> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_S3_CREDENTIAL {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <S3CredentialBody as Record>::decode_body(&body, <S3CredentialBody as Record>::SCHEMA_VERSION)
+        .ok()
+}
+
+/// (S3.6 slice 4) A namespace S3CredentialById `0x45` record's body, through its own codec (`None` for any other record
+/// or a body that fails it).
+fn by_id_of<R: Record>(v: &R) -> Option<S3CredentialById> {
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_S3_CREDENTIAL_BY_ID {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <S3CredentialById as Record>::decode_body(&body, <S3CredentialById as Record>::SCHEMA_VERSION)
         .ok()
 }
 

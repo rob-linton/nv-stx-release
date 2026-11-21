@@ -151,7 +151,7 @@ fn key_login_parses_and_refuses_a_key_argument() {
             .command,
         Command::KeyLogin {
             subject: "alice".to_owned(),
-            key_file: PathBuf::from("/k.pem"),
+            key: PathBuf::from("/k.pem").into(),
         }
     );
     // DENY: a refused option never echoes its value

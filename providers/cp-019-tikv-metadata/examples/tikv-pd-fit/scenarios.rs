@@ -3523,7 +3523,7 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             traced(
                 "s18_split_write_set_two_phase",
-                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+                Box::pin(s18_split_write_set_two_phase(auth, &a, bucket, p)).await,
             ),
         ));
     }
@@ -4834,6 +4834,7 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
+    // boxed: S3.6 slice 4's revoke target grew the scope past clippy's large_futures bound
     // boxed (clippy large_futures): with #3237 the scope measured 16472 bytes (over 16384) in the queue's u951 probe;
     // 16408 bytes on main after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
     let result = Box::pin(async {
