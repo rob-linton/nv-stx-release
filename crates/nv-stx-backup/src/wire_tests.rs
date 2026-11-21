@@ -46,22 +46,31 @@ fn golden_barrier_key_dependency_and_receipt_digests() {
     );
     let k = |key_id: u8, key_version: u64| KeyDependency {
         security_domain: [7; 16],
+        bep: [0xBE; 16],
         purpose: 6,
         key_id: [key_id; 16],
         key_version,
+        provider: [0xA0; 16],
+        wrap_alg: 1,
     };
     let keys = [k(8, 3), k(9, 1)];
+    // digest v2 (S4.18 T2-1e-2), the values from Python's hashlib over the layout written out by hand:
+    // sha256(b"NXBK-keys-v2" + count u32 + per entry sd16 bep16 purpose u16 key_id16 version u64 provider16 wrap_alg u16)
     assert_eq!(
         hex(&crate::proposal::key_dependencies_digest(&keys, &sha).unwrap()),
-        "18d6d1778bed535f894d08a0326a6c1c2787115a91f4c0b1261349207ca7b1cc"
+        "5d90084c5b4ee21f3a7c6692ea14b0bb61e4b0dec6d89328c8768acf9158bf53"
     );
     assert_eq!(
         hex(&crate::proposal::key_dependencies_digest(&[], &sha).unwrap()),
-        "79f0e86079a8acdad1747026f0523cf14b928a8b3038da8c627c21c4c26f785b"
+        "495b3911b869af2f42ca46be8bc6871b105a777965502b64caf6a74a17cbb79a"
     );
     // unsorted or duplicated: no digest
     assert!(crate::proposal::key_dependencies_digest(&[k(9, 1), k(8, 3)], &sha).is_none());
     assert!(crate::proposal::key_dependencies_digest(&[k(8, 3), k(8, 3)], &sha).is_none());
+    // nv-stx7's P6: one dependency per (key_id, key_version); a second entry naming it with another field is refused
+    let mut other_bep = k(8, 3);
+    other_bep.bep = [0xBF; 16];
+    assert!(crate::proposal::key_dependencies_digest(&[k(8, 3), other_bep], &sha).is_none());
     let scope = ReceiptScope {
         namespace: tid(2),
         repository: tid(4),

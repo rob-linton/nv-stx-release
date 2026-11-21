@@ -51,6 +51,9 @@ pub fn body(t: &CheckpointTicket, p: &CheckpointProposal, created_tso: u64) -> w
             .collect(),
         extension_state_digest: p.extension_state_digest.to_vec(),
         created_tso,
+        // SEAM-24 INV-BAK-07: (nv-stx7's SEAM-13 I3) the signed body binds the envelope root beside tenant, namespace,
+        // repository and seq
+        envelopes: Some(wire::Envelopes::from(&p.envelopes)),
     }
 }
 

@@ -1680,3 +1680,323 @@ fn s219_plan4_credentials_never_reach_stdout_stderr_or_the_envelope() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// `limits apply` (S2.19 plan slice 13): the declarative form over the same verified-TLS server, which re-derives every
+// request's signature; what was sent is read from the server's side.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The stored generation in these tests.
+const LIM_GEN: u64 = 3;
+
+/// nv-stx-admission's JSON terms with a `max` ceiling of `n` (typed here from its documented form, SEAM-21 §3.5).
+fn lim_terms(n: u64) -> String {
+    format!(
+        r#"{{"ceiling":{{"mode":"max","value":"{n}"}},"guaranteed":"0","burst":{{"mode":"none"}}}}"#
+    )
+}
+
+/// A GetBucketLimits view at `generation` (nv-stx-admission `bucket_view`'s documented shape): `logical_total_bytes`
+/// configured at `total` when given (`source` `bucket`), else at its default; `object_count` at its default.
+fn lim_view(generation: u64, total: Option<u64>) -> String {
+    let (source, terms) = total.map_or(("default", lim_terms(1 << 40)), |n| {
+        ("bucket", lim_terms(n))
+    });
+    format!(
+        r#"{{"scope":"bucket","generation":"{generation}","etag":"\"lim-{generation}\"","dimensions":[{{"dimension":"logical_total_bytes","unit":"bytes","enforced":true,"source":"{source}","terms":{terms}}},{{"dimension":"object_count","unit":"objects","enforced":false,"source":"default","terms":{}}}]}}"#,
+        lim_terms(1 << 20)
+    )
+}
+
+fn lim_reply(generation: u64, total: Option<u64>) -> Vec<u8> {
+    let tag = format!("\"lim-{generation}\"");
+    reply(
+        "200 OK",
+        &[("Content-Type", "application/json"), ("ETag", tag.as_str())],
+        lim_view(generation, total).as_bytes(),
+    )
+}
+
+/// Serves `resps.len()` connections on `l` in turn, each answering its response; sends (head, body) per request.
+fn serve_seq(
+    l: &TcpListener,
+    cfg: &Arc<ServerConfig>,
+    resps: Vec<Vec<u8>>,
+) -> Receiver<(String, Vec<u8>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l = l.try_clone().unwrap();
+    let cfg = Arc::clone(cfg);
+    std::thread::spawn(move || {
+        for resp in resps {
+            let (tcp, _) = l.accept().unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match tls.read(&mut b) {
+                    Ok(1) => head.push(b[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            let len: usize = header(&head, "Content-Length").map_or(0, |v| v.parse().unwrap());
+            let mut body = vec![0u8; len];
+            tls.read_exact(&mut body).unwrap();
+            let _ = tls.write_all(&resp);
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tx.send((head, body));
+        }
+    });
+    rx
+}
+
+/// Whether no further connection is waiting on `l` (one the client made would be in the backlog by now).
+fn no_more(l: &TcpListener) -> bool {
+    l.set_nonblocking(true).unwrap();
+    let r = matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    l.set_nonblocking(false).unwrap();
+    r
+}
+
+/// `limits apply` of `change` (written to a file) through `run`, against `resps`: (exit, stdout, stderr, requests).
+fn lim_apply(
+    t: &Bed,
+    change: &str,
+    dry_run: bool,
+    resps: Vec<Vec<u8>>,
+) -> (u8, String, String, Vec<(String, Vec<u8>)>) {
+    let n = resps.len();
+    let file = t.dir.join("limits-apply.json");
+    std::fs::write(&file, change).unwrap();
+    let seen = serve_seq(&t.l, &t.cfg, resps);
+    let (code, out, err) =
+        run_call(&t.call(BucketOp::LimitsApply { file, dry_run }, Some("photos")));
+    let mut reqs = Vec::new();
+    while reqs.len() < n {
+        match seen.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(r) => reqs.push(r),
+            Err(_) => break,
+        }
+    }
+    for text in [&out, &err] {
+        assert!(
+            !text.contains(SECRET) && !text.contains("Signature="),
+            "{text}"
+        );
+    }
+    (code, out, err, reqs)
+}
+
+/// ALLOW, nothing to do: the change sets `logical_total_bytes` to the terms the bucket already has (members reordered),
+/// or unsets a dimension already at its default. The run sends the signed GET only (no second connection) and prints
+/// `changed:false` with the generation read.
+#[test]
+fn s219_plan13_bucket_limits_equal_sends_no_put() {
+    let t = bed("bkt-lim-eq");
+    for change in [
+        r#"{"set":[{"burst":{"mode":"none"},"dimension":"logical_total_bytes","guaranteed":"0","ceiling":{"value":"100","mode":"max"}}]}"#,
+        r#"{"unset":["object_count"]}"#,
+    ] {
+        let (code, out, err, reqs) =
+            lim_apply(&t, change, false, vec![lim_reply(LIM_GEN, Some(100))]);
+        assert_eq!(code, 0, "{change}: {err}");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            verify_sigv4(&reqs[0].0, &reqs[0].1),
+            "GET /photos?x-nv-stx-limits= HTTP/1.1"
+        );
+        assert!(no_more(&t.l), "{change}: a PUT was sent");
+        assert_eq!(
+            out, "{\"changed\":false,\"generation\":\"3\"}\n",
+            "{change}"
+        );
+    }
+}
+
+/// ALLOW, a change: exactly one signed PUT after the read, of the file's exact bytes, with `If-Match: "lim-<generation
+/// read>"` among the signed headers; the result names the If-Match and the new generation. No Idempotency-Key is sent
+/// (CP-021 reads none).
+#[test]
+fn s219_plan13_bucket_limits_change_sends_one_put_with_the_read_etag() {
+    let t = bed("bkt-lim-put");
+    let change = format!(
+        r#"{{"set":[{{"dimension":"logical_total_bytes",{}}}]}}"#,
+        &lim_terms(200)[1..lim_terms(200).len() - 1]
+    );
+    let (code, out, err, reqs) = lim_apply(
+        &t,
+        &change,
+        false,
+        vec![
+            lim_reply(LIM_GEN, Some(100)),
+            reply("200 OK", &[("ETag", "\"lim-4\"")], b""),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 2);
+    assert!(no_more(&t.l), "a second PUT");
+    let (head, body) = &reqs[1];
+    assert_eq!(
+        verify_sigv4(head, body),
+        "PUT /photos?x-nv-stx-limits= HTTP/1.1"
+    );
+    assert_eq!(header(head, "If-Match"), Some("\"lim-3\""));
+    assert!(
+        header(head, "Authorization")
+            .unwrap()
+            .contains("SignedHeaders=host;if-match;")
+    );
+    assert!(header(head, "Idempotency-Key").is_none(), "{head}");
+    assert_eq!(body, change.as_bytes(), "the file's exact bytes");
+    assert_eq!(
+        out,
+        "{\"changed\":true,\"if_match\":\"lim-3\",\"unverifiable\":[],\"generation\":\"4\"}\n"
+    );
+}
+
+/// DENY, stale: another writer moved the document after the read; CP-021's 412 after the one PUT exits 6.
+#[test]
+fn s219_plan13_bucket_limits_stale_generation_exits_6() {
+    let t = bed("bkt-lim-412");
+    let (code, out, err, reqs) = lim_apply(
+        &t,
+        r#"{"unset":["logical_total_bytes"]}"#,
+        false,
+        vec![
+            lim_reply(LIM_GEN, Some(100)),
+            reply(
+                "412 Precondition Failed",
+                &[("x-nv-stx-error-code", "ERR_REVISION_CONFLICT")],
+                b"<Error><Code>PreconditionFailed</Code><Message>x</Message></Error>",
+            ),
+        ],
+    );
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(reqs.len(), 2);
+    assert!(no_more(&t.l), "retried");
+    assert_eq!(header(&reqs[1].0, "If-Match"), Some("\"lim-3\""));
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("HTTP 412"), "{err}");
+}
+
+/// `--dry-run`: the read only (CP-021 has no limits validate operation), never a PUT; the result is the RFC 6902 diff of
+/// the configured terms, computed here by hand, with `validated_by` `none`.
+#[test]
+fn s219_plan13_bucket_limits_dry_run_sends_no_put() {
+    let t = bed("bkt-lim-dry");
+    let change = format!(
+        r#"{{"set":[{{"dimension":"logical_total_bytes",{}}}]}}"#,
+        &lim_terms(200)[1..lim_terms(200).len() - 1]
+    );
+    let (code, out, err, reqs) = lim_apply(&t, &change, true, vec![lim_reply(LIM_GEN, Some(100))]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].0.starts_with("GET "), "{}", reqs[0].0);
+    assert!(no_more(&t.l), "a PUT was sent");
+    let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r["dry_run"], true);
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["generation"], "3");
+    assert_eq!(r["if_match"], "lim-3");
+    assert_eq!(r["validated_by"], "none");
+    assert_eq!(
+        r["validation"],
+        crate::remote::declarative::VALIDATED_BY_NONE
+    );
+    assert_eq!(
+        r["diff"],
+        serde_json::json!([
+            {"op": "replace", "path": "/logical_total_bytes/ceiling/value", "value": "200"}
+        ])
+    );
+    // from nothing configured, the same change adds the dimension's terms whole
+    let (code, out, _, _) = lim_apply(&t, &change, true, vec![lim_reply(LIM_GEN, None)]);
+    assert_eq!(code, 0);
+    let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let want: serde_json::Value = serde_json::from_str(&lim_terms(200)).unwrap();
+    assert_eq!(
+        r["diff"],
+        serde_json::json!([{"op": "add", "path": "/logical_total_bytes", "value": want}])
+    );
+}
+
+/// DENY, a 403: anyone but the bucket's owner is refused the read; exit 4, and no PUT follows.
+#[test]
+fn s219_plan13_bucket_limits_refused_read_exits_4() {
+    let t = bed("bkt-lim-403");
+    let (code, out, err, reqs) = lim_apply(
+        &t,
+        r#"{"unset":["logical_total_bytes"]}"#,
+        false,
+        vec![reply(
+            "403 Forbidden",
+            &[],
+            b"<Error><Code>AccessDenied</Code><Message>x</Message></Error>",
+        )],
+    );
+    assert_eq!(code, 4, "{err}");
+    assert_eq!(reqs.len(), 1);
+    assert!(no_more(&t.l), "a PUT after the refused read");
+    assert!(out.is_empty(), "{out}");
+}
+
+/// A change this reading cannot apply (an unknown member) is never called equal: it is sent, and CP-021 judges it.
+/// DENY, usage: `apply` needs `--file`, takes no `--if-match` and no `--idempotency-key`; `--dry-run` belongs to it
+/// alone; a file that is not one JSON object is refused before any connection.
+#[test]
+fn s219_plan13_bucket_limits_unproven_is_sent_and_usage_is_checked() {
+    let t = bed("bkt-lim-args");
+    let (code, _, err, reqs) = lim_apply(
+        &t,
+        r#"{"set":[],"unset":["object_count"],"extra":1}"#,
+        false,
+        vec![
+            lim_reply(LIM_GEN, None),
+            reply("200 OK", &[("ETag", "\"lim-4\"")], b""),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 2, "sent, not skipped");
+
+    let p = |words: &[&str], rest: &[&str]| parse(&argv(words, rest));
+    assert_eq!(
+        p(
+            &["limits", "apply"],
+            &["photos", "--file", "f.json", "--dry-run"]
+        )
+        .unwrap()
+        .op,
+        BucketOp::LimitsApply {
+            file: "f.json".into(),
+            dry_run: true
+        }
+    );
+    for (words, rest) in [
+        (&["limits", "apply"][..], &["photos"][..]),
+        (
+            &["limits", "apply"],
+            &["photos", "--file", "f", "--if-match", "3"],
+        ),
+        (
+            &["limits", "apply"],
+            &[
+                "photos",
+                "--file",
+                "f",
+                "--idempotency-key",
+                "caller-key-0000000001",
+            ],
+        ),
+        (
+            &["limits", "put"],
+            &["photos", "--file", "f", "--if-match", "3", "--dry-run"],
+        ),
+        (&["limits", "get"], &["photos", "--dry-run"]),
+    ] {
+        assert!(p(words, rest).is_err(), "{words:?} {rest:?}");
+    }
+    let (code, _, err, reqs) = lim_apply(&t, "[1]", false, Vec::new());
+    assert_eq!(code, 2, "{err}");
+    assert!(reqs.is_empty() && no_more(&t.l), "connected");
+}

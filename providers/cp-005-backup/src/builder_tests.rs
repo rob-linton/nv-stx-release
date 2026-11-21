@@ -3,9 +3,17 @@
 //! - ALLOW: the exact request sequence and keys, every part within the bound and whole frames only (split, never
 //!   truncated), a proposal the pure acceptance function (`proposal::validate`, A1..A13) accepts against the stored
 //!   manifest, and the answer equal to the host's acceptance bytes; no `.seal` is ever put.
+//! - ALLOW (T2-1e-1b): the records the pages name (a top-level and a grouped row) are fetched in record-ID order, from
+//!   offset 0 in order, each chunk put as its derived `rec/` part; the inventory part holds their entries, and the
+//!   proposal's inventory and data commitments are the ones over those entries and parts.
+//! - DENY: a fetched image whose SHA-256 is not the one the last answer names abandons with no inventory or manifest.
 //! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
 //!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
 //!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
+//! - (S4.18 T2-1e-2b) ALLOW: sealed records' envelopes go in one kind-13 `env/` part and their key versions (two
+//!   providers) are listed with digest v2, bound by the signed manifest; a plaintext checkpoint puts no `env/` part and
+//!   lists no key. DENY: an envelope or key that changes between a record's chunks, or an envelope with no key, fails
+//!   the attempt before any `env/`, inventory or manifest put.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
@@ -19,7 +27,8 @@ use nv_stx_backup::proposal::{
 use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
 use nv_stx_backup::snapshot::push_row;
 use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
-use nv_stx_backup::wire::{Barrier, Encryption, Manifest};
+use nv_stx_backup::wire::{Barrier, Encryption, Manifest, SnapshotRecord};
+use nv_stx_types::id::CheckpointId;
 
 use super::*;
 
@@ -62,6 +71,8 @@ fn ticket() -> Ticket {
         expires_at_tso_ms: 0,
         profile_version: 0,
         provider_profile_generation: 0,
+        // a host before T2-1e-1b: the builder's own inline bound
+        object_max: 0,
     }
 }
 
@@ -87,6 +98,7 @@ fn page(frames: &[Vec<u8>], next: &[u8]) -> SnapshotPage {
         frames: frames.concat(),
         next_cursor: next.to_vec(),
         done: next.is_empty(),
+        records: Vec::new(),
     }
 }
 
@@ -122,6 +134,14 @@ enum Fault {
 /// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
 struct Host {
     pages: Vec<SnapshotPage>,
+    /// record_ref → (record ID, image) for `FetchRecords`.
+    images: Vec<(Vec<u8>, [u8; 16], Vec<u8>)>,
+    /// `FetchRecords` answers a wrong image digest.
+    bad_digest: bool,
+    /// (S4.18 T2-1e-2b) record ID → (envelope, key) a sealed record's answers carry; a record not listed is plaintext.
+    sealed: Vec<([u8; 16], Vec<u8>, Option<KeyDep>)>,
+    /// (T2-1e-2b) Every answer after a record's first changes its envelope (`Some(false)`) or its key (`Some(true)`).
+    drift: Option<bool>,
     fault: Option<(u16, usize, Fault)>,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
@@ -135,6 +155,10 @@ impl Host {
     fn new(pages: Vec<SnapshotPage>) -> Self {
         Self {
             pages,
+            images: Vec::new(),
+            bad_digest: false,
+            sealed: Vec::new(),
+            drift: None,
             fault: None,
             calls: RefCell::default(),
             stored: RefCell::default(),
@@ -233,6 +257,48 @@ impl RecoveryCalls for Host {
                 .encode_to_vec();
                 *self.signed.borrow_mut() = Some((r.manifest_body, answer.clone()));
                 ok(answer)
+            }
+            FETCH_RECORDS => {
+                let r = FetchRecordsRequest::decode(body).unwrap();
+                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                let (_, rid, image) = self
+                    .images
+                    .iter()
+                    .find(|(k, _, _)| *k == r.record_ref)
+                    .unwrap();
+                let from = usize::try_from(r.offset).unwrap();
+                let to = (from + r.max_len as usize).min(image.len());
+                let last = to == image.len();
+                let mut digest = sha256(image).to_vec();
+                if self.bad_digest {
+                    digest[0] ^= 1;
+                }
+                // a plaintext record: no envelope, no key (S4.18 T2-1e-2); a sealed one: the host's, every answer
+                let (mut envelope, mut key) = self
+                    .sealed
+                    .iter()
+                    .find(|(r, _, _)| r == rid)
+                    .map(|(_, e, k)| (e.clone(), k.clone()))
+                    .unwrap_or_default();
+                if r.offset > 0 {
+                    match self.drift {
+                        Some(false) => envelope[0] ^= 1,
+                        Some(true) => key.as_mut().unwrap().key_version += 1,
+                        None => {}
+                    }
+                }
+                ok(FetchRecordsAnswer {
+                    record_id: rid.to_vec(),
+                    offset: r.offset,
+                    bytes: image[from..to].to_vec(),
+                    image_len: image.len() as u64,
+                    image_sha256: if last { digest } else { Vec::new() },
+                    representation: if envelope.is_empty() { 0x0201 } else { 0x0203 },
+                    security_domain: vec![0x53; 16],
+                    envelope,
+                    key,
+                }
+                .encode_to_vec())
             }
             PROPOSE_CHECKPOINT => ok(ACCEPTANCE.to_vec()),
             ABANDON_CHECKPOINT => ok(Vec::new()),
@@ -373,6 +439,7 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
             stored_bytes: 0,
         },
         needed_keys: &[],
+        served: None,
         mac: &ToyMac,
         sha256: &sha256,
     };
@@ -534,17 +601,178 @@ fn deny_a_single_frame_over_the_bound_is_refused_with_nothing_put() {
     );
 }
 
+const RID_A: [u8; 16] = [0x0A; 16];
+const RID_B: [u8; 16] = [0x0B; 16];
+
+/// A page with a top-level `0x22` frame and a grouped (`0xE7`) one, naming record B (10 bytes) before record A (5,000
+/// bytes: two chunks at [`INLINE`]).
+fn host_with_records() -> Host {
+    let mut p = page(&[frame(0x22, 8, 1), frame(0xE7, 8, 2)], b"");
+    p.records = vec![
+        SnapshotRecord {
+            record_id: RID_B.to_vec(),
+            stored_length: 7,
+            record_ref: b"ref-b".to_vec(),
+        },
+        SnapshotRecord {
+            record_id: RID_A.to_vec(),
+            stored_length: 4_900,
+            record_ref: b"ref-a".to_vec(),
+        },
+    ];
+    let mut host = Host::new(vec![p]);
+    host.images = vec![
+        (
+            b"ref-a".to_vec(),
+            RID_A,
+            (0..5_000).map(|i| i as u8).collect(),
+        ),
+        (b"ref-b".to_vec(), RID_B, vec![0xEE; 10]),
+    ];
+    host
+}
+
+/// S4.18 T2-1e review H1: more records than one inventory part holds at the host's bound (here 4 KiB: about 52
+/// entries) are split into as many whole inventory parts as needed, all committed, instead of one oversized part the
+/// host refuses.
 #[test]
-fn deny_a_record_directory_row_is_planned_with_nothing_put() {
-    let host = Host::new(vec![page(&[frame(FAMILY_RECORD_DIRECTORY, 8, 1)], b"")]);
+fn allow_more_records_than_one_part_holds_split_into_inventory_parts_at_the_hosts_bound() {
+    let n: u8 = 120;
+    let mut p = page(&[frame(0x22, 8, 1)], b"");
+    let mut host_images = Vec::new();
+    for i in 0..n {
+        let r = format!("ref-{i:03}").into_bytes();
+        p.records.push(SnapshotRecord {
+            record_id: [i.wrapping_add(1); 16].to_vec(),
+            stored_length: 3,
+            record_ref: r.clone(),
+        });
+        host_images.push((r, [i.wrapping_add(1); 16], vec![i; 3]));
+    }
+    let mut host = Host::new(vec![p]);
+    host.images = host_images;
+    let r = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE);
+    assert!(r.is_ok(), "{r:?}");
+    let stored = host.stored.borrow().clone();
+    let inv: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("inv/"))
+        .collect();
+    assert!(inv.len() >= 3, "{} inventory parts", inv.len());
+    let mut total = 0;
+    for (_, o) in &inv {
+        assert!(o.len() <= INLINE, "an inventory part over the host's bound");
+        let c = container::decode(o, &sha256).unwrap();
+        total += nv_stx_backup::inventory::decode_part(&c.body)
+            .unwrap()
+            .len();
+    }
+    assert_eq!(total, usize::from(n));
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert_eq!(p.inventory.records, u64::from(n));
+    assert_eq!(p.inventory.parts.len(), inv.len());
+}
+
+#[test]
+fn allow_named_records_are_fetched_in_order_and_put_as_their_rec_parts_then_committed() {
+    let host = host_with_records();
     assert_eq!(
         dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
-        Err("ERR_FEATURE_PLANNED")
+        Ok(ACCEPTANCE.to_vec())
     );
+    let chunk = (INLINE - container::HEADER_LEN_MIN - 32) as u64;
+    let fetched: Vec<(Vec<u8>, u64)> = host
+        .bodies(FETCH_RECORDS)
+        .iter()
+        .map(|b| {
+            let r = FetchRecordsRequest::decode(b.as_slice()).unwrap();
+            assert_eq!(u64::from(r.max_len), chunk);
+            (r.record_ref, r.offset)
+        })
+        .collect();
     assert_eq!(
-        host.methods(),
-        [OPEN_CHECKPOINT, READ_SNAPSHOT, ABANDON_CHECKPOINT]
+        fetched,
+        [
+            (b"ref-a".to_vec(), 0),
+            (b"ref-a".to_vec(), chunk),
+            (b"ref-b".to_vec(), 0)
+        ]
     );
+    let stored = host.stored.borrow().clone();
+    let rec: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("rec/"))
+        .collect();
+    let keys: Vec<&str> = rec.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            data_record_key(&RID_A, 0),
+            data_record_key(&RID_A, 1),
+            data_record_key(&RID_B, 0)
+        ]
+    );
+    // each part is a kind-6 object of sequence 0 whose bodies concatenate to the image
+    let image_a: Vec<u8> = rec[..2]
+        .iter()
+        .flat_map(|(_, o)| {
+            let c = container::decode(o, &sha256).unwrap();
+            assert_eq!(c.header.kind, ObjectKind::DataRecord);
+            assert_eq!(c.header.checkpoint_seq, 0);
+            c.body
+        })
+        .collect();
+    assert_eq!(image_a, host.images[0].2);
+    let entry = |rid, stored_len, image: &[u8]| Entry {
+        record_id: rid,
+        stored_len,
+        sha256: sha256(image),
+        representation: 0x0201,
+        security_domain: [0x53; 16],
+        op: OP_PRESENT,
+    };
+    let entries = [
+        entry(RID_A, 4_900, &host.images[0].2),
+        entry(RID_B, 7, &host.images[1].2),
+    ];
+    let (_, inv) = stored.iter().find(|(k, _)| k.starts_with("inv/")).unwrap();
+    let inv = container::decode(inv, &sha256).unwrap();
+    assert_eq!(inventory::decode_part(&inv.body).unwrap(), entries);
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert_eq!(
+        p.inventory.merkle_root,
+        inventory::merkle_root(&entries, &sha256).unwrap()
+    );
+    assert_eq!((p.inventory.records, p.inventory.stored_bytes), (2, 4_907));
+    let objects: Vec<RecObject> = rec
+        .iter()
+        .map(|(k, o)| (k.clone(), sha256(o), o.len() as u64))
+        .collect();
+    assert_eq!(
+        p.data,
+        inventory::data_commitment(&objects, &sha256).unwrap()
+    );
+    assert!(p.segments.is_empty());
+}
+
+#[test]
+fn deny_an_image_digest_other_than_the_fetched_bytes_abandons_with_no_inventory_or_manifest() {
+    let mut host = host_with_records();
+    host.bad_digest = true;
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| k.starts_with("rec/"))
+    );
+    assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
 }
 
 #[test]
@@ -611,4 +839,162 @@ fn another_method_or_a_malformed_body_calls_no_host_method() {
         );
     }
     assert!(host.methods().is_empty());
+}
+
+/// (S4.18 T2-1e-2b) A key version of the record's sealed header as storage serves it.
+fn key_of(id: u8, version: u64, provider: u8) -> KeyDep {
+    KeyDep {
+        security_domain: vec![0x53; 16],
+        purpose: 1,
+        key_id: vec![id; 16],
+        key_version: version,
+        bep: vec![0xBE; 16],
+        provider: vec![provider; 16],
+        wrap_alg: 1,
+    }
+}
+
+/// [`host_with_records`] with both records sealed: A under key 0x0A v1 of provider 0xA0, B under key 0x0B v2 of
+/// provider 0xB0, each with its own envelope.
+fn sealed_host() -> Host {
+    let mut host = host_with_records();
+    host.sealed = vec![
+        (RID_A, vec![0xEA; 72], Some(key_of(0x0A, 1, 0xA0))),
+        (RID_B, vec![0xEB; 72], Some(key_of(0x0B, 2, 0xB0))),
+    ];
+    host
+}
+
+/// S4.18 T2-1e-2b ALLOW: two sealed records (A in two chunks) are backed up with their envelopes in one kind-13 `env/`
+/// part (entries ascending by record ID, the stored envelopes verbatim, no key bytes), the proposal lists exactly their
+/// two key versions (two providers, one dependency each) with digest v2, its envelope commitment is that part's root,
+/// count and receipt, and the signed manifest binds the same root and keys (nv-stx7's I3); the receipt index counts
+/// the env/ part.
+#[test]
+fn allow_sealed_records_put_their_envelopes_in_an_env_part_and_list_their_key_versions() {
+    let host = sealed_host();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    let stored = host.stored.borrow().clone();
+    let env: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("env/"))
+        .collect();
+    let ck = CheckpointId::from_bytes(CK).unwrap();
+    assert_eq!(
+        env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [envelope_part_key(1, &ck, 0)]
+    );
+    let c = container::decode(&env[0].1, &sha256).unwrap();
+    assert_eq!(
+        (
+            c.header.kind,
+            c.header.checkpoint_seq,
+            c.header.encryption_code
+        ),
+        (ObjectKind::EnvelopePart, 1, ENCRYPTION_NONE)
+    );
+    let want = vec![
+        EnvelopeEntry {
+            record_id: RID_A,
+            envelope: vec![0xEA; 72],
+        },
+        EnvelopeEntry {
+            record_id: RID_B,
+            envelope: vec![0xEB; 72],
+        },
+    ];
+    // the oracle: the part body is exactly the two entries laid out by hand (record ID, u16 length, envelope)
+    let mut body = Vec::new();
+    for (rid, fill) in [(RID_A, 0xEA), (RID_B, 0xEB)] {
+        body.extend_from_slice(&rid);
+        body.extend_from_slice(&72u16.to_be_bytes());
+        body.extend_from_slice(&[fill; 72]);
+    }
+    assert_eq!(c.body, body);
+    assert_eq!(envelope::decode_part(&c.body).unwrap(), want);
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    let keys = vec![
+        nv_stx_backup::wire::key_dep(&key_of(0x0A, 1, 0xA0)).unwrap(),
+        nv_stx_backup::wire::key_dep(&key_of(0x0B, 2, 0xB0)).unwrap(),
+    ];
+    assert_eq!(p.key_dependencies, keys);
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&keys, &sha256)
+    );
+    assert_eq!(
+        (p.envelopes.merkle_root, p.envelopes.records),
+        (envelope::merkle_root(&want, &sha256).unwrap(), 2)
+    );
+    assert_eq!(p.envelopes.parts.len(), 1);
+    assert_eq!(p.envelopes.parts[0].key, env[0].0);
+    assert_eq!(p.envelopes.parts[0].sha256, sha256(&env[0].1));
+    // one snapshot part, one inventory part and the env/ part come before the manifest
+    assert_eq!(p.manifest_readback.read_after_receipt_index, 2);
+    // the signed manifest binds the same root and key versions
+    let (_, mf) = stored.iter().find(|(k, _)| k.ends_with(".mf")).unwrap();
+    let m = Manifest::decode(container::decode(mf, &sha256).unwrap().body.as_slice()).unwrap();
+    assert_eq!(
+        m.envelopes.unwrap().merkle_root,
+        p.envelopes.merkle_root.to_vec()
+    );
+    assert_eq!(m.key_dependencies.len(), 2);
+}
+
+/// S4.18 T2-1e-2b (SEAM-15 P4): a plaintext checkpoint puts no `env/` part, lists no key version and commits to the
+/// empty envelope root, 0 records and no part.
+#[test]
+fn allow_a_plaintext_checkpoint_puts_no_env_part_and_lists_no_key() {
+    let host = host_with_records();
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Ok(ACCEPTANCE.to_vec())
+    );
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| !k.starts_with("env/"))
+    );
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert!(p.key_dependencies.is_empty());
+    assert_eq!(p.envelopes, EnvelopeCommitment::empty(&sha256));
+    assert_eq!(
+        Some(p.key_dependencies_digest),
+        key_dependencies_digest(&[], &sha256)
+    );
+}
+
+/// S4.18 T2-1e-2b DENY: a `FetchRecords` answer whose envelope, or whose key version, differs from the record's first
+/// answer fails the attempt (`ERR_MALFORMED_MESSAGE`, abandoned): no `env/` part, no inventory or manifest, no proposal.
+/// So does an envelope without a key version.
+#[test]
+fn deny_an_envelope_or_key_that_changes_between_chunks_or_comes_alone_fails_the_attempt() {
+    for drift in [Some(false), Some(true), None] {
+        let mut host = sealed_host();
+        host.drift = drift;
+        if drift.is_none() {
+            // an envelope with no key version
+            host.sealed[1].2 = None;
+        }
+        assert_eq!(
+            dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+            Err("ERR_MALFORMED_MESSAGE"),
+            "{drift:?}"
+        );
+        assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+        assert!(
+            host.stored
+                .borrow()
+                .iter()
+                .all(|(k, _)| k.starts_with("rec/")),
+            "{drift:?}"
+        );
+        assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
+    }
 }

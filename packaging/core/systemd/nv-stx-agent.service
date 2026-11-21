@@ -62,7 +62,9 @@ TasksMax=64
 CPUWeight=20
 # IPv4/IPv6 packet and byte counters of the unit, read at each window's start and end (§3.5, §3.23)
 IPAccounting=yes
-MemoryHigh=112M
+# at least HASH_PERMITS (2) x the default Argon2id m (64 MiB) + 32 MiB headroom, as the shipped preset's 192 MiB; at 112M
+# four concurrent logins held the agent throttled at MemoryHigh with no swap (fsp01, 20 Nov 2026; CT ct_auz_hash_memory_floor)
+MemoryHigh=192M
 # active-profile cap; idle targets in §3.23
 MemoryMax=256M
 
