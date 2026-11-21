@@ -10,14 +10,14 @@
 use crate::failure::Failure;
 use nv_stx_errors::ErrorKind;
 use nv_stx_package::extension::manifest::{
-    Bundle, CapabilityRequest, CompatibleProfiles, ExtensionClass, ExtensionManifest,
+    Bundle, CallbackKind, CapabilityRequest, CompatibleProfiles, ExtensionClass, ExtensionManifest,
     FailureModeDecl, HookDeclaration, Hosting, HostingModeKind, MetricDecl, Privileges,
     ProcessingProfile, ProcessingProperties, ProfileRef, UnsafeInventory, WorkerResources,
 };
 use nv_stx_package::extension::{
     ByteAccess, FailurePolicy, HookCatalogue, HookMode, PluginErrorDecl, check_error_declarations,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ pub(crate) const PROVISIONAL: [&str; 13] = [
     "unsafe_inventory.ffi",
     "processing_profiles",
     "egress",
-    "callbacks",
+    "callbacks[].budget",
     "output_schemas",
     "provides",
     "native_dependencies",
@@ -125,6 +125,62 @@ struct AuthorManifest {
     metrics: Vec<MetricDecl>,
     #[serde(default)]
     compatible_profiles: ProfilesToml,
+    /// `[callbacks.<name>]` (S2.9b): the configuration callbacks the worker implements; `pack` writes them
+    /// ([`declared_callbacks`]).
+    #[serde(default)]
+    callbacks: BTreeMap<String, CallbackToml>,
+}
+
+/// `[callbacks.<name>]`: the callback's kind only. Its scope is `pack`'s one scope (`bucket_binding`), its input schema
+/// that scope's schema, its output schema the PDK's fixed one for the kind, and its budget SEAM-17 §3.16.7's defaults.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallbackToml {
+    kind: CallbackKind,
+}
+
+/// One declared callback as `--check` reports it under `callbacks` and `pack` reads it back: `extension.callbacks[]`
+/// needs the scope schema's file digest, which only the built worker carries, so `pack` writes the entries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeclaredCallback {
+    pub(crate) name: String,
+    pub(crate) kind: CallbackKind,
+}
+
+/// The descriptor's callback name rule (SEAM-17 `CallbackDecl.name`, `[a-z][a-z0-9_]{0,63}`), stricter than the
+/// manifest's, so a name both admit.
+fn callback_name_ok(name: &str) -> bool {
+    let mut b = name.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && name.len() <= 64
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// The `[callbacks]` table, by name: each name within the descriptor rule, and at most one callback of each kind (the
+/// broker runs the first of a kind for the scope, so a second could never run).
+fn declared_callbacks(
+    table: &BTreeMap<String, CallbackToml>,
+) -> Result<Vec<DeclaredCallback>, Failure> {
+    let mut out: Vec<DeclaredCallback> = Vec::with_capacity(table.len());
+    for (name, c) in table {
+        if !callback_name_ok(name) {
+            return Err(Failure::invalid(format!(
+                "[callbacks.{name:?}]: a callback name is [a-z][a-z0-9_]{{0,63}}"
+            )));
+        }
+        if let Some(first) = out.iter().find(|d| d.kind == c.kind) {
+            return Err(Failure::invalid(format!(
+                "[callbacks.{name:?}]: {:?} is declared by [callbacks.{:?}] already; one callback per kind",
+                c.kind, first.name
+            )));
+        }
+        out.push(DeclaredCallback {
+            name: name.clone(),
+            kind: c.kind,
+        });
+    }
+    Ok(out)
 }
 
 /// Parsed `pack --dir … --check`.
@@ -406,15 +462,21 @@ fn read(dir: &Path, f: &str) -> Result<String, Failure> {
     std::fs::read_to_string(&p).map_err(|e| Failure::io(&p, &e))
 }
 
-/// Checks the author manifest text with the crate's `forbid_unsafe`; returns the output JSON.
+/// Checks the author manifest text with the crate's `forbid_unsafe`; returns the output JSON. (S2.9b) Its `callbacks`
+/// lists the declared callbacks ([`DeclaredCallback`]); `extension.callbacks` stays empty here because each entry
+/// names the scope schema's file digest, so `pack` writes the entries once the built worker gives that schema.
 pub(crate) fn check_text(text: &str, forbid_unsafe: bool) -> Result<Value, Failure> {
     let author: AuthorManifest =
         toml::from_str(text).map_err(|e| Failure::invalid(format!("nv-stx-plugin.toml: {e}")))?;
     let catalogue =
         HookCatalogue::v1().map_err(|e| Failure::internal(format!("hook catalogue: {e}")))?;
     let ext = derive(&author, &catalogue, forbid_unsafe)?;
+    let callbacks = declared_callbacks(&author.callbacks)?;
     let (extension, privileges) = checks(&ext, &catalogue)?;
-    Ok(json!({"extension": extension, "privileges": privileges, "provisional": PROVISIONAL}))
+    Ok(
+        json!({"extension": extension, "privileges": privileges, "callbacks": callbacks,
+              "provisional": PROVISIONAL}),
+    )
 }
 
 /// Runs `pack --dir … --check`.
@@ -727,6 +789,77 @@ transport = ["accelerated-strict"]
             check_text(&next, true).unwrap_err().kind,
             ErrorKind::UnsupportedFeature
         );
+    }
+
+    /// S2.9b, ALLOW: `[callbacks.<name>]` with a kind is reported under `callbacks`, by name, and leaves the derived
+    /// `extension` unchanged (`pack` writes its entries); none declared is the empty list.
+    #[test]
+    fn declared_callbacks_are_reported_for_pack() {
+        let out = ok(
+            "\n[callbacks.check_mode]\nkind = \"validate\"\n[callbacks.mode_choices]\nkind = \"options\"\n",
+        );
+        assert_eq!(
+            out["callbacks"],
+            json!([{"name": "check_mode", "kind": "validate"}, {"name": "mode_choices", "kind": "options"}])
+        );
+        assert_eq!(out["extension"]["callbacks"], json!([]));
+        assert_eq!(out["extension"], ok("")["extension"]);
+        assert_eq!(ok("")["callbacks"], json!([]));
+    }
+
+    /// S2.9b, DENY: an unknown key or kind, a missing kind, a name outside the descriptor rule (a dash, a dot, an upper
+    /// case or leading digit, 65 bytes) and a second callback of one kind are refused.
+    #[test]
+    fn a_bad_callback_declaration_is_refused() {
+        for (what, text, mention) in [
+            (
+                "an unknown key",
+                "[callbacks.check]\nkind = \"validate\"\nscope = \"bucket_binding\"\n".to_owned(),
+                "unknown field",
+            ),
+            (
+                "an unknown kind",
+                "[callbacks.check]\nkind = \"preview\"\n".to_owned(),
+                "unknown variant",
+            ),
+            ("no kind", "[callbacks.check]\n".to_owned(), "missing field"),
+            (
+                "a dash",
+                "[callbacks.check-mode]\nkind = \"validate\"\n".to_owned(),
+                "a callback name is",
+            ),
+            (
+                "a dot",
+                "[callbacks.\"check.mode\"]\nkind = \"validate\"\n".to_owned(),
+                "a callback name is",
+            ),
+            (
+                "upper case",
+                "[callbacks.Check]\nkind = \"validate\"\n".to_owned(),
+                "a callback name is",
+            ),
+            (
+                "a leading digit",
+                "[callbacks.1check]\nkind = \"validate\"\n".to_owned(),
+                "a callback name is",
+            ),
+            (
+                "65 bytes",
+                format!("[callbacks.{}]\nkind = \"validate\"\n", "c".repeat(65)),
+                "a callback name is",
+            ),
+            (
+                "two of one kind",
+                "[callbacks.a]\nkind = \"options\"\n[callbacks.b]\nkind = \"options\"\n".to_owned(),
+                "one callback per kind",
+            ),
+        ] {
+            let f = refused(&format!("\n{text}"));
+            assert!(f.to_string().contains(mention), "{what}: {f}");
+        }
+        // the longest admitted name is 64 bytes
+        let longest = format!("\n[callbacks.{}]\nkind = \"validate\"\n", "c".repeat(64));
+        assert_eq!(ok(&longest)["callbacks"][0]["kind"], "validate");
     }
 
     #[test]
