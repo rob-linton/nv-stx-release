@@ -2256,6 +2256,16 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::pos("user_code"), Arg::opt("--reason", "text")],
         "Denies the pending authorization under a user code.",
     ),
+    // S2.19 plan slice 14: the console routes the D6 (b) hand list lacked
+    console(
+        "console.authorizations.show",
+        &["console", "authorizations", "show"],
+        &[C(
+            "GET /v1/system/device-authorizations/{authorization_id}",
+        )],
+        &[Arg::pos("authorization_id")],
+        "One device authorization by its ID, pending or decided.",
+    ),
     console(
         "console.trust.show",
         &["console", "trust", "show"],
@@ -2402,6 +2412,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("DELETE /v1/system/package-cache/{artifact_digest}")],
         &[Arg::pos("digest")],
         "Evicts one cached package.",
+    ),
+    console(
+        "console.packages.uploads.delete",
+        &["console", "packages", "uploads", "delete"],
+        &[C("DELETE /v1/system/plugin-packages/uploads/{upload_id}")],
+        &[Arg::pos("upload_id")],
+        "Aborts one of the caller's open package uploads; its received bytes are discarded.",
     ),
     console(
         "console.packages.import",
@@ -2573,6 +2590,45 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[C("GET /v1/system/profile-deployments/{job_id}")],
         &[Arg::pos("job_id")],
         "One profile deployment.",
+    ),
+    console(
+        "console.profile.list",
+        &["console", "profile", "list"],
+        &[C("GET /v1/system/profile-deployments")],
+        &[],
+        "The console's profile deployments.",
+    ),
+    console(
+        "console.me.show",
+        &["console", "me", "show"],
+        &[C("GET /v1/me")],
+        &[],
+        "The console administrator the token belongs to: principal, login, role and session.",
+    ),
+    console(
+        "console.me.login-credentials.set",
+        &["console", "me", "login-credentials", "set"],
+        &[C("POST /v1/me/login-credentials")],
+        &[
+            Arg::req("--current-password-file", "secret_file"),
+            Arg::req("--new-password-file", "secret_file"),
+        ],
+        "Changes the caller's own console password, each password only from a 0600 file; the console then ends every \
+         session of this administrator.",
+    ),
+    console(
+        "console.audit.lookup",
+        &["console", "audit", "lookup"],
+        &[C("GET /v1/system/audit")],
+        &[Arg::pos("request_id")],
+        "Whether the console's audit holds a record of one request, and that record's kind, time and index.",
+    ),
+    console(
+        "console.metrics",
+        &["console", "metrics"],
+        &[C("GET /v1/system/metrics")],
+        &[],
+        "The console's system-scope metrics (Prometheus text).",
     ),
     // --- the PDK console's /dev/v1 ---
     console(
@@ -3125,6 +3181,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
+        "authorization_id",
+        "a device authorization ID (dz_…)",
+        "dz_00000000000000000000000001",
+    ),
+    v(
         "backup_policy_id",
         "a backup policy ID (bp_…)",
         "bp_00000000000000000000000001",
@@ -3464,7 +3525,8 @@ pub(crate) const VALUES: &[Value] = &[
     v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
-        "rq_0123456789abcdefghijklmnop",
+        // canonical SEAM-02 text (no i, l, o or u), which `console audit lookup` requires
+        "rq_0123456789abcdefghjkmnpqrs",
     ),
     v("retention_days", "1..=36500 days", "30"),
     v("retention_mode", "GOVERNANCE or COMPLIANCE", "GOVERNANCE"),
