@@ -895,7 +895,10 @@ fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
             }),
+            list: super::membership::PendingList::default(),
         });
+        // q162 C2: the listing port, as `start_lease` sets it
+        w.list.set_port(Arc::clone(&map) as Arc<dyn MembershipPort>);
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
