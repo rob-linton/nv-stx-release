@@ -26,6 +26,11 @@
 //! - S2.6 `console dev deployments`: DENY `create` (with its `Idempotency-Key`), `list` and `show` on a session the
 //!   console does not hold are its concealed 404 (5), each equal to the console's own answer to the same request. No
 //!   real ALLOW, for the same reason.
+//! - S2.19 plan slice 6 `console dev sessions start`, `capabilities` and `state`: DENY each on a session the console
+//!   does not hold is its concealed 404 (5), equal to the console's own answer to the same request. No real ALLOW, for
+//!   the same reason; on a `created` session of a registered card that delegates `dev`, start is the console's 504
+//!   `CON_CHANNEL_DISCONNECTED` (13, nothing written) and both card reads the concealed 404 (5)
+//!   (`dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console`).
 //! - S2.15 (EX-D1-04): `console dev sessions` through `nv-stxctl` and through `nv-stx-pdk-mcp` give the same outcome
 //!   and the same error kind, the console's own (`cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console`).
 //! - S2.19 plan slice 14: `console me show`, `console me login-credentials set`, `console audit lookup`, `console
@@ -1200,6 +1205,49 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         );
     }
     assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // S2.19 plan slice 6 `console dev sessions start|capabilities|state`, DENY: start (its `{}` body), and the card
+    // reads capabilities and state, on a session the console does not hold (another administrator's is answered
+    // alike) are its concealed 404, exit 5, and nothing is started or relayed. Each verb's answer equals the console's
+    // own answer to the same request over this test's client. No real ALLOW, for the same reason: a started session
+    // pins each card's epoch from its live channel, so it needs an enrolled card that delegates `dev`
+    // (`dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console` takes the session as far as
+    // this harness can: created, its start refused)
+    let ds = "ds_00000000000000000000000009";
+    let sessions_start = ["console", "dev", "sessions", "start", ds];
+    let sessions_capabilities = ["console", "dev", "sessions", "capabilities", ds, nd];
+    let sessions_state = ["console", "dev", "sessions", "state", ds, nd];
+    for (verb, oracle_req) in [
+        (
+            &sessions_start[..],
+            post(&format!("/dev/v1/sessions/{ds}/start"), "{}"),
+        ),
+        (
+            &sessions_capabilities[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/cards/{nd}/capabilities")),
+        ),
+        (
+            &sessions_state[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/cards/{nd}/state")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
 }
 
 /// Standard base64 with padding (the console's `b64(_, false)`), for the card's create and redeem bodies.
@@ -1247,8 +1295,14 @@ fn post_anon(console: &RealConsole, path: &str, body: &str) -> (u16, String) {
 }
 
 impl CreatedCard {
-    /// Card `b` (node 16 bytes of `b`, nonce 32 bytes of `b`, keys under `card-keys-<b>`) sends its create.
+    /// Card `b` (node 16 bytes of `b`, nonce 32 bytes of `b`, keys under `card-keys-<b>`) sends its create,
+    /// requesting `observe` only.
     fn create(console: &RealConsole, b: u8) -> Self {
+        Self::create_requesting(console, b, &["observe"])
+    }
+
+    /// [`CreatedCard::create`] requesting the action groups `requested`.
+    fn create_requesting(console: &RealConsole, b: u8, requested: &[&str]) -> Self {
         use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
         use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
         use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
@@ -1272,7 +1326,7 @@ impl CreatedCard {
             "binding_floor": 0,
             "fingerprint": fingerprint,
             "expected_console_identity": NAME,
-            "requested_actions": ["observe"],
+            "requested_actions": requested,
         })
         .to_string();
         let (st, body) = post_anon(console, AUTHS, &create);
@@ -1324,10 +1378,27 @@ impl CreatedCard {
 /// store of its own, a CSR over the request digest), `nv-stxctl console authorizations approve` by the administrator,
 /// and the card's MK-signed redeem. Returns the card's node ID.
 fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> String {
-    let card = CreatedCard::create(console, 0x31);
+    register_card_delegating(console, auth, 0x31, None)
+}
+
+/// [`register_card`] for card `b`; with `actions`, the card requests exactly those action groups and the
+/// administrator's approve delegates them (`--actions`), else it requests `observe` and the approve sends the CLI's
+/// default set.
+fn register_card_delegating(
+    console: &RealConsole,
+    auth: &dyn Fn(&[&str]) -> Output,
+    b: u8,
+    actions: Option<&[&str]>,
+) -> String {
+    let card = actions.map_or_else(
+        || CreatedCard::create(console, b),
+        |a| CreatedCard::create_requesting(console, b, a),
+    );
     // the administrator approves it with the CLI, by the user code, the fingerprint and the request nonce digest the
     // card shows
-    let o = auth(&[
+    let nonce_sha256 = card.nonce_sha256();
+    let joined = actions.map(|a| a.join(","));
+    let mut approve = vec![
         "console",
         "authorizations",
         "approve",
@@ -1335,8 +1406,12 @@ fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> Str
         "--fingerprint",
         &card.fingerprint,
         "--request-nonce-sha256",
-        &card.nonce_sha256(),
-    ]);
+        &nonce_sha256,
+    ];
+    if let Some(j) = &joined {
+        approve.extend(["--actions", j]);
+    }
+    let o = auth(&approve);
     assert_eq!(
         o.status.code(),
         Some(0),
@@ -1605,6 +1680,155 @@ fn console_devices_desired_state_get_and_put_with_if_match_on_the_real_console()
     assert_eq!(v["staged"], serde_json::json!([A1]), "{v}");
     assert!(stderr.contains("etag \"r1\""), "{stderr}");
     assert_eq!(oracle(), after_first, "the refused PUT changed nothing");
+}
+
+/// S2.19 plan slice 6, `console dev sessions start|capabilities|state` on the REAL console, as far as it goes with no
+/// card on a live `nvcc/1` channel:
+///
+/// - ALLOW (setup): a card registered through the real ceremony, `dev` requested and delegated; `console dev sessions
+///   create` on it is the console's 201, a `created` session pinning no epoch, and `show` prints the console's own
+///   view, byte for byte.
+/// - DENY (start): the session's card has no live channel, so start is the console's 504 `CON_CHANNEL_DISCONNECTED`,
+///   exit 13 (`transport_failure` with effect `none`, SEAM-20 §3.26), equal to the console's own answer to the same
+///   request; the session is unchanged, byte for byte (still `created`, no epoch pinned).
+/// - DENY (card reads): capabilities and state of the session's own card on the unstarted session are the concealed
+///   404, exit 5, equal to the console's own answer.
+///
+/// No real ALLOW of start or the reads: both need the card's live channel in development mode.
+#[test]
+fn dev_sessions_start_and_card_reads_on_an_unstarted_session_on_the_real_console() {
+    let console = RealConsole::start_in("devstart");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let nd = register_card_delegating(&console, &auth, 0x33, Some(&["observe", "dev"]));
+
+    // ALLOW (setup): the session admission passes (registered here, `dev` delegated); the session is `created`
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        &nd,
+        "--workspace",
+        "ws-e2e",
+        "--operations",
+        "builds",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "create: {stderr}");
+    let created: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(created["state"], "created", "{created}");
+    assert_eq!(created["cards"], serde_json::json!([nd]), "{created}");
+    assert_eq!(
+        created["development_epochs"],
+        serde_json::json!([]),
+        "{created}"
+    );
+    let ds = created["session_id"].as_str().unwrap().to_owned();
+    let get_req = |p: &str| {
+        format!(
+            "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        )
+    };
+    let item = format!("/dev/v1/sessions/{ds}");
+    let (st, before) = console.ask(&get_req(&item));
+    assert_eq!(st, 200, "{before}");
+    let o = auth(&["console", "dev", "sessions", "show", &ds]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "show: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), before);
+
+    // DENY (start): no live channel for the session's card refuses the whole start, nothing written
+    let o = auth(&["console", "dev", "sessions", "start", &ds]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(13), "start: {stderr}");
+    assert!(stderr.contains("HTTP 504"), "start: {stderr}");
+    assert!(!stderr.contains("may have"), "start: {stderr}");
+    let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(ours["detail_code"], "CON_CHANNEL_DISCONNECTED", "{ours}");
+    let body = "{}";
+    let (st, oracle) = console.ask(&format!(
+        "POST {item}/start HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        console.port,
+        token.trim_end(),
+        body.len()
+    ));
+    assert_eq!(st, 504, "{oracle}");
+    let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+    assert_eq!(
+        (
+            &ours["code"],
+            &ours["status"],
+            &ours["detail"],
+            &ours["detail_code"],
+            &ours["effect"]
+        ),
+        (
+            &theirs["code"],
+            &theirs["status"],
+            &theirs["detail"],
+            &theirs["detail_code"],
+            &theirs["effect"]
+        )
+    );
+    assert_eq!(
+        console.ask(&get_req(&item)),
+        (200, before.clone()),
+        "start wrote nothing"
+    );
+
+    // DENY (card reads): the session pins no epoch until it starts, so its own card's reads are the concealed 404
+    let capabilities = ["console", "dev", "sessions", "capabilities", &ds, &nd];
+    let state = ["console", "dev", "sessions", "state", &ds, &nd];
+    for (verb, path) in [
+        (&capabilities[..], format!("{item}/cards/{nd}/capabilities")),
+        (&state[..], format!("{item}/cards/{nd}/state")),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&get_req(&path));
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(
+        console.ask(&get_req(&item)),
+        (200, before),
+        "the reads changed nothing"
+    );
 }
 
 /// The packed binary's tail, to find it in the `.nvx` (the writer stores files uncompressed).
