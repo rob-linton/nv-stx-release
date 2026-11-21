@@ -301,6 +301,89 @@ fn s418_t21d3b_the_root_reads_its_own_checkpoint_and_nothing_else() {
     );
 }
 
+/// The ImportRecord row `im` (`[im; 16]`) in `s`, refused at I3.
+fn put_import(m: &mut MemPolicyStore, s: &NamespaceScope, im: u8) {
+    use nv_stx_metadata::records::backup_import::STATE_REFUSED;
+    let import = ImportId::from_bytes([im; 16]).unwrap();
+    let k = ImportRecordKey { import }.encode_in(s).unwrap();
+    let r = ImportRecord {
+        import_id: vec![im; 16],
+        export_id: vec![0xE7; 16],
+        dest_id: DEST.to_vec(),
+        state: STATE_REFUSED,
+        check: 3,
+        code: "BAK_TRUST_CLASS_MISMATCH".into(),
+        objects_total: 3,
+        manifest_digest: vec![0xD9; 32],
+        anchor_spki_sha256: vec![0xA5; 32],
+        ..ImportRecord::default()
+    };
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(s, &k, &r).unwrap(),
+    );
+}
+
+fn import_ask(who: u8, im: u8) -> ImportAsk {
+    ImportAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        principal_state_generation: PSG,
+        import: ImportId::from_bytes([im; 16]).unwrap(),
+    }
+}
+
+fn get_import(m: &MemPolicyStore, a: &ImportAsk) -> Result<Option<ImportRecord>, MdError> {
+    let fx = fixture(None, true);
+    run(read_import_record(m, &&fx, a))
+}
+
+/// S4.18 T5-2 (`metadata.import.get`). ALLOW: the tenant's root reads its namespace's import as stored (refused, with
+/// its check and code). DENY, each the one concealed `None`: an import of namespace B asked in A, an unknown one, a
+/// member who is not the root, a stale session generation. FAIL CLOSED: no stand-in is `AUZ_DEPENDENCY_UNAVAILABLE`,
+/// quorum loss `MD_QUORUM_UNAVAILABLE`.
+#[test]
+fn s418_t52_the_root_reads_its_own_import_and_nothing_else() {
+    let mut m = world();
+    put_import(&mut m, &ns_a(), 0x1A);
+    put_import(&mut m, &crate::test_doubles::backup_read::ns_b(), 0x1B);
+    let r = get_import(&m, &import_ask(OWNER, 0x1A)).unwrap().unwrap();
+    assert_eq!(
+        (r.import_id, r.check, r.code.as_str()),
+        (vec![0x1A; 16], 3, "BAK_TRUST_CLASS_MISMATCH")
+    );
+    for (name, ask) in [
+        ("another namespace's import", import_ask(OWNER, 0x1B)),
+        ("an unknown import", import_ask(OWNER, 0x1C)),
+        ("a member who is not the root", import_ask(OTHER, 0x1A)),
+        (
+            "a stale session generation",
+            ImportAsk {
+                principal_state_generation: PSG + 1,
+                ..import_ask(OWNER, 0x1A)
+            },
+        ),
+    ] {
+        assert!(get_import(&m, &ask).unwrap().is_none(), "{name}");
+    }
+    let foreign = ImportAsk {
+        scope: NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x24; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..import_ask(OWNER, 0x1A)
+    };
+    assert_eq!(
+        get_import(&m, &foreign).unwrap_err().code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    m.set_down(true);
+    assert_eq!(
+        get_import(&m, &import_ask(OWNER, 0x1A)).unwrap_err().code(),
+        md::MD_QUORUM_UNAVAILABLE
+    );
+}
+
 /// S4.18 B3a (condition 2). DENY, each the one concealed `None`: a policy ID of namespace B asked in A (B holds
 /// `0xB3` only), an unknown policy ID, a member that is not the root, a stale session generation, a policy whose
 /// Destination is missing or another provider's.
