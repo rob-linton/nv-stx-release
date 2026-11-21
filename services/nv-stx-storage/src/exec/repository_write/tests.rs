@@ -73,10 +73,12 @@ fn an_in_prefix_snapshot_inventory_or_manifest_key_is_accepted_with_its_sequence
         let key = key.as_str();
         let got = check_request(&good(key, b"part bytes"), INLINE).unwrap();
         assert_eq!(got.key, key);
-        assert_eq!(got.seq, seq, "{key}");
         assert_eq!(
-            got.checkpoint,
-            CheckpointId::from_bytes(ck).unwrap(),
+            got.scope,
+            KeyScope::Attempt {
+                seq,
+                checkpoint: CheckpointId::from_bytes(ck).unwrap()
+            },
             "{key}"
         );
         assert_eq!(got.attempt, attempt());
@@ -98,8 +100,11 @@ fn a_key_outside_the_writable_grammar_is_malformed_and_never_reaches_a_read() {
         "ckpt/0000000000000002.mf",
         "snap/0000000000000002/00000000.sp",
         "inv/0000000000000002/00000000.iv",
-        // never rec/, nor a segment, the ledger, sync or the repository descriptor
+        // never a rec/ key outside the part form (S4.18 T2-1e), nor a segment, the ledger, sync or the repository
+        // descriptor
         "rec/0000000000000002/r.rc",
+        "rec/c4/c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.rc",
+        "rec/c5/c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.rc",
         "seg/0000000000000002/s.sg",
         "ledger/0000000000000001.pl",
         "sync/0000000000000002/s.ss",

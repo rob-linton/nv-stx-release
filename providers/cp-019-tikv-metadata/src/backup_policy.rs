@@ -233,6 +233,7 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: policy_id.as_bytes().to_vec(),
+            answer: Vec::new(),
         },
         None,
     )?;

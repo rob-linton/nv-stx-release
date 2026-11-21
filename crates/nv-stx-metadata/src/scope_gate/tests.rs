@@ -1614,6 +1614,7 @@ every_purpose! {
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
+    KeyRewrapAdmin,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -2145,6 +2146,10 @@ mod namespace_authz;
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]
 mod role_binding;
+
+// (S4.3 slices (a)+(b)) the KeyRewrapAdmin scope (purpose 48)
+#[path = "tests_key_rewrap.rs"]
+mod key_rewrap;
 
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]

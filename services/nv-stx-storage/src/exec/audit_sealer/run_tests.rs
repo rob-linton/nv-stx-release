@@ -189,7 +189,7 @@ pub(crate) fn bucket() -> BucketId {
 
 /// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
 /// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
-fn scrub_live(
+pub(crate) fn scrub_live(
     base: &RequestContext,
     scope: NamespaceScope,
     buckets: &[BucketContext],
@@ -389,6 +389,18 @@ impl Mem {
             .iter()
             .filter(|(k, _)| types.get(*k) == Some(&want))
             .map(|(_, (_, b))| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
+            .collect()
+    }
+    /// (S4.18 T2-1e-1b) [`Mem::rows_of`] with each row's stored key.
+    pub(crate) fn keyed_rows_of<R: Record>(&self) -> Vec<(Vec<u8>, R)> {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| types.get(*k) == Some(&want))
+            .map(|(k, (_, b))| (k.clone(), R::decode_body(b, R::SCHEMA_VERSION).unwrap()))
             .collect()
     }
     /// Rewrites every stored row of record type `R` with `f` (a test's "the row was tampered with"); answers how many.

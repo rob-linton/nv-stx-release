@@ -19,6 +19,7 @@ use nv_stx_types::id::{
 
 use crate::barrier::BarrierVector;
 use crate::destination::DurabilityClass;
+use crate::inventory::{self, Entry, ServedSet};
 use crate::manifest;
 use crate::receipt::{ObjectReceipt, ReceiptMac, ReceiptScope, mac_input, mac_matches};
 use crate::wire;
@@ -326,6 +327,9 @@ pub struct AcceptanceInputs<'a> {
     pub recount: Recount,
     /// A13: every key version a counted record needs.
     pub needed_keys: &'a [KeyDependency],
+    /// A13 (S4.18 T2-1e, ruling R-e5): what the kernel served and stored for this attempt. `None` only for a caller
+    /// that hosts no `FetchRecords` (a test double); storage's kernel always passes it, an empty set included.
+    pub served: Option<&'a ServedSet<'a>>,
     /// A8: the receipt MAC.
     pub mac: &'a dyn ReceiptMac,
     /// SHA-256, from the caller's provider.
@@ -568,10 +572,39 @@ pub fn validate(p: &CheckpointProposal, i: &AcceptanceInputs<'_>) -> Result<(), 
                 == Some(p.key_dependencies_digest)
             && i.needed_keys
                 .iter()
-                .all(|k| p.key_dependencies.binary_search(k).is_ok()),
+                .all(|k| p.key_dependencies.binary_search(k).is_ok())
+            && i.served.is_none_or(|s| served_matches(p, s, i.sha256)),
         A13,
         C::ProposalGap,
     )
+}
+
+/// A13 (S4.18 T2-1e, ruling R-e5): the proposal's inventory is exactly the records the kernel served, each whole and
+/// with every one of its `rec/` parts put; and its data commitment is exactly the kernel's own over those puts.
+fn served_matches(
+    p: &CheckpointProposal,
+    s: &ServedSet<'_>,
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> bool {
+    // SEAM-24 INV-BAK-01: no record counts as backed up unless the kernel served all of it and stored every part
+    let stored = |rid: &[u8; 16], part: u32| {
+        let key = crate::verify::data_record_key(rid, part);
+        s.rec.binary_search_by(|o| o.0.as_str().cmp(&key)).is_ok()
+    };
+    let whole = s
+        .records
+        .iter()
+        .all(|r| r.complete && r.parts > 0 && (0..r.parts).all(|i| stored(&r.entry.record_id, i)));
+    let entries: Vec<Entry> = s.records.iter().map(|r| r.entry).collect();
+    let stored_bytes = entries
+        .iter()
+        .try_fold(0u64, |a, e| a.checked_add(e.stored_len));
+    let inventory_ok = inventory::merkle_root(&entries, sha256)
+        .is_ok_and(|root| root == p.inventory.merkle_root)
+        && u64::try_from(entries.len()).is_ok_and(|n| n == p.inventory.records)
+        && stored_bytes == Some(p.inventory.stored_bytes);
+    let data_ok = inventory::data_commitment(s.rec, sha256).is_ok_and(|d| d == p.data);
+    whole && inventory_ok && data_ok
 }
 
 /// A8: every receipt's durability is the destination's, and its MAC is the kernel's for this scope.
