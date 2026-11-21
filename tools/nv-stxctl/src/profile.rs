@@ -520,10 +520,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
     // reprocess`, the S4.19 inventory verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11
-    // namespace writes (security-profile set, role-bindings grant|revoke), the S2.19 slice 13 system verbs (membership
+    // namespace writes (security-profile set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding
+    // verbs (create, show, enable, disable, config show|set), the S2.19 slice 13 system verbs (membership
     // show|declare|drain|remove, role-bindings grant, ingress-groups show|frontend-config|apply), the S2.19 slice 14
-    // limits verbs (tenant, namespace and user limits show and set), `api call` of a cluster row, and the login that
-    // gives their session and the logout that ends it; anything else at cluster
+    // limits verbs (tenant, namespace and user limits show and set), the S2.19 slice 16 verbs (system time-policy
+    // show|set, bucket integrity show|set, namespace backup-policies create|show|verify), `api call` of a cluster row,
+    // and the login that gives their session and the logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -539,12 +541,19 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["index", "list"]
                 | ["bucket", "versions"]
                 | ["job", "reprocess"]
-                | ["namespace", "security-profile" | "role-bindings", ..]
+                | [
+                    "namespace",
+                    "security-profile" | "role-bindings" | "backup-policies",
+                    ..
+                ]
+                | ["bucket", "plugin-bindings", ..]
                 | [
                     "system",
                     "membership" | "role-bindings" | "ingress-groups",
                     ..
                 ]
+                | ["system", "time-policy", ..]
+                | ["bucket", "integrity", ..]
                 | ["tenant" | "namespace" | "bucket" | "user", "show" | "list"]
                 | ["tenant" | "namespace" | "user", "limits", "show" | "set"]
                 | ["login" | "logout"]
@@ -572,6 +581,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
+            | remote::Command::PluginBindingCreate { .. }
+            | remote::Command::PluginBindingShow { .. }
+            | remote::Command::PluginBindingEnable { .. }
+            | remote::Command::PluginBindingDisable { .. }
+            | remote::Command::PluginBindingConfigShow { .. }
+            | remote::Command::PluginBindingConfigSet { .. }
             | remote::Command::MembershipShow
             | remote::Command::MembershipDeclare { .. }
             | remote::Command::MembershipDrain { .. }
@@ -581,6 +596,13 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::IngressGroupFrontendConfig { .. }
             | remote::Command::IngressGroupApply { .. }
             | remote::Command::LimitsSet { .. }
+            | remote::Command::TimePolicyShow
+            | remote::Command::TimePolicySet { .. }
+            | remote::Command::BucketIntegrityShow { .. }
+            | remote::Command::BucketIntegritySet { .. }
+            | remote::Command::BackupPolicyCreate { .. }
+            | remote::Command::BackupPolicyShow { .. }
+            | remote::Command::BackupPolicyVerify { .. }
             | remote::Command::Inventory(_),
             false,
         ) => Err(format!(
@@ -600,6 +622,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::NsSecurityProfileSet { .. }
             | remote::Command::NsRoleBindingGrant { .. }
             | remote::Command::NsRoleBindingRevoke { .. }
+            | remote::Command::PluginBindingCreate { .. }
+            | remote::Command::PluginBindingShow { .. }
+            | remote::Command::PluginBindingEnable { .. }
+            | remote::Command::PluginBindingDisable { .. }
+            | remote::Command::PluginBindingConfigShow { .. }
+            | remote::Command::PluginBindingConfigSet { .. }
             | remote::Command::MembershipShow
             | remote::Command::MembershipDeclare { .. }
             | remote::Command::MembershipDrain { .. }
@@ -609,6 +637,13 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::IngressGroupFrontendConfig { .. }
             | remote::Command::IngressGroupApply { .. }
             | remote::Command::LimitsSet { .. }
+            | remote::Command::TimePolicyShow
+            | remote::Command::TimePolicySet { .. }
+            | remote::Command::BucketIntegrityShow { .. }
+            | remote::Command::BucketIntegritySet { .. }
+            | remote::Command::BackupPolicyCreate { .. }
+            | remote::Command::BackupPolicyShow { .. }
+            | remote::Command::BackupPolicyVerify { .. }
             | remote::Command::Inventory(_)
             | remote::Command::Login { .. }
             | remote::Command::Logout,
@@ -624,10 +659,13 @@ const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
                                    `racks watch`, `metrics`, `usage metered`, `search`, `index list`, `bucket versions`, \
                                    `job reprocess`, the `tenant`, `namespace`, `bucket` and `user` show and list verbs, `namespace \
-                                   security-profile set`, `namespace role-bindings grant|revoke`, `system membership \
-                                   show|declare|drain|remove`, `system role-bindings grant`, `system ingress-groups \
-                                   show|frontend-config|apply`, the `tenant`, `namespace` and `user` limits show and \
-                                   set verbs and `api call` of a cluster-authority route only";
+                                   security-profile set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \
+                                   create|show|enable|disable|config show|config set`, `system membership \
+                                   show|declare|drain|remove`, `system role-bindings grant`, `system \
+                                   ingress-groups show|frontend-config|apply`, `system time-policy show|set`, \
+                                   `bucket integrity show|set`, `namespace backup-policies create|show|verify`, \
+                                   the `tenant`, `namespace` and `user` limits show and set verbs and `api call` of a \
+                                   cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

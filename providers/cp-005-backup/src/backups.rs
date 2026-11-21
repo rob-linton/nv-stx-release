@@ -1,8 +1,8 @@
 //! S4.18 T2-1d-3b: CP-005's handlers for `POST /v1/namespaces/{namespace_id}/backups` (SEAM-17 registry row
 //! `namespaces.backups.create`, audit code 118) and `GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`
 //! (`namespaces.backups.get`, a read), both `ProductDispatch(Backup)` at cluster authority (SEAM-24 §3.7.2, §3.18).
-//! Backups cover inline, unencrypted namespaces; others are refused until slice e (storage's ticket open answers
-//! `ERR_FEATURE_PLANNED` and writes nothing).
+//! Backups cover unencrypted namespaces, inline and pool-stored objects; namespaces with encrypted objects or encryption
+//! profiles are refused until slice e-2 (storage's ticket open answers `ERR_FEATURE_PLANNED` and writes nothing).
 //!
 //! CP-005 judges the request; the ticket and its state are the storage kernel's. Each route forwards exactly one inner
 //! request through the agent (SEAM-16 host method 0x0101), which relays it only inside its own route
