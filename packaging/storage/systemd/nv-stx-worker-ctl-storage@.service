@@ -43,7 +43,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 UMask=0077
-LimitCORE=0
+# no LimitCORE=0: that line marks a key-holding unit (nv-stx-config dev_dump KEY_HOLDING_UNITS), and the helper holds no
+# key material
 TasksMax=8
 # counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
 IPAccounting=yes
