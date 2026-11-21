@@ -678,6 +678,12 @@ where
                 .map_err(|e| snapshot_code(&e))
         })
     }
+    fn object_max(&self) -> u32 {
+        // SEAM-24 INV-BAK-20: (the owner's ruling (a)) the OpenCheckpoint answer's own derivation, no second min()
+        crate::exec::repository_write::ticket_object_max(
+            crate::recovery_methods::RepositoryPut::inline_max(self),
+        )
+    }
     fn oversize(&self, b: &ExportBinding, export: ExportId, limit: u64) -> Result<u64, ErrorCode> {
         self.rt.block_on(async {
             let (s, _) = self.export_scope(b.scope).await?;

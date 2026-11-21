@@ -53,6 +53,21 @@ pub const TRUST_CLASS_TRUSTED_INFRASTRUCTURE: u32 = 0x0001;
 pub const TRUST_CLASS_CONFIDENTIAL_NAMESPACE: u32 = 0x0002;
 /// The largest payload frame of an export object.
 pub const FRAME_MAX: usize = 64 * 1024;
+/// (S4.18 T5-1b) The package object bound when a `BeginExport` answer names none (`object_max` 0, a host before
+/// T5-1b): CP-005's checkpoint default, `part_bound(INLINE_MAX_DEFAULT)` = min(960 KiB, 128 KiB) (pinned equal by
+/// CP-005's tests).
+pub const OBJECT_MAX_FALLBACK: usize = 128 * 1024;
+
+/// (S4.18 T5-1b, the SEAM-24 owner's ruling (b)) The one effective package object bound of an export whose ticket
+/// names `object_max`: that bound, or [`OBJECT_MAX_FALLBACK`] for 0. Storage's size pass and CP-005's builder both take
+/// it from here; neither derives its own.
+#[must_use]
+pub fn effective_object_max(object_max: u32) -> usize {
+    match usize::try_from(object_max) {
+        Ok(0) | Err(_) => OBJECT_MAX_FALLBACK,
+        Ok(n) => n,
+    }
+}
 
 /// The source checkpoint and the live snapshot the export read (SEAM-24 L1024; the owner's ruling Q7(b)).
 #[derive(Clone, PartialEq, Eq, Message)]

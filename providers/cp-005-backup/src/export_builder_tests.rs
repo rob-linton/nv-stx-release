@@ -50,6 +50,8 @@ fn ticket() -> ExportTicket {
         trust_class: TRUST_CLASS_TRUSTED_INFRASTRUCTURE,
         expires_at_tso_ms: 9_000_000,
         node: NODE.to_vec(),
+        // a host before T5-1b: the fallback bound
+        object_max: 0,
     }
 }
 
@@ -223,7 +225,7 @@ fn request() -> Vec<u8> {
 }
 
 fn run(host: &Host) -> HandlerResult {
-    build(&request(), RELEASE, host, INLINE_MAX_DEFAULT)
+    build(&request(), RELEASE, host)
 }
 
 /// ALLOW: the exact request sequence, a package that verifies under the signer's key, objects byte-equal, the report.
@@ -388,7 +390,7 @@ fn deny_a_ticket_of_another_export_or_a_stuck_cursor_is_malformed() {
     assert!(stuck.stored(export::MANIFEST_PATH).is_none());
     let host = Host::new();
     assert_eq!(
-        build(b"\xff\xff", RELEASE, &host, INLINE_MAX_DEFAULT),
+        build(b"\xff\xff", RELEASE, &host),
         Err("ERR_MALFORMED_MESSAGE")
     );
     let zero = ExportRequest {
@@ -396,22 +398,66 @@ fn deny_a_ticket_of_another_export_or_a_stuck_cursor_is_malformed() {
         operation_id: Vec::new(),
     };
     assert_eq!(
-        build(&zero.encode_to_vec(), RELEASE, &host, INLINE_MAX_DEFAULT),
+        build(&zero.encode_to_vec(), RELEASE, &host),
         Err("ERR_MALFORMED_MESSAGE")
     );
     assert!(host.methods().is_empty());
 }
 
-/// DENY: an object over the bound is refused before its put, never truncated, and no manifest follows.
+/// DENY: an object over the ticket's bound is refused before its put, never truncated, and no manifest follows.
 #[test]
 fn deny_an_object_over_the_bound_is_refused_before_its_put() {
     let mut host = Host::new();
+    host.ticket.object_max = 4096;
     host.pages[1].objects = vec![object("logs", "big", &vec![0xA5; 8 * 1024])];
-    assert_eq!(
-        build(&request(), RELEASE, &host, 4096),
-        Err("ERR_LIMIT_EXCEEDED")
-    );
+    assert_eq!(run(&host), Err("ERR_LIMIT_EXCEEDED"));
     assert_eq!(host.paths(), vec![export::object_path(0)]);
+}
+
+/// S4.18 T5-1b (the SEAM-24 owner's ruling (b)): the one effective bound. The fallback for a ticket naming none is
+/// exactly the checkpoint builder's `part_bound(INLINE_MAX_DEFAULT)`; a non-zero `object_max` is the bound itself.
+/// ALLOW: a stored object of exactly the bound is put; DENY: one byte over is refused before its put, with no manifest.
+/// Once with a non-zero `object_max`, once with the 0 fallback.
+#[test]
+fn t51b_the_builder_holds_every_put_to_the_tickets_effective_bound() {
+    use crate::builder::{INLINE_MAX_DEFAULT, part_bound};
+    assert_eq!(export::OBJECT_MAX_FALLBACK, part_bound(INLINE_MAX_DEFAULT));
+    assert_eq!(
+        export::effective_object_max(0),
+        part_bound(INLINE_MAX_DEFAULT)
+    );
+    assert_eq!(export::effective_object_max(20_000), 20_000);
+    let scope = PackageScope {
+        tenant: TenantId::from_bytes(TENANT).unwrap(),
+        namespace: NamespaceId::from_bytes(NS).unwrap(),
+        export_id: ExportId::from_bytes(XP).unwrap(),
+        seq: 3,
+    };
+    for object_max in [20_000u32, 0] {
+        let bound = export::effective_object_max(object_max);
+        // the largest payload whose stored container fits the bound (and one more byte does not)
+        let stored = |p: usize| {
+            export::encode_object(&scope, &object("logs", "big", &vec![0xA5; p]))
+                .unwrap()
+                .len()
+        };
+        let mut at = bound;
+        while stored(at) > bound {
+            at -= 1;
+        }
+        assert!(stored(at + 1) > bound);
+        let exact = object("logs", "big", &vec![0xA5; at]);
+        let mut host = Host::new();
+        host.ticket.object_max = object_max;
+        host.pages[1].objects = vec![exact];
+        run(&host).unwrap();
+        assert!(host.stored(export::MANIFEST_PATH).is_some(), "{object_max}");
+        let mut host = Host::new();
+        host.ticket.object_max = object_max;
+        host.pages[1].objects = vec![object("logs", "big", &vec![0xA5; at + 1])];
+        assert_eq!(run(&host), Err("ERR_LIMIT_EXCEEDED"), "{object_max}");
+        assert_eq!(host.paths(), vec![export::object_path(0)], "{object_max}");
+    }
 }
 
 /// CT-BAK-29 (codec half): with a host whose object metadata carries no record bytes, no stored body holds a record or

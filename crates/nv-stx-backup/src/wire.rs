@@ -1077,6 +1077,11 @@ pub struct ExportTicket {
     /// The storage node whose service leaf signs the manifest.
     #[prost(bytes = "vec", tag = "12")]
     pub node: Vec<u8>,
+    /// (S4.18 T5-1b) The package object bound, `min(960 KiB, B4)`, from the same derivation as `CheckpointTicket` field
+    /// 19, snapshotted at `BeginExport`: every package put is judged against it. 0: a host before T5-1b
+    /// ([`crate::export::effective_object_max`] then gives the fallback).
+    #[prost(uint32, tag = "13")]
+    pub object_max: u32,
 }
 
 /// `ExportRead` request; an empty cursor is the start.

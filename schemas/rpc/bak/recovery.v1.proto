@@ -329,6 +329,8 @@ message ExportTicket {
   uint32 trust_class = 10;            // SEAM-02 §3.16 code: 1 trusted-infrastructure, 2 confidential-namespace
   uint64 expires_at_tso_ms = 11;
   bytes node = 12;                    // the storage node whose leaf signs the manifest
+  uint32 object_max = 13;             // S4.18 T5-1b: the package object bound, min(960 KiB, B4), as CheckpointTicket 19;
+                                      // snapshotted at BeginExport; 0 = a host before T5-1b (CP-005 then uses its fallback)
 }
 
 // ExportRead request; an empty cursor is the start.

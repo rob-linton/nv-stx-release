@@ -5,8 +5,9 @@
 //! Inside the open `DISPATCH`, through the session's [`Requester`] (host methods nested in it, each with a bounded
 //! wait), in this order:
 //! 1. `BeginExport` ([`BEGIN_EXPORT`]) for the export the dispatch names: the host answers the kernel's
-//!    [`ExportTicket`] (the source scope, the source checkpoint as provenance, the live snapshot, the profile and the
-//!    storage node). The kernel opened the export; CP-005 never chooses its namespace or snapshot.
+//!    [`ExportTicket`] (the source scope, the source checkpoint as provenance, the live snapshot, the profile, the
+//!    storage node and (S4.18 T5-1b) the package object bound `object_max`, whose effective value
+//!    ([`export::effective_object_max`]) every put is held to). The kernel opened the export; CP-005 never chooses its namespace or snapshot.
 //! 2. `ExportRead` ([`EXPORT_READ`]) from the empty cursor until `done`: pages of decoded logical objects. Each object,
 //!    as it comes, is stored as an `NXBK` kind-11 container at `obj/<n:016x>.xo` (`PutExportObject`,
 //!    [`PUT_EXPORT_OBJECT`]); only its bucket name, stored size and digest are kept, never the payload. (S4.18 T5-1b)
@@ -46,7 +47,7 @@ use nv_stx_provider_sdk::nvpv::{self, HandlerResult, Reply, RequestError, Reques
 use nv_stx_types::id::{ExportId, NamespaceId, TenantId};
 use prost::Message as _;
 
-use crate::builder::{INLINE_MAX_DEFAULT, RecoveryCalls, RecoverySession, part_bound};
+use crate::builder::{RecoveryCalls, RecoverySession};
 
 /// How long one host method waits for its `RESPONSE` (the SDK also bounds it by the `DISPATCH`'s remaining budget).
 const NESTED_WAIT: Duration = Duration::from_secs(30);
@@ -163,14 +164,9 @@ fn sign(
 ///
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a body or a host answer that does not decode or names another export; the host's own
-/// refusal code; `ERR_LIMIT_EXCEEDED` for an object over the bound; a request with no answer
+/// refusal code; `ERR_LIMIT_EXCEEDED` for an object over the ticket's bound; a request with no answer
 /// (`ERR_DEADLINE_EXCEEDED`, `ERR_DEPENDENCY_UNAVAILABLE`).
-pub fn build(
-    body: &[u8],
-    release: [u8; 32],
-    host: &dyn RecoveryCalls,
-    inline_max: usize,
-) -> HandlerResult {
+pub fn build(body: &[u8], release: [u8; 32], host: &dyn RecoveryCalls) -> HandlerResult {
     let req = ExportRequest::decode(body).map_err(|_| MALFORMED)?;
     let export = id16(&req.export_id)?;
     if export == [0; 16] {
@@ -186,7 +182,9 @@ pub fn build(
     if t.node.len() != 16 || t.profile_id.len() != 16 || t.checkpoint_id.len() != 16 {
         return Err(MALFORMED);
     }
-    let bound = part_bound(inline_max);
+    // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's ruling (b)) the one effective bound the kernel's ticket names (its
+    // object_max, snapshotted at BeginExport; the fallback for a host before T5-1b), never a bound of CP-005's own
+    let bound = export::effective_object_max(t.object_max);
     let mut objects: Vec<(String, u64, [u8; 32])> = Vec::new();
     let mut payload_bytes = 0u64;
     let mut skipped_delete_markers = 0u64;
@@ -334,7 +332,7 @@ fn dispatch_export(
     release: [u8; 32],
     host: &dyn RecoveryCalls,
 ) -> Option<HandlerResult> {
-    (method == EXPORT).then(|| build(body, release, host, INLINE_MAX_DEFAULT))
+    (method == EXPORT).then(|| build(body, release, host))
 }
 
 /// The host methods of the open session: nested in the open `DISPATCH`, each waiting at most [`NESTED_WAIT`].

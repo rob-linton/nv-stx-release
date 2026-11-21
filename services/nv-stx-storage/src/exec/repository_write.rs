@@ -106,6 +106,13 @@ pub(crate) fn object_bound(inline_max: u64) -> usize {
     usize::try_from(inline_max).map_or(OBJECT_MAX, |b| b.min(OBJECT_MAX))
 }
 
+/// The object bound a ticket names to CP-005, `object_max`, for the engine inline bound `inline_max` (B4): the one
+/// derivation that answers both `CheckpointTicket` field 19 (`OpenCheckpoint`, T2-1e-1b) and (S4.18 T5-1b, the SEAM-24
+/// owner's ruling (a)) `ExportTicket` field 13 (`BeginExport`), [`object_bound`] on the wire.
+pub(crate) fn ticket_object_max(inline_max: u64) -> u32 {
+    u32::try_from(object_bound(inline_max)).unwrap_or(u32::MAX)
+}
+
 /// The backup writer principal of `attempt` in `scope` (SEAM-02 ruling): the first 16 bytes of
 /// SHA-256("nvstx-bak-writer-principal-v1" ‖ tenant ‖ namespace ‖ attempt), every field fixed-width, so the same attempt
 /// bytes in another tenant or namespace are another principal. `None` for an all-zero result.

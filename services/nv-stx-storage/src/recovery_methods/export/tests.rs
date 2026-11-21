@@ -98,6 +98,18 @@ pub(crate) struct Port {
     /// `Some`: what the size pass answers (a fake that misses an object), else the count over the pages.
     pub(crate) oversize_answer: Option<u64>,
     pub(crate) fenced: std::sync::atomic::AtomicBool,
+    /// What the `BeginExport` answer names as `object_max` (the product's: `ticket_object_max` of its B4).
+    pub(crate) object_max: u32,
+    /// A put whose bucket key ends with this path fails with this code (a store failure mid-export).
+    pub(crate) fail_put: Option<(String, ErrorCode)>,
+}
+
+/// The bound a port names by default: the product's derivation at the largest B4 a namespace may have, so the T5-1
+/// objects (one over a frame) fit.
+pub(crate) fn wide_object_max() -> u32 {
+    crate::exec::repository_write::ticket_object_max(
+        nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+    )
 }
 
 impl Port {
@@ -143,6 +155,8 @@ impl Port {
             pool_reads: Mutex::new(Vec::new()),
             oversize_answer: None,
             fenced: std::sync::atomic::AtomicBool::new(false),
+            object_max: wide_object_max(),
+            fail_put: None,
         }
     }
 }
@@ -150,6 +164,9 @@ impl Port {
 impl ExportPort for Port {
     fn node(&self) -> [u8; 16] {
         [0x4e; 16]
+    }
+    fn object_max(&self) -> u32 {
+        self.object_max
     }
     fn record(
         &self,
@@ -227,6 +244,11 @@ impl ExportPort for Port {
         sha256: &[u8; 32],
     ) -> Result<ExportPut, ErrorCode> {
         assert_eq!(xp::sha256(bytes), *sha256);
+        if let Some((path, code)) = &self.fail_put
+            && key.ends_with(path.as_str())
+        {
+            return Err(*code);
+        }
         let mut m = self.stored.lock().unwrap();
         if let Some(old) = m.get(key) {
             // write-once: the same bytes answer, other bytes refuse
@@ -766,18 +788,13 @@ impl nv_stx_cp_005_backup::builder::RecoveryCalls for Direct<'_> {
     }
 }
 
-/// Runs CP-005's builder (object bound `OBJECT_MAX`) over `m`.
+/// Runs CP-005's builder over `m` (its bound is the ticket's effective one).
 fn cp005(m: &ExportMethods<Port>) -> Result<Vec<u8>, &'static str> {
     let req = nv_stx_backup::wire::ExportRequest {
         export_id: export().as_bytes().to_vec(),
         operation_id: vec![0x52; 16],
     };
-    nv_stx_cp_005_backup::export_builder::build(
-        &req.encode_to_vec(),
-        [0x5A; 32],
-        &Direct(m),
-        OBJECT_MAX,
-    )
+    nv_stx_cp_005_backup::export_builder::build(&req.encode_to_vec(), [0x5A; 32], &Direct(m))
 }
 
 /// The stored package's manifest (decoded body) and objects (decoded), verified under the leaf.
@@ -805,26 +822,30 @@ fn stored_package(m: &ExportMethods<Port>, cert: &[u8]) -> (ExportManifest, Vec<
     (ExportManifest::decode(c.body.as_slice()).unwrap(), objects)
 }
 
-/// The derived limit: below the package object bound by its computed overhead, and an object at it with the largest
-/// meta any current object can carry (the record codec's R3 bounds) encodes, through the package codec itself (the
-/// oracle), into one container within `OBJECT_MAX`. `package_object`: ALLOW at the limit, DENY one byte over.
-#[test]
-fn s418_t51b_the_export_object_limit_is_derived_and_fits_one_package_object() {
-    const {
-        assert!(EXPORT_OBJECT_MAX_PAYLOAD < OBJECT_MAX);
-        // plausible: the meta and framing bound is tens of KiB, not hundreds
-        assert!(EXPORT_OBJECT_MAX_PAYLOAD > OBJECT_MAX - 64 * 1024);
+/// The package scope of [`export`].
+fn package_scope() -> PackageScope {
+    PackageScope {
+        tenant: ns().tenant,
+        namespace: ns().namespace,
+        export_id: export(),
+        seq: 3,
     }
-    let payload = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD];
+}
+
+/// The stored kind-11 container of an object of `p` payload bytes with the largest meta any current object can carry
+/// (the record codec's R3 bounds: bucket name, key, versionId, content type, the most user-metadata entries), and its
+/// payload.
+pub(crate) fn worst_case_package(p: usize) -> (Vec<u8>, Vec<u8>) {
+    let payload = vec![0x5C; p];
     let worst = ExportObject {
         meta: Some(ExportObjectMeta {
             bucket_name: "b".repeat(nv_stx_metadata::records::policy_state::MAX_BUCKET_NAME_LEN),
             key: vec![b'k'; ObjectKey::MAX_BYTES],
             version_id: format!("1{}", "7".repeat(26)),
-            size: u64::MAX,
+            size: p as u64,
             sha256: xp::sha256(&payload).to_vec(),
             content_type: "c".repeat(nv_stx_metadata::records::publication::MAX_CONTENT_TYPE_LEN),
-            // the most entries the user-metadata bound allows, each a one-byte name
+            // the most entries the user-metadata bound allows, each a one-byte name and no value
             user_metadata: (0..nv_stx_metadata::records::publication::MAX_USER_METADATA)
                 .map(|_| ExportMetaPair {
                     name: "n".into(),
@@ -835,28 +856,67 @@ fn s418_t51b_the_export_object_limit_is_derived_and_fits_one_package_object() {
         }),
         frames: xp::frames_of(&payload),
     };
-    let scope = PackageScope {
-        tenant: ns().tenant,
-        namespace: ns().namespace,
-        export_id: export(),
-        seq: 3,
-    };
-    let mut fixed = worst.clone();
-    fixed.meta.as_mut().unwrap().size = payload.len() as u64;
-    let stored = xp::encode_object(&scope, &fixed).unwrap();
-    assert!(
-        stored.len() <= OBJECT_MAX,
-        "{} > {OBJECT_MAX}",
-        stored.len()
-    );
-    assert!(worst.encoded_len() + CONTAINER_OVERHEAD <= OBJECT_MAX);
-    // package_object: exactly at the limit is stored whole; one byte over is refused
+    (
+        xp::encode_object(&package_scope(), &worst).unwrap(),
+        payload,
+    )
+}
+
+/// The two bounds the T5-1b DENY/ALLOW pairs run at: a non-zero `object_max` (the product's derivation at the engine's
+/// default B4) and the 0 of a host before T5-1b (the fallback).
+fn bounds() -> [u32; 2] {
+    [
+        crate::exec::repository_write::ticket_object_max(
+            nv_stx_object_io::pipeline::engine::DEFAULT_INLINE_MAX,
+        ),
+        0,
+    ]
+}
+
+/// nv-stx5 (c): `export_payload_max` is derived from the codec's constants and exact. Through the package codec itself
+/// (the oracle), the worst-case object of exactly `export_payload_max(x)` payload bytes is stored in at most `x` bytes,
+/// and one more byte is over `x`, for the engine's default B4, the fallback, the record maximum, the repository object
+/// bound and bounds across frame edges. `package_object`: ALLOW at the limit, DENY one byte over; no digest, or a
+/// payload that is not the version's, is never exported.
+#[test]
+fn s418_t51b_export_payload_max_is_derived_and_exact() {
+    let edges = [
+        crate::exec::repository_write::ticket_object_max(
+            nv_stx_object_io::pipeline::engine::DEFAULT_INLINE_MAX,
+        ) as usize,
+        xp::OBJECT_MAX_FALLBACK,
+        nv_stx_metadata::value::INLINE_PAYLOAD_MAX,
+        OBJECT_MAX,
+        // just past a whole frame, and the empty worst-case object exactly
+        package_object_max_len(xp::FRAME_MAX) + 1,
+        package_object_max_len(0),
+    ];
+    for x in edges {
+        let p = export_payload_max(x);
+        let (at, _) = worst_case_package(p);
+        assert!(at.len() <= x, "{x}: {} > {x}", at.len());
+        let (over, _) = worst_case_package(p + 1);
+        assert!(
+            over.len() > x,
+            "{x}: one byte more is {} <= {x}",
+            over.len()
+        );
+    }
+    // a bound the empty worst-case object does not fit allows no payload
+    assert_eq!(export_payload_max(package_object_max_len(0) - 1), 0);
+    // package_object at the repository object bound
+    let limit = export_payload_max(OBJECT_MAX);
+    let payload = vec![0x5C; limit];
     let at = pool_row("photos", "at", &payload, PublicVersionKind::Null, 0x71);
     assert_eq!(
-        package_object(&at, &payload).unwrap().meta.unwrap().size,
-        EXPORT_OBJECT_MAX_PAYLOAD as u64
+        package_object(&at, &payload, OBJECT_MAX)
+            .unwrap()
+            .meta
+            .unwrap()
+            .size,
+        limit as u64
     );
-    let over_payload = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
+    let over_payload = vec![0x5C; limit + 1];
     let over = pool_row(
         "photos",
         "over",
@@ -865,85 +925,189 @@ fn s418_t51b_the_export_object_limit_is_derived_and_fits_one_package_object() {
         0x72,
     );
     assert_eq!(
-        package_object(&over, &over_payload).unwrap_err(),
+        package_object(&over, &over_payload, OBJECT_MAX).unwrap_err(),
         err::ERR_LIMIT_EXCEEDED
     );
-    // a payload that is not the version's digest, or a version with no digest, is never exported
     let mut nodigest = at.clone();
     nodigest.version.payload_sha256.clear();
     assert_eq!(
-        package_object(&nodigest, &payload).unwrap_err(),
+        package_object(&nodigest, &payload, OBJECT_MAX).unwrap_err(),
         bak::BAK_REPOSITORY_INTEGRITY
     );
     assert_eq!(
-        package_object(&at, &payload[1..]).unwrap_err(),
+        package_object(&at, &payload[1..], OBJECT_MAX).unwrap_err(),
         bak::BAK_REPOSITORY_INTEGRITY
     );
 }
 
-/// nv-stx5 Q1 DENY: one object one byte over the limit refuses the whole export at `BeginExport` (CP-005's real builder
-/// over the methods): `ERR_LIMIT_EXCEEDED`, zero package objects written (not even the inline object beside it), no
-/// payload read, and the export closed `Failed`.
+/// nv-stx5 (a)/(d): the `BeginExport` answer names `object_max` from the checkpoint's derivation (the port's), and the
+/// export keeps the bound it answered: a port naming another bound later changes nothing for this export.
+#[test]
+fn s418_t51b_begin_export_names_and_snapshots_object_max() {
+    let mut port = one_page(Vec::new(), 0);
+    port.object_max = 20_000;
+    let (m, _) = methods(port);
+    let begin = BeginExportRequest {
+        export_id: export().as_bytes().to_vec(),
+    }
+    .encode_to_vec();
+    let t = ExportTicket::decode(call(&m, BEGIN_EXPORT, &begin).unwrap().as_slice()).unwrap();
+    assert_eq!(t.object_max, 20_000);
+    assert_eq!(
+        ExportMethods::<Port>::bound(&binding_of(&m)).unwrap(),
+        20_000
+    );
+    // a second answer is the snapshot, whatever the live bound says now
+    let t2 = ExportTicket::decode(call(&m, BEGIN_EXPORT, &begin).unwrap().as_slice()).unwrap();
+    assert_eq!(t2.object_max, 20_000);
+    // before any answer, a put has no bound to be judged against
+    let (fresh, _) = methods(Port::new());
+    assert_eq!(
+        call(
+            &fresh,
+            PUT_EXPORT_OBJECT,
+            &put_req(&xp::object_path(0), b"x")
+        ),
+        Err(err::ERR_FAILED_PREREQUISITE)
+    );
+}
+
+/// The held binding of [`export`] in `m`.
+fn binding_of(m: &ExportMethods<Port>) -> ExportBinding {
+    m.exports.get(&export()).unwrap()
+}
+
+/// nv-stx5 Q1 / (e) DENY: one object one byte over `export_payload_max` of the effective bound refuses the whole export
+/// at `BeginExport` (CP-005's real builder over the methods): `ERR_LIMIT_EXCEEDED`, zero package objects written (not
+/// even the inline object beside it), no payload read, the export closed `Failed`. Once with a non-zero `object_max`,
+/// once with the 0 fallback.
 #[test]
 fn s418_t51b_deny_one_byte_over_the_limit_writes_no_object() {
-    let over = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
-    let port = one_page(
-        vec![
-            (row("photos", "a.txt", b"hello"), Vec::new()),
-            (
-                pool_row("photos", "big", &over, PublicVersionKind::Null, 0x72),
-                over.clone(),
-            ),
-        ],
-        0,
-    );
+    for object_max in bounds() {
+        let limit = export_payload_max(xp::effective_object_max(object_max));
+        let over = vec![0x5C; limit + 1];
+        let mut port = one_page(
+            vec![
+                (row("photos", "a.txt", b"hello"), Vec::new()),
+                (
+                    pool_row("photos", "big", &over, PublicVersionKind::Null, 0x72),
+                    over.clone(),
+                ),
+            ],
+            0,
+        );
+        port.object_max = object_max;
+        let (m, _) = methods(port);
+        assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"), "{object_max}");
+        assert!(
+            m.port.stored.lock().unwrap().is_empty(),
+            "{object_max}: an object was written"
+        );
+        assert!(m.port.pool_reads.lock().unwrap().is_empty(), "{object_max}");
+        assert_eq!(
+            m.port.closed.lock().unwrap().clone(),
+            [ExportOutcome::Failed {
+                code: "ERR_LIMIT_EXCEEDED".into()
+            }],
+            "{object_max}"
+        );
+        assert!(m.exports.get(&export()).is_none(), "{object_max}");
+    }
+}
+
+/// nv-stx5 Q1 / (e) ALLOW: an object of exactly `export_payload_max` of the effective bound (a pool payload read
+/// through the port by its generation) is exported whole: the export completes, the package verifies under the leaf
+/// and the object is byte-equal. Once with a non-zero `object_max`, once with the 0 fallback. (Its write and readback
+/// through the real repository writer path is `exec::repository_write::tests::e2e`'s T5-1b case.)
+#[test]
+fn s418_t51b_allow_exactly_at_the_limit_completes() {
+    for object_max in bounds() {
+        let effective = xp::effective_object_max(object_max);
+        let limit = export_payload_max(effective);
+        let at = vec![0x5C; limit];
+        let mut port = one_page(
+            vec![
+                (row("photos", "a.txt", b"hello"), Vec::new()),
+                (
+                    pool_row("photos", "big", &at, PublicVersionKind::Null, 0x71),
+                    at.clone(),
+                ),
+            ],
+            0,
+        );
+        port.object_max = object_max;
+        let (m, cert) = methods(port);
+        let report = cp005(&m).unwrap();
+        let r = nv_stx_backup::wire::ExportReport::decode(report.as_slice()).unwrap();
+        assert_eq!(r.objects, 2, "{object_max}");
+        assert_eq!(*m.port.pool_reads.lock().unwrap(), [b"big".to_vec()]);
+        // every stored package object is within the effective bound
+        assert!(
+            m.port
+                .stored
+                .lock()
+                .unwrap()
+                .values()
+                .all(|v| v.len() <= effective),
+            "{object_max}"
+        );
+        let (manifest, objects) = stored_package(&m, &cert);
+        assert_eq!(manifest.count, 2);
+        assert_eq!(objects[1].frames.concat(), at, "{object_max}");
+        assert!(matches!(
+            m.port.closed.lock().unwrap().as_slice(),
+            [ExportOutcome::Completed { objects: 2, .. }]
+        ));
+    }
+}
+
+/// nv-stx5 (d): a put that fails mid-export (the first object stored, the second's put refused by the store) ends the
+/// export `Failed` with that code: CP-005 puts no header and no manifest, and nothing written is ever in a package.
+/// Also a put over the ticket's bound (a builder that ignored it) ends the export `Failed`.
+#[test]
+fn s418_t51b_deny_a_mid_export_put_failure_ends_the_export_failed() {
+    let mut port = Port::new();
+    port.fail_put = Some((xp::object_path(1), md_unavailable()));
     let (m, _) = methods(port);
-    assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
-    assert!(
-        m.port.stored.lock().unwrap().is_empty(),
-        "an object was written"
+    assert_eq!(cp005(&m), Err("MD_AUTHORITY_UNAVAILABLE"));
+    let stored = m.port.stored.lock().unwrap().clone();
+    assert_eq!(stored.len(), 1, "only the first object");
+    assert!(stored.keys().all(|k| k.ends_with(&xp::object_path(0))));
+    assert_eq!(
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "MD_AUTHORITY_UNAVAILABLE".into()
+        }]
     );
-    assert!(m.port.pool_reads.lock().unwrap().is_empty());
+    assert!(m.exports.get(&export()).is_none());
+    // over the snapshotted bound, judged by the kernel whatever CP-005 thought
+    let mut port = one_page(Vec::new(), 0);
+    port.object_max = 64;
+    let (m, _) = methods(port);
+    let begin = BeginExportRequest {
+        export_id: export().as_bytes().to_vec(),
+    }
+    .encode_to_vec();
+    call(&m, BEGIN_EXPORT, &begin).unwrap();
+    assert_eq!(
+        call(
+            &m,
+            PUT_EXPORT_OBJECT,
+            &put_req(&xp::object_path(0), &[7; 65])
+        ),
+        Err(err::ERR_LIMIT_EXCEEDED)
+    );
+    assert!(m.port.stored.lock().unwrap().is_empty());
     assert_eq!(
         m.port.closed.lock().unwrap().clone(),
         [ExportOutcome::Failed {
             code: "ERR_LIMIT_EXCEEDED".into()
         }]
     );
-    assert!(m.exports.get(&export()).is_none());
 }
 
-/// nv-stx5 Q1 ALLOW: an object exactly at the limit, a pool payload read through the port by its generation, is
-/// exported whole: the export completes, the package verifies under the leaf and the object is byte-equal.
-#[test]
-fn s418_t51b_allow_exactly_at_the_limit_completes() {
-    let at = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD];
-    let port = one_page(
-        vec![
-            (row("photos", "a.txt", b"hello"), Vec::new()),
-            (
-                pool_row("photos", "big", &at, PublicVersionKind::Null, 0x71),
-                at.clone(),
-            ),
-        ],
-        0,
-    );
-    let (m, cert) = methods(port);
-    let report = cp005(&m).unwrap();
-    let r = nv_stx_backup::wire::ExportReport::decode(report.as_slice()).unwrap();
-    assert_eq!(r.objects, 2);
-    assert_eq!(*m.port.pool_reads.lock().unwrap(), [b"big".to_vec()]);
-    let (manifest, objects) = stored_package(&m, &cert);
-    assert_eq!(manifest.count, 2);
-    assert_eq!(objects[1].frames.concat(), at);
-    assert_eq!(
-        objects[1].meta.as_ref().unwrap().size,
-        EXPORT_OBJECT_MAX_PAYLOAD as u64
-    );
-    assert!(matches!(
-        m.port.closed.lock().unwrap().as_slice(),
-        [ExportOutcome::Completed { objects: 2, .. }]
-    ));
+fn md_unavailable() -> ErrorCode {
+    nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE
 }
 
 /// nv-stx5 Q2: a versioned bucket's current version is exported with its S3 `versionId` (data only), the null-version
@@ -995,7 +1159,7 @@ fn s418_t51b_versioned_current_version_is_exported_and_the_marker_counted() {
 /// no manifest (its later puts find the export closed).
 #[test]
 fn s418_t51b_deny_a_page_meeting_an_over_limit_object() {
-    let over = vec![0x5C; EXPORT_OBJECT_MAX_PAYLOAD + 1];
+    let over = vec![0x5C; export_payload_max(xp::effective_object_max(wide_object_max())) + 1];
     let mut port = one_page(
         vec![(
             pool_row("photos", "big", &over, PublicVersionKind::Null, 0x72),

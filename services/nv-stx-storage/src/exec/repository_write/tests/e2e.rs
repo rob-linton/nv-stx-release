@@ -122,6 +122,8 @@ pub(crate) struct Real<S> {
     /// (T2-1e-2b) The KMS bed and pool root of a sealed port, kept for its life (behind a mutex: the bed's log
     /// receiver is Send but not Sync).
     _sealed: Option<Mutex<Box<dyn std::any::Any + Send>>>,
+    /// (S4.18 T5-1b) The engine inline bound (B4) the writer path runs under (the engine's default unless set).
+    pub(crate) inline_max: u64,
 }
 
 impl<S: EncodedStore> Real<S> {
@@ -147,6 +149,15 @@ impl<S: EncodedStore> Real<S> {
             read_scopes: Vec::new(),
             _bed: None,
             _sealed: None,
+            inline_max: EngineLimits::DEFAULT.inline_max,
+        }
+    }
+
+    /// The writer path's engine limits: the defaults with this port's inline bound.
+    fn limits(&self) -> EngineLimits {
+        EngineLimits {
+            inline_max: self.inline_max,
+            ..EngineLimits::DEFAULT
         }
     }
 
@@ -390,7 +401,7 @@ impl<S: EncodedStore> Real<S> {
 
 impl<S: EncodedStore> RepositoryPut for Real<S> {
     fn inline_max(&self) -> u64 {
-        EngineLimits::DEFAULT.inline_max
+        self.inline_max
     }
     fn put_stored(
         &self,
@@ -418,7 +429,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             &publisher,
             &self.store,
             self.scope.clone(),
-            &EngineLimits::DEFAULT,
+            &self.limits(),
             Prepared {
                 ctx: &ctx,
                 key: &key,
@@ -987,4 +998,56 @@ fn s4_a_stored_rec_part_is_never_deleted_or_overwritten_by_the_backup_writer() {
         m.writer.read_stored(&b, &key0).unwrap(),
         Some(parts[0].clone())
     );
+}
+
+/// S4.18 T5-1b, the SEAM-24 owner's ruling (e), the repository writer half: a package object at exactly the export's
+/// effective bound (the worst-case object of `export_payload_max(effective)` payload bytes) is written through the REAL
+/// writer path (the derived ingest under the engine's B4 and the publication) and read back byte-equal, its payload
+/// whole; one byte more is over the bound and refused before any write, nothing published. Once with a non-zero
+/// `object_max` (`ticket_object_max` of the engine's default B4, as the BeginExport answer names it) and once with the 0
+/// fallback (`effective_object_max(0)`, the writer at the largest B4 a namespace may have, which holds it).
+#[test]
+fn t51b_a_package_object_at_the_effective_bound_is_written_and_read_back() {
+    use crate::recovery_methods::export::export_payload_max;
+    use crate::recovery_methods::export::tests::worst_case_package;
+    use nv_stx_backup::export as xp;
+    let default_b4 = EngineLimits::DEFAULT.inline_max;
+    let widest_b4 = nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64;
+    for (tag, inline_max, object_max) in [
+        ("t51b-e-nonzero", default_b4, ticket_object_max(default_b4)),
+        ("t51b-e-fallback", widest_b4, 0),
+    ] {
+        let effective = xp::effective_object_max(object_max);
+        let mut real = Real::in_memory(tag);
+        real.inline_max = inline_max;
+        let s = *home_ctx().scope();
+        let attempts = Arc::new(OpenAttempts::default());
+        attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+        let m = StorageRecoveryMethods::new(attempts, real, RELEASE, None);
+        m.handle(
+            nv_stx_backup::recovery_family::OPEN_CHECKPOINT,
+            &rm::open_body(0),
+        )
+        .unwrap();
+        let limit = export_payload_max(effective);
+        let (at, payload) = worst_case_package(limit);
+        assert!(at.len() <= effective, "{tag}: {} > {effective}", at.len());
+        rm::put(&m, rm::SNAP, &at);
+        let b = m.attempts.get(&rm::attempt()).unwrap();
+        let back = m.writer.read_stored(&b, rm::SNAP).unwrap().unwrap();
+        assert_eq!(back, at, "{tag}");
+        assert_eq!(xp::decode_object(&back).unwrap().frames.concat(), payload);
+        // one byte more: over the bound, refused before any write
+        let commits = m.writer.md.markers.lock().unwrap().len();
+        let (over, _) = worst_case_package(limit + 1);
+        assert!(over.len() > effective, "{tag}");
+        assert_eq!(
+            m.handle(PUT_REPOSITORY_OBJECT, &rm::put_body(rm::INV, &over)),
+            Err(err::ERR_LIMIT_EXCEEDED),
+            "{tag}"
+        );
+        assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits, "{tag}");
+        assert_eq!(m.writer.read_stored(&b, rm::INV).unwrap(), None, "{tag}");
+        assert_eq!(m.writer.store.writes.load(Ordering::SeqCst), 0, "{tag}");
+    }
 }

@@ -571,7 +571,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         }
         // (T2-1e-1b) the answer names the object bound, which every part and FetchRecords chunk is held to
         let answer = Ticket {
-            object_max: u32::try_from(object_bound(self.writer.inline_max())).unwrap_or(u32::MAX),
+            object_max: crate::exec::repository_write::ticket_object_max(self.writer.inline_max()),
             ..Ticket::from(&t)
         }
         .encode_to_vec();
