@@ -159,6 +159,18 @@ const S3_SNI: Arg = Arg::req("--sni", "sni");
 const S3_CA: Arg = Arg::req("--ca", "path");
 const S3_CREDENTIALS: Arg = Arg::req("--credentials", "secret_file");
 const READINESS: Op = R("discovery.readiness.get");
+/// S2.19 slice 9: `--wait[=<seconds>]` on an installation verb whose 2xx names its `plugin_installation` operation.
+const OP_WAIT: Arg = Arg::attached("--wait", "wait_seconds");
+/// The exits of an installation verb's `--wait` (S2.19 slice 9): `operations show --wait`'s, after the verb's 2xx.
+const OP_WAIT_EXITS: &[(u8, &str)] = &[
+    (0, "done; with --wait, its operation succeeded"),
+    (2, "--wait above 3600 s or below 1 s"),
+    (13, "--wait: its operation was cancelled"),
+    (
+        17,
+        "--wait: its operation still not terminal at the limit, or a poll got no answer; result is the last view",
+    ),
+];
 /// `login --username`'s three password sources, one example each (S2.19 slice 2: no default source).
 const LOGIN_EXAMPLES: &[&[&str]] = &[
     &[
@@ -759,6 +771,40 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--tenant", "tenant_id")],
         "A tenant's users.",
     ),
+    // S2.19 slice C18: the tenant user's create and the namespace's key reads, cluster authority only
+    cluster(
+        "user.create",
+        &["user", "create"],
+        &[R("tenants.users.create")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--secret-out", "new_file"),
+            KEY,
+        ],
+        "Creates a tenant user with its first S3 credential in a namespace of the tenant (a system super \
+         administrator only); the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and \
+         is never printed.",
+    ),
+    cluster(
+        "namespace.keys.list",
+        &["namespace", "keys", "list"],
+        &[R("namespaces.keys.list")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "The namespace's key lineages with their Active and next versions (metadata only; namespace.key-admin).",
+    ),
+    cluster(
+        "namespace.keys.show",
+        &["namespace", "keys", "show"],
+        &[R("namespaces.keys.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("key_id"),
+        ],
+        "One key lineage of the namespace and its versions' states (metadata only; namespace.key-admin).",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -886,15 +932,22 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.set-state",
         &["plugins", "installations", "set-state"],
-        &[R("system.plugin_installations.update")],
+        // S2.19 slice 9: operations.get (--wait's poll) first, so the result is the verb's own answer
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.update"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--desired", "desired_state"),
             Arg::req("--if-match", "installation_revision"),
             KEY,
+            OP_WAIT,
         ],
-        "Records an installation's desired state, enabled or disabled, at the revision installations show reports.",
-    ),
+        "Records an installation's desired state, enabled or disabled, at the revision installations show reports; \
+         --wait polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.installations.remove",
         &["plugins", "installations", "remove"],
@@ -909,27 +962,39 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.revoke",
         &["plugins", "installations", "revoke"],
-        &[R("system.plugin_installations.revoke")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.revoke"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--reason", "text"),
             Arg::opt("--mode", "teardown"),
             KEY,
+            OP_WAIT,
         ],
-        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled.",
-    ),
+        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled; --wait \
+         polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.install",
         &["plugins", "install"],
-        &[R("system.plugin_installations.create")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.create"),
+        ],
         &[
             Arg::pos("digest"),
             Arg::req("--instance", "instance"),
             Arg::opt("--expected-generation", "generation"),
             KEY,
+            OP_WAIT,
         ],
-        "Installs a staged release as a provider instance (an operation to follow with operations show --wait).",
-    ),
+        "Installs a staged release as a provider instance (an operation to follow with operations show --wait, or \
+         --wait here, which polls it until terminal; a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
@@ -1180,6 +1245,20 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--duration", "stream_seconds"),
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
+    ),
+    // S2.19 slice C18: the 30 Hz fast-session ticket, cluster authority only
+    cluster(
+        "racks.sessions.create",
+        &["racks", "sessions", "create"],
+        &[R("namespaces.observability.racks.sessions.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--ticket-out", "new_file"),
+            Arg::opt("--publisher", "publisher_id"),
+        ],
+        "A signed 30 Hz fast-session ticket for a native client; the ticket goes only to --ticket-out, a new 0600 \
+         file, and its expiry, WebTransport URL and endpoint digest are printed.",
     ),
     // S4.22 task 2 slices 2-3: one namespace's metrics, cluster authority only, as the racks snapshot
     cluster(
@@ -3691,6 +3770,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a deployment job ID (dj_…)",
         "dj_00000000000000000000000001",
     ),
+    v(
+        "key_id",
+        "a namespace key lineage ID (ky_…)",
+        "ky_00000000000000000000000001",
+    ),
     v("key_prefix", "an object key prefix", "docs/"),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
@@ -3835,6 +3919,11 @@ pub(crate) const VALUES: &[Value] = &[
         "profile_revision",
         "a namespace security profile's revision (its ETag r<n> without the r), a decimal, at least 1",
         "2",
+    ),
+    v(
+        "publisher_id",
+        "a racks publisher ID, 32 lowercase hex digits (the snapshot's)",
+        "0123456789abcdef0123456789abcdef",
     ),
     v(
         "rfc3339_millis",
@@ -4107,6 +4196,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "PluginBindingConfig",
     ),
     (
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        "PluginBindingConfigOptionsPage",
+    ),
+    (
         "namespaces.buckets.plugin_bindings.get",
         "PluginBindingView",
     ),
@@ -4126,6 +4219,9 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.backups.create", "BackupCheckpointView"),
     ("namespaces.backups.get", "BackupCheckpointView"),
+    ("namespaces.restores.create", "RestoreCreated"),
+    ("namespaces.restores.get", "RestoreView"),
+    ("namespaces.restores.abort", "RestoreView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.buckets.integrity.get", "BucketIntegrityView"),

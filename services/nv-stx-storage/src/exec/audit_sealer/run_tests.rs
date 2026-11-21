@@ -114,6 +114,38 @@ pub(crate) fn ctx_for_transforms(
     storage_format: u16,
     compression: Selection<nv_stx_types::profile::CodecSelection>,
 ) -> Arc<RequestContext> {
+    ctx_full(
+        scope,
+        encryption,
+        storage_format,
+        compression,
+        AccessClass::Read,
+    )
+}
+
+/// (S4.32 S2) [`ctx`] as a write context (`AccessClass::Write`): the coordinator's admitted write a `ReplicaWrite`
+/// token is issued under.
+pub(crate) fn write_ctx() -> Arc<RequestContext> {
+    ctx_full(
+        ns(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+        1,
+        Selection::None,
+        AccessClass::Write,
+    )
+}
+
+fn ctx_full(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+    access: AccessClass,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -156,7 +188,7 @@ pub(crate) fn ctx_for_transforms(
         request_id: tid(0x0B),
         target_scope: ns(),
         operation: OperationCode(21),
-        access: AccessClass::Read,
+        access,
         bucket: Some(OwnedBucket {
             scope: BucketScope {
                 ns: ns(),

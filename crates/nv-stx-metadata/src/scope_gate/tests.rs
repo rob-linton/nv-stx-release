@@ -1635,6 +1635,7 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RestoreAdmin,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
@@ -2116,6 +2117,10 @@ mod cluster_session;
 // (S4.18 T2-1b) the BackupTicket scope (purpose 35)
 #[path = "tests_backup_ticket.rs"]
 mod backup_ticket;
+
+// (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
+#[path = "tests_restore_admin.rs"]
+mod restore_admin;
 
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]

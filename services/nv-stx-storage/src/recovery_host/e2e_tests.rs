@@ -14,7 +14,9 @@
 //! Flow: create → 202 `open` (the ticket recorded for the session; the build held by the test's starter) → GET `open`
 //! → the build released on the session → CP-005's builder: OpenCheckpoint, ReadSnapshot, the snapshot, inventory and
 //! manifest puts, ProposeCheckpoint → Accepted, sealed → GET `accepted` with the A-commit's digest and TSO → the seal
-//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it.
+//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it →
+//! (S4.18) the repository descriptor `repository` stored at activation, and the verify of the accepted seq (seal,
+//! sealed manifest, descriptor) under storage's leaf as the anchor passes with all three signed.
 //!
 //! S4.18 T2-1e-1b, the same flow over REAL CP-014 pools (`Pooled`): objects written through the PUT path onto six
 //! temp pools, their RecordDirectory rows (grouped, family `0xE7`) named by the snapshot, each record's image fetched
@@ -41,7 +43,7 @@ use nv_stx_backup::container::{self, ObjectKind};
 use nv_stx_backup::inventory::{self, Entry};
 use nv_stx_backup::proposal::CheckpointTicket;
 use nv_stx_backup::verify::{
-    RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
+    DESCRIPTOR_KEY, RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
     inventory_part_key, manifest_key, seal_key, verify_repository_object, verify_seal,
     verify_sealed_manifest,
 };
@@ -268,7 +270,9 @@ fn get_view<S: EncodedStore>(ops: &Ops<S>, s: NamespaceScope, ck: &str) -> serde
 
 #[test]
 fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it_accepted() {
-    let (methods, _) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let (methods, leaf) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let s = *home_ctx().scope();
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
     let w = &methods.writer;
     let binding = w.binding.lock().unwrap().clone().expect("a put");
 
@@ -303,6 +307,51 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
             .iter()
             .any(|(k, replayed)| k == rm::MF && !replayed)
     );
+
+    // 7. (S4.18) the repository's activation: the kernel stored the descriptor with the first acceptance; the verify
+    // of the accepted seq (the seal, the manifest it seals, the descriptor), with storage's leaf as the operator's
+    // anchor, reads all three objects ok, each signed
+    let descriptor = w
+        .read_stored(&binding, rm::DESCRIPTOR)
+        .unwrap()
+        .expect("the descriptor");
+    rm::verified_descriptor(&leaf, &descriptor, &binding);
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(&leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: s.tenant,
+        namespace: s.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let sealed =
+        verify_seal(&mut report, rm::SEAL, &seal, &anchor, &rm::Crypto).expect("the seal verifies");
+    assert_eq!(sealed.checkpoint, ck);
+    let mf_key = manifest_key(1, &sealed.checkpoint);
+    let mf = w
+        .read_stored(&binding, &mf_key)
+        .unwrap()
+        .expect("the manifest");
+    verify_sealed_manifest(
+        &mut report,
+        &mf_key,
+        &mf,
+        &scope,
+        &sealed,
+        &anchor,
+        &rm::Crypto,
+    );
+    verify_repository_object(
+        &mut report,
+        DESCRIPTOR_KEY,
+        &descriptor,
+        &scope,
+        &anchor,
+        &rm::Crypto,
+    );
+    assert!(report.passed(), "{report:?}");
+    assert_eq!((report.objects, report.verified, report.signed), (3, 3, 3));
 }
 
 /// The M3 flow over `port` (steps 1-4 of the module docs): storage's real host methods over it, CP-005's real provider
@@ -917,6 +966,182 @@ fn s418_t21e2b_e2e_a_sealed_object_is_backed_up_as_ciphertext_with_its_envelopes
     verify_repository_object(&mut report, &env_key, &env_obj, &scope, &anchor, &Crypto);
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert_eq!(report.verified, report.objects);
+}
+
+/// S4.18 T4-1c M3: the agent-free restore routes end to end, in process: CP-005's REAL route handlers
+/// (`nv_stx_cp_005_backup::restores`) judge each request and forward their one inner operation through a relay that
+/// applies the agent's binding (`dispatch::inner_operation_allowed`) to storage's REAL handlers
+/// (`scc_metadata::restores`), which run the kernel's real plan check over real `NXBK` objects. CP-019's transactions
+/// and the repository read are scripted (`restores::tests::Fake`, as the backup e2e above scripts the ticket open).
+///
+/// Flow: create (latest, anchor as base64) → 202 planned with its T1 AuditRef, exactly the three objects read → GET
+/// planned with the anchor's fingerprint → abort → 200 aborted, the slot freed → GET aborted → abort again → 409
+/// `BAK_RESTORE_STATE_CONFLICT`; and the deny half: another tenant's principal is refused by CP-005 with nothing
+/// forwarded and nothing read.
+#[test]
+fn s418_t41_m3_create_get_abort_through_cp005_and_storage() {
+    use crate::scc_metadata::restores::{self, tests as rt};
+    use nv_stx_cp_005_backup::restores as cp005;
+    use nv_stx_cp_005_backup::route::{Forwarded, MetadataForward};
+    use std::cell::RefCell;
+
+    /// The agent's relay of one route's dispatch: only its own inner operation reaches storage.
+    struct Relay<'a> {
+        outer: &'static str,
+        fake: &'a rt::Fake,
+        seen: RefCell<Vec<String>>,
+    }
+    impl MetadataForward for Relay<'_> {
+        fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+            self.seen.borrow_mut().push(inner.operation.clone());
+            if !dispatch::inner_operation_allowed(self.outer, &inner.operation) {
+                return Forwarded::NotSent;
+            }
+            let id = <[u8; 16]>::try_from(inner.request_id.as_slice()).unwrap();
+            let mut e = crate::exec::entropy::OsEntropy::new();
+            let now = 1_800_000_000_000_000_000;
+            Forwarded::Answered(match inner.operation.as_str() {
+                dispatch::OPERATION_RESTORE_CREATE => {
+                    restores::create(self.fake, &id, inner, rt::clock(), &mut e, now)
+                }
+                dispatch::OPERATION_RESTORE_GET => {
+                    restores::get(self.fake, &id, inner, rt::clock())
+                }
+                dispatch::OPERATION_RESTORE_ABORT => {
+                    restores::abort(self.fake, &id, inner, rt::clock(), &mut e, now)
+                }
+                _ => return Forwarded::NotSent,
+            })
+        }
+    }
+
+    let op = rt::key();
+    let der = rt::spki(&op);
+    let fake = rt::Fake::new(rt::repository(&op, rt::TENANT));
+    let relay = |outer| Relay {
+        outer,
+        fake: &fake,
+        seen: RefCell::new(Vec::new()),
+    };
+    // the outer dispatch as the agent sends it: field 3 at cluster authority, the route's operation
+    let outer = |operation: &str, body: String, params: Vec<(&str, String)>, keyed: bool| {
+        let mut r = rt::request(operation, body, 0xD1);
+        r.authority = Some(dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Cluster as i32,
+            id: vec![0x0C; 16],
+        });
+        r.path_params = params
+            .into_iter()
+            .map(|(name, value)| dispatch::PathParam {
+                name: name.into(),
+                value,
+            })
+            .collect();
+        if !keyed {
+            r.idempotency = None;
+        }
+        r
+    };
+    let body = format!(
+        r#"{{"policy_id":"{}","selector":{{"latest":{{}}}},"target_mode":"replace","scope":"namespace","trust_anchor":"{}"}}"#,
+        BackupPolicyId::from_bytes(rt::POLICY).unwrap().to_text(),
+        nv_stx_cp_005_backup::trust_anchor::encode(&der),
+    );
+
+    // DENY: another tenant's principal; CP-005 refuses, nothing forwarded, nothing read or written
+    let r = relay(dispatch::OPERATION_RESTORES_CREATE);
+    let mut foreign = outer(
+        dispatch::OPERATION_RESTORES_CREATE,
+        body.clone(),
+        vec![],
+        true,
+    );
+    foreign.principal.as_mut().unwrap().home_tenant_id = vec![0x12; 16];
+    assert_eq!(cp005::create(&foreign, &r).status, 404);
+    assert!(r.seen.borrow().is_empty());
+    assert!(fake.reads.borrow().is_empty());
+
+    // 1. create: 202 planned, the three objects read, one write, the T1 AuditRef
+    let r = relay(dispatch::OPERATION_RESTORES_CREATE);
+    let created = cp005::create(
+        &outer(dispatch::OPERATION_RESTORES_CREATE, body, vec![], true),
+        &r,
+    );
+    assert_eq!(
+        created.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    assert_eq!(*r.seen.borrow(), vec![dispatch::OPERATION_RESTORE_CREATE]);
+    assert!(!created.audit_ref.is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
+    assert_eq!(v["state"], "planned");
+    let rd = v["restore_id"].as_str().unwrap().to_owned();
+    assert_eq!(*fake.reads.borrow(), rt::plan_keys());
+    assert_eq!(fake.writes.get(), 1);
+
+    // 2. get: planned, the anchor's fingerprint only
+    let r = relay(dispatch::OPERATION_RESTORES_GET);
+    let g = cp005::get(
+        &outer(
+            dispatch::OPERATION_RESTORES_GET,
+            String::new(),
+            vec![("restore_id", rd.clone())],
+            false,
+        ),
+        &r,
+    );
+    assert_eq!(g.status, 200);
+    let gv: serde_json::Value = serde_json::from_slice(&g.body).unwrap();
+    assert_eq!(gv["state"], "planned");
+    let fp: String = crate::recovery_methods::sha256(&der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(gv["trust_anchor_fingerprint"], fp.as_str());
+
+    // 3. abort: 200 aborted with its T1 AuditRef, the namespace's slot freed
+    let abort_req = |digest: u8| {
+        let mut a = outer(
+            dispatch::OPERATION_RESTORES_ABORT,
+            String::new(),
+            vec![("restore_id", rd.clone())],
+            true,
+        );
+        let b = a.idempotency.as_mut().unwrap();
+        b.binding_digest = vec![digest; 32];
+        b.key_fingerprint = vec![digest; 8];
+        a
+    };
+    let r = relay(dispatch::OPERATION_RESTORES_ABORT);
+    let a = cp005::abort(&abort_req(0xE1), &r);
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert!(!a.audit_ref.is_empty());
+    assert_eq!(*fake.head.borrow(), None);
+
+    // 4. get: aborted
+    let r = relay(dispatch::OPERATION_RESTORES_GET);
+    let g = cp005::get(
+        &outer(
+            dispatch::OPERATION_RESTORES_GET,
+            String::new(),
+            vec![("restore_id", rd.clone())],
+            false,
+        ),
+        &r,
+    );
+    let gv: serde_json::Value = serde_json::from_slice(&g.body).unwrap();
+    assert_eq!(gv["state"], "aborted");
+
+    // 5. a second abort under a new key: terminal, 409, nothing written
+    let writes = fake.writes.get();
+    let r = relay(dispatch::OPERATION_RESTORES_ABORT);
+    let again = cp005::abort(&abort_req(0xE2), &r);
+    assert_eq!(again.status, 409);
+    assert_eq!(rt::code_of(&again), "BAK_RESTORE_STATE_CONFLICT");
+    assert_eq!(fake.writes.get(), writes);
+    assert_eq!(fake.audits.borrow().len(), 2);
 }
 
 // ---- S4.18 T6-1a (WP-D3-18 task 6): CT-BAK-06, CP-005 killed at three points -------------------------------------

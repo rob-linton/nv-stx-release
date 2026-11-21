@@ -3031,6 +3031,538 @@ fn s29_g1_a_patch_uses_the_installed_release_and_the_get_shows_it() {
     let _ = std::fs::remove_dir_all(&empty_root);
 }
 
+/// (S2.9 G3) An options request as CP-023 forwards it: the binding then `field` as field 6, no key, `body` verbatim.
+fn options_request(field: &str, body: &[u8]) -> DispatchRequest {
+    let mut r = change_request(plugin_binding::OP_BINDING_CONFIG_OPTIONS, body);
+    r.idempotency = None;
+    r.path_params
+        .push(path_param(plugin_binding::FIELD_ID, field));
+    r
+}
+
+/// S2.9 G3, ALLOW: CP-023's options query is on the allowlist (and nobody else's); a read naming the binding and the
+/// field, with fields 4 and 14 and no key or If-Match, is admitted with the field and the body's page size, search and
+/// cursor as sent (an empty body is the default page of 100), and a draft within the dependency bounds is accepted.
+#[test]
+fn s29_g3_the_options_route_is_admitted() {
+    use nv_stx_extension::rpc::callback::OptionsQuery;
+    use plugin_binding::{OP_BINDING_CONFIG_OPTIONS, config_options_input};
+    let cp023 = Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-023".into(),
+        release_digest: [0xc2; 32],
+    };
+    assert!(allowed(&cp023, OP_BINDING_CONFIG_OPTIONS));
+    assert!(!allowed(&Origin::Host, OP_BINDING_CONFIG_OPTIONS));
+    let cp005 = Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-005".into(),
+        release_digest: [0xc5; 32],
+    };
+    assert!(!allowed(&cp005, OP_BINDING_CONFIG_OPTIONS));
+    let i = config_options_input(&options_request(
+        "mode",
+        br#"{"draft":{"max_id_len":8},"search":"obs","cursor":"p2","page_size":20}"#,
+    ))
+    .unwrap();
+    assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+    assert_eq!(i.binding.as_bytes(), &[0xBD; 16]);
+    assert_eq!(i.actor.as_bytes(), &PRINCIPAL);
+    let sent = OptionsQuery::new("mode", 20)
+        .unwrap()
+        .search("obs")
+        .unwrap()
+        .cursor("p2")
+        .unwrap();
+    // the draft names no declared dependency (the admitted profile declares none), so the query carries none
+    assert_eq!(i.query, sent);
+    for body in [&b""[..], b"{}"] {
+        let i = config_options_input(&options_request("mode", body)).unwrap();
+        assert_eq!(i.query, OptionsQuery::new("mode", 100).unwrap());
+    }
+}
+
+/// S2.9 G3, DENY: an If-Match (412), no field 14 (malformed), a field 6 naming no well-formed binding or no field
+/// (concealed), and a body outside the route's shape or the callback's bounds (an unknown member, a page size of 0 or
+/// 201, a search of 129 characters, an empty or non-ASCII cursor, a draft over 16 KiB or with an invalid field ID,
+/// a field ID of 129 bytes): each refused before any grant.
+#[test]
+fn s29_g3_a_malformed_options_request_is_refused_before_any_grant() {
+    use plugin_binding::{FIELD_ID, PLUGIN_BINDING_ID, config_options_input};
+    let refused = |r: &DispatchRequest| config_options_input(r).unwrap_err();
+    let mut r = options_request("mode", b"");
+    r.if_match = Some(1);
+    assert_eq!(refused(&r), err::ERR_REVISION_CONFLICT);
+    let mut r = options_request("mode", b"");
+    r.principal_state_generation = 0;
+    assert_eq!(refused(&r), err::ERR_MALFORMED_MESSAGE);
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    for params in [
+        vec![path_param(PLUGIN_BINDING_ID, &bd_text())],
+        vec![
+            path_param(PLUGIN_BINDING_ID, "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            path_param(FIELD_ID, "mode"),
+        ],
+        vec![
+            path_param(FIELD_ID, "mode"),
+            path_param(PLUGIN_BINDING_ID, &bd_text()),
+        ],
+        vec![
+            path_param(PLUGIN_BINDING_ID, &bd_text()),
+            path_param("field", "mode"),
+        ],
+    ] {
+        let mut r = options_request("mode", b"");
+        r.path_params = params;
+        assert_eq!(refused(&r), concealed, "{:?}", r.path_params);
+    }
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let big = format!(r#"{{"draft":{{"a":"{}"}}}}"#, "x".repeat(16 * 1024));
+    for body in [
+        r#"{"limit":5}"#.to_owned(),
+        r#"{"page_size":0}"#.to_owned(),
+        r#"{"page_size":201}"#.to_owned(),
+        r#"{"page_size":"20"}"#.to_owned(),
+        format!(r#"{{"search":"{}"}}"#, "s".repeat(129)),
+        r#"{"cursor":""}"#.to_owned(),
+        r#"{"cursor":"é"}"#.to_owned(),
+        big,
+        r#"{"draft":{"":1}}"#.to_owned(),
+        r#"{"draft":[]}"#.to_owned(),
+        "[]".to_owned(),
+    ] {
+        assert_eq!(
+            refused(&options_request("mode", body.as_bytes())),
+            invalid,
+            "{body}"
+        );
+    }
+    assert_eq!(refused(&options_request(&"f".repeat(129), b"")), invalid);
+}
+
+/// (S2.9 G3) One options question: the release, the namespace and the field.
+type OptionsAsked = ([u8; 32], [u8; 16], String);
+
+/// (S2.9 G3) A runner answering `page` to every options query and recording what it was asked; it answers no
+/// validate query.
+struct OptionsStub {
+    page: Result<
+        nv_stx_extension::rpc::callback::OptionsPage,
+        nv_stx_extension_api::errors::ExtError,
+    >,
+    asked: Mutex<Vec<OptionsAsked>>,
+}
+
+impl descriptor::SettingsCallback for OptionsStub {
+    fn validate(
+        &self,
+        _: [u8; 32],
+        _: [u8; 16],
+        _: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<
+        nv_stx_extension::rpc::callback::ValidateVerdict,
+        nv_stx_extension_api::errors::ExtError,
+    > {
+        Err(nv_stx_extension_api::errors::ExtError::ProviderUnavailable)
+    }
+
+    fn options(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &nv_stx_extension::rpc::callback::OptionsQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, nv_stx_extension_api::errors::ExtError>
+    {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((release, namespace, query.field_id().to_owned()));
+        self.page.clone()
+    }
+}
+
+/// S2.9 G3 (a build with no `[dev_gate]` release, as default and generic are): an options query of a binding whose
+/// pinned release is installed on this node, and whose descriptor declares an options callback for the binding scope,
+/// runs it on that release in the binding's namespace and answers its page (ALLOW: two choices, the body as the route
+/// renders it). DENY: a field the descriptor does not declare (`MGT_FIELD_INVALID`), no runner and a failed runner
+/// (`MGT_VALIDATION_UNAVAILABLE`), and the release not installed here (`EXT_PROVIDER_MISSING`).
+#[test]
+fn s29_g3_an_options_query_runs_the_installed_releases_callback() {
+    use crate::releases::tests::{Plugin, WORKER, me, scratch};
+    use nv_stx_extension::rpc::callback::{Choice, OptionsPage, OptionsQuery};
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    // the fixture release, its descriptor declaring an options callback for the binding scope (the schema digest is
+    // its scopes', unchanged)
+    let mut plugin = Plugin::new(WORKER);
+    let mut d: serde_json::Value =
+        serde_json::from_slice(&crate::releases::tests::descriptor()).unwrap();
+    d["callbacks"] = serde_json::json!([{"name": "mode_choices", "kind": "options",
+        "scope": "bucket_binding", "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+        "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []}]);
+    let bytes = serde_json::to_vec(&d).unwrap();
+    let sha: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    plugin.manifest["files"][1]["size"] = bytes.len().into();
+    plugin.manifest["files"][1]["sha256"] = sha.into();
+    plugin.files[1].1 = bytes;
+    let root = scratch("scc-g3");
+    let release = plugin.install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    let digest = installed_release(Some(&store), &release)
+        .unwrap()
+        .schema_digest();
+    let row = PluginBinding {
+        schema_digest: digest.to_vec(),
+        release_digest: release.to_vec(),
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        generation: 3,
+        ..Default::default()
+    };
+    let page = || OptionsPage {
+        options: vec![
+            Choice {
+                value: "enforce".into(),
+                label: "Enforce".into(),
+                available: true,
+                reason: String::new(),
+            },
+            Choice {
+                value: "observe".into(),
+                label: "Observe only".into(),
+                available: false,
+                reason: "not on this bucket".into(),
+            },
+        ],
+        next_cursor: None,
+        options_revision: Some(2),
+    };
+    let stub = |answer| OptionsStub {
+        page: answer,
+        asked: Mutex::new(Vec::new()),
+    };
+    let query = |field: &str| OptionsQuery::new(field, 50).unwrap();
+    let ask = |store: Option<&dyn crate::releases::ReleaseStore>,
+               runner: Option<&dyn descriptor::SettingsCallback>,
+               field: &str| {
+        let d = plugin_binding::pinned_descriptor(None, store, &row);
+        let site = descriptor::CallbackSite {
+            runner,
+            release,
+            ..no_runner()
+        };
+        descriptor::binding_options(d.as_deref(), &row.schema_digest, query(field), &site)
+    };
+    // ALLOW: the installed release's callback answers two choices; the runner saw the pinned release, the grant's
+    // namespace and the field
+    let ok = stub(Ok(page()));
+    let answered = ask(Some(&store), Some(&ok), "mode").unwrap();
+    assert_eq!(answered, page());
+    assert_eq!(
+        *ok.asked.lock().unwrap(),
+        vec![(release, [0x22; 16], "mode".to_owned())]
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&plugin_binding::options_body(&answered).unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "options": [
+                {"value": "enforce", "label": "Enforce", "available": true},
+                {"value": "observe", "label": "Observe only", "available": false,
+                 "reason": "not on this bucket"}
+            ],
+            "next_cursor": null,
+            "options_revision": "2"
+        })
+    );
+    // DENY: a field the descriptor does not declare never reaches the runner
+    let unasked = stub(Ok(page()));
+    assert_eq!(
+        ask(Some(&store), Some(&unasked), "level").err(),
+        Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    assert!(unasked.asked.lock().unwrap().is_empty());
+    // DENY: no runner, a runner that fails
+    assert_eq!(
+        ask(Some(&store), None, "mode").err(),
+        Some(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    let failed = stub(Err(nv_stx_extension_api::errors::ExtError::HookTimeout));
+    assert_eq!(
+        ask(Some(&store), Some(&failed), "mode").err(),
+        Some(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    // DENY: the pinned release is not installed on this node
+    let empty_root = scratch("scc-g3-empty");
+    let empty = crate::releases::ReleaseTree::at(&empty_root, me());
+    for store in [None, Some(&empty as &dyn crate::releases::ReleaseStore)] {
+        assert_eq!(
+            ask(store, Some(&unasked), "mode").err(),
+            Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+        );
+    }
+    assert!(unasked.asked.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty_root);
+}
+
+/// S2.9b (N5): the checked-in `plugins/pdk-probe`'s configuration callbacks decide a binding config PATCH and answer an
+/// options query through the real binding resolver. Only the slot launcher is a harness stand-in ([`LocalSlots`]): it
+/// starts the release's pinned entry with the local-development launch (SEAM-16 §3.21, never isolation evidence)
+/// instead of a systemd unit. Everything else is product code: the release tree reader, the resolver's preview worker,
+/// the supervisor, the real worker process over `nvwk/1`, and the PATCH and options paths of `plugin_binding`.
+#[cfg(feature = "dev-worker")]
+mod s29b_real_probe {
+    use super::*;
+    use crate::exec::resolver::{Resolver, SlotLaunch};
+    use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
+    use nv_stx_extension::supervisor::{
+        BindingConfigOffer, LiveWorker, LocalDevLauncher, WorkerKey, WorkerLauncher,
+    };
+    use nv_stx_extension_api::dispatch::MetadataView;
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_mgmt_api::pcfg::settings::Change;
+    use std::time::Duration;
+
+    /// The test slots: each launcher runs the release's pinned entry with the local-development launch, in `scratch`.
+    struct LocalSlots {
+        scratch: std::path::PathBuf,
+    }
+
+    impl SlotLaunch for LocalSlots {
+        fn launcher(
+            &self,
+            _slot: u32,
+            exe: PinnedExecutable,
+            _capabilities: &[String],
+        ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+            let inner = LocalDevLauncher::new(exe.path.clone(), self.scratch.clone())
+                .map_err(|_| ExtError::ProviderUnavailable)?;
+            Ok(Box::new(ReleaseLauncher { inner, exe }))
+        }
+    }
+
+    /// The local launcher of one release's entry: as the unit launcher, a key of another release starts nothing; the
+    /// local launch pins the entry's own bytes (the file digest the manifest lists), and the worker answers as the
+    /// release the supervisor keyed it to.
+    struct ReleaseLauncher {
+        inner: LocalDevLauncher,
+        exe: PinnedExecutable,
+    }
+
+    impl WorkerLauncher for ReleaseLauncher {
+        fn launch(
+            &self,
+            key: &WorkerKey,
+            config: &BindingConfigOffer,
+        ) -> Result<Box<dyn LiveWorker>, ExtError> {
+            if key.digest != self.exe.release {
+                return Err(ExtError::ProviderUnavailable);
+            }
+            let entry = WorkerKey {
+                digest: self.exe.file_digest,
+                ..*key
+            };
+            Ok(Box::new(OfRelease {
+                inner: self.inner.launch(&entry, config)?,
+                release: self.exe.release,
+            }))
+        }
+    }
+
+    /// A local worker of the release `release`.
+    struct OfRelease {
+        inner: Box<dyn LiveWorker>,
+        release: [u8; 32],
+    }
+
+    impl LiveWorker for OfRelease {
+        fn digest(&self) -> [u8; 32] {
+            self.release
+        }
+        fn pid(&self) -> i32 {
+            self.inner.pid()
+        }
+        fn gate(
+            &mut self,
+            hook: HookId,
+            input: MetadataView<'_>,
+            deadline: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            self.inner.gate(hook, input, deadline)
+        }
+        fn config_validate(
+            &mut self,
+            query: &nv_stx_extension::rpc::callback::ValidateQuery,
+            deadline: Duration,
+        ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+            self.inner.config_validate(query, deadline)
+        }
+        fn config_options(
+            &mut self,
+            query: &nv_stx_extension::rpc::callback::OptionsQuery,
+            deadline: Duration,
+        ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, ExtError> {
+            self.inner.config_options(query, deadline)
+        }
+        fn kill(&mut self) {
+            self.inner.kill();
+        }
+    }
+
+    /// A binding config PATCH of `row` (`plugin_binding::apply_patch`, the S2.9 G1/G2 path) under the descriptor of
+    /// its release installed in `store`, its declared callback run by `runner`: the settings it would store.
+    fn patch(
+        store: &crate::releases::ReleaseTree,
+        row: &PluginBinding,
+        runner: Option<&dyn descriptor::SettingsCallback>,
+        changes: &[Change],
+    ) -> Result<Option<Vec<u8>>, nv_stx_errors::ErrorCode> {
+        let d = plugin_binding::pinned_descriptor(None, Some(store), row);
+        let site = descriptor::CallbackSite {
+            runner,
+            release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap(),
+            ..no_runner()
+        };
+        let digest = <[u8; 32]>::try_from(row.schema_digest.as_slice()).unwrap();
+        plugin_binding::apply_patch(d.as_deref(), &digest, changes, row, &site).map(|n| n.settings)
+    }
+
+    /// An options query of `row`'s `field` (`descriptor::binding_options`, the S2.9 G3 path), run by `runner`.
+    fn options(
+        store: &crate::releases::ReleaseTree,
+        row: &PluginBinding,
+        runner: &dyn descriptor::SettingsCallback,
+        field: &str,
+    ) -> Result<nv_stx_extension::rpc::callback::OptionsPage, nv_stx_errors::ErrorCode> {
+        let d = plugin_binding::pinned_descriptor(None, Some(store), row);
+        let site = descriptor::CallbackSite {
+            runner: Some(runner),
+            release: <[u8; 32]>::try_from(row.release_digest.as_slice()).unwrap(),
+            ..no_runner()
+        };
+        let query = nv_stx_extension::rpc::callback::OptionsQuery::new(field, 50).unwrap();
+        descriptor::binding_options(d.as_deref(), &row.schema_digest, query, &site)
+    }
+
+    /// S2.9b (N5), binding config PATCH through the real probe. The release is the built probe, its descriptor
+    /// declaring the probe's `probe_validate` and `probe_options` callbacks for the binding scope; the binding is stored
+    /// `{"max_id_len":16,"mode":"observe"}`.
+    /// - DENY: `{"mode":"enforce","max_id_len":4}` passes the schema but the probe's verdict is invalid, so the PATCH
+    ///   is `MGT_FIELD_INVALID`; with no runner the same PATCH is `MGT_VALIDATION_UNAVAILABLE` (the callback is
+    ///   declared, so the refusal is the probe's, not the schema's).
+    /// - ALLOW: `{"mode":"enforce","max_id_len":16}`, and `max_id_len` 4 in `observe` mode, are valid and stored.
+    /// - Options: `mode` answers the probe's two choices; `max_id_len`, which the probe refuses, is an unavailable
+    ///   resolver (`MGT_VALIDATION_UNAVAILABLE`), never an empty page.
+    ///
+    /// One preview worker of the release serves every query.
+    #[test]
+    fn s29b_a_patch_and_an_options_query_run_the_real_probes_callbacks() {
+        use crate::releases::tests::{Plugin, me, scratch};
+        use serde_json::json;
+        let (exe, _) = crate::exec::tests::put_admit_gate::built_pdk_probe();
+        let mut plugin = Plugin::new(&std::fs::read(&exe).unwrap());
+        let mut d: serde_json::Value =
+            serde_json::from_slice(&crate::releases::tests::descriptor()).unwrap();
+        let callback = |name: &str, kind: &str| {
+            json!({"name": name, "kind": kind, "scope": "bucket_binding",
+                   "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+                   "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []})
+        };
+        d["callbacks"] = json!([
+            callback("probe_options", "options"),
+            callback("probe_validate", "validate")
+        ]);
+        let bytes = serde_json::to_vec(&d).unwrap();
+        let sha: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        plugin.manifest["files"][1]["size"] = bytes.len().into();
+        plugin.manifest["files"][1]["sha256"] = sha.into();
+        plugin.files[1].1 = bytes;
+        let root = scratch("scc-s29b");
+        let work = scratch("scc-s29b-work");
+        let release = plugin.install(&root);
+        let store = crate::releases::ReleaseTree::at(&root, me());
+        let digest = installed_release(Some(&store), &release)
+            .unwrap()
+            .schema_digest();
+        let row = PluginBinding {
+            schema_digest: digest.to_vec(),
+            release_digest: release.to_vec(),
+            settings: Some(br#"{"max_id_len":16,"mode":"observe"}"#.to_vec()),
+            generation: 3,
+            ..Default::default()
+        };
+        let resolver = Resolver::new(
+            Arc::new(crate::releases::ReleaseTree::at(&root, me())),
+            Arc::new(LocalSlots {
+                scratch: work.clone(),
+            }),
+            1_000_000..1_000_002,
+        );
+        let set = |path: &str, value: serde_json::Value| Change::Set {
+            path: path.into(),
+            value,
+        };
+        let enforce = |len: u32| {
+            [
+                set("/mode", json!("enforce")),
+                set("/max_id_len", json!(len)),
+            ]
+        };
+        // DENY: the probe's verdict
+        assert_eq!(
+            patch(&store, &row, Some(&resolver), &enforce(4)),
+            Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+        );
+        // the callback is declared: without a runner the same PATCH is unavailable, never stored
+        assert_eq!(
+            patch(&store, &row, None, &enforce(4)),
+            Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+        );
+        // ALLOW
+        assert_eq!(
+            patch(&store, &row, Some(&resolver), &enforce(16)),
+            Ok(Some(br#"{"max_id_len":16,"mode":"enforce"}"#.to_vec()))
+        );
+        assert_eq!(
+            patch(
+                &store,
+                &row,
+                Some(&resolver),
+                &[set("/max_id_len", json!(4))]
+            ),
+            Ok(Some(br#"{"max_id_len":4,"mode":"observe"}"#.to_vec()))
+        );
+        // options: the probe's page for mode
+        let page = options(&store, &row, &resolver, "mode").unwrap();
+        let values: Vec<(&str, bool)> = page
+            .options
+            .iter()
+            .map(|c| (c.value.as_str(), c.available))
+            .collect();
+        assert_eq!(values, [("enforce", true), ("observe", true)]);
+        assert_eq!(page.next_cursor, None);
+        // DENY: a declared field the probe gives no choices for
+        assert_eq!(
+            options(&store, &row, &resolver, "max_id_len").err(),
+            Some(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+        );
+        assert_eq!(resolver.slots_in_use().len(), 1, "one preview worker");
+        resolver.stop_all(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
 /// S2.7 task 3 slice 4: the GET and PATCH body is `{"values","revision","schema_digest"}` (the revision a decimal
 /// string, the digest `sha256:` and lowercase hex), and a superseded replay's omits `values`.
 #[test]
