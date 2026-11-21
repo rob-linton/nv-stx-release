@@ -270,6 +270,10 @@ pub(crate) struct PackageHost {
     /// [`crate::upgrade::reconcile::MAX_REPLAYS`]; held across a whole plan or start (taken before every other lock),
     /// so one key never runs twice (a restart forgets them).
     upgrade_replays: Mutex<Vec<crate::upgrade::reconcile::Replay>>,
+    /// HELLO keys 15-16 as [`Self::core_facts`] last read them, published after every reconciliation pass (row 26r3
+    /// attempt 6, MAJOR): a core upgrade completes inside a live console session (at its `GET` or the readiness
+    /// driver), and the session watches this to re-HELLO, so the console never plans from a stale `core_generation`.
+    core_watch: tokio::sync::watch::Sender<([u8; 32], Option<u64>)>,
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
@@ -1070,6 +1074,7 @@ impl PackageHost {
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
+            core_watch: tokio::sync::watch::Sender::new(([0; 32], None)),
             channel_config: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
@@ -2641,6 +2646,30 @@ impl PackageHost {
     /// after readiness, without a restart or a reconnect. A record that cannot be appended stops the pass (logged); the
     /// next pass decides again.
     pub(crate) fn reconcile_upgrades(&self, at_start: bool) {
+        self.reconcile_upgrades_pass(at_start);
+        // after the pass, with no lock held (core_facts takes the journal's): a completed record moved key 16
+        self.publish_core_facts();
+    }
+
+    /// The live core facts for a console session (HELLO keys 15-16), current as of the call.
+    pub(crate) fn subscribe_core_facts(
+        &self,
+    ) -> tokio::sync::watch::Receiver<([u8; 32], Option<u64>)> {
+        self.publish_core_facts();
+        self.core_watch.subscribe()
+    }
+
+    /// Publishes [`Self::core_facts`] when they differ from the last published value (a watcher wakes only on a change).
+    fn publish_core_facts(&self) {
+        let now = self.core_facts();
+        self.core_watch.send_if_modified(|v| {
+            let changed = *v != now;
+            *v = now;
+            changed
+        });
+    }
+
+    fn reconcile_upgrades_pass(&self, at_start: bool) {
         use nv_stx_config::upgrade_record as urec;
         let Ok(mut j) = self.journal.lock() else {
             tracing::warn!("core upgrade: the host journal is unavailable; not reconciled");

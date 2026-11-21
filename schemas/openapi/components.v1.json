@@ -947,7 +947,7 @@
                     "required": ["delegate_id", "rights", "active"],
                     "properties": {
                       "delegate_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
-                      "rights": { "type": "string", "enum": ["observe", "use", "own"] },
+                      "rights": { "type": "string", "enum": ["observe", "use", "allocate", "own"] },
                       "active": { "type": "boolean" }
                     }
                   }
@@ -2095,8 +2095,8 @@
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint"],
-        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint", "request_nonce_sha256"],
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05) or the request nonce",
         "properties": {
           "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
           "claim_id": { "type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2109,7 +2109,8 @@
           "console_id": { "type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$" },
           "console_identity": { "type": "string", "maxLength": 253, "description": "Equal to the binding's console identity (checked by the card)" },
           "console_role": { "type": "string", "enum": ["production", "pdk"] },
-          "fingerprint": { "type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare" }
+          "fingerprint": { "type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare" },
+          "request_nonce_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The SHA-256 of the attempt's request nonce, lowercase hex: the approve's expected_request_nonce_sha256 (SEAM-23 §3.4.3). A digest, never the nonce" }
         }
       },
       "EnrollmentView": {
@@ -2492,6 +2493,27 @@
         "required": ["user_id", "credential_id", "access_key_id", "secret"],
         "properties": {
           "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },
+          "secret_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
+      "TenantUserS3CredentialCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials (S3.6 slice 3, API-B03; SEAM-14 owner ruling Q1 of 20 November 2026): the namespace of the path's tenant the new S3 key is for; the path's user must be an Active member of it. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The added S3 credential of a tenant user (S3.6 slice 3, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same credential with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "required": ["credential_id", "access_key_id", "secret"],
+        "properties": {
           "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
           "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
           "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },

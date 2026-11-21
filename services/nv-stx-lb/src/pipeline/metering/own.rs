@@ -22,7 +22,7 @@
 //!    WARN, then asked again at the backoff cap, and the task never ends while the slot is open;
 //! 2. builds the [`LbMetering`] of the answered `producer_id` and `producer_index` (kind `LbRelay`) with its period
 //!    task, and installs it in the [`MeterSlot`] the pipeline counts through. The S4.20 gate (XO, 17 November 2026,
-//!    measure first): only with `metering.append` on (default off, as in the bed) is the appender (C2
+//!    measure first): only with `metering.append` on (default on since the S4.20 A/B, as in the bed) is the appender (C2
 //!    `AppendMeterCheckpoint`, method 7) attached; off, its checkpoints are sealed, inspected and discarded (owner
 //!    ruling B1) and the task ends here;
 //! 3. with appends on, watches them: once they are refused `BIL_EVIDENCE_REJECTED` for longer than CP-019's record
