@@ -207,6 +207,10 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke, the next free
     // code (none on main above 146 at the re-scan of 20 November 2026; 147 is slice 3's)
     (148, "tenants.users.s3_credentials.revoke"),
+    // S4.18 T4 (nv-stx3's SEAM-17/18 ruling R7 of 21 November 2026; 148 is nv-stx3's #3413): POST
+    // /v1/namespaces/{namespace_id}/restores and POST .../restores/{restore_id}/abort (the routes land in T4-1c)
+    (149, "namespaces.restores.create"),
+    (150, "namespaces.restores.abort"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
