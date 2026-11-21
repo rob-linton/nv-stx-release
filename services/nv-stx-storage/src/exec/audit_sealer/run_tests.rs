@@ -189,7 +189,7 @@ pub(crate) fn bucket() -> BucketId {
 
 /// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
 /// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
-fn scrub_live(
+pub(crate) fn scrub_live(
     base: &RequestContext,
     scope: NamespaceScope,
     buckets: &[BucketContext],

@@ -8,8 +8,9 @@
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
 //! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
-//! [`ACTION_NAMESPACE_KEYS_LIST`], key item [`ACTION_NAMESPACE_KEYS_GET`], rotation [`ACTION_NAMESPACE_KEYS_ROTATE`]
-//! and revocation [`ACTION_NAMESPACE_KEYS_REVOKE`]) and is never combined with `namespace.admin`
+//! [`ACTION_NAMESPACE_KEYS_LIST`], key item [`ACTION_NAMESPACE_KEYS_GET`], rotation [`ACTION_NAMESPACE_KEYS_ROTATE`],
+//! revocation [`ACTION_NAMESPACE_KEYS_REVOKE`]; S4.3, the key-rewrap step [`ACTION_NAMESPACE_KEYS_REWRAP`])
+//! and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -22,6 +23,13 @@ pub const ACTION_PUT_BUCKET_LIMITS: &str = "nvstx:PutBucketLimits";
 /// The namespace security-profile update route's action: `mgmt:` + SEAM-17 `namespaces.security_profile.update`.
 pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
     "mgmt:namespaces.security_profile.update";
+
+/// (S4.3 slices (a)+(b); nv-stx7's SEAM-14 owner conditions) One key-rewrap step of a namespace's key,
+/// `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`: `mgmt:` + SEAM-17 `namespaces.keys.rewrap`. Scope
+/// namespace, not system-only, no reason or separation of duties, never a data action. Held by the built-in
+/// `namespace.key-admin` only (never `namespace.admin`, never a system role); the tenant's Active root passes CP-019's
+/// owner check without a binding.
+pub const ACTION_NAMESPACE_KEYS_REWRAP: &str = "mgmt:namespaces.keys.rewrap";
 
 /// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
 /// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
@@ -174,6 +182,17 @@ pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
 /// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
 pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
 
+/// (S3.6 slice 3; nv-stx7's SEAM-14 owner ruling Q2 of 20 November 2026) One more S3 key of an existing tenant user,
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`: `mgmt:` + SEAM-17's generated
+/// `tenants.users.s3_credentials.create` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_USERS_CREATE`]: tenant administrator, namespace.admin of the
+/// credential's namespace and own-credential grants deferred (SEAM-14:3047); super administrator targets it today. Held
+/// by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home principal (its
+/// tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
+    "mgmt:tenants.users.s3_credentials.create";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -243,6 +262,16 @@ pub struct ActionRow {
 pub static ACTIONS: &[ActionRow] = &[
     ActionRow {
         id: ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // S4.3 slices (a)+(b): the key-rewrap step (SEAM-14 owner nv-stx7's condition 1: namespace scope, data_access false)
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_REWRAP,
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         requires_reason: false,
@@ -364,6 +393,16 @@ pub static ACTIONS: &[ActionRow] = &[
     // (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the limits update's fields: the request names its tenant
     ActionRow {
         id: ACTION_TENANTS_USERS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S3.6 slice 3, nv-stx7's ruling Q2 of 20 November 2026) the user create's fields: the path names its tenant and user
+    ActionRow {
+        id: ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -569,6 +608,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_NAMESPACE_KEYS_GET,
             ACTION_NAMESPACE_KEYS_ROTATE,
             ACTION_NAMESPACE_KEYS_REVOKE,
+            ACTION_NAMESPACE_KEYS_REWRAP,
         ],
         never_combined_with: &["namespace.admin"],
     },
@@ -624,6 +664,9 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_NAMESPACES_GET,
             // (S3.6 slice 2) the tenant user's create; a tenant administrator's grant is deferred (SEAM-14 line 3043)
             ACTION_TENANTS_USERS_CREATE,
+            // (S3.6 slice 3) one more S3 key of a tenant user; the tenant administrator's, namespace.admin's and the
+            // user's own grants are deferred (SEAM-14:3047)
+            ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

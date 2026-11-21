@@ -879,6 +879,15 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzS3CredentialCreated(x)) => {
+                    let p = f.m("details.auz_s3_credential_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -888,6 +897,12 @@ impl Flat {
                     f.b(&format!("{p}role_id"), &x.role_id);
                     f.t(&format!("{p}first_grant"), x.first_grant);
                     f.u(&format!("{p}not_after_ns"), x.not_after_ns);
+                }
+                Some(Details::MgtNamespaceKeyRewrapStep(x)) => {
+                    let p = f.m("details.mgt_namespace_key_rewrap_step");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}key_id"), &x.key_id);
+                    f.u(&format!("{p}to_version"), x.to_version);
                 }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");

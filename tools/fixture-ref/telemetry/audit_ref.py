@@ -809,6 +809,15 @@ def validate_member(name, m):
         akid = m.get("access_key_id", "")
         need(len(akid) == 20 and akid.startswith("NX")
              and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_s3_credential_created":
+        # S3.6 slice 3: the user and its added credential by their 16-byte IDs and the access key ID (`NX` + 18
+        # base32); never the secret, its hash or the sealed blob
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        akid = m.get("access_key_id", "")
+        need(len(akid) == 20 and akid.startswith("NX")
+             and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -816,6 +825,11 @@ def validate_member(name, m):
         need(id16(m.get("ingress_group_id", b"")), "details.ingress_group_id")
         need(m.get("new_revision", 0) == m.get("prior_revision", 0) + 1, "details.new_revision")
         need(m.get("created", False) == (m.get("prior_revision", 0) == 0), "details.created")
+    elif name == "mgt_namespace_key_rewrap_step":
+        # S4.3: the namespace and its key by their 16-byte IDs, never key or DEK bytes; the target version from 1
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("key_id", b"")), "details.key_id")
+        need(m.get("to_version", 0) >= 1, "details.to_version")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1390,12 +1404,19 @@ BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 Gr
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
+# S4.3: POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap's T1 record, action 139 (SEAM-17 MGT audit_code)
+K_NS_KEY_REWRAP_STEP, NAMESPACE_KEYS_REWRAP = 0x0007001E, 139
+REWRAP_KEY = bytes.fromhex("6b790000000000000000000000000021")
 # S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
 # reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
 K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
 # S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
 K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
 NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
+# S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials's T1 record, action 147 (SEAM-17 MGT
+# audit_code)
+K_AUZ_S3_CREDENTIAL_CREATED, TENANTS_USERS_S3_CREDENTIALS_CREATE = 0x00010008, 147
+ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -2520,6 +2541,18 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S4.3: CP-019 admits one key-rewrap step, its T1 record the admit transaction's own audit.required event in outbox
+    # partition 0, before any rewrap work; actor the dispatch's principal, target the namespace's key, action 139, the
+    # request key's binding in field 15
+    ev = base(92, K_NS_KEY_REWRAP_STEP)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "key", "resource_id": REWRAP_KEY},
+              action=NAMESPACE_KEYS_REWRAP, request_id=REQ, trace_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_namespace_key_rewrap_step": {
+        "namespace_id": NAMESPACE, "key_id": REWRAP_KEY, "to_version": 2}}
+    g["kind-mgt-namespace-key-rewrap-step"] = ev
     # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
     # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
     # no details, no request ID
@@ -2549,6 +2582,20 @@ def goldens():
         "common": common("tenants.users.create", origin=2), "principal_id": REQ2,
         "credential_id": NEW_CREDENTIAL, "access_key_id": "NXABCDEFGHIJKLMNOP27"}}
     g["kind-auz-principal-created"] = ev
+    # S3.6 slice 3: CP-019 adds one S3 credential to an existing tenant user for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, its T1 record the add transaction's own audit.required
+    # event in the credential's namespace (outbox partition 0); actor the dispatch's principal, target the namespace,
+    # action 147
+    ev = base(90, K_AUZ_S3_CREDENTIAL_CREATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_USERS_S3_CREDENTIALS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"auz_s3_credential_created": {
+        "common": common("tenants.users.s3_credentials.create", origin=2), "principal_id": REQ2,
+        "credential_id": ADDED_CREDENTIAL, "access_key_id": "NXQRSTUVWXYZ234567AB"}}
+    g["kind-auz-s3-credential-created"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3120,6 +3167,15 @@ def refusals(g):
     mutate("refuse-auz-principal-created-akid-secret-sized", "kind-auz-principal-created",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][apc].update(access_key_id="NX" + "A" * 38))
+    # S3.6 slice 3: an added-credential record naming no user, a short credential, or an access key ID off its shape
+    acc = "auz_s3_credential_created"
+    mutate("refuse-auz-s3-credential-created-no-principal", "kind-auz-s3-credential-created",
+           "Invalid(details.principal_id)", lambda e: e["details"][acc].update(principal_id=bytes(16)))
+    mutate("refuse-auz-s3-credential-created-short-credential", "kind-auz-s3-credential-created",
+           "Invalid(details.credential_id)", lambda e: e["details"][acc].update(credential_id=b"\x01" * 15))
+    mutate("refuse-auz-s3-credential-created-akid-secret-sized", "kind-auz-s3-credential-created",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][acc].update(access_key_id="NX" + "A" * 38))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",
@@ -3128,6 +3184,12 @@ def refusals(g):
            "Invalid(details.new_revision)", lambda e: e["details"][igu].update(new_revision=3))
     mutate("refuse-ingress-group-updated-created-on-replace", "kind-mgt-system-ingress-group-updated",
            "Invalid(details.created)", lambda e: e["details"][igu].update(created=True))
+    # S4.3: a key-rewrap step naming a zero key, or rewrapping to version 0
+    nkr = "mgt_namespace_key_rewrap_step"
+    mutate("refuse-key-rewrap-step-zero-key", "kind-mgt-namespace-key-rewrap-step",
+           "Invalid(details.key_id)", lambda e: e["details"][nkr].update(key_id=bytes(16)))
+    mutate("refuse-key-rewrap-step-version-0", "kind-mgt-namespace-key-rewrap-step",
+           "Invalid(details.to_version)", lambda e: e["details"][nkr].update(to_version=0))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

@@ -1614,6 +1614,7 @@ every_purpose! {
     IngressGroups,
     IngressGroupsWrite,
     InstallationAdmin,
+    KeyRewrapAdmin,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -2146,6 +2147,10 @@ mod namespace_authz;
 #[path = "tests_role_binding.rs"]
 mod role_binding;
 
+// (S4.3 slices (a)+(b)) the KeyRewrapAdmin scope (purpose 48)
+#[path = "tests_key_rewrap.rs"]
+mod key_rewrap;
+
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
@@ -2174,6 +2179,10 @@ mod system_root;
 // (S3.6 slice 2) the one PrincipalAdmin arm: the grant-built scope's exact 0x0F point get, the S3 context unchanged
 #[path = "tests_tenant_user.rs"]
 mod tenant_user;
+
+// (S3.6 slice 3) the add-credential PrincipalAdmin arm: one locked mirror get, inserts of 0x08 + 0x45, no 0x08 scan
+#[path = "tests_tenant_user_credential.rs"]
+mod tenant_user_credential;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

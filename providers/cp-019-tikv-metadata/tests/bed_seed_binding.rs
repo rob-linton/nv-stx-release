@@ -60,6 +60,7 @@ fn seeded() -> Stored {
         security_domain: SecurityDomainId::from_bytes([0x87; 16]).unwrap(),
         created_at_ns: 1,
         policy_stripes: PolicyStripes::BED_DEFAULT,
+        compression: nv_stx_types::Selection::None,
     };
     let mut t = MemTxn::new(&mut store);
     assert_eq!(

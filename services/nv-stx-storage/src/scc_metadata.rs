@@ -146,6 +146,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
         ),
+        // (S4.3 slices (a)+(b)) one key-rewrap step; the decision is CP-019's (purpose 48), in the step's admit
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            key_rewrap::OP_KEY_REWRAP,
+        ),
         // (S4.18 B4) the backup-policy create, relayed by CP-005 only
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -350,6 +356,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_user::OP_TENANT_USER_CREATE,
+        ),
+        // S3.6 slice 3 (nv-stx's SEAM-03 rulings Q1 and Q2', nv-stx7's SEAM-14 rulings Q1-Q5, 20 November 2026): one more
+        // S3 key of an existing tenant user; the kernel mints its evaluate read grant and its add grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -1039,6 +1052,8 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.3 slices (a)+(b)) The exec server's key-rewrap step; `None` refuses every step `ERR_FEATURE_DISABLED`.
+    rewrap: Option<Arc<dyn key_rewrap::KeyRewrap>>,
     /// (S4.18 T2-1d-3b) Where `metadata.backup.open` hands an opened ticket: the recovery session's attempts and its
     /// `BuildCheckpoint` (`None`: the ticket is opened and answered, and its lease ends it).
     backups: Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
@@ -1512,6 +1527,7 @@ impl ProductHandler {
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            rewrap: None,
             backups: None,
             kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
@@ -1967,6 +1983,8 @@ impl MetadataHandler for ProductHandler {
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            // (S4.3 slices (a)+(b)) admitted for CP-023 only (`allowed`); the decision is CP-019's
+            key_rewrap::OP_KEY_REWRAP => self.key_rewrap(&id, request),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
@@ -2053,6 +2071,18 @@ impl MetadataHandler for ProductHandler {
                 self.boot_epoch,
                 self.sealer.as_deref(),
             ),
+            // S3.6 slice 3: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE => {
+                tenant_user_credential::answer(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                    self.boot_epoch,
+                    self.sealer.as_deref(),
+                )
+            }
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -2250,6 +2280,8 @@ pub(crate) mod repository_get;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
+// S4.3 slices (a)+(b): the key-rewrap step
+pub(crate) mod key_rewrap;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.19 task 1: the tenant root's own tenant, get and list
@@ -2273,6 +2305,9 @@ mod bucket_integrity;
 // S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
 // `scc_session::evaluate_system_tests::tenant_user`)
 pub(crate) mod tenant_user;
+// S3.6 slice 3: one more S3 key of an existing tenant user (its end-to-end tests run over the same store,
+// `scc_session::evaluate_system_tests::tenant_user_credential`)
+pub(crate) mod tenant_user_credential;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard

@@ -1480,6 +1480,116 @@ fn cli_calls_resolve_to_their_operations() {
                 ),
             ),
         ),
+        // S2.19 slice 13: each cluster system verb's request as run builds it
+        ("system membership show", get(Command::MembershipShow)),
+        (
+            "system membership declare",
+            slice9(
+                &client,
+                key,
+                &format!("system membership declare {ND} --if-match 0"),
+            ),
+        ),
+        (
+            "system membership drain",
+            slice9(
+                &client,
+                key,
+                &format!("system membership drain {ND} --if-match 2"),
+            ),
+        ),
+        (
+            "system membership remove",
+            slice9(
+                &client,
+                key,
+                &format!("system membership remove {ND} --if-match 3"),
+            ),
+        ),
+        (
+            "system role-bindings grant",
+            slice9(
+                &client,
+                key,
+                "system role-bindings grant --principal pr_0000000000000000000000000z --role system.super-admin",
+            ),
+        ),
+        (
+            "system ingress-groups show",
+            get(Command::IngressGroupShow {
+                group: "ig_00000000000000000000000001".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups frontend-config",
+            get(Command::IngressGroupFrontendConfig {
+                group: "ig_00000000000000000000000001".to_owned(),
+                frontend: "public".to_owned(),
+            }),
+        ),
+        (
+            "system ingress-groups apply",
+            slice9(
+                &client,
+                key,
+                "system ingress-groups apply ig_00000000000000000000000001 --file /g.json --if-match 0",
+            ),
+        ),
+        // S2.19 slice 14: the limits verbs, each show's GET and each set's request as run builds it
+        (
+            "tenant limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::Tenant {
+                tenant: tenant_text(),
+            }))),
+        ),
+        (
+            "tenant limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "tenant limits set --tenant {} --file /l.json --if-match 2",
+                    tenant_text()
+                ),
+            ),
+        ),
+        (
+            "namespace limits show",
+            get(Command::Inventory(Inventory::Limits(
+                LimitsScope::Namespace {
+                    namespace: namespace_text(),
+                },
+            ))),
+        ),
+        (
+            "namespace limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "namespace limits set --namespace {} --file /l.json --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
+            "user limits show",
+            get(Command::Inventory(Inventory::Limits(LimitsScope::User {
+                tenant: tenant_text(),
+                user: PR.to_owned(),
+            }))),
+        ),
+        (
+            "user limits set",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "user limits set --tenant {} --user {PR} --file /l.json --if-match 1",
+                    tenant_text()
+                ),
+            ),
+        ),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",

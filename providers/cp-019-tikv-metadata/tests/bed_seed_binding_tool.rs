@@ -76,6 +76,7 @@ fn seed_bucket(store: &mut Stored) {
         security_domain: SecurityDomainId::from_bytes([0x97; 16]).unwrap(),
         created_at_ns: 1,
         policy_stripes: PolicyStripes::BED_DEFAULT,
+        compression: nv_stx_types::Selection::None,
     };
     let mut t = MemTxn::new(store);
     assert_eq!(
