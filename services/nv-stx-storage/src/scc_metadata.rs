@@ -157,6 +157,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
         ),
+        // (S4.3 slices (a)+(b)) one key-rewrap step; the decision is CP-019's (purpose 48), in the step's admit
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            key_rewrap::OP_KEY_REWRAP,
+        ),
         // (S4.18 B4) the backup-policy create, relayed by CP-005 only
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1057,6 +1063,8 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.3 slices (a)+(b)) The exec server's key-rewrap step; `None` refuses every step `ERR_FEATURE_DISABLED`.
+    rewrap: Option<Arc<dyn key_rewrap::KeyRewrap>>,
     /// (S4.18 T2-1d-3b) Where `metadata.backup.open` hands an opened ticket: the recovery session's attempts and its
     /// `BuildCheckpoint` (`None`: the ticket is opened and answered, and its lease ends it).
     backups: Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
@@ -1530,6 +1538,7 @@ impl ProductHandler {
             #[cfg(feature = "dev-gate")]
             authz: None,
             statement_digest: None,
+            rewrap: None,
             backups: None,
             kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
@@ -1991,6 +2000,8 @@ impl MetadataHandler for ProductHandler {
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            // (S4.3 slices (a)+(b)) admitted for CP-023 only (`allowed`); the decision is CP-019's
+            key_rewrap::OP_KEY_REWRAP => self.key_rewrap(&id, request),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
@@ -2286,6 +2297,8 @@ pub(crate) mod repository_get;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
+// S4.3 slices (a)+(b): the key-rewrap step
+pub(crate) mod key_rewrap;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.19 task 1: the tenant root's own tenant, get and list

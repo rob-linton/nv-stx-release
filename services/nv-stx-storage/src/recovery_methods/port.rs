@@ -14,9 +14,11 @@ use nv_stx_cp_019_tikv_metadata::backup_accept::{AcceptRequest, CheckpointAccept
 use nv_stx_cp_019_tikv_metadata::backup_ticket::{AbandonCause, ClosedFacts, TicketClose};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err};
+use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_kernel::authority::mint_backup_policy_grant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MdError, MetadataScope, OutboxEventDraft};
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 use nv_stx_telemetry::audit::proto::{self, audit_details::Details};
 use nv_stx_types::id::{AuditEventKind, ClusterId, CommitKind, OutboxEventKind, RequestKind};
 use nv_stx_types::scope::NamespaceScope;
@@ -194,7 +196,46 @@ where
                     e.code()
                 }
             })?;
-        Ok((page.rows, page.next))
+        Ok(SnapshotRows {
+            rows: page.rows,
+            next: page.next,
+            records: page.records,
+        })
+    }
+
+    /// (S4.18 T2-1e) CP-019's `backup_record_at` under a `BackupTicket` scope of `b`'s namespace.
+    async fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<RecordDirectoryEntry>, ErrorCode> {
+        let s = self.ticket_scope(b.ticket.scope).await?;
+        self.meta
+            .authority()
+            .backup_record_at(&s.scope, b.policy, b.checkpoint, key)
+            .await
+            .map_err(|e| {
+                // SEAM-24 INV-BAK-05: a fenced lease fails the attempt's read, never an answer from another snapshot
+                if e.code() == nv_stx_errors::md::MD_LEASE_FENCED {
+                    err::ERR_SNAPSHOT_EXPIRED
+                } else {
+                    e.code()
+                }
+            })
+    }
+
+    /// (S4.18 T2-1e) `e`'s record read whole from this node's pools under the namespace's READ scopes, the attempt
+    /// being the scopes' capability (as its puts' WRITE scope).
+    async fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &RecordDirectoryEntry,
+    ) -> Result<(RecordHeaderV1, Vec<u8>), ErrorCode> {
+        let Some(data) = self.data.get() else {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let scopes = data.backup_read_scopes(&b.ticket.scope, *b.attempt.as_bytes());
+        super::fetch::read_whole(&*data.drives, &scopes, e).await
     }
 
     async fn accept(
@@ -237,11 +278,9 @@ where
             .authority()
             .accept_backup_checkpoint(
                 &s.scope,
-                AcceptRequest {
-                    proposal: p,
-                    // no 0x0B row in T2-1 (inline, unencrypted namespaces only, XO R6)
-                    key_provider: &[],
-                },
+                // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2b) each 0x0B row records its own key version's provider, from
+                // the served header (F2); no row without a key version (a plaintext checkpoint)
+                AcceptRequest { proposal: p },
                 k,
                 audit,
             )
@@ -302,11 +341,11 @@ where
     fn inline_max(&self) -> u64 {
         self.writer.limits.inline_max
     }
-    fn put(
+    fn put_stored(
         &self,
         binding: &AttemptBinding,
         input: &PutInput,
-    ) -> Result<nv_stx_backup::wire::Receipt, ErrorCode> {
+    ) -> Result<(nv_stx_backup::wire::Receipt, bool), ErrorCode> {
         self.rt.block_on(self.writer.put(binding, input))
     }
 }
@@ -349,5 +388,22 @@ where
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
         self.rt.block_on(self.writer.abandon(b, code))
+    }
+    fn development(&self) -> bool {
+        self.writer.development
+    }
+    fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<RecordDirectoryEntry>, ErrorCode> {
+        self.rt.block_on(self.writer.record_at(b, key))
+    }
+    fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &RecordDirectoryEntry,
+    ) -> Result<(RecordHeaderV1, Vec<u8>), ErrorCode> {
+        self.rt.block_on(self.writer.read_record(b, e))
     }
 }

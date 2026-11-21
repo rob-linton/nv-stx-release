@@ -16,8 +16,15 @@
 //!   passes it alone is `ERR_LIMIT_EXCEEDED`, never sent (S4.18 T2-1d L3); otherwise its `next` is the last examined
 //!   row's STORED key (layout 4 answers a grouped head under its logical key, `count_versions` module doc), which the
 //!   caller passes back as `after`.
+//!   (S4.18 T2-1e, the SEAM-24 owner's ruling R-e6) A RecordDirectory `0x22` row, top level or in an object group, is
+//!   carried without its placements and stripe (`RecordDirectoryEntry::snapshot_body` under the stored value header),
+//!   a `Retired` one not at all, and the page names each carried one in `records` (its ID, `stored_length` and stored
+//!   key), which storage tags into a `FetchRecords` reference.
 //! - **The recount** ([`backup_recount`], A13): the live RecordDirectory `0x22` rows at `T` (every state but
 //!   `Retired`), counted and their `stored_length` summed, through the owner check.
+//! - **One record at `T`** ([`backup_record_at`], S4.18 T2-1e): the `0x22` row at one stored key of the scope's own
+//!   namespace, read at `T` with the lease checked before and after, placements included, answered to the storage
+//!   kernel's record read only (never framed into a page).
 
 use nv_stx_backup::barrier::BarrierVector;
 use nv_stx_backup::families::{self, Coverage};
@@ -30,15 +37,13 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, ScopeHeader, read_header, strinc};
 use nv_stx_metadata::records::backup_state::{BackupState, TicketBody};
-use nv_stx_metadata::records::namespace_security_profile::{
-    ENCRYPTION_KIND_NONE, NamespaceSecurityProfile,
-};
+use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
 use nv_stx_metadata::records::outbox::OutboxPartitionHead;
 use nv_stx_metadata::records::record_directory::{ProtectionState, RecordDirectoryEntry};
-use nv_stx_metadata::value::decode_value;
+use nv_stx_metadata::value::{decode_value, encode_value};
 use nv_stx_types::id::{BackupPolicyId, CheckpointId, MvccLeaseId, NamespaceId, TenantId};
 
-use crate::authority::{TikvAuthority, decode_record};
+use crate::authority::{KNOWN_CAPS, TikvAuthority, decode_record};
 use crate::count_versions::{COUNT_SCAN_BATCH, leased_ts, within};
 use crate::head_place::Placement;
 use crate::lb_adapter::PolicySnapshot;
@@ -47,11 +52,19 @@ use crate::read_snapshot::SnapshotSource;
 /// The family of BucketEncryptionProfile rows (SEAM-03 key layout `0xC1`; no codec yet).
 pub const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
 
+/// The family of SupersedingEnvelope rows (SEAM-03 key layout `0x26`; no value codec yet).
+pub const FAMILY_SUPERSEDING_ENVELOPE: u8 = 0x26;
+
 /// The most rows one [`backup_snapshot_page`] answers.
 pub const SNAPSHOT_PAGE_MAX_ROWS: u32 = 1_000;
 
 /// The most key and value bytes one [`backup_snapshot_page`] answers (a hard bound, module docs).
 pub const SNAPSHOT_PAGE_MAX_BYTES: usize = 4 << 20;
+
+/// What a record row's `SnapshotRecord` adds to a page beyond its key (T2-1e review M1): the record ID (16), the
+/// reference's record ID (16) and 32-byte tag, `stored_length` (a varint, at most 10) and the protobuf field framing,
+/// rounded up. It is counted against `max_bytes` with the row's key and value.
+pub const RECORD_ENTRY_OVERHEAD: usize = 96;
 
 /// One page of a checkpoint's metadata snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +75,42 @@ pub struct SnapshotPage {
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
     /// Where the next page starts (`after`); `None`: the snapshot is complete.
     pub next: Option<Vec<u8>>,
+    /// (S4.18 T2-1e) The live RecordDirectory rows among `rows`, in row order.
+    pub records: Vec<SnapshotRecord>,
+}
+
+/// (S4.18 T2-1e) One live RecordDirectory row a page carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// The record.
+    pub record_id: [u8; 16],
+    /// Its `stored_length`.
+    pub stored_length: u64,
+    /// The row's stored key ([`backup_record_at`] reads it).
+    pub key: Vec<u8>,
+}
+
+/// (S4.18 T2-1e, R-e6) A `0x22` row as a snapshot carries it: `None` for a `Retired` row (not carried); otherwise the
+/// value re-encoded under its own header with the snapshot body (no placements, no stripe) and the record it names. The
+/// row passes the §3.5 owner check and every body rule first.
+fn carried_record(k: &[u8], v: &[u8]) -> Result<Option<(Vec<u8>, SnapshotRecord)>, MdError> {
+    // SEAM-03 INV-MD-05: decode_record refuses a value whose owner stamp is not its key's
+    let e = decode_record::<RecordDirectoryEntry>(k, v)?.record;
+    if e.state()? == ProtectionState::Retired {
+        return Ok(None);
+    }
+    let (kh, _) = validate_key(k)?;
+    let header = decode_value(&kh, v, KNOWN_CAPS)?.header;
+    let value = encode_value(&kh, &header, &e.snapshot_body())?;
+    let record_id = <[u8; 16]>::try_from(e.record_id.as_slice()).map_err(|_| malformed())?;
+    Ok(Some((
+        value,
+        SnapshotRecord {
+            record_id,
+            stored_length: e.stored_length,
+            key: Placement::HEADS_GROUPED.store_key(k.to_vec()),
+        },
+    )))
 }
 
 fn violation() -> MdError {
@@ -143,15 +192,17 @@ fn family_range(h: &ScopeHeader, f: u8) -> Result<(Vec<u8>, Vec<u8>), MdError> {
 /// What the ticket's open reads at `T` besides the barrier: whether XO R6 refuses the namespace, and its current
 /// NamespaceSecurityProfile version (0: none recorded).
 pub(crate) struct Probe {
-    /// A live `0x22` row, a non-`none` `0xC0` version or any `0xC1` row exists at `T`.
+    /// A live striped `0x22` row or any SupersedingEnvelope `0x26` row exists at `T`.
     pub planned: bool,
     /// The highest `0xC0` version at `T`.
     pub profile_version: u64,
 }
 
-/// XO R6 at `T`: T2-1 backs up inline, unencrypted namespaces only. Any live RecordDirectory `0x22` row (top level or
-/// in an object group), any `0xC0` version whose encryption is not `none` (an older one too: records written under it
-/// may still be encrypted) and any `0xC1` row (no codec tells `none` yet) refuse.
+/// XO R6 at `T`, narrowed by S4.18 T2-1e-2b (the SEAM-24 and SEAM-03 owner's rulings of 17 November 2026): backups
+/// cover every namespace as a Full, encrypted and keyed records included (copied as ciphertext, their key versions
+/// kept). Refused until their codecs exist: a live striped RecordDirectory `0x22` row ([`unservable`]), top level or in
+/// an object group, and any SupersedingEnvelope `0x26` row (no value codec: its envelope's key version could not be
+/// listed, SEAM-15 P2). `0xC0` and `0xC1` rows no longer refuse: the snapshot carries them verbatim.
 pub(crate) async fn probe<P: PolicySnapshot>(
     snap: &mut P,
     t: &TenantId,
@@ -159,47 +210,43 @@ pub(crate) async fn probe<P: PolicySnapshot>(
     deadline: Deadline,
 ) -> Result<Probe, MdError> {
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    if live_records(snap, &h, deadline, true).await?.records > 0 {
+    // SEAM-24 INV-BAK-28: (the SEAM-03 owner's ruling) any 0x26 is refused at open, before anything is written: a
+    // superseding envelope's key version would be needed and cannot be read without its codec
+    let (lo, hi) = family_range(&h, FAMILY_SUPERSEDING_ENVELOPE)?;
+    let superseded = walk(snap, lo, hi, deadline, |_, _| Ok(false))
+        .await?
+        .is_some();
+    if superseded || striped_record(snap, &h, deadline).await? {
         return Ok(Probe {
             planned: true,
             profile_version: 0,
         });
     }
-    let (encrypted, version) = profiles(snap, &h, deadline).await?;
-    let (lo, hi) = family_range(&h, FAMILY_BUCKET_ENCRYPTION_PROFILE)?;
-    let bucket_profile = walk(snap, lo, hi, deadline, |_, _| Ok(false))
-        .await?
-        .is_some();
     Ok(Probe {
-        planned: encrypted || bucket_profile,
-        profile_version: version,
+        planned: false,
+        profile_version: profile_version_of(snap, &h, deadline).await?,
     })
 }
 
-/// The `0xC0` versions of namespace header `h`: whether one is not `none` (the walk stops there) and the highest seen.
-async fn profiles<P: PolicySnapshot>(
+/// The highest `0xC0` version of namespace header `h` (0: none recorded).
+async fn profile_version_of<P: PolicySnapshot>(
     snap: &mut P,
     h: &ScopeHeader,
     deadline: Deadline,
-) -> Result<(bool, u64), MdError> {
+) -> Result<u64, MdError> {
     let (lo, hi) = family_range(h, FAMILY_NAMESPACE_SECURITY_PROFILE)?;
-    let (mut encrypted, mut version) = (false, 0u64);
+    let mut version = 0u64;
     walk(snap, lo, hi, deadline, |k, v| {
         let p = decode_record::<NamespaceSecurityProfile>(k, v)?.record;
         version = version.max(p.profile_version);
-        encrypted = p
-            .defaults
-            .as_ref()
-            .and_then(|d| d.encryption.as_ref())
-            .is_some_and(|e| e.kind != ENCRYPTION_KIND_NONE);
-        Ok(!encrypted)
+        Ok(true)
     })
     .await?;
-    Ok((encrypted, version))
+    Ok(version)
 }
 
-/// (T2-1b-3, A3) The namespace's NamespaceSecurityProfile version at `at` (0: none recorded). A version added after
-/// the ticket's `T` is higher than every one at `T`, so the walk's stop at a non-`none` version still reads it.
+/// (T2-1b-3, A3) The namespace's NamespaceSecurityProfile version at `at` (0: none recorded): the highest of every
+/// `0xC0` row, so a version added after the ticket's `T` is read.
 pub(crate) async fn profile_version_at<S: SnapshotSource>(
     src: &S,
     t: &TenantId,
@@ -209,7 +256,15 @@ pub(crate) async fn profile_version_at<S: SnapshotSource>(
 ) -> Result<u64, MdError> {
     let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    Ok(profiles(&mut snap, &h, deadline).await?.1)
+    profile_version_of(&mut snap, &h, deadline).await
+}
+
+/// What A13 reads at `T` (module docs "The recount"): the live records' count and bytes, and (S4.18 T2-1e-2b) the
+/// non-empty `key_ref` of each, sorted and without duplicates, verbatim (the kernel parses them, `MdReads::key_refs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveRecords {
+    pub recount: Recount,
+    pub key_refs: Vec<Vec<u8>>,
 }
 
 /// (T2-1b-3, A13) The recount at `ticket`'s `T`, its lease checked to protect `T` before and after the reads
@@ -220,31 +275,88 @@ pub(crate) async fn recount_at<S: SnapshotSource>(
     n: &NamespaceId,
     ticket: &TicketBody,
     deadline: Deadline,
-) -> Result<Recount, MdError> {
+) -> Result<LiveRecords, MdError> {
     let (at, lease) = leased(src, t, n, ticket).await?;
     let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    let r = live_records(&mut snap, &h, deadline, false).await?;
+    let r = live_records(&mut snap, &h, deadline).await?;
     if leased_ts(src, t, n, &lease).await? != at {
         return Err(fenced());
     }
     Ok(r)
 }
 
-/// The live RecordDirectory `0x22` rows of namespace header `h` (top level and in object groups); with `first`, it
-/// stops at the first one.
+/// The live RecordDirectory `0x22` rows of namespace header `h` (top level and in object groups), counted, their
+/// `stored_length` summed and their non-empty `key_ref`s collected.
 async fn live_records<P: PolicySnapshot>(
     snap: &mut P,
     h: &ScopeHeader,
     deadline: Deadline,
-    first: bool,
-) -> Result<Recount, MdError> {
+) -> Result<LiveRecords, MdError> {
     let mut r = Recount {
         records: 0,
         stored_bytes: 0,
     };
-    for f in [FAMILY_RECORD_DIRECTORY, FAMILY_OBJECT_GROUP] {
-        let (lo, hi) = family_range(h, f)?;
+    let mut key_refs = Vec::new();
+    each_live_record(snap, h, deadline, |e| {
+        r.records = r.records.checked_add(1).ok_or_else(malformed)?;
+        r.stored_bytes = r
+            .stored_bytes
+            .checked_add(e.stored_length)
+            .ok_or_else(malformed)?;
+        // SEAM-24 INV-BAK-28: (T2-1e-2b) every key version a live row names must be listed; never dropped here
+        if !e.key_ref.is_empty() {
+            key_refs.push(e.key_ref.clone());
+        }
+        Ok(true)
+    })
+    .await?;
+    key_refs.sort_unstable();
+    key_refs.dedup();
+    Ok(LiveRecords {
+        recount: r,
+        key_refs,
+    })
+}
+
+/// (S4.18 T2-1e-2b) A live `0x22` row no backup can carry yet: a striped one (no EC codec in the backup path).
+/// Storage's `FetchRecords` refuses the same rows (`ERR_FEATURE_PLANNED`). An encrypted or keyed row is servable:
+/// storage reads its sealed header and serves it as ciphertext with its envelope and key version.
+fn unservable(e: &RecordDirectoryEntry) -> bool {
+    e.stripe.is_some()
+}
+
+/// Whether namespace header `h` has a live [`unservable`] `0x22` row (top level or in an object group); the walk stops
+/// at the first.
+async fn striped_record<P: PolicySnapshot>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let mut found = false;
+    each_live_record(snap, h, deadline, |e| {
+        // SEAM-24 INV-BAK-08: a striped record is refused at open, before anything is written
+        found = unservable(e);
+        Ok(!found)
+    })
+    .await?;
+    Ok(found)
+}
+
+/// Calls `f` on each live (not `Retired`) RecordDirectory `0x22` row of namespace header `h`, top level then in object
+/// groups, until it returns `false`.
+async fn each_live_record<P, F>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+    mut f: F,
+) -> Result<(), MdError>
+where
+    P: PolicySnapshot,
+    F: FnMut(&RecordDirectoryEntry) -> Result<bool, MdError>,
+{
+    for fam in [FAMILY_RECORD_DIRECTORY, FAMILY_OBJECT_GROUP] {
+        let (lo, hi) = family_range(h, fam)?;
         let stopped = walk(snap, lo, hi, deadline, |k, v| {
             if read_header(k)?.0.record_family != FAMILY_RECORD_DIRECTORY {
                 return Ok(true);
@@ -254,19 +366,14 @@ async fn live_records<P: PolicySnapshot>(
             if e.state()? == ProtectionState::Retired {
                 return Ok(true);
             }
-            r.records = r.records.checked_add(1).ok_or_else(malformed)?;
-            r.stored_bytes = r
-                .stored_bytes
-                .checked_add(e.stored_length)
-                .ok_or_else(malformed)?;
-            Ok(!first)
+            f(&e)
         })
         .await?;
         if stopped.is_some() {
             break;
         }
     }
-    Ok(r)
+    Ok(())
 }
 
 /// The barrier vector at `T` (SEAM-24 §3.7.2): for each of the [`OUTBOX_PARTITIONS`] partitions, the last committed
@@ -418,6 +525,7 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
     let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
     let kind_at = h.as_bytes().len().saturating_add(1);
     let (mut rows, mut bytes, mut next) = (Vec::new(), 0usize, None);
+    let mut records = Vec::new();
     let mut before = false;
     for f in walked_families() {
         let (lo, hi) = family_range(&h, f)?;
@@ -430,13 +538,31 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
             if !carried(k, kind_at)? {
                 return Ok(true);
             }
-            // SEAM-03 INV-MD-05: a carried row names this tenant and namespace, or the page fails
+            // SEAM-03 INV-MD-05: a carried row names this tenant and namespace, or the page fails; (F6) decoded with
+            // the capabilities this build knows, as every other read here
             let (kh, _) = validate_key(k)?;
-            let header = decode_value(&kh, v, &[])?.header;
+            let header = decode_value(&kh, v, KNOWN_CAPS)?.header;
             if header.owner_tenant != *t.as_bytes() || header.owner_namespace != *n.as_bytes() {
                 return Err(malformed());
             }
-            let size = k.len().saturating_add(v.len());
+            // SEAM-24 INV-BAK-29: (T2-1e, R-e6) a record row keeps its RecordId and identity but never its placements;
+            // a Retired row is not in the snapshot (SEAM-04 §3.18: its bytes may already be reclaimed)
+            let (v, record) = if read_header(k)?.0.record_family == FAMILY_RECORD_DIRECTORY {
+                match carried_record(k, v)? {
+                    Some((value, r)) => (std::borrow::Cow::Owned(value), Some(r)),
+                    None => return Ok(true),
+                }
+            } else {
+                (std::borrow::Cow::Borrowed(v), None)
+            };
+            // (T2-1e review M1) a record row also costs its `records[]` entry on the wire: its key again (inside the
+            // reference) and RECORD_ENTRY_OVERHEAD, so the answer stays under the session's max_body
+            let entry = if record.is_some() {
+                k.len().saturating_add(RECORD_ENTRY_OVERHEAD)
+            } else {
+                0
+            };
+            let size = k.len().saturating_add(v.len()).saturating_add(entry);
             // SEAM-03 INV-MD-08: (S4.18 T2-1d L3) a page never passes `max_bytes`: a row that would push it past ends
             // the page before it (it starts the next one), and a row that alone passes it can never be sent
             if bytes.saturating_add(size) > max_bytes {
@@ -447,7 +573,8 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
                 return Ok(false);
             }
             bytes = bytes.saturating_add(size);
-            rows.push((k.to_vec(), v.to_vec()));
+            rows.push((k.to_vec(), v.into_owned()));
+            records.extend(record);
             Ok(rows.len() < limit && bytes < max_bytes)
         })
         .await?;
@@ -472,7 +599,58 @@ pub(crate) async fn backup_snapshot_page<S: SnapshotSource>(
         barrier_ts: at,
         rows,
         next,
+        records,
     })
+}
+
+/// (S4.18 T2-1e) The RecordDirectory `0x22` row at stored key `key` of `checkpoint`'s snapshot, read at its `T`,
+/// placements included (module docs): the storage kernel's `FetchRecords` read of one record, never a page row. `None`
+/// when no row is stored there at `T`.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for another purpose, a key outside the scope's namespace or of another family;
+/// `MD_LEASE_FENCED` for a ticket that is not open or a lease that no longer protects `T`, before or after the read;
+/// `MD_VALUE_MALFORMED` (or `MD_OWNERSHIP_MISMATCH`) for a row that fails the owner check or a body rule;
+/// `MD_DEADLINE`; the store's class.
+pub(crate) async fn backup_record_at<S: SnapshotSource>(
+    src: &S,
+    scope: &MetadataScope,
+    policy: BackupPolicyId,
+    checkpoint: CheckpointId,
+    key: &[u8],
+) -> Result<Option<RecordDirectoryEntry>, MdError> {
+    let (t, n) = ticket_ns(scope)?;
+    let deadline = scope.deadline();
+    within(deadline)?;
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    // SEAM-03 INV-MD-07: only a record row of the scope's own namespace, refused before the store is asked
+    if !key.starts_with(h.as_bytes())
+        || key.len() <= h.as_bytes().len()
+        || read_header(key)?.0.record_family != FAMILY_RECORD_DIRECTORY
+    {
+        return Err(violation());
+    }
+    let ticket = open_ticket(src, scope, policy, checkpoint).await?;
+    let (at, lease) = leased(src, &t, &n, &ticket).await?;
+    let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
+    let entry = match snap.get(key.to_vec()).await? {
+        None => None,
+        Some(v) => {
+            // SEAM-03 INV-MD-05: the row's owner stamp in key AND value is this tenant and namespace
+            let (kh, _) = validate_key(key)?;
+            let header = decode_value(&kh, &v, KNOWN_CAPS)?.header;
+            if header.owner_tenant != *t.as_bytes() || header.owner_namespace != *n.as_bytes() {
+                return Err(malformed());
+            }
+            Some(decode_record::<RecordDirectoryEntry>(key, &v)?.record)
+        }
+    };
+    // SEAM-24 INV-BAK-05: the lease protected T for the whole read, or nothing read at T is answered
+    if leased_ts(src, &t, &n, &lease).await? != at {
+        return Err(fenced());
+    }
+    within(deadline)?;
+    Ok(entry)
 }
 
 /// A13's recount at `checkpoint`'s `T` (module docs).
@@ -491,7 +669,7 @@ pub(crate) async fn backup_recount<S: SnapshotSource>(
     let ticket = open_ticket(src, scope, policy, checkpoint).await?;
     let r = recount_at(src, &t, &n, &ticket, deadline).await?;
     within(deadline)?;
-    Ok(r)
+    Ok(r.recount)
 }
 
 impl TikvAuthority {
@@ -509,6 +687,21 @@ impl TikvAuthority {
         max_bytes: usize,
     ) -> Result<SnapshotPage, MdError> {
         backup_snapshot_page(self, scope, policy, checkpoint, after, limit, max_bytes).await
+    }
+
+    /// (S4.18 T2-1e) The RecordDirectory row at stored key `key` of `checkpoint`'s snapshot at its barrier timestamp,
+    /// placements included, for the storage kernel's record read only ([`backup_record_at`]).
+    ///
+    /// # Errors
+    /// As [`backup_record_at`].
+    pub async fn backup_record_at(
+        &self,
+        scope: &MetadataScope,
+        policy: BackupPolicyId,
+        checkpoint: CheckpointId,
+        key: &[u8],
+    ) -> Result<Option<RecordDirectoryEntry>, MdError> {
+        backup_record_at(self, scope, policy, checkpoint, key).await
     }
 
     /// A13's recount at `checkpoint`'s barrier timestamp (module docs).

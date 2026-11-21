@@ -10,6 +10,8 @@
 //!   is `outcome_unknown` (12): replay with the printed key. No `--wait`: read the profile with `show`.
 //! - `console profile show <dj_…>`: `GET /v1/system/profile-deployments/{dj}`, the profile with each step's job and
 //!   that job's state.
+//! - `console profile list` (S2.19 plan slice 14): `GET /v1/system/profile-deployments`, every profile deployment
+//!   (`console:jobs.run`, like the create and the detail: `console.admin` only).
 //!
 //! The device, each digest and instance, and the ID are checked before any connection (exit 2, nothing sent), so none
 //! can reshape the path or the body.
@@ -39,10 +41,12 @@ pub(crate) enum ProfileCommand {
     },
     /// `profile show <dj>`.
     Show(String),
+    /// `profile list`.
+    List,
 }
 
 pub(super) const USAGE: &str = "console profile serves `deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] \
-                     [--idempotency-key <key>]` and `show <dj_…>`";
+                     [--idempotency-key <key>]`, `show <dj_…>` and `list`";
 
 /// One `--install <sha256:…>[=<instance>]`: a provider names its hosted instance; a plugin names none (the card's
 /// plugin form, S2.7 3e B1; S2.6), and its member then carries no `target_instance`.
@@ -118,7 +122,10 @@ pub(crate) fn parse(
         ["show", d] if device.is_none() && installs.is_empty() && key.is_none() => {
             Ok(ProfileCommand::Show(dj(d)?))
         }
-        ["show", _] => Err(
+        ["list"] if device.is_none() && installs.is_empty() && key.is_none() => {
+            Ok(ProfileCommand::List)
+        }
+        ["show", _] | ["list"] => Err(
             "--device, --install and --idempotency-key belong to `console profile deploy`"
                 .to_owned(),
         ),
@@ -148,15 +155,12 @@ pub(crate) fn run(
     err: &mut impl Write,
 ) -> u8 {
     match p {
-        ProfileCommand::Show(d) => {
-            let Some(h) = head(
-                "GET",
-                &format!("{PROFILE_DEPLOYMENTS_PATH}/{d}"),
-                host,
-                token,
-                None,
-                None,
-            ) else {
+        ProfileCommand::Show(_) | ProfileCommand::List => {
+            let target = match p {
+                ProfileCommand::Show(d) => format!("{PROFILE_DEPLOYMENTS_PATH}/{d}"),
+                _ => PROFILE_DEPLOYMENTS_PATH.to_owned(),
+            };
+            let Some(h) = head("GET", &target, host, token, None, None) else {
                 let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
                 return EXIT_USAGE;
             };

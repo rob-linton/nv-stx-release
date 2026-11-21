@@ -4,9 +4,10 @@
 //! 1. Only a self-marked [`ScopePurpose::BackupTicket`] scope whose actor is the request's (`MD_SCOPE_VIOLATION`).
 //! 2. A `BackupReader` snapshot lease of the scope's namespace is registered at one fresh timestamp `T`, for
 //!    [`TICKET_LEASE_TTL`] and never renewed (`BrokerLease::register_namespace`).
-//! 3. At `T`, before anything is written: XO R6 (`backup_snapshot::probe`). A live RecordDirectory `0x22` row, a
-//!    non-`none` `0xC0` version or any `0xC1` row is `ERR_FEATURE_PLANNED`; nothing is written and the lease is
-//!    released. Then the barrier: each outbox partition's last committed order at `T` (`backup_snapshot::barrier_at`).
+//! 3. At `T`, before anything is written: XO R6 as narrowed by S4.18 T2-1e-2b (`backup_snapshot::probe`). A live
+//!    striped RecordDirectory `0x22` row or any SupersedingEnvelope `0x26` row is `ERR_FEATURE_PLANNED`; nothing is
+//!    written and the lease is released. Encrypted and keyed `0x22` rows, `0xC0` and `0xC1` rows open. Then the barrier:
+//!    each outbox partition's last committed order at `T` (`backup_snapshot::barrier_at`).
 //! 4. One transaction: a replay of the request's Idempotency `0x0B` key answers the first ticket (another binding
 //!    digest is `ERR_IDEMPOTENCY_KEY_REUSED`); the policy must be there (`ERR_CONCEALED_NOT_FOUND`; a v1 policy row
 //!    is always `Active` and unencrypted, its record rule); the BackupState `0xB0` kind `0x03` is read
@@ -305,7 +306,7 @@ where
     let at = lease.protected_ts;
     let deadline = scope.deadline();
     let (_, mut snap) = store.raw_snapshot(Some(at)).await?;
-    // SEAM-24 INV-BAK-28: (XO R6) T2-1 backs up inline, unencrypted namespaces only; refused before any write
+    // SEAM-24 INV-BAK-28: (XO R6, narrowed by T2-1e-2b) a striped record or any 0x26 is refused before any write
     let p = probe(&mut snap, t, n, deadline).await?;
     if p.planned {
         return Err(NvStxError::builder(err::ERR_FEATURE_PLANNED).build());
@@ -462,6 +463,7 @@ async fn stage<T: GuardedTxn, F: TicketAudit>(
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.checkpoint.as_bytes().to_vec(),
+            answer: Vec::new(),
         },
         None,
     )?;

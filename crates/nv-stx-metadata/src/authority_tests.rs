@@ -3419,6 +3419,7 @@ fn s27ti_an_installation_admin_scope_replaces_an_installation_only_by_compare_an
         audit_commit_order: 2,
         committed_unix_ms: 1_800_000_000_000,
         resource_id: vec![0x42; 16],
+        answer: Vec::new(),
     });
     let rk = AdminIdempotencyKey {
         actor_id: *actor.as_bytes(),

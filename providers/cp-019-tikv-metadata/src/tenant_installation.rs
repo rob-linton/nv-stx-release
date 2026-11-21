@@ -485,6 +485,7 @@ where
             audit_commit_order: seq,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.install.as_bytes().to_vec(),
+            answer: Vec::new(),
         }),
         None,
     )?;
@@ -751,6 +752,8 @@ where
             audit_commit_order: seq,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.install.as_bytes().to_vec(),
+            // a single-phase route: no stored answer body, a replay rebuilds it from the row
+            answer: Vec::new(),
         }),
         None,
     )?;

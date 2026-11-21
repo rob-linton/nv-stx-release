@@ -8,7 +8,8 @@
 //! it once ([`console_bin`]) with the cargo that runs the tests (`$CARGO`), into the same target directory, and takes
 //! the executable from cargo's own `compiler-artifact` message (never a guessed `target/debug` path). cargo releases
 //! the build-directory lock before it runs test binaries, so the nested build does not wait on the outer one; the build
-//! is bounded by [`BUILD_TIMEOUT`] and a timeout or failure PANICS (never a skip).
+//! is bounded (`node_e2e`'s `BUILD_TIMEOUT`, shared with the node real stack's nv-stxctl build) and a timeout or
+//! failure PANICS (never a skip).
 //!
 //! The operator path to the pin: `serve` writes its TLS anchor as DER to `<state-dir>/console-tls.der`, and
 //! `nv-stx-console pin` prints its SHA-256; the tests hash that file themselves and check `pin` against it.
@@ -20,7 +21,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -32,8 +33,6 @@ use tokio_rustls::TlsConnector;
 
 use super::*;
 
-/// The nested build's bound: a cold build of `nv-stx-console` on the builder.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long `serve` may take to answer on its port.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The console administrator `init` creates.
@@ -78,98 +77,10 @@ fn pick_port() -> u16 {
         .keep()
 }
 
-/// The `nv-stx-console` executable, built once per test binary.
+/// The `nv-stx-console` executable, built once per test binary (the node e2e's nested build).
 fn console_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(build_console)
-}
-
-fn build_console() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.join("../..");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let started = Instant::now();
-    let mut child = Command::new(&cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--offline",
-            "--locked",
-            "-p",
-            "nv-stx-console",
-            "--bin",
-            "nv-stx-console",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("console e2e: cannot run {cargo:?} build: {e}"));
-    // both pipes drained on their own threads, so a chatty build never blocks on a full pipe
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let status = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st;
-        }
-        if started.elapsed() > BUILD_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = err_t.join().unwrap_or_default();
-            panic!(
-                "console e2e: the nested `cargo build -p nv-stx-console` passed {BUILD_TIMEOUT:?} (a deadlock on the \
-                 target directory lock or a stalled build); stderr tail:\n{}",
-                tail_of(&tail, 40)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let stdout = out_t.join().unwrap();
-    let stderr = err_t.join().unwrap();
-    assert!(
-        status.success(),
-        "console e2e: the nested `cargo build -p nv-stx-console` failed ({status}):\n{}",
-        tail_of(&stderr, 60)
-    );
-    let exe = stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "nv-stx-console")
-        .filter(|m| {
-            m["target"]["kind"]
-                .as_array()
-                .is_some_and(|k| k.iter().any(|x| x == "bin"))
-        })
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| {
-            panic!("console e2e: cargo named no nv-stx-console executable in its compiler-artifact messages")
-        });
-    assert!(
-        exe.is_file(),
-        "console e2e: {} is not a file",
-        exe.display()
-    );
-    tracing::info!(
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "console e2e: nested console build done"
-    );
-    exe
-}
-
-fn tail_of(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
+    BIN.get_or_init(|| crate::mgmt::node_e2e::build_bin("nv-stx-console", "nv-stx-console"))
 }
 
 /// A running `nv-stx-console serve`, killed and its directory removed on drop.

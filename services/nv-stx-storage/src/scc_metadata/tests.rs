@@ -2883,6 +2883,75 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
     ));
 }
 
+/// S4.3 slices (a)+(b), nv-stx7's condition 9 (SEAM-02 `NamespaceAdminOp::KeyRewrap`): DENY a key-rewrap grant
+/// building the profile update's or the role-binding write's scope, and a profile-update grant building the rewrap
+/// scope (`MD_SCOPE_VIOLATION`); ALLOW the key-rewrap grant building its own `KeyRewrapAdmin` scope (purpose 48).
+#[test]
+fn s43_a_key_rewrap_grant_builds_only_the_rewrap_scope() {
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_types::context::NamespaceAdminOp;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    let mint = |op| {
+        grant_for_op(
+            op,
+            grant_scope(),
+            1_800_000_002_000,
+            clock(now, 0),
+            |s| Ok(admitted_live(s)),
+            &local,
+        )
+        .unwrap()
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let actor = nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    let rewrap = mint(NamespaceAdminOp::KeyRewrap);
+    assert_eq!(rewrap.op(), NamespaceAdminOp::KeyRewrap);
+    assert_eq!(
+        MetadataScope::for_namespace_profile(rewrap, commit, actor)
+            .unwrap_err()
+            .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_role_binding_admin(
+            mint(NamespaceAdminOp::KeyRewrap),
+            commit,
+            actor,
+            Some(actor)
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::SecurityProfileUpdate),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::RoleBindingWrite),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    // ALLOW: its own scope
+    let k = MetadataScope::for_key_rewrap_admin(mint(NamespaceAdminOp::KeyRewrap), commit, actor)
+        .unwrap();
+    assert_eq!(k.purpose(), ScopePurpose::KeyRewrapAdmin);
+    assert_eq!(k.purpose() as u8, 48);
+}
+
 /// A config PATCH body naming `digest` (64 hex) with `changes` (JSON text).
 fn config_patch_body(digest: &str, changes: &str) -> Vec<u8> {
     format!(r#"{{"schema_digest":"sha256:{digest}","changes":{changes}}}"#).into_bytes()
@@ -3045,11 +3114,106 @@ fn s27g_apply_refuses_another_schema_digest() {
         ..Default::default()
     };
     assert_eq!(
-        plugin_binding::apply_patch(None, &[0x5c; 32], &[], &row).err(),
+        plugin_binding::apply_patch(None, &[0x5c; 32], &[], &row, &no_runner()).err(),
         Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
     );
-    let next = plugin_binding::apply_patch(None, &[0; 32], &[], &row).unwrap();
+    let next = plugin_binding::apply_patch(None, &[0; 32], &[], &row, &no_runner()).unwrap();
     assert_eq!((next.settings, next.changed_count), (None, 0));
+}
+
+/// A configuration change's callback site with no runner.
+fn no_runner() -> descriptor::CallbackSite<'static> {
+    descriptor::CallbackSite {
+        runner: None,
+        release: [0xab; 32],
+        scope: nv_stx_types::NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+        },
+        bucket: [0x91; 16],
+        policy_generation: 7,
+    }
+}
+
+/// S2.9 G1 (integrate first; a build with no `[dev_gate]` release, as default and generic are): a PATCH of a binding
+/// whose pinned release is installed on this node merges and validates under that release's descriptor, and the GET
+/// body of the stored result shows the new values (ALLOW). DENY: with the release not installed here (no store, or
+/// another release's tree only), the same PATCH is `EXT_PROVIDER_MISSING`, and a refused value is still refused under
+/// the installed descriptor; a staged descriptor of another schema is never used for it.
+#[test]
+fn s29_g1_a_patch_uses_the_installed_release_and_the_get_shows_it() {
+    use crate::releases::tests::{Plugin, WORKER, me, scratch};
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_mgmt_api::pcfg::settings::Change;
+    let root = scratch("scc-g1");
+    let release = Plugin::new(WORKER).install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    let digest = installed_release(Some(&store), &release)
+        .unwrap()
+        .schema_digest();
+    let row = PluginBinding {
+        schema_digest: digest.to_vec(),
+        release_digest: release.to_vec(),
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        generation: 3,
+        ..Default::default()
+    };
+    let change = |path: &str, value: serde_json::Value| Change::Set {
+        path: path.into(),
+        value,
+    };
+    let patch = |store: Option<&dyn crate::releases::ReleaseStore>, changes: &[Change]| {
+        let d = plugin_binding::pinned_descriptor(None, store, &row);
+        plugin_binding::apply_patch(d.as_deref(), &digest, changes, &row, &no_runner())
+    };
+    // ALLOW: PATCH, then the GET body of what CP-019 stores
+    let next = patch(
+        Some(&store),
+        &[change("/max_id_len", serde_json::json!(16))],
+    )
+    .unwrap();
+    assert_eq!(next.changed_count, 1);
+    let values = descriptor::config_values(next.settings.as_deref()).unwrap();
+    assert_eq!(
+        values,
+        serde_json::json!({"max_id_len": 16, "mode": "observe"})
+    );
+    let body: serde_json::Value = serde_json::from_slice(
+        &plugin_binding::config_body(Some(values), row.generation + 1, &digest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["values"],
+        serde_json::json!({"max_id_len": 16, "mode": "observe"})
+    );
+    assert_eq!(body["revision"], serde_json::json!("4"));
+    // DENY: a value the installed descriptor refuses
+    assert_eq!(
+        patch(Some(&store), &[change("/mode", serde_json::json!("off"))]).err(),
+        Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    // DENY: the pinned release is not installed on this node
+    let empty_root = scratch("scc-g1-empty");
+    let empty = crate::releases::ReleaseTree::at(&empty_root, me());
+    for store in [None, Some(&empty as &dyn crate::releases::ReleaseStore)] {
+        assert_eq!(
+            patch(store, &[change("/mode", serde_json::json!("enforce"))]).err(),
+            Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+        );
+    }
+    // PRESERVE: a staged ([dev_gate]) descriptor of the pinned schema is still used, with no store; it is never used
+    // for a binding pinning another schema
+    let staged = std::sync::Arc::new(
+        descriptor::StagedDescriptor::admit(&crate::releases::tests::descriptor()).unwrap(),
+    );
+    assert!(plugin_binding::pinned_descriptor(Some(&staged), None, &row).is_some());
+    let other = PluginBinding {
+        schema_digest: vec![0xcd; 32],
+        ..row.clone()
+    };
+    assert!(plugin_binding::pinned_descriptor(Some(&staged), None, &other).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty_root);
 }
 
 /// S2.7 task 3 slice 4: the GET and PATCH body is `{"values","revision","schema_digest"}` (the revision a decimal

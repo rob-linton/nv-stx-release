@@ -1138,6 +1138,32 @@
         "required": ["keys", "more"],
         "type": "object"
       },
+      "KeyRewrapStep": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (S4.3 slices (a)+(b), API-B14): the key version to rewrap this namespace's key to, at least 1. Nothing else: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "to_version": { "maximum": 18446744073709551615, "minimum": 1, "type": "integer" }
+        },
+        "required": ["to_version"],
+        "type": "object"
+      },
+      "KeyRewrapStepResult": {
+        "additionalProperties": false,
+        "description": "One rewrap step's answer (S4.3 slices (a)+(b), API-B14): the key and the version it rewraps to, how many wrapped keys this step rewrapped, how many it refused, by error code, how many are still outstanding, and whether the rewrap to to_version is complete",
+        "properties": {
+          "complete": { "type": "boolean" },
+          "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "outstanding": { "maximum": 18446744073709551615, "minimum": 0, "type": "integer" },
+          "refused": {
+            "additionalProperties": { "maximum": 18446744073709551615, "minimum": 0, "type": "integer" },
+            "type": "object"
+          },
+          "rewrapped": { "maximum": 18446744073709551615, "minimum": 0, "type": "integer" },
+          "to_version": { "maximum": 18446744073709551615, "minimum": 1, "type": "integer" }
+        },
+        "required": ["key_id", "to_version", "rewrapped", "refused", "outstanding", "complete"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -5248,7 +5274,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover inline, unencrypted namespaces; others are refused until slice e (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
+        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key envelopes (0x26) is refused until their codec exists (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
         "x-nv-stx-action": "mgmt:namespaces.backups.create",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -5281,7 +5307,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover inline, unencrypted namespaces; others are refused until slice e. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
+        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key envelopes (0x26) is refused until their codec exists. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
         "x-nv-stx-action": "mgmt:namespaces.backups.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -6047,6 +6073,72 @@
           "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}/rewrap": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.keys.rewrap",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/KeyRewrapStep" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyRewrapStepResult" } }
+            },
+            "description": "The step's counts: rewrapped, refused by error code, outstanding, and whether the key's rewrap to to_version is complete"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One synchronous, bounded step of rewrapping this namespace's key to a newer version (S4.3 slices (a)+(b); SEAM-15 KeyId; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system principal or another tenant's is refused with nothing rewrapped (403 AUZ_DENIED, or the concealed 404 for a namespace of another tenant); who may call it (the namespace.key-admin action) is decided by CP-019 in the step's own transaction. The body is exactly {\"to_version\": <integer ≥ 1>}, at most 256 bytes (413 ERR_LIMIT_EXCEEDED above it, before any dispatch); any other shape, a to_version of 0 or a malformed key_id is 422 MGT_FIELD_INVALID. Each step rewraps at most 8 object versions (SupersedingEnvelope rows only; no stored byte changes) and answers how many records it rewrapped, how many it refused by reason, how many are outstanding and whether the rewrap is complete; the caller repeats the step until complete. A key_id that is no key of this namespace is the concealed 404, and a to_version other than the key's current Active version is 412 ERR_REVISION_CONFLICT, both before any rewrap work. The step's T1 audit row commits with its admission, before any rewrap work; a replay of the same Idempotency-Key answers the stored result, and one while that step is in progress is 503 MD_CONFLICT. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:namespaces.keys.rewrap",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 256,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/limits": {
       "get": {

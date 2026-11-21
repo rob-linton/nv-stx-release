@@ -17,6 +17,11 @@
 //! S3 likewise.
 //! S4.7 (WP-D3-07) adds `s3 folder-security put|get|delete` ([`s3::folder`]): the namespace owner's folder security
 //! descriptors over S3 likewise.
+//! S2.19 slice 4 adds `s3 bucket list|create|delete` and `s3 bucket policy|versioning|object-lock|limits …`
+//! ([`s3::bucket`]): a namespace's buckets and their configuration over S3 likewise.
+//! S2.19 slice 5 adds `s3 principal create`, `s3 lock acquire|heartbeat|release|reconcile|break` and
+//! `s3 object legal-hold|retention get|put` ([`s3::admin_b`]): tenant principals, writer locks and object Object Lock
+//! state over S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 //! S2.19 slice 1a adds `schema` ([`commands`]): every command, its arguments, transport and operations as one JSON
 //! document, printed from the one command table; it needs no endpoint, profile or credentials.
@@ -99,6 +104,10 @@ enum Family {
     Identity,
     /// S4.7 (WP-D3-07): `s3 folder-security …`.
     Folder,
+    /// S2.19 slice 4: `s3 bucket …`.
+    Bucket,
+    /// S2.19 slice 5: `s3 principal|lock|object …`.
+    AdminB,
     /// Everything else: the profile grammar.
     Profile,
 }
@@ -133,6 +142,10 @@ fn family(argv: &[&str]) -> Family {
         Family::Identity
     } else if s3::folder::is_folder_security(argv) {
         Family::Folder
+    } else if s3::bucket::is_s3_bucket(argv) {
+        Family::Bucket
+    } else if s3::admin_b::is_admin_b(argv) {
+        Family::AdminB
     } else {
         Family::Profile
     }
@@ -175,6 +188,8 @@ fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn
         Family::Grant => s3::cli(argv, &mut out, &mut err),
         Family::Identity => s3::identity::cli(argv, &mut out, &mut err),
         Family::Folder => s3::folder::cli(argv, &mut out, &mut err),
+        Family::Bucket => s3::bucket::cli(argv, &mut out, &mut err),
+        Family::AdminB => s3::admin_b::cli(argv, &mut out, &mut err),
         Family::Profile => remote::EXIT_INTERNAL,
     }
 }

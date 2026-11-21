@@ -1087,12 +1087,13 @@ fn system_grant_target(
 }
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
-/// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
+/// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6; S4.3: the rewrap row's
+/// `key_id`, field 6).
 ///
 /// # Errors
 /// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant (the concealed not-found on
-/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy or installation ID
-/// that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+/// a create row and on [`CONCEALED_TENANT_READS`]); the concealed not-found for a namespace, policy, installation or key
+/// ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
 fn tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
@@ -1252,6 +1253,14 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S4.3 slices (a)+(b)) the rewrap row's `{key_id}` rides as field 6, as the policy ID does: a text that is no
+        // KeyId is the concealed not-found here, and a key of another namespace is CP-019's
+        [("namespace_id", ns), ("key_id", k)] => {
+            let chain = namespace_chain(ns)?;
+            let k = nv_stx_types::id::KeyId::parse_text(k)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("key_id", k.to_text())))
         }
         // (S4.18 T2-1d-3b) the backup GET's `{checkpoint_id}` rides as field 6 the same way: a text that is no
         // CheckpointId is the concealed not-found, a checkpoint of another namespace is the handler's
