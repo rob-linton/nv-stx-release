@@ -541,3 +541,24 @@ fn paths_and_root() {
     );
     assert_eq!(export_root("bk", "", id), format!("bk/nvstx-exp/v1/{id}/"));
 }
+
+/// S4.18 T5-1b: manifest field 11 (`skipped_delete_markers`). ALLOW: a manifest carrying a count verifies under the
+/// anchor and is read back with it (one byte form), encoded last as tag 11. A count of 0 is not encoded (proto3), so a
+/// T5-1 manifest body decodes and re-encodes to the same bytes.
+#[test]
+fn t51b_manifest_field_11_round_trips_and_zero_is_not_encoded() {
+    let kp = key();
+    let p = package(&kp);
+    let m = ExportManifest::decode(p.body.as_slice()).unwrap();
+    assert_eq!(m.skipped_delete_markers, 0);
+    // proto3: a zero count adds no bytes, so the T5-1 body is exactly what it was
+    assert_eq!(m.encode_to_vec(), p.body);
+    let counted = resigned(&kp, &p, |m| m.skipped_delete_markers = 3);
+    let v = verify_package(&counted, &p.header, &spki(&kp)).unwrap();
+    assert_eq!(v.manifest.count, 2);
+    let c = crate::container::decode(&counted, &sha256).unwrap();
+    let back = ExportManifest::decode(c.body.as_slice()).unwrap();
+    assert_eq!(back.skipped_delete_markers, 3);
+    // the field is tag 11, varint: key byte 0x58 then the count
+    assert!(c.body.ends_with(&[0x58, 3]));
+}

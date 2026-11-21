@@ -9,19 +9,23 @@
 //!    storage node). The kernel opened the export; CP-005 never chooses its namespace or snapshot.
 //! 2. `ExportRead` ([`EXPORT_READ`]) from the empty cursor until `done`: pages of decoded logical objects. Each object,
 //!    as it comes, is stored as an `NXBK` kind-11 container at `obj/<n:016x>.xo` (`PutExportObject`,
-//!    [`PUT_EXPORT_OBJECT`]); only its bucket name, stored size and digest are kept, never the payload.
+//!    [`PUT_EXPORT_OBJECT`]); only its bucket name, stored size and digest are kept, never the payload. (S4.18 T5-1b)
+//!    Each page's `skipped_delete_markers` (current delete markers the kernel omitted) is summed.
 //! 3. The kind-10 header ([`export::HEADER_PATH`]): the scope's bucket names (sorted, deduplicated), current versions,
 //!    logical content, explicit `none` export encryption, and the writer (this release, the ticket's node).
-//! 4. The kind-12 manifest body over the header and the objects; `SignExportManifest` ([`SIGN_EXPORT_MANIFEST`]) of it:
+//! 4. The kind-12 manifest body over the header and the objects, carrying the summed `skipped_delete_markers` (field
+//!    11, which the kernel checks against its own sum at the manifest's put); `SignExportManifest`
+//!    ([`SIGN_EXPORT_MANIFEST`]) of it:
 //!    storage's service leaf answers the trailer over the export domain tag (CP-005 never signs and holds no key), and
 //!    the signed container is put last ([`export::MANIFEST_PATH`]): the kernel finalizes the export on that put.
 //! 5. The answer is the [`ExportReport`] (the manifest digest, the object count, the payload bytes).
 //!
 //! Any refusal (the host's, or the builder's own) answers the refusal's code; nothing is put after a failed step, so a
-//! package without its manifest is never complete.
+//! package without its manifest is never complete. That includes the kernel's `ERR_LIMIT_EXCEEDED` (an object over the
+//! export object limit, refused at `BeginExport` before any object is put, or on a page) and a fenced snapshot.
 //!
-//! Scope (S4.18 T5-1): the kernel reads inline, unencrypted namespaces only; a stored object over the object bound is
-//! refused (`ERR_LIMIT_EXCEEDED`) before its put, never truncated.
+//! Scope (S4.18 T5-1b): the kernel reads unencrypted namespaces, inline or pool payloads, current versions only; a
+//! stored object over the object bound is refused (`ERR_LIMIT_EXCEEDED`) before its put, never truncated.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -185,6 +189,7 @@ pub fn build(
     let bound = part_bound(inline_max);
     let mut objects: Vec<(String, u64, [u8; 32])> = Vec::new();
     let mut payload_bytes = 0u64;
+    let mut skipped_delete_markers = 0u64;
     let mut cursor = Vec::new();
     loop {
         let read = ExportReadRequest {
@@ -194,6 +199,10 @@ pub fn build(
         };
         let page = call_ok(host, EXPORT_READ, &read.encode_to_vec())?;
         let page = ExportPage::decode(page.as_slice()).map_err(|_| MALFORMED)?;
+        // SEAM-24 INV-BAK-20: (the owner's ruling Q2) omitted delete markers are counted in the manifest, never exported
+        skipped_delete_markers = skipped_delete_markers
+            .checked_add(page.skipped_delete_markers)
+            .ok_or(LIMIT)?;
         for o in page.objects {
             let s = put_object(host, &scope, &export, &o, objects.len(), bound)?;
             payload_bytes = payload_bytes.checked_add(s.payload).ok_or(LIMIT)?;
@@ -249,9 +258,10 @@ pub fn build(
         header_bytes.clone(),
         bound,
     )?;
-    let manifest = export::manifest_body(&scope, &header_bytes, &objects, payload_bytes)
-        .map_err(|_| INTERNAL)?
-        .encode_to_vec();
+    let mut manifest = export::manifest_body(&scope, &header_bytes, &objects, payload_bytes)
+        .map_err(|_| INTERNAL)?;
+    manifest.skipped_delete_markers = skipped_delete_markers;
+    let manifest = manifest.encode_to_vec();
     let trailer = sign(host, &export, &manifest)?;
     let digest = export::sha256(&manifest);
     let container = export::encode_manifest(&scope, manifest, trailer).map_err(|_| INTERNAL)?;
@@ -267,6 +277,7 @@ pub fn build(
         provider = "cp-005",
         objects = count,
         bytes = payload_bytes,
+        skipped_delete_markers,
         "export: the package is stored"
     );
     Ok(ExportReport {

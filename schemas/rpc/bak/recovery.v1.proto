@@ -343,6 +343,7 @@ message ExportPage {
   repeated ExportObject objects = 1;
   bytes next_cursor = 2;
   bool done = 3;
+  uint64 skipped_delete_markers = 4;  // S4.18 T5-1b: current delete markers this page walked, omitted (never exported)
 }
 
 // SignExportManifest request; the reply is a SignManifestAnswer over "nv-stx export-manifest v1" || SHA-256(body).
@@ -457,6 +458,7 @@ message ExportManifest {
   uint64 payload_bytes = 8;
   bytes merkle_root = 9;              // §3.10.3 over the entries' encodings
   repeated string buckets = 10;       // strictly ascending; exactly the set of entries[].bucket_name
+  uint64 skipped_delete_markers = 11; // S4.18 T5-1b: the pages' sum; the kernel refuses a manifest naming another
 }
 
 // §3.10.1 `repository` object body (NXBK kind 1, §3.3's RepositoryDescriptor meaning), S4.18: written once by the

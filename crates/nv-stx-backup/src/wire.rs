@@ -1099,6 +1099,10 @@ pub struct ExportPage {
     pub next_cursor: Vec<u8>,
     #[prost(bool, tag = "3")]
     pub done: bool,
+    /// (S4.18 T5-1b) The heads this page walked whose current entry is a delete marker: omitted, never exported (the
+    /// SEAM-24 owner's ruling Q2); CP-005 sums them into the manifest.
+    #[prost(uint64, tag = "4")]
+    pub skipped_delete_markers: u64,
 }
 
 /// `SignExportManifest` request; the reply is a [`SignManifestAnswer`] over the export tag.
