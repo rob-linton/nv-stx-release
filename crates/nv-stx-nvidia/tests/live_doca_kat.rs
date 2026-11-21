@@ -180,6 +180,7 @@ fn out(kind: &'static str, case: &str, flags: (bool, bool, bool)) -> kat::Outcom
         status: None,
         quiesced: None,
         no_data: flags.2,
+        got_hex: None,
     }
 }
 
@@ -294,6 +295,39 @@ fn doca_kat_deflate_negative_that_decodes_fails() {
     bad.push(out("deflate", "level-9/zeros-66000/truncated-stream", PASS));
     let s = kat::score(&bad, 0);
     assert_eq!((s.ec_failed, s.deflate_wrong_output, s.exit), (0, 1, 1));
+}
+
+/// Row 50s09 (21 Nov 2026): the file order interleaves negatives and positives, and on the card the first negative's
+/// `DeviceError` latched the context, so every later vector was refused `FailStopped` without running. The plan runs
+/// every positive first, in file order, and only then the negatives (each on its own context in `main`); the file
+/// order itself fails this check.
+#[test]
+fn doca_kat_negatives_run_after_every_positive() {
+    let names = |s: &[kat::Lz4Vector]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    for v in [
+        kat::lz4_vectors(&lz4_text()).expect("lz4"),
+        kat::deflate_vectors(&deflate_text()).expect("deflate"),
+    ] {
+        let first_negative = v.iter().position(|x| x.negative).expect("a negative");
+        assert!(
+            v[first_negative..].iter().any(|x| !x.negative),
+            "the file order runs a positive after a negative (the card's failure)"
+        );
+        let (pos, neg) = kat::decompress_plan(&v);
+        assert!(pos.iter().all(|x| !x.negative), "{:?}", names(&pos));
+        assert!(neg.iter().all(|x| x.negative), "{:?}", names(&neg));
+        assert!(!neg.is_empty());
+        let in_order = |want: bool| {
+            names(
+                &v.iter()
+                    .filter(|x| x.negative == want)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(names(&pos), in_order(false));
+        assert_eq!(names(&neg), in_order(true));
+    }
 }
 
 fn load_null() -> NativeContext {

@@ -13,6 +13,11 @@
 //! within the poll bound. A refused LZ4 form is recorded, not a failure (OD-FFI-15 is the question); a negative that
 //! decodes to the plaintext is a failure. Each completion is matched to its task by correlation; one for an earlier,
 //! timed-out task is counted in `late_completions`, never credited to the next.
+//!
+//! Order (row 50s09, 21 Nov 2026): EC, then every positive LZ4 and DEFLATE vector on the run's context, then each
+//! negative on a context of its own (`kat::decompress_plan`). A negative may complete `DeviceError`, and the `Latch`
+//! fail-stop policy then refuses everything else on that context. The quarantine a negative causes on its own context
+//! is reported as `negative_quarantined_bytes` and does not fail the run.
 
 mod kat;
 // `--pool-bytes TOTAL[:REGION]`: the registered-pool probe against the memlock budget (pool.rs).
@@ -84,17 +89,14 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         signature: SignatureState::UnsignedDevelopment,
         vendor_pins_digest: sha256(&std::fs::read(&args[2])?),
     };
+    let config = || ContextConfig {
+        development_mode: true,
+        on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
+        ..ContextConfig::default()
+    };
     let lib =
         ShimLibrary::load(&artifact, NodeMode::Development).map_err(|e| format!("load: {e:?}"))?;
-    let ctx = NativeContext::create(
-        lib,
-        ContextConfig {
-            development_mode: true,
-            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
-            ..ContextConfig::default()
-        },
-    )
-    .map_err(|e| format!("ctx_create: {e:?}"))?;
+    let ctx = NativeContext::create(lib, config()).map_err(|e| format!("ctx_create: {e:?}"))?;
     // discovery opens and closes the device itself, so it runs before `open_device`
     let seen = kat::observe(&ctx, device)?;
     if let Err(why) = delegation.binds(&seen) {
@@ -122,18 +124,53 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         )?);
         skipped.clone_from(skip);
     }
-    if let Some(v) = &lz4 {
-        all.extend(kat::run_lz4(&dev, v, rounds, &mut late)?);
-    }
-    if let Some(v) = &deflate {
-        all.extend(kat::run_deflate(&dev, v, rounds, &mut late)?);
+    let (lz4_pos, lz4_neg) = lz4.as_deref().map(kat::decompress_plan).unwrap_or_default();
+    let (deflate_pos, deflate_neg) = deflate
+        .as_deref()
+        .map(kat::decompress_plan)
+        .unwrap_or_default();
+    all.extend(kat::run_lz4(&dev, &lz4_pos, rounds, &mut late)?);
+    all.extend(kat::run_deflate(&dev, &deflate_pos, rounds, &mut late)?);
+    let quarantined = ctx.quarantined_bytes();
+    drop(dev);
+    drop(ctx);
+    // each negative on a context of its own: its DeviceError latches only that context
+    let mut negative_quarantined = 0u64;
+    let mut negative_contexts = 0u32;
+    for (kind, negatives) in [("lz4", &lz4_neg), ("deflate", &deflate_neg)] {
+        for v in negatives {
+            let fresh = ShimLibrary::load(&artifact, NodeMode::Development)
+                .map_err(|e| format!("load: {e:?}"))
+                .and_then(|lib| {
+                    NativeContext::create(lib, config()).map_err(|e| format!("ctx_create: {e:?}"))
+                })
+                .and_then(|c| match c.open_device(device) {
+                    Ok(d) => Ok((c, d)),
+                    Err(e) => Err(format!("open_device {device}: {e:?}")),
+                });
+            let (c, d) = match fresh {
+                Ok(x) => x,
+                Err(why) => {
+                    all.push(kat::unrun(kind, &v.name, &why));
+                    continue;
+                }
+            };
+            negative_contexts += 1;
+            let one = std::slice::from_ref(v);
+            all.extend(if kind == "lz4" {
+                kat::run_lz4(&d, one, rounds, &mut late)?
+            } else {
+                kat::run_deflate(&d, one, rounds, &mut late)?
+            });
+            negative_quarantined += c.quarantined_bytes();
+        }
     }
     let out = std::io::stdout();
     let mut out = out.lock();
     for o in &all {
         writeln!(out, "{}", serde_json::to_string(o)?)?;
     }
-    let score = kat::score(&all, ctx.quarantined_bytes());
+    let score = kat::score(&all, quarantined);
     let accepted = |kind: &str| -> std::collections::BTreeSet<String> {
         all.iter()
             .filter(|o| o.kind == kind && o.accepted && o.matches && !kat::is_negative(o))
@@ -158,7 +195,9 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         "deflate_levels_accepted": accepted("deflate"),
         "no_data": score.no_data,
         "late_completions": late,
-        "quarantined_bytes": ctx.quarantined_bytes(),
+        "quarantined_bytes": quarantined,
+        "negative_contexts": negative_contexts,
+        "negative_quarantined_bytes": negative_quarantined,
     });
     writeln!(out, "{summary}")?;
     // the pool line: a registration refused after the budget admitted it is a failure; an unreadable budget NO DATA

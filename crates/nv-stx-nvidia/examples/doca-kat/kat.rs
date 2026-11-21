@@ -418,7 +418,14 @@ pub(crate) struct Outcome {
     pub(crate) quiesced: Option<bool>,
     /// No completion for this task within the poll bound: NO DATA, never a refusal or a pass.
     pub(crate) no_data: bool,
+    /// EC encode accepted with a wrong parity: the device's parity fragments as hex (`:` between fragments, each cut
+    /// to [`GOT_HEX_CAP`] bytes), so the record shows which matrix layout the device applied (SEAM-10 S25).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) got_hex: Option<String>,
 }
+
+/// The most bytes of each parity fragment [`Outcome::got_hex`] carries (the CP-012 cases are at most a page).
+pub(crate) const GOT_HEX_CAP: usize = 4096;
 
 fn buf(len: usize) -> Result<Arc<dyn RegistrableMemory>, String> {
     OwnedBuffer::new(len.max(1))
@@ -483,6 +490,7 @@ fn outcome(
         status,
         quiesced,
         no_data: false,
+        got_hex: None,
     };
     Ok(match c {
         Some(Completion::Ok { bytes_out, .. }) if bytes_out == expect => {
@@ -522,6 +530,21 @@ fn refused(kind: &'static str, case: &str, x: NativeError) -> Outcome {
         status: Some(status),
         quiesced: None,
         no_data: false,
+        got_hex: None,
+    }
+}
+
+/// A vector that never ran because its fresh context could not be made: NO DATA, never a refusal or a pass.
+pub(crate) fn unrun(kind: &'static str, case: &str, why: &str) -> Outcome {
+    Outcome {
+        kind,
+        case: case.to_owned(),
+        accepted: false,
+        matches: false,
+        status: Some(format!("not run: {why}")),
+        quiesced: None,
+        no_data: true,
+        got_hex: None,
     }
 }
 
@@ -574,7 +597,7 @@ pub(crate) fn run_ec(
                 parity,
             },
         );
-        let enc = match sub {
+        let mut enc = match sub {
             Err(x) => refused("ec-encode", &c.name, x),
             Ok(_) => {
                 let done = wait(&mut eng, 2 * n as u64, rounds, late)?;
@@ -590,6 +613,21 @@ pub(crate) fn run_ec(
                 })?
             }
         };
+        if enc.accepted && !enc.matches {
+            // the device's parity, for an off-card oracle to test against candidate matrix layouts
+            let mut got = vec![0u8; bs];
+            let mut frags = Vec::with_capacity(m);
+            for i in 0..m {
+                r.read(((k + i) * bs) as u64, &mut got).map_err(e("read"))?;
+                frags.push(
+                    got[..len.min(GOT_HEX_CAP)]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
+            }
+            enc.got_hex = Some(frags.join(":"));
+        }
         let encoded = enc.accepted && enc.matches;
         res.push(enc);
         if !encoded {
@@ -641,6 +679,14 @@ pub(crate) fn run_ec(
         });
     }
     Ok(res)
+}
+
+/// The run order of decompress vectors: every positive first, in file order, then the negatives, in file order,
+/// each of which `main` runs on a context of its own. Row 50s09 (21 Nov 2026): on the card the first truncated
+/// negative completed `DeviceError`, the `Latch` fail-stop policy latched the whole context, and every later vector
+/// (65: 25 LZ4 frame and all 40 DEFLATE, those on a new engine) was refused `FailStopped` without running.
+pub(crate) fn decompress_plan(vectors: &[Lz4Vector]) -> (Vec<Lz4Vector>, Vec<Lz4Vector>) {
+    vectors.iter().cloned().partition(|v| !v.negative)
 }
 
 /// One LZ4 decompress task per vector.
