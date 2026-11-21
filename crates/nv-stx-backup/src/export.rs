@@ -201,6 +201,59 @@ pub const fn part0_payload_max(object_max: usize) -> usize {
     }
 }
 
+/// The kind-12 container's bytes around its body, widest: the smallest header (a manifest names no capability and no
+/// extension TLV), the signed trailer with the longest signature a trailer takes, and the trailing SHA-256.
+const MANIFEST_CONTAINER_MAX: usize = container::HEADER_LEN_MIN
+    + container::TRAILER_FIXED
+    + container::SIGNATURE_MAX
+    + aws_lc_rs::digest::SHA256_OUTPUT_LEN;
+/// An `obj/<n:016x>.xo` path's length (every one is this long).
+const OBJECT_PATH_LEN: usize = "obj/".len() + 16 + ".xo".len();
+/// The widest manifest entry under `object_max`, encoded: the path, the container digest, its size (at most
+/// `object_max`), the longest bucket name, and the widest `part` and `parts`.
+const fn manifest_entry_max(object_max: usize) -> usize {
+    field_len(OBJECT_PATH_LEN)
+        + field_len(aws_lc_rs::digest::SHA256_OUTPUT_LEN)
+        + 1
+        + varint_len(object_max as u64)
+        + field_len(R3_BUCKET_NAME_MAX)
+        + PART_FIELD_MAX
+        + PARTS_FIELD_MAX
+}
+/// The widest manifest body under `object_max` but its entries and bucket list: the export, tenant and namespace IDs,
+/// the header's digest and size (a package object, at most `object_max`), `count`, `payload_bytes` and
+/// `skipped_delete_markers` (u64 each) and the Merkle root.
+const fn manifest_fixed_max(object_max: usize) -> usize {
+    3 * field_len(16)
+        + field_len(aws_lc_rs::digest::SHA256_OUTPUT_LEN)
+        + 1
+        + varint_len(object_max as u64)
+        + 3 * (1 + varint_len(u64::MAX))
+        + field_len(aws_lc_rs::digest::SHA256_OUTPUT_LEN)
+}
+
+/// (S4.18 T5-1b, the SEAM-24 owner's manifest-capacity ruling (a)) The most containers one manifest lists within
+/// `object_max` when its bucket list (`buckets`, each a field) encodes to `bucket_list` bytes: the manifest is a
+/// package object, held to the same bound, so this many entries of the widest form ([`manifest_entry_max`]) beside
+/// the widest fixed fields, the bucket list and the signed container fit, and one more does not. Derived from the
+/// encoder's constants, never a literal; 0 when nothing fits.
+#[must_use]
+pub const fn manifest_capacity_with(object_max: usize, bucket_list: usize) -> usize {
+    let fixed = MANIFEST_CONTAINER_MAX + manifest_fixed_max(object_max) + bucket_list;
+    if fixed > object_max {
+        return 0;
+    }
+    (object_max - fixed) / field_len(manifest_entry_max(object_max))
+}
+
+/// (S4.18 T5-1b, the SEAM-24 owner's manifest-capacity ruling (a)) [`manifest_capacity_with`] of a package of one
+/// bucket of the longest name: the most containers any one-bucket export puts under `object_max` (an export of more
+/// buckets has less, by its bucket list's bytes).
+#[must_use]
+pub const fn manifest_capacity(object_max: usize) -> usize {
+    manifest_capacity_with(object_max, field_len(R3_BUCKET_NAME_MAX))
+}
+
 /// How one object is cut under a bound: its parts, part 0's payload, each later part's (the last may carry less).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {

@@ -951,3 +951,76 @@ fn t51d_cut_parts_holds_every_container_to_the_bound() {
         }
     }
 }
+
+/// The stored kind-12 container of a manifest of `n` entries in the widest form under `object_max` (every field at its
+/// widest value: the longest bucket name, sizes of `object_max`, the widest `part`/`parts`, u64 counts) with the
+/// longest signature a trailer takes.
+fn widest_manifest(n: usize, object_max: usize) -> Vec<u8> {
+    let bucket = "b".repeat(R3_BUCKET_NAME_MAX);
+    let s = scope();
+    let entries = (0..n)
+        .map(|i| ExportManifestEntry {
+            path: object_path(u64::try_from(i).unwrap()),
+            sha256: vec![0xAB; 32],
+            size: u64::try_from(object_max).unwrap(),
+            bucket_name: bucket.clone(),
+            part: PARTS_MAX - 1,
+            parts: PARTS_MAX,
+        })
+        .collect();
+    let body = ExportManifest {
+        export_id: s.export_id.as_bytes().to_vec(),
+        tenant: s.tenant.as_bytes().to_vec(),
+        namespace: s.namespace.as_bytes().to_vec(),
+        header_sha256: vec![0xCD; 32],
+        header_size: u64::try_from(object_max).unwrap(),
+        entries,
+        count: u64::MAX,
+        payload_bytes: u64::MAX,
+        merkle_root: vec![0xEF; 32],
+        buckets: vec![bucket],
+        skipped_delete_markers: u64::MAX,
+    };
+    encode_manifest(
+        &s,
+        body.encode_to_vec(),
+        SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: [0x11; 32],
+            signature: vec![0x30; container::SIGNATURE_MAX],
+        },
+    )
+    .unwrap()
+}
+
+/// S4.18 T5-1b, the SEAM-24 owner's manifest-capacity ruling (a): `manifest_capacity` is derived from the manifest
+/// encoder's constants and exact. Through the encoder itself (the oracle), a manifest of exactly `capacity` entries in
+/// the widest form is stored within the bound and one more entry is over it, at the product's 16 KiB, the 128 KiB
+/// bound, 20,000 bytes and the repository object bound. Pinned for the MINOR-LOG: 114 containers at 16 KiB, 952 at
+/// 128 KiB.
+#[test]
+fn t51b_manifest_capacity_is_derived_and_exact() {
+    for x in [PRODUCT_OBJECT_MAX, OBJECT_MAX_FALLBACK, 20_000, 960 * 1024] {
+        let cap = manifest_capacity(x);
+        assert!(cap > 0, "{x}");
+        let at = widest_manifest(cap, x);
+        assert!(at.len() <= x, "{x}: {cap} entries are {} bytes", at.len());
+        let over = widest_manifest(cap + 1, x);
+        assert!(
+            over.len() > x,
+            "{x}: {} entries are {} bytes",
+            cap + 1,
+            over.len()
+        );
+    }
+    // a longer bucket list leaves fewer entries; a bound the empty manifest does not fit lists none
+    assert!(
+        manifest_capacity_with(PRODUCT_OBJECT_MAX, 10 * field_len(R3_BUCKET_NAME_MAX))
+            < manifest_capacity(PRODUCT_OBJECT_MAX)
+    );
+    assert_eq!(manifest_capacity(256), 0);
+    assert_eq!(
+        (manifest_capacity(16 * 1024), manifest_capacity(128 * 1024)),
+        (114, 952)
+    );
+}

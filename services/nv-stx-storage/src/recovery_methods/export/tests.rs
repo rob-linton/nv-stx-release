@@ -1072,13 +1072,15 @@ fn s418_t51b_deny_4_mib_plus_1_writes_no_object() {
 /// read once through the port by its generation) is exported in parts: the export completes, every stored container
 /// is within the effective bound, the answers fit the session's `max_body` (so the object crossed over several
 /// `ExportRead` answers), the manifest counts two objects, and the reassembled object is byte-equal. Once with a
-/// non-zero `object_max` (128 KiB, the derivation at the widest B4), once with the 0 fallback. (The premise changed by
-/// design: the limit was one package object's payload; it is now the 4 MiB cap, cut into parts. At the product's
-/// 16 KiB bound the manifest of so many containers is over the bound itself:
-/// `s418_t51b_limit_a_4_mib_object_at_16_kib_overflows_the_manifest_bound`. The repository writer's half of the bound
-/// is `exec::repository_write::tests::e2e`'s T5-1b case.)
+/// non-zero `object_max` (128 KiB, the derivation at the widest B4), once with the 0 fallback (128 KiB too). (The
+/// premise changed by design: the limit was one package object's payload; it is now the 4 MiB cap, cut into parts.
+/// The owner's manifest-capacity ruling (d): this ALLOW runs at the 128 KiB bound; at the product's 16 KiB bound a
+/// 4 MiB object's containers are over one manifest's capacity and the export is refused at `BeginExport`
+/// (`s418_t51b_deny_a_4_mib_object_at_16_kib_over_the_manifest_capacity_writes_nothing`), whose ALLOW case is
+/// `s418_t51b_allow_exactly_manifest_capacity_containers_at_16_kib`. The repository writer's half of the bound is
+/// `exec::repository_write::tests::e2e`'s T5-1b case.)
 #[test]
-fn s418_t51b_allow_exactly_4_mib_completes_in_parts() {
+fn s418_t51b_allow_exactly_4_mib_at_the_128_kib_bound_completes_in_parts() {
     for object_max in [wide_object_max(), 0] {
         let effective = xp::effective_object_max(object_max);
         let at: Vec<u8> = (0..xp::OBJECT_PAYLOAD_MAX)
@@ -1660,54 +1662,122 @@ fn s418_t51d_deny_a_bound_part_0_cannot_carry() {
     }
 }
 
-/// A known limit, pinned (reported to the SEAM-24 owner, not fixed here): the manifest is a package object too, held to
-/// the same bound, so at the product's 16 KiB bound a 4 MiB object's ~260 containers make a manifest over the bound.
-/// CP-005 refuses it before its put (`ERR_LIMIT_EXCEEDED`, fail closed): every object container and the header are
-/// within the bound and stored, no manifest is, so no package completes. The oracle is the manifest body the stored
-/// containers give, measured with the container overhead.
+/// The owner's manifest-capacity ruling (c), (d) DENY at the product's 16 KiB bound: a 4 MiB object's containers
+/// (about 260) are over one manifest's capacity (`export::manifest_capacity`, 114 there), so `BeginExport` refuses
+/// the export `ERR_LIMIT_EXCEEDED` before anything is written: no package object, no payload read, the ExportRecord
+/// unchanged (still `Open`, never closed). The oracle for the count is the kernel's own cut of the object.
 #[test]
-fn s418_t51b_limit_a_4_mib_object_at_16_kib_overflows_the_manifest_bound() {
+fn s418_t51b_deny_a_4_mib_object_at_16_kib_over_the_manifest_capacity_writes_nothing() {
     let at = vec![0x5D; xp::OBJECT_PAYLOAD_MAX];
-    let mut port = one_page(
-        vec![(
-            pool_row("photos", "big", &at, PublicVersionKind::Null, 0x71),
-            at.clone(),
-        )],
-        0,
-    );
-    port.object_max = product_object_max();
+    let row = pool_row("photos", "big", &at, PublicVersionKind::Null, 0x71);
     let bound = xp::effective_object_max(product_object_max());
+    let parts = package_parts(&row, &at, bound).unwrap().len();
+    assert!(parts > xp::manifest_capacity(bound), "{parts} parts");
+    let mut port = one_page(vec![(row, at)], 0);
+    port.object_max = product_object_max();
     let (m, _) = methods(port);
     assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
-    let stored = m.port.stored.lock().unwrap().clone();
-    let root = binding();
-    assert!(!stored.contains_key(&root.bucket_key(xp::MANIFEST_PATH)));
-    assert!(stored.contains_key(&root.bucket_key(xp::HEADER_PATH)));
-    assert!(stored.values().all(|v| v.len() <= bound));
-    let entries: Vec<xp::PackageEntry> = (0..stored.len() as u64 - 1)
-        .map(|n| {
-            let raw = &stored[&root.bucket_key(&xp::object_path(n))];
-            let o = xp::decode_object(raw).unwrap();
-            xp::PackageEntry {
-                bucket_name: "photos".into(),
-                size: raw.len() as u64,
-                sha256: xp::sha256(raw),
-                part: o.part,
-                parts: o.parts,
-            }
-        })
-        .collect();
-    let body = xp::manifest_body_of(
-        &package_scope(),
-        &stored[&root.bucket_key(xp::HEADER_PATH)],
-        &entries,
-        xp::OBJECT_PAYLOAD_MAX as u64,
-    )
-    .unwrap();
+    assert_nothing_written_record_unchanged(&m);
+}
+
+/// Nothing stored, no payload read, no close, and the ExportRecord still `Open` (the ruling: unchanged).
+fn assert_nothing_written_record_unchanged(m: &ExportMethods<Port>) {
     assert!(
-        body.encoded_len() + xp::CONTAINER_OVERHEAD > bound,
-        "a manifest of {} containers is {} bytes",
-        entries.len(),
-        body.encoded_len()
+        m.port.stored.lock().unwrap().is_empty(),
+        "a package object was written"
     );
+    assert!(
+        m.port.pool_reads.lock().unwrap().is_empty(),
+        "a payload was read"
+    );
+    assert!(
+        m.port.closed.lock().unwrap().is_empty(),
+        "the export was closed"
+    );
+    assert_eq!(
+        m.port.record.lock().unwrap().as_ref().map(|r| r.state),
+        Some(ExportState::Open as i32)
+    );
+}
+
+/// A product-bound port over one page of `inline` one-container inline objects and one 40,000-byte pool object
+/// (three containers at 16 KiB), all in bucket `photos`; and its container count by the kernel's own cut.
+fn capacity_port(inline: usize) -> (Port, usize) {
+    let bound = xp::effective_object_max(product_object_max());
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 229) as u8).collect();
+    let pool = pool_row("photos", "big", &big, PublicVersionKind::Null, 0x74);
+    let mut rows: Vec<(ExportedObject, Vec<u8>)> = (0..inline)
+        .map(|i| (row("photos", &format!("k{i:04}"), b"tiny"), Vec::new()))
+        .collect();
+    let containers = inline + package_parts(&pool, &big, bound).unwrap().len();
+    rows.push((pool, big));
+    let mut port = one_page(rows, 0);
+    port.object_max = product_object_max();
+    (port, containers)
+}
+
+/// The owner's manifest-capacity ruling (c) DENY at the product's 16 KiB bound: an export of exactly capacity + 1
+/// containers (one-container inline objects and a three-part pool object, one bucket) is refused at `BeginExport`
+/// `ERR_LIMIT_EXCEEDED`: 0 objects written, no payload read, the ExportRecord unchanged.
+#[test]
+fn s418_t51b_deny_manifest_capacity_plus_1_containers_at_16_kib() {
+    let cap = xp::manifest_capacity(xp::effective_object_max(product_object_max()));
+    let (port, containers) = capacity_port(cap + 1 - 3);
+    assert_eq!(containers, cap + 1);
+    let (m, _) = methods(port);
+    assert_eq!(cp005(&m), Err("ERR_LIMIT_EXCEEDED"));
+    assert_nothing_written_record_unchanged(&m);
+}
+
+/// The owner's manifest-capacity ruling (c), (d) ALLOW at the product's 16 KiB bound: an export of exactly capacity
+/// containers exports, its manifest fits the bound, the kernel closes it `Completed`, and the stored package verifies
+/// and imports byte-equal through the chain.
+#[test]
+fn s418_t51b_allow_exactly_manifest_capacity_containers_at_16_kib() {
+    let bound = xp::effective_object_max(product_object_max());
+    let cap = xp::manifest_capacity(bound);
+    let (port, containers) = capacity_port(cap - 3);
+    assert_eq!(containers, cap);
+    let (m, cert) = methods(port);
+    cp005(&m).unwrap();
+    let stored = m.port.stored.lock().unwrap().clone();
+    assert_eq!(
+        stored.len(),
+        cap + 2,
+        "every container, the header and the manifest"
+    );
+    assert!(stored.values().all(|v| v.len() <= bound));
+    let (manifest, objects) = stored_package(&m, &cert);
+    assert_eq!(manifest.entries.len(), cap);
+    assert_eq!(manifest.count as usize, cap - 2);
+    assert_eq!(objects.last().unwrap().1.len(), 40_000);
+    assert!(objects[..cap - 3].iter().all(|(_, p)| p == b"tiny"));
+    assert!(matches!(
+        m.port.closed.lock().unwrap().as_slice(),
+        [ExportOutcome::Completed { .. }]
+    ));
+}
+
+/// The owner's manifest-capacity ruling (e), the late-failure guard kept: a manifest whose put fails (the store refuses
+/// it) ends the export `Failed` with that code, and no manifest is stored.
+#[test]
+fn s418_t51b_deny_a_manifest_put_failure_ends_the_export_failed() {
+    let mut port = Port::new();
+    port.fail_put = Some((xp::MANIFEST_PATH.to_owned(), md_unavailable()));
+    let (m, _) = methods(port);
+    assert_eq!(cp005(&m), Err("MD_AUTHORITY_UNAVAILABLE"));
+    assert!(
+        !m.port
+            .stored
+            .lock()
+            .unwrap()
+            .contains_key(&binding().bucket_key(xp::MANIFEST_PATH))
+    );
+    assert_eq!(
+        m.port.closed.lock().unwrap().clone(),
+        [ExportOutcome::Failed {
+            code: "MD_AUTHORITY_UNAVAILABLE".into()
+        }]
+    );
+    assert!(m.exports.get(&export()).is_none());
 }

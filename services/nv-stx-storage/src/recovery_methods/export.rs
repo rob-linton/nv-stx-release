@@ -13,6 +13,9 @@
 //!   size pass (CP-019 `export_oversize`, at the export's snapshot): any current object over
 //!   `export::OBJECT_PAYLOAD_MAX` (4 MiB, CP-019's export page bound) refuses the whole export `ERR_LIMIT_EXCEEDED`
 //!   before any package object is written, naming only the count and the limit (never a key), and closes it `Failed`.
+//!   Last (the owner's manifest-capacity ruling, 22 November 2026) the containers the export will put, counted over its
+//!   pages with the kernel's own cut, must fit one manifest under the bound (`export::manifest_capacity_with`), else
+//!   `ERR_LIMIT_EXCEEDED` naming the container count and the limit, nothing written and the ExportRecord unchanged.
 //! - **`ExportRead`**: one page of the export's logical objects at its snapshot (CP-019 `export_page`), each converted
 //!   to the package's [`ExportObject`] bodies (one whole object, or (T5-1b) part 0 with the meta and frames-only parts,
 //!   each stored container at most the snapshotted bound, [`package_parts`]): bucket name, key, version ID (`null`, or
@@ -465,6 +468,12 @@ pub(crate) fn is_repository_or_package_key(key: &[u8]) -> bool {
     })
 }
 
+/// Whether `o` is exported: in the export's own destination bucket, backup repositories and export packages are not
+/// (the bucket may also hold namespace data beside a `<prefix>/` destination).
+fn is_exported(b: &ExportBinding, o: &ExportedObject) -> bool {
+    !(o.bucket_name.as_slice() == b.bucket().as_bytes() && is_repository_or_package_key(&o.key))
+}
+
 /// The page and the containers of it already answered that a cursor names (the empty cursor is the start).
 fn cursor_of(cursor: &[u8]) -> Result<(usize, usize), ErrorCode> {
     if cursor.is_empty() {
@@ -545,7 +554,22 @@ impl<P: ExportPort> ExportMethods<P> {
             self.abandon(export, &b, err::ERR_LIMIT_EXCEEDED);
             return Err(err::ERR_LIMIT_EXCEEDED);
         }
-        tracing::info!(export = %export.to_text(), "recovery: an export begins");
+        // SEAM-24 INV-BAK-20: (S4.18 T5-1b, the owner's manifest-capacity ruling (a)-(c), 22 November 2026) the manifest
+        // is a package object held to the same bound: the containers this export will put, counted at its snapshot with
+        // the kernel's own cut, must fit one manifest, else the export is refused before anything is written, naming the
+        // count and the limit (never a key); the ExportRecord is left as it is (the ruling: unchanged)
+        let (containers, capacity) = self.containers(&b, export, effective)?;
+        if containers > capacity {
+            tracing::warn!(
+                export = %export.to_text(),
+                containers,
+                limit_containers = capacity,
+                object_max_bytes = effective,
+                "recovery: an export's containers do not fit one manifest under the object bound; refused before any object is written"
+            );
+            return Err(err::ERR_LIMIT_EXCEEDED);
+        }
+        tracing::info!(export = %export.to_text(), containers, "recovery: an export begins");
         Ok(ExportTicket {
             export_id: export.as_bytes().to_vec(),
             tenant: b.scope.tenant.as_bytes().to_vec(),
@@ -582,14 +606,8 @@ impl<P: ExportPort> ExportMethods<P> {
             .page(&b, export, start.as_deref(), limit, PAGE_BYTES)?;
         // in the destination bucket, only backup repositories and export packages are skipped: the bucket may also
         // hold namespace data beside a `<prefix>/` destination
-        let exported: Vec<&ExportedObject> = rows
-            .objects
-            .iter()
-            .filter(|o| {
-                !(o.bucket_name.as_slice() == b.bucket().as_bytes()
-                    && is_repository_or_package_key(&o.key))
-            })
-            .collect();
+        let exported: Vec<&ExportedObject> =
+            rows.objects.iter().filter(|o| is_exported(&b, o)).collect();
         let bound = Self::bound(&b)?;
         let max = u64::try_from(xp::OBJECT_PAYLOAD_MAX).map_err(|_| err::ERR_INTERNAL)?;
         // SEAM-24 INV-BAK-20: (the owner's follow-up (1), defence in depth) a page meeting an object over the limit is
@@ -695,6 +713,55 @@ impl<P: ExportPort> ExportMethods<P> {
             skipped_delete_markers: rows.skipped_delete_markers,
         }
         .encode_to_vec())
+    }
+
+    /// (S4.18 T5-1b, the owner's manifest-capacity ruling (b)) The containers `export` will put under `bound`, counted
+    /// over its pages at the snapshot with the kernel's own cut (`export::part_count` of each object's meta, as
+    /// `ExportRead` cuts it), and the manifest capacity for the buckets met (`export::manifest_capacity_with`, at least
+    /// one bucket of the longest name). The count stops once over the capacity (the capacity only shrinks as buckets
+    /// are met). Reads no payload.
+    ///
+    /// # Errors
+    /// The page's code (`ERR_SNAPSHOT_EXPIRED` for a fenced lease); `ERR_FEATURE_PLANNED` for an object the export
+    /// cannot carry; `ERR_LIMIT_EXCEEDED` for an object the bound cannot cut.
+    fn containers(
+        &self,
+        b: &ExportBinding,
+        export: ExportId,
+        bound: usize,
+    ) -> Result<(u64, u64), ErrorCode> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut buckets = std::collections::BTreeSet::new();
+        let mut bucket_list = 0usize;
+        let mut containers = 0u64;
+        loop {
+            let rows = self
+                .port
+                .page(b, export, after.as_deref(), PAGE_OBJECTS, PAGE_BYTES)?;
+            for o in rows.objects.iter().filter(|o| is_exported(b, o)) {
+                // an object over the per-object cap is the size pass's refusal (and, defence in depth, the page's)
+                if usize::try_from(o.version.logical_length)
+                    .map_or(true, |n| n > xp::OBJECT_PAYLOAD_MAX)
+                {
+                    continue;
+                }
+                let parts =
+                    xp::part_count(&object_meta(o)?, bound).ok_or(err::ERR_LIMIT_EXCEEDED)?;
+                containers = containers.saturating_add(u64::from(parts));
+                if buckets.insert(o.bucket_name.clone()) {
+                    bucket_list += xp::field_len(o.bucket_name.len());
+                }
+            }
+            let capacity = xp::manifest_capacity_with(
+                bound,
+                bucket_list.max(xp::field_len(xp::R3_BUCKET_NAME_MAX)),
+            );
+            let capacity = u64::try_from(capacity).map_err(|_| err::ERR_INTERNAL)?;
+            if containers > capacity || rows.next.is_none() {
+                return Ok((containers, capacity));
+            }
+            after = rows.next;
+        }
     }
 
     /// The effective package object bound `b`'s `BeginExport` answered (its snapshot); `ERR_FAILED_PREREQUISITE`

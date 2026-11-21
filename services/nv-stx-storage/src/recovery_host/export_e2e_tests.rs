@@ -394,8 +394,9 @@ fn s418_t51_e2e_the_owners_export_runs_on_cp005_and_its_package_verifies() {
 }
 
 /// S4.18 T5-1b (T5-1d folded, the SEAM-24 owner's ruling (f)) ALLOW over the REAL session socket: a pool object of
-/// exactly the 4 MiB cap (at the widest B4's 128 KiB bound; at a product host's 16 KiB the manifest of so many parts is
-/// over the bound itself, `export::tests::s418_t51b_limit_a_4_mib_object_at_16_kib_overflows_the_manifest_bound`)
+/// exactly the 4 MiB cap (at the widest B4's 128 KiB bound; at a product host's 16 KiB so many parts are over one
+/// manifest's capacity and `BeginExport` refuses the export,
+/// `export::tests::s418_t51b_deny_a_4_mib_object_at_16_kib_over_the_manifest_capacity_writes_nothing`)
 /// crosses CP-005's `nvpv` session in parts over several `ExportRead` answers, each within the session's `max_body`
 /// (256 KiB; an answer over it would be the channel's `ERR_LIMIT_EXCEEDED`), and every put of a part too; the export
 /// completes with one object and its bytes, every stored container is within the bound, and an importer's chain over
