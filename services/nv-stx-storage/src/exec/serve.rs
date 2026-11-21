@@ -59,7 +59,7 @@ use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, ReadScopes, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
-    complete_upload, complete_upload_gated, create_upload,
+    complete_upload_gated_held, complete_upload_held, create_upload_held,
 };
 use nv_stx_object_io::pipeline::put::{StripeMode, StripePlan};
 use nv_stx_object_io::pipeline::reclaim::version_root;
@@ -112,6 +112,8 @@ mod scrub;
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
 mod repository_read;
+// (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
+mod recovery;
 
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
@@ -7439,6 +7441,31 @@ impl<S: ExecSource> SessionExec<S> {
 }
 
 impl<S: ExecSource> SessionExec<S> {
+    /// S4.6 slice 3, the holder's own PUT, and S5.12 step 2b, its multipart Create, part and Complete (SEAM-06 §3.9):
+    /// opens the token admission matched with the capability's io fingerprint (`a.lock`, the only thing that may be
+    /// opened) against the admitted context's namespace, bucket and exact key, and sets `a.writer`, the holding the step
+    /// then runs under (`Guard::WriterLockHeld`). No proof: nothing, the step runs token-less. `Err` is the answer: the
+    /// one `LK_TOKEN_INVALID` whichever open step failed (INV-LK-17), and `ERR_INTERNAL` on a storage with no admitted
+    /// cluster.
+    fn open_writer(&self, a: &mut Admitted) -> Result<(), Box<proto::ResponseEnvelope>> {
+        let Some(proof) = a.lock.take() else {
+            return Ok(());
+        };
+        let Some(cluster) = self.host.cluster else {
+            tracing::error!("exec: a locked step on a storage with no admitted cluster");
+            return Err(Box::new(code(RpcStatus::Internal, err::ERR_INTERNAL)));
+        };
+        let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
+            self.host.source.token_root();
+        let Some(writer) = super::writer_lock::open_put_lock(&proof, &a.ctx, cluster, ring) else {
+            // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
+            let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
+            return Err(Box::new(failure(engine_status(&e), &e)));
+        };
+        a.writer = Some(writer);
+        Ok(())
+    }
+
     /// PILOT multipart: the unary CreateMultipartUpload or AbortMultipartUpload, one object-io transaction each under a
     /// fresh storage-minted `CommitId` (the marker's reconcile identity; no reconcile in the pilot).
     fn upload(
@@ -7493,7 +7520,13 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let md = self.host.meta.authority();
         let done = match op {
-            UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
+            // S5.12 step 2b: the holder's Create (a.writer, its opened token) declares WriterLockHeld and pins its
+            // holding; None is the token-less Create, unchanged
+            UploadOp::Create => {
+                self.host
+                    .rt
+                    .block_on(create_upload_held(md, &req, a.writer.as_ref()))
+            }
             UploadOp::Abort => abort_commit(
                 md,
                 &self.host.rt,
@@ -7606,10 +7639,12 @@ impl<S: ExecSource> SessionExec<S> {
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
         // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
+        // S5.12 step 2b: so is the lock holder's Complete (its WriterLockHeld guard and held pin are read only in the
+        // two-sync C7 transaction; the one-sync publication carries no token), as a held PUT is never early
         if super::complete_sync::may_try_one_sync(
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
-            expected_head.is_some() || t.if_none_match_any,
+            expected_head.is_some() || t.if_none_match_any || a.writer.is_some(),
         ) && resolved.is_none()
         {
             let tmpl = CompleteRequest {
@@ -7707,14 +7742,17 @@ impl<S: ExecSource> SessionExec<S> {
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
+        // S5.12 step 2b (SEAM-06 §3.9 rows 7-9): the holder's Complete (its opened token) declares WriterLockHeld and
+        // requires the upload's held pin to be this holding; None is the token-less Complete, unchanged
+        let writer = a.writer.as_ref();
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
             super::spans::collect(|| match resolved.as_ref().or(host.pre_publish.as_ref()) {
                 None => host
                     .rt
-                    .block_on(complete_upload(host.meta.authority(), &req)),
-                Some(g) => gated_complete(host, g, &req),
+                    .block_on(complete_upload_held(host.meta.authority(), &req, writer)),
+                Some(g) => gated_complete(host, g, &req, writer),
             })
         })
         .map(super::spans::fold_back);
@@ -8362,6 +8400,7 @@ fn gated_complete<S: ExecSource>(
     host: &ExecHost<S>,
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
+    writer: Option<&nv_stx_object_io::pipeline::publication::HeldWriter>,
 ) -> Result<CompleteOutcome, NvStxError> {
     // S3.7 task 4b: the gate's refusal also goes to the S1 writer as ext.hook.denied, never changing it
     let audit = host
@@ -8369,8 +8408,12 @@ fn gated_complete<S: ExecSource>(
         .as_deref()
         .map(|s| s as &dyn super::hook_denied::DenialSink);
     complete_gated_audited(audit, g, req, |req, gate| {
-        host.rt
-            .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+        host.rt.block_on(complete_upload_gated_held(
+            host.meta.authority(),
+            req,
+            writer,
+            gate,
+        ))
     })
 }
 
@@ -8871,21 +8914,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // S4.6 slice 3: the holder's own PUT. admit matched the token with the capability's io fingerprint, so
                 // only that proof is opened here, before Accepted; the publication is then guarded by this exact lock
-                if let Some(proof) = admitted.lock.take() {
-                    let Some(cluster) = self.host.cluster else {
-                        tracing::error!("exec: a locked PUT on a storage with no admitted cluster");
-                        return code(RpcStatus::Internal, err::ERR_INTERNAL);
-                    };
-                    let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
-                        self.host.source.token_root();
-                    let Some(writer) =
-                        super::writer_lock::open_put_lock(&proof, &admitted.ctx, cluster, ring)
-                    else {
-                        // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
-                        let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
-                        return failure(engine_status(&e), &e);
-                    };
-                    admitted.writer = Some(writer);
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
                 }
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
@@ -8976,6 +9006,11 @@ impl<S: ExecSource> SessionExec<S> {
             ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
+                // S5.12 step 2b (SEAM-06 §3.9): the holder's part, opened as a PUT's token before Accepted; its part
+                // commit then checks this exact holding (object-io `staged.writer`)
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
                 self.put(admitted, scope, 0, io, Default::default())
             }
@@ -8987,6 +9022,11 @@ impl<S: ExecSource> SessionExec<S> {
                     op,
                 },
             ) => {
+                // S5.12 step 2b (SEAM-06 §3.9): the holder's Create, opened as a PUT's token before anything is stored
+                // (an Abort presents none: nv-stx-rpc refuses one there)
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
                 // S2.7 3e (review M1, the XO's fail-closed ruling): on a resolving host, a CreateMultipartUpload on a
                 // bucket whose put.admit binding runs is refused before the upload is stored (nothing minted here,
                 // nothing written), as is one whose plan refuses or whose records cannot be read: no hook covers the
@@ -9020,16 +9060,25 @@ impl<S: ExecSource> SessionExec<S> {
                     upload_id,
                     expected_head,
                 },
-            ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(
+            ) => {
+                let parts = match collect_parts(t, io) {
+                    Ok(parts) => parts,
+                    Err((status, c)) => return code(status, c),
+                };
+                // S5.12 step 2b (SEAM-06 §3.9 rows 7-9): the holder's Complete, opened as a PUT's token once its part
+                // list is in, before anything is assembled; its publication then requires this exact holding and the
+                // upload's held pin
+                if let Err(answer) = self.open_writer(&mut admitted) {
+                    return *answer;
+                }
+                self.complete(
                     &admitted,
                     t,
                     &parts,
                     (generation, upload_id, expected_head),
                     io,
-                ),
-                Err((status, c)) => code(status, c),
-            },
+                )
+            }
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
     }

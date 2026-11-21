@@ -55,7 +55,7 @@ pub struct BucketLimitsDocument {
 }
 
 /// A tri-state record form's shape: tag 1 or 2 alone, or tag 3 and eight value bytes.
-fn tagged_form(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
+pub(super) fn tagged_form(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
     match b {
         [1 | 2] => Ok(()),
         [3, rest @ ..] if rest.len() == 8 => Ok(()),

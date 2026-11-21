@@ -24,6 +24,14 @@
 //! - **Path.** Absolute, at most [`MAX_PATH_BYTES`] bytes, no `.` or `..` component and no NUL. Containment under the
 //!   installed release (no symlink escape) is the consumer's check, on the real file system.
 //! - **Bounded.** A document is at most [`MAX_BYTES`] bytes; a longer one is refused before it is parsed.
+//! - **RDMA claims** (S4.13 task 5, WP-D3-13; SEAM-26 §3.8, SEAM-09 `RdmaDeviceReport.ownership`). The optional
+//!   `rdma_claims` lists, from the agent's ownership registry at the launch, every `network-function` record whose
+//!   `Use` nv-stx holds (owned by nv-stx, or delegated to it): at most [`MAX_RDMA_CLAIMS`] closed objects
+//!   `{"selector":"fn/<bdf>","kind":"network-function","owner":3,"generation":1,"delegation":[<id>,<version>]|null}`.
+//!   `selector` is a canonical SEAM-26 §3.2 `fn/` selector, each at most once; `owner` a §3.2 owner ordinal
+//!   (`1..=0xFFFE`); `generation`, the delegation id and its version at least 1; `delegation` is null exactly when
+//!   nv-stx is the owner. Absent means no claim, and a document without it is the document of before (it is never
+//!   written empty). CP-015 opens a device context only on a claim for that device's function.
 //!
 //! This module is pure: it parses and renders bytes. Writing (temp, `fsync`, rename, 0440) is the agent's; opening
 //! and the file-trust check (`fstat` of the open descriptor) are storage's.
@@ -32,6 +40,10 @@ use std::path::{Component, Path};
 use std::str::FromStr;
 
 use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::NodeId;
+use nv_stx_types::platform::{
+    DelegationId, OwnerId, PlatformResourceKind, ResourceId, ResourceOwnerRef, Selector,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The document's `schema`.
@@ -52,6 +64,8 @@ pub const SHIM_NAME: &str = "nvidia-shim";
 pub const SHIM_LIBRARY: &str = "lib/libnvstx_nvidia_shim.so.1";
 /// The vendor-pins manifest the release ships, relative to the release directory (R-S413-2a).
 pub const VENDOR_PINS: &str = "share/nvidia-shim/vendor-pins.toml";
+/// The most `rdma_claims` entries (SEAM-26 §3.5 bounds a record's delegations to 16; a card has fewer functions).
+pub const MAX_RDMA_CLAIMS: usize = 16;
 
 /// A SHA-256 in the document's one digest form, `"sha256:"` + 64 lowercase hex digits (module docs).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +133,98 @@ pub struct NativeShim {
     pub vendor_pins_digest: Sha256Text,
 }
 
+/// A claim's resource kind: closed, `network-function` only (CP-015's device-context open, SEAM-26 §3.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaimKind {
+    /// One PF or VF, `fn/<bdf>`.
+    NetworkFunction,
+}
+
+/// One `rdma_claims` entry: a SEAM-26 §3.2 `ResourceOwnerRef` on this node, of a function nv-stx may `Use` (module
+/// docs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RdmaClaim {
+    /// `fn/<bdf>`, canonical (SEAM-26 §3.2).
+    pub selector: String,
+    /// The record's kind.
+    pub kind: ClaimKind,
+    /// The record's owner ordinal at the launch.
+    pub owner: u64,
+    /// The record's generation at the launch.
+    pub generation: u64,
+    /// `[id, version]` of the delegation nv-stx holds; null when nv-stx owns the function. Required (null or a pair).
+    #[serde(deserialize_with = "nullable")]
+    pub delegation: Option<[u32; 2]>,
+}
+
+/// A claim's checked kind, selector, owner and delegation.
+type ClaimFields = (
+    PlatformResourceKind,
+    Selector,
+    OwnerId,
+    Option<(DelegationId, u32)>,
+);
+
+/// A required member whose value may be null.
+fn nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u32; 2]>, D::Error> {
+    Option::<[u32; 2]>::deserialize(d)
+}
+
+impl RdmaClaim {
+    /// The claim of `r` (its node is the reader's own and is not written).
+    #[must_use]
+    pub fn of(r: &ResourceOwnerRef) -> Self {
+        Self {
+            selector: r.resource.selector.as_str().to_owned(),
+            kind: ClaimKind::NetworkFunction,
+            owner: u64::from(r.owner.get()),
+            generation: r.generation,
+            delegation: r.delegation.map(|(id, v)| [id.0, v]),
+        }
+    }
+
+    /// The claim as a SEAM-26 §3.2 `ResourceOwnerRef` on `node`.
+    ///
+    /// # Errors
+    /// [`DocumentError::Claim`] for what [`AdmittedNative::check`] refuses in a claim.
+    pub fn owner_ref(&self, node: NodeId) -> Result<ResourceOwnerRef, DocumentError> {
+        let (kind, selector, owner, delegation) = self.fields()?;
+        Ok(ResourceOwnerRef {
+            kind,
+            resource: ResourceId { node, selector },
+            owner,
+            generation: self.generation,
+            delegation,
+        })
+    }
+
+    /// The claim's checked fields (module docs).
+    fn fields(&self) -> Result<ClaimFields, DocumentError> {
+        let kind = match self.kind {
+            ClaimKind::NetworkFunction => PlatformResourceKind::NetworkFunction,
+        };
+        let selector = Selector::parse(&self.selector).map_err(|_| DocumentError::Claim)?;
+        if !kind.admits(&selector) {
+            return Err(DocumentError::Claim);
+        }
+        let owner = u16::try_from(self.owner)
+            .ok()
+            .and_then(|o| OwnerId::new(o).ok())
+            .ok_or(DocumentError::Claim)?;
+        let delegation = match self.delegation {
+            None => None,
+            Some([id, version]) if id >= 1 && version >= 1 => Some((DelegationId(id), version)),
+            Some(_) => return Err(DocumentError::Claim),
+        };
+        if self.generation == 0 {
+            return Err(DocumentError::Claim);
+        }
+        Ok((kind, selector, owner, delegation))
+    }
+}
+
 /// The document (module docs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +237,9 @@ pub struct AdmittedNative {
     pub config_generation: u64,
     /// The release's facts.
     pub native_shim: NativeShim,
+    /// The functions nv-stx may `Use` (module docs, "RDMA claims"); absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdma_claims: Vec<RdmaClaim>,
 }
 
 /// Why a document is refused. No variant carries document bytes.
@@ -149,6 +258,9 @@ pub enum DocumentError {
     Digest,
     /// `native_shim.path` is not absolute, is too long, or holds a `.`/`..` component or a NUL.
     Path,
+    /// `rdma_claims` holds more than [`MAX_RDMA_CLAIMS`] entries, a repeated selector, or an entry whose selector is no
+    /// canonical `fn/` selector, whose owner is no §3.2 ordinal, or whose generation, delegation id or version is 0.
+    Claim,
 }
 
 impl std::fmt::Display for DocumentError {
@@ -160,6 +272,9 @@ impl std::fmt::Display for DocumentError {
             Self::Generation => "config_generation is 0",
             Self::Digest => "a digest is not \"sha256:\" + 64 lowercase hex digits",
             Self::Path => "native_shim.path is not a plain absolute path",
+            Self::Claim => {
+                "an rdma_claims entry is not a canonical, bounded network-function claim"
+            }
         })
     }
 }
@@ -191,13 +306,32 @@ impl AdmittedNative {
             selected,
             config_generation,
             native_shim,
+            rdma_claims: Vec::new(),
         }
+    }
+
+    /// The document with `claims` as its `rdma_claims` (each a `ResourceOwnerRef` on this node).
+    #[must_use]
+    pub fn with_rdma_claims<'a>(
+        mut self,
+        claims: impl IntoIterator<Item = &'a ResourceOwnerRef>,
+    ) -> Self {
+        self.rdma_claims = claims.into_iter().map(RdmaClaim::of).collect();
+        self
+    }
+
+    /// The claims as `ResourceOwnerRef`s on `node` (the reader's own node), after [`Self::check`].
+    ///
+    /// # Errors
+    /// [`DocumentError::Claim`].
+    pub fn rdma_owner_refs(&self, node: NodeId) -> Result<Vec<ResourceOwnerRef>, DocumentError> {
+        self.rdma_claims.iter().map(|c| c.owner_ref(node)).collect()
     }
 
     /// The rules serde does not express (module docs).
     ///
     /// # Errors
-    /// [`DocumentError::Schema`], [`DocumentError::Generation`], [`DocumentError::Path`].
+    /// [`DocumentError::Schema`], [`DocumentError::Generation`], [`DocumentError::Path`], [`DocumentError::Claim`].
     pub fn check(&self) -> Result<(), DocumentError> {
         if self.schema != SCHEMA {
             return Err(DocumentError::Schema);
@@ -207,6 +341,16 @@ impl AdmittedNative {
         }
         if !plain_absolute(&self.native_shim.path) {
             return Err(DocumentError::Path);
+        }
+        if self.rdma_claims.len() > MAX_RDMA_CLAIMS {
+            return Err(DocumentError::Claim);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for c in &self.rdma_claims {
+            c.fields()?;
+            if !seen.insert(c.selector.as_str()) {
+                return Err(DocumentError::Claim);
+            }
         }
         Ok(())
     }
@@ -385,5 +529,139 @@ mod tests {
         let mut d = parse(&bytes(&doc())).unwrap();
         d.config_generation = 0;
         assert_eq!(d.encode(), Err(DocumentError::Generation));
+    }
+
+    fn claim(bdf: &str) -> Value {
+        json!({"selector": format!("fn/{bdf}"), "kind": "network-function", "owner": 3, "generation": 1,
+               "delegation": [2, 1]})
+    }
+
+    fn node() -> NodeId {
+        NodeId::from_bytes([7; 16]).unwrap()
+    }
+
+    /// ALLOW (S4.13 task 5): a document without `rdma_claims` parses with none and encodes byte for byte as before (no
+    /// member written); one with claims round-trips, an owner's claim with a null delegation included, and each claim
+    /// is the `ResourceOwnerRef` it was made from.
+    #[test]
+    fn s413_rdma_claims_round_trip_and_are_optional() {
+        let old = bytes(&doc());
+        let d = parse(&old).unwrap();
+        assert!(d.rdma_claims.is_empty());
+        let encoded: Value = serde_json::from_slice(&d.encode().unwrap()).unwrap();
+        assert_eq!(
+            encoded,
+            doc(),
+            "an old document is unchanged, member for member"
+        );
+        assert!(
+            !String::from_utf8(d.encode().unwrap())
+                .unwrap()
+                .contains("rdma_claims")
+        );
+        let mut v = doc();
+        let mut owned = claim("0000:03:00.1");
+        owned["owner"] = json!(1);
+        owned["delegation"] = Value::Null;
+        v["rdma_claims"] = json!([claim("0000:03:00.0"), owned]);
+        let d = parse(&bytes(&v)).unwrap();
+        assert_eq!(parse(&d.encode().unwrap()).unwrap(), d);
+        let refs = d.rdma_owner_refs(node()).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].kind, PlatformResourceKind::NetworkFunction);
+        assert_eq!(refs[0].resource.node, node());
+        assert_eq!(refs[0].resource.selector.as_str(), "fn/0000:03:00.0");
+        assert_eq!(refs[0].owner, OwnerId::PLATFORM_OS);
+        assert_eq!(
+            (refs[0].generation, refs[0].delegation),
+            (1, Some((DelegationId(2), 1)))
+        );
+        assert_eq!((refs[1].owner, refs[1].delegation), (OwnerId::NV_STX, None));
+        let again = AdmittedNative::new(d.selected, d.config_generation, d.native_shim.clone())
+            .with_rdma_claims(&refs);
+        assert_eq!(again, d, "a claim is the reference it was made from");
+        // sixteen claims still fit the document bound
+        let mut v = doc();
+        v["rdma_claims"] = Value::Array(
+            (0..16)
+                .map(|i| claim(&format!("0000:{i:02x}:00.0")))
+                .collect(),
+        );
+        assert_eq!(
+            parse(&bytes(&v)).unwrap().rdma_claims.len(),
+            MAX_RDMA_CLAIMS
+        );
+    }
+
+    /// DENY (S4.13 task 5): an unknown or missing member inside a claim, another kind, a selector that is not a
+    /// canonical `fn/` selector (a device name, upper-case hex, a queue selector), an owner that is no §3.2 ordinal, a
+    /// generation, delegation id or version of 0, a repeated selector and more than sixteen claims are refused.
+    #[test]
+    fn s413_every_rdma_claim_refusal() {
+        type Edit = fn(&mut Value);
+        let malformed: [(&str, Edit); 5] = [
+            ("unknown claim member", |c| c["rights"] = json!("use")),
+            ("missing delegation", |c| {
+                c.as_object_mut().unwrap().remove("delegation");
+            }),
+            ("other kind", |c| c["kind"] = json!("queue-allocation")),
+            ("delegation shape", |c| c["delegation"] = json!([1])),
+            ("owner type", |c| c["owner"] = json!("3")),
+        ];
+        for (what, edit) in malformed {
+            let mut c = claim("0000:03:00.0");
+            edit(&mut c);
+            let mut v = doc();
+            v["rdma_claims"] = json!([c]);
+            assert_eq!(parse(&bytes(&v)), Err(DocumentError::Malformed), "{what}");
+        }
+        let refused: [(&str, Edit); 9] = [
+            ("device name", |c| c["selector"] = json!("mlx5_0")),
+            ("upper hex", |c| c["selector"] = json!("fn/0000:0A:00.0")),
+            ("queue selector", |c| {
+                c["selector"] = json!("q/fn/0000:03:00.0/rdma")
+            }),
+            ("owner 0", |c| c["owner"] = json!(0)),
+            ("owner ffff", |c| c["owner"] = json!(0xFFFF)),
+            ("owner wide", |c| c["owner"] = json!(0x1_0003)),
+            ("generation 0", |c| c["generation"] = json!(0)),
+            ("delegation id 0", |c| c["delegation"] = json!([0, 1])),
+            ("delegation version 0", |c| c["delegation"] = json!([1, 0])),
+        ];
+        for (what, edit) in refused {
+            let mut c = claim("0000:03:00.0");
+            edit(&mut c);
+            let mut v = doc();
+            v["rdma_claims"] = json!([c]);
+            assert_eq!(parse(&bytes(&v)), Err(DocumentError::Claim), "{what}");
+        }
+        let mut v = doc();
+        v["rdma_claims"] = json!([claim("0000:03:00.0"), claim("0000:03:00.0")]);
+        assert_eq!(
+            parse(&bytes(&v)),
+            Err(DocumentError::Claim),
+            "repeated selector"
+        );
+        let mut v = doc();
+        v["rdma_claims"] = Value::Array(
+            (0..17)
+                .map(|i| claim(&format!("0000:{i:02x}:00.0")))
+                .collect(),
+        );
+        assert_eq!(
+            parse(&bytes(&v)),
+            Err(DocumentError::Claim),
+            "over the bound"
+        );
+        // encode refuses what parse refuses
+        let mut d = parse(&bytes(&doc())).unwrap();
+        d.rdma_claims = vec![RdmaClaim {
+            selector: "mlx5_0".to_owned(),
+            kind: ClaimKind::NetworkFunction,
+            owner: 3,
+            generation: 1,
+            delegation: None,
+        }];
+        assert_eq!(d.encode(), Err(DocumentError::Claim));
     }
 }

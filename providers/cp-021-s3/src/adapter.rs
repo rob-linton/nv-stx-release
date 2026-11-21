@@ -735,8 +735,9 @@ pub(crate) fn refused_on_any_op(name: &[u8]) -> bool {
 /// (`fields.rejected[]`).
 fn put_header_unsupported(name: &[u8], value: &[u8]) -> bool {
     let unmodelled: [&[u8]; 7] = [
-        // §3.17 L1315: the writer-lock token reaches the kernel only on a whole PutObject (S4.6 slice 3, which exempts
-        // it in `put_args_with`) and the lock operations; every other operation refusing PUT headers refuses it
+        // §3.17 L1315: the writer-lock token reaches the kernel only on a whole PutObject and an UploadPart (S4.6 slice
+        // 3, S5.12 step 2b, which exempt it in `put_args_with`), a CreateMultipartUpload (`create_args`), a
+        // CompleteMultipartUpload and the lock operations; every other operation refusing PUT headers refuses it
         b"x-nv-stx-lock-token",
         b"x-amz-object-lock-mode",
         b"x-amz-object-lock-retain-until-date",
@@ -945,18 +946,20 @@ pub fn get_object_retention_args(
     get_object_legal_hold_args(req)
 }
 
-/// The writer-lock token header (S4.6 slice 3). Served on a whole PutObject ([`put_lock_token`]) and on the lock
-/// operations ([`writer_lock_args`]); every other mutation that carries it is refused `501 S3_HEADER_UNSUPPORTED`
-/// until it is served there (COPY, the multipart steps, DELETE and the tag writes are owed), never ignored (SEAM-07
-/// INV-S3-22: a mutation under a lock must not pass as if unlocked).
+/// The writer-lock token header (S4.6 slice 3). Served on a whole PutObject and (S5.12 step 2b, SEAM-06 §3.9
+/// "Multipart on a held object") on CreateMultipartUpload, UploadPart and CompleteMultipartUpload ([`put_lock_token`]),
+/// and on the lock operations ([`writer_lock_args`]); every other mutation that carries it is refused
+/// `501 S3_HEADER_UNSUPPORTED` until it is served there (COPY, UploadPartCopy, AbortMultipartUpload, DELETE and the tag
+/// writes are owed), never ignored (SEAM-07 INV-S3-22: a mutation under a lock must not pass as if unlocked).
 pub(crate) fn lock_token_header(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"x-nv-stx-lock-token")
 }
 
-/// A whole PutObject's `x-nv-stx-lock-token` text (S4.6 slice 3; SEAM-07 §3.17, SEAM-06 §3.8 step 1): `None` when the
-/// request carries none. SigV4 already refused an unsigned `x-nv-stx-*` header (INV-S3-25), so a token that reaches
-/// here was signed (INV-LK-10); its shape and namespace are the kernel's and storage's (steps 2-7). The lb calls it
-/// after `normalize`, which ran it too, so a malformed one never reaches a dispatch.
+/// The `x-nv-stx-lock-token` text of a whole PutObject (S4.6 slice 3) or of a CreateMultipartUpload, UploadPart or
+/// CompleteMultipartUpload (S5.12 step 2b) (SEAM-07 §3.17, SEAM-06 §3.8 step 1, §3.9): `None` when the request carries
+/// none. SigV4 already refused an unsigned `x-nv-stx-*` header (INV-S3-25), so a token that reaches here was signed
+/// (INV-LK-10); its shape and namespace are the kernel's and storage's (steps 2-7). The lb calls it after `normalize`,
+/// which ran it too, so a malformed one never reaches a dispatch.
 ///
 /// # Errors
 /// `LK_TOKEN_INVALID` (400 `InvalidArgument`) for a repeated, empty or non-ASCII token (SEAM-06 INV-LK-17: the one
@@ -1379,8 +1382,8 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
 
 /// [`put_args`], with `cuobject_put` admitting a signed `x-amz-rdma-token` on PutObject
 /// ([`Cp021Adapter::with_cuobject_put`]): the object length is then the admitted `x-amz-decoded-content-length`.
-/// `whole_put` (S4.6 slice 3): a whole PutObject, the one body-carrying operation that admits a signed
-/// `x-nv-stx-lock-token` ([`put_lock_token`]); an UploadPart (`false`) refuses it as before.
+/// `whole_put`: a whole PutObject (`false`: an UploadPart). Both admit a signed `x-nv-stx-lock-token`
+/// ([`put_lock_token`]; S4.6 slice 3 the PUT's, S5.12 step 2b the part's).
 fn put_args_with(
     req: &ParsedRequest<'_>,
     ev: &VerifiedRequestEvidence,
@@ -1433,7 +1436,8 @@ fn put_args_with(
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
     // S4.6: a PutObject's x-amz-tagging is served (stored as the version's tag set), so it is a PUT-refused header
     // this check passes; the lb takes the set from tagging::put_tagging. Slice 3: a whole PutObject's lock token is
-    // the other (the lb takes it from put_lock_token); an UploadPart's stays refused
+    // the other (the lb takes it from put_lock_token); S5.12 step 2b: an UploadPart's too (SEAM-06 §3.9: parts carry
+    // the owner's token while the key is locked)
     // S3 If-None-Match: a whole PutObject serves `If-None-Match: *` (Conditions.if_none_match_any); an UploadPart
     // refuses it, and every other conditional form stays refused on both
     if headers.iter().any(|&(n, v)| {
@@ -1441,7 +1445,7 @@ fn put_args_with(
             || (conditional(n) && !(whole_put && if_none_match_star(n, v)))
             || (put_header_unsupported(n, v)
                 && !n.eq_ignore_ascii_case(b"x-amz-tagging")
-                && !(whole_put && lock_token_header(n)))
+                && !lock_token_header(n))
     }) {
         return Err(unsupported());
     }
@@ -1453,10 +1457,9 @@ fn put_args_with(
     if header_crc32c {
         part_checksum_crc32c(req, ev.payload)?;
     }
-    // SEAM-06 INV-LK-17: a malformed token on a whole PutObject is the one LK_TOKEN_INVALID, before any dispatch
-    if whole_put {
-        put_lock_token(req)?;
-    }
+    // SEAM-06 INV-LK-17: a malformed token on a whole PutObject or an UploadPart is the one LK_TOKEN_INVALID, before any
+    // dispatch
+    put_lock_token(req)?;
     // SEAM-07 INV-S3-22: a storage class other than STANDARD is refused precisely, never stored as STANDARD
     if headers.iter().any(|&(n, v)| storage_class_invalid(n, v)) {
         return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
@@ -1537,10 +1540,11 @@ fn delete_args(req: &ParsedRequest<'_>, bypass_ok: bool) -> Result<(), S3Error> 
     Ok(())
 }
 
-/// A CreateMultipartUpload's checks (pilot multipart): no request body, and no conditional, SSE, ACL, lock, tagging or
-/// other header a PUT refuses (SEAM-07 INV-S3-22: an explicit 501, never ignored). One `x-amz-checksum-algorithm`
-/// naming a served algorithm is accepted ([`create_checksum_algorithm`]): the upload records it and every part's
-/// checksum must name it.
+/// A CreateMultipartUpload's checks (pilot multipart): no request body, and no conditional, SSE, ACL, Object Lock,
+/// tagging or other header a PUT refuses (SEAM-07 INV-S3-22: an explicit 501, never ignored). One
+/// `x-amz-checksum-algorithm` naming a served algorithm is accepted ([`create_checksum_algorithm`]): the upload records
+/// it and every part's checksum must name it. A signed `x-nv-stx-lock-token` is accepted (S5.12 step 2b,
+/// [`put_lock_token`]): the lock holder initiates on its locked key.
 fn create_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
@@ -1550,10 +1554,12 @@ fn create_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         cuobject(n)
             || (od_md_33_refused(n, v) && !n.eq_ignore_ascii_case(b"x-amz-checksum-algorithm"))
             || conditional(n)
-            || put_header_unsupported(n, v)
+            || (put_header_unsupported(n, v) && !lock_token_header(n))
     }) {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
     }
+    // SEAM-06 INV-LK-17: a malformed token is the one LK_TOKEN_INVALID, before any dispatch
+    put_lock_token(req)?;
     if req
         .headers()
         .iter()
@@ -2023,16 +2029,16 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // the part list is the request body, which the lb reads and bounds itself (complete::parse_complete)
             S3OperationId::CompleteMultipartUpload => {
                 upload_id(req)?;
-                // S4.6 slice 3: a lock token on a Complete is owed, so refused, never ignored (SEAM-07 INV-S3-22);
                 // `If-None-Match: *` is served (Conditions.if_none_match_any), every other conditional form refused
                 let refused = |n: &[u8], v: &[u8]| {
-                    (conditional(n) && !if_none_match_star(n, v))
-                        || refused_on_any_op(n)
-                        || lock_token_header(n)
+                    (conditional(n) && !if_none_match_star(n, v)) || refused_on_any_op(n)
                 };
                 if req.headers().iter().any(|&(n, v)| refused(n, v)) {
                     return Err(fail(codes::S3_HEADER_UNSUPPORTED));
                 }
+                // SEAM-06 INV-LK-17: S5.12 step 2b, a signed lock token on a Complete is the holder's (SEAM-06 §3.9
+                // rows 7-9, taken by the lb from put_lock_token); a malformed one is the one LK_TOKEN_INVALID
+                put_lock_token(req)?;
                 (OperationArgs::CompleteMultipartUpload, BodyPlan::None)
             }
             S3OperationId::AbortMultipartUpload => {

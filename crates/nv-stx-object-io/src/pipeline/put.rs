@@ -504,7 +504,8 @@ impl PutReady {
     /// (WP-D2-05 slice 1; SEAM-05 `PublishDerivedOutput`) The verdict of bytes the storage kernel itself holds, a
     /// derived output: no nv-stx-lb permit exists, so nothing is matched, and the length and SHA-256 are the engine's own
     /// count of what it ingested (INV-IO-19: never a caller's word). The publication accepts it only under a
-    /// [`super::publication::PublishJob`], and refuses a job without it, so no client PUT can use it.
+    /// [`super::publication::PublishJob`] or (S4.18 T2-1c-1) a [`super::publication::PublishBackup`], and refuses either
+    /// without it, so no client PUT can use it.
     pub fn kernel_verdict(&self, commit_id: CommitId) -> PermitVerdict {
         PermitVerdict {
             commit_id,
