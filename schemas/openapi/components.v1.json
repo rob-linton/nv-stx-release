@@ -2520,6 +2520,26 @@
           "secret_status": { "type": "string", "enum": ["already_delivered"] }
         }
       },
+      "TenantUserS3CredentialRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke (S3.6 slice 4, API-B03; SEAM-03 owner ruling 14a Q2): the namespace of the path's tenant the credential is for. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialRevoked": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The revoked S3 credential of a tenant user (S3.6 slice 4, API-B03; SEAM-14 owner rulings Q1 as amended and Q4). The same answer for a credential that was already revoked; no secret is ever returned",
+        "required": ["credential_id", "access_key_id", "state"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "state": { "type": "string", "enum": ["revoked"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
@@ -3314,6 +3334,27 @@
             }
           },
           "more": { "type": "boolean" }
+        }
+      },
+      "KeyChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (S4.14; SEAM-22 §3.19 ops 0x0220 RotateKey and 0x0222 RevokeKey): the change nv-stx-kms committed for this request, or committed earlier for the same Idempotency-Key (SEAM-22 RequestDedup), with the KMS audit index of that entry as a decimal string. The lineage's versions after the change are what GET /v1/namespaces/{namespace_id}/keys/{key_id} answers",
+        "required": ["key_id", "change", "audit_index"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "change": { "type": "string", "enum": ["rotated", "revoked"] },
+          "audit_index": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "KeyRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke (S4.14; SEAM-22 §3.19 op 0x0222, RevokeKeyBody): the version to revoke, a u64 decimal string, and a SEAM-22 §3.11 reason (codes 1..7; billing and licensing are no reason to revoke, INV-KMS-21)",
+        "required": ["version", "reason"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "reason": { "type": "string", "enum": ["security_incident", "key_compromised", "admission_revoked", "namespace_suspended", "member_removed", "policy_change", "operator_request"] }
         }
       },
       "IngressGroupView": {

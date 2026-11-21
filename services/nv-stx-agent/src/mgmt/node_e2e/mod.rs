@@ -413,10 +413,31 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
             "needs a recovery policy naming the key, and each login mints a new token: the recovery fixture",
         ),
     ),
+    ("recovery.status", "recovery", Some(RECOVERY_SESSION)),
+    ("recovery.evidence", "recovery", Some(RECOVERY_SESSION)),
+    ("recovery.resume", "recovery", Some(RECOVERY_SESSION)),
     (
-        "recovery.status",
+        "recovery.providers.install",
         "recovery",
-        Some("needs a recovery session (the recovery fixture)"),
+        Some(RECOVERY_SESSION),
+    ),
+    (
+        "recovery.bundles.import",
+        "recovery",
+        Some(RECOVERY_SESSION),
+    ),
+    (
+        "recovery.journal.rebuild",
+        "recovery",
+        Some(RECOVERY_SESSION),
+    ),
+    (
+        "recovery.control-state.create",
+        "recovery",
+        Some(
+            "its planned 501 (exit 9) needs a recovery session: socket.rs:325-331 verifies the session before the \
+             stage check at :337-340 (the recovery fixture)",
+        ),
     ),
     (
         "development.enable",
@@ -462,16 +483,6 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
 
 /// The verbs of the backfill's families with no row at all, and why (S2.19 plan slice 15).
 const OWED_VERBS: &[(&str, &str)] = &[
-    ("recovery.evidence", RECOVERY_STDERR),
-    ("recovery.resume", RECOVERY_STDERR),
-    ("recovery.providers.install", RECOVERY_STDERR),
-    ("recovery.bundles.import", RECOVERY_STDERR),
-    ("recovery.journal.rebuild", RECOVERY_STDERR),
-    (
-        "recovery.control-state.create",
-        "the 401 DENY row is held as RECOVERY_STDERR says; its planned 501 (exit 9) needs a recovery session: \
-         socket.rs:325-331 verifies the session before the stage check at :337-340 (the recovery fixture)",
-    ),
     (
         "plugins.import-dir",
         "needs a profile-bundle directory of verifiable .nvx files (as plugins upload)",
@@ -486,12 +497,8 @@ const OWED_VERBS: &[(&str, &str)] = &[
     ("s3.folder-security.get", S3_OWED),
     ("s3.folder-security.delete", S3_OWED),
 ];
-/// A product defect, reported (S2.19 plan slice 15): these recovery verbs print a refusal's problem on stderr
-/// (`tools/nv-stxctl/src/recovery.rs` evidence/resume/providers install/bundles import/journal rebuild/control-state
-/// create), so the agent envelope's `error.problem` and `error.detail_code` are null where `recovery status` carries
-/// the 401 problem; their DENY row is held until the CLI prints it on stdout, and their ALLOW needs the recovery fixture.
-const RECOVERY_STDERR: &str = "DENY row held: nv-stxctl prints the 401 problem on stderr, so the envelope has no \
-     error.problem (product defect); ALLOW needs a recovery session (the recovery fixture)";
+/// Why a recovery session verb's ALLOW is owed: the stack has no recovery policy, so no session can be issued.
+const RECOVERY_SESSION: &str = "needs a recovery session (the recovery fixture)";
 const S3_OWED: &str = "S3-served by nv-stx-lb (SigV4), not agent.mgmt: the whole row is owed to the S3 fixture, outside this harness";
 
 /// The command-ID prefixes of the backfill's families (plan slice 15: accounts, plugins upload, observability,
@@ -1253,9 +1260,9 @@ fn local_deny(
 /// with `--socket`.
 /// - DENY (`agent.recovery.local`, any peer): `recovery status` with a recovery token the node never issued is 401
 ///   (exit 3), the problem the oracle's own request with the same token gets (the session is verified first,
-///   socket.rs:325-331). The six other session verbs get the same 401 and exit 3, but their envelope carries no
-///   problem ([`RECOVERY_STDERR`], a product defect): their rows are held as [`OWED_VERBS`] entries. `recovery
-///   login` with a key no recovery policy names is 401 `AUZ_LOGIN_FAILED`, the problem the oracle's own challenge and
+///   socket.rs:325-331). So do `recovery evidence|resume|providers install|bundles import|journal rebuild|
+///   control-state create`, each against the oracle's request on its own registry row, and every envelope carries the
+///   problem's `detail_code` (the CLI prints a refusal on stdout, S2.19 §8). `recovery login` with a key no recovery policy names is 401 `AUZ_LOGIN_FAILED`, the problem the oracle's own challenge and
 ///   signed session with the same key get, and no token file is written.
 /// - DENY (`agent.admin.local`, a non-root peer): `development enable|disable|rotate-mk|requalify`, `core update` and
 ///   `trust reprovision` are 403 `MGT_LOCAL_ONLY_OPERATION` (exit 4), the oracle's problem.
@@ -1344,12 +1351,68 @@ fn recovery_and_admin_verbs_deny_over_their_sockets() {
         )
     };
     let tf = ["--token-file", token.as_str()];
-    // the other six verbs of this socket are OWED_VERBS (RECOVERY_STDERR): their envelope carries no problem
-    let recovery_rows: [(&str, Vec<&str>, String); 1] = [(
-        "recovery.status",
-        [&["recovery", "status"][..], &tf].concat(),
-        recovery_req("recovery.get", "", ""),
-    )];
+    // the session is verified before the body is read (socket.rs:325-331), so each oracle sends its row's method and
+    // path with the CLI's headers and a body of the same shape
+    const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IK: &str = "ik_node_e2e_recovery_0001";
+    let install_body =
+        json!({"instance": "cp-023", "release_digest": DIGEST, "expected_generation": 1})
+            .to_string();
+    let bundle_body = json!({ "staged_artifact_digest": DIGEST }).to_string();
+    let ik_header = format!("idempotency-key: {IK}\r\n");
+    let recovery_rows: [(&str, Vec<&str>, String); 7] = [
+        (
+            "recovery.status",
+            [&["recovery", "status"][..], &tf].concat(),
+            recovery_req("recovery.get", "", ""),
+        ),
+        (
+            "recovery.evidence",
+            [&["recovery", "evidence"][..], &tf].concat(),
+            recovery_req("recovery.evidence.get", "", ""),
+        ),
+        (
+            "recovery.resume",
+            [&["recovery", "resume"][..], &tf].concat(),
+            recovery_req("recovery.resume", "", ""),
+        ),
+        (
+            "recovery.providers.install",
+            [
+                &[
+                    "recovery",
+                    "providers",
+                    "install",
+                    "--instance",
+                    "cp-023",
+                    "--release-digest",
+                    DIGEST,
+                    "--expected-generation",
+                    "1",
+                    "--idempotency-key",
+                    IK,
+                ][..],
+                &tf,
+            ]
+            .concat(),
+            recovery_req("recovery.providers.create", &install_body, &ik_header),
+        ),
+        (
+            "recovery.bundles.import",
+            [&["recovery", "bundles", "import", DIGEST][..], &tf].concat(),
+            recovery_req("recovery.bundles.create", &bundle_body, ""),
+        ),
+        (
+            "recovery.journal.rebuild",
+            [&["recovery", "journal", "rebuild"][..], &tf].concat(),
+            recovery_req("recovery.journal.rebuild", r#"{"apply":false}"#, ""),
+        ),
+        (
+            "recovery.control-state.create",
+            [&["recovery", "control-state", "create"][..], &tf].concat(),
+            recovery_req("recovery.control_state.create", "", ""),
+        ),
+    ];
     let mut driven: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (vid, argv, req) in &recovery_rows {
         driven.insert(*vid);
@@ -1357,6 +1420,14 @@ fn recovery_and_admin_verbs_deny_over_their_sockets() {
         let (st, problem) = unix_ask(&recovery_sock, req.as_bytes());
         if let Err(e) = local_deny(vid, (rc, &env), (st, &problem), UNAUTH, 401) {
             failed.push(e);
+        } else if env["error"]["detail_code"].is_null()
+            || env["error"]["detail_code"] != problem["detail_code"]
+        {
+            // the S2.19 §8 envelope: a refusal's registered code reaches the agent, not only its exit
+            failed.push(format!(
+                "[DENY {vid}] envelope detail_code {} is not the oracle's {}",
+                env["error"]["detail_code"], problem["detail_code"]
+            ));
         }
     }
     // recovery login: a key no policy names; the oracle runs the same challenge and signed session with that key
