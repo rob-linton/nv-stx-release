@@ -7,12 +7,15 @@
 //!   route), and its arguments.
 //! - `nv-stxctl schema` prints that table as one JSON document on stdout, `schema` member first. It needs no endpoint,
 //!   no credentials and no network, and reads no file. The order is fixed: commands by `id`, values by name.
-//! - The hand-written parsers still lex argv in this slice (slice 1b moves them onto the table). Until then the tests in
-//!   `commands/tests.rs` hold the two together: every command's example argv parses through the real parser of its
-//!   family, every declared option is accepted, and every command and option a usage text names is in the table.
+//! - The node remote grammar is lexed from this table (slice 1b, [`lex`]): `remote::parse_argv_with` accepts exactly
+//!   the flags the `agent.mgmt` rows declare, in the shape they declare, plus the connection options. The console,
+//!   local, S3 and offline parsers still lex argv by hand; the tests in `commands/tests.rs` hold them to the table:
+//!   every command's example argv parses through the real parser of its family, every declared option is accepted,
+//!   and every command and option a usage text names is in the table.
 //! - `commands/contract.rs` is the coverage contract: every operation the route registry, the dev OpenAPI, the agent's
 //!   local path constants and nv-stx-lb's `SERVED` array define has a command here or a reasoned allowlist entry.
 
+pub(crate) mod lex;
 mod table;
 
 #[cfg(test)]

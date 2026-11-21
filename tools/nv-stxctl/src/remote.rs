@@ -262,6 +262,7 @@ use nv_stx_types::id::{
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::commands::lex;
 use crate::secrets::{SecretSource, SsmRef};
 
 mod call;
@@ -3799,6 +3800,40 @@ pub(crate) struct Fallback {
     pub(crate) ssm_helper: Option<PathBuf>,
 }
 
+/// The connection options every remote verb takes besides its row's own (S2.19 slice 1b): a profile gives each of
+/// them when the flag does not.
+const CONNECTION_OPTIONS: &[(&str, lex::Shape)] = &[
+    ("--endpoint", lex::Shape::Value { repeat: false }),
+    ("--ca-file", lex::Shape::Value { repeat: false }),
+    ("--token-file", lex::Shape::Value { repeat: false }),
+    // S2.19 slice 2: the session token's SSM source
+    ("--token-ssm", lex::Shape::Value { repeat: false }),
+    ("--output", lex::Shape::Value { repeat: false }),
+];
+
+/// The refusal of an argument that would put a secret on the command line, checked before any grammar lookup.
+fn refused_option(a: &str) -> Option<String> {
+    // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+    if a == "--password" || a.starts_with("--password=") || a.starts_with("--password-file=") {
+        return Some(login::PASSWORD_ARGUMENT.to_owned());
+    }
+    // SEAM-17 INV-MGT-37: an officer share only ever comes from a descriptor (per SEAM-22 INV-KMS-13)
+    if matches!(a, "--share" | "--share-file")
+        || a.starts_with("--share=")
+        || a.starts_with("--share-file=")
+    {
+        return Some(unseal::SHARE_ARGUMENT.to_owned());
+    }
+    if matches!(a, "--key" | "--private-key")
+        || a.starts_with("--key=")
+        || a.starts_with("--private-key=")
+        || a.starts_with("--key-file=")
+    {
+        return Some(login::KEY_FILE_ARGUMENT.to_owned());
+    }
+    None
+}
+
 /// Parses argv (without the program name) with no profile: explicit flags only.
 ///
 /// # Errors
@@ -3814,237 +3849,90 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
 /// # Errors
 /// A usage message.
 pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
-    let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
-    // WP-D1-14 task 2: `login`'s own options
-    let (mut username, mut password_file) = (None, None);
-    // S2.19 slice 2: the other two password sources (`--password-prompt` is a bare flag, `login` only)
-    let (mut password_ssm, mut password_prompt) = (None, false);
-    // S4.7: `login`'s ref-keypair options; S2.19 slice 2: the key's SSM source
-    let (mut subject, mut key_file, mut key_ssm) = (None, None, None);
-    // S2.19 slice 2: the session token's SSM source, instead of `--token-file`
-    let mut token_ssm = None;
-    let mut output_flag = None;
-    // S6-R26: `trust update`'s own options
-    let (mut file, mut if_match, mut key) = (None, None, None);
-    // WP-D1-14: `trust update`'s `--retry`, a bare flag
-    let mut retry = false;
-    // S2.19 slice 3: `system observability apply`'s `--dry-run`, a bare flag
-    let mut dry_run = false;
-    // F3 of #2150: `trust update`'s trust timestamp envelope file
-    let mut timestamp = None;
-    let mut node_flag = None;
-    // S6m-R8: `system audit list`'s own options (G1-R4: and `system logs list`'s, with --min-level)
-    let (mut page_size, mut cursor) = (None, None);
-    let mut min_level = None;
-    // G1-R7: `events watch`'s own options
-    let (mut last_event_id, mut max_seconds) = (None, None);
-    // S4.2 c: `search`'s own options (with --page-size and --cursor)
-    let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
-    // S0.7 WP-M0-07 task 7: `accounts create`'s own options (with --idempotency-key; its --password-file is `login`'s)
-    let (mut login, mut roles) = (None, None);
-    // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
-    let mut wait_flag = None;
-    let mut content_type = None;
-    // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
-    let mut bucket_id = None;
-    // S4.19 task 1: `user show`'s user, by principal ID
-    let mut user = None;
-    // S2.19 slice C18: `user create`'s secret file, `racks sessions create`'s ticket file and publisher
-    let (mut secret_out, mut ticket_out, mut publisher) = (None, None, None);
+    // S2.19 slice 1b: the node grammar is the command table's (`commands::lex`), plus the connection options and
+    // the secret-bearing spellings refused before any lookup
+    let lx = lex::lex(argv, lex::Grammar::node(CONNECTION_OPTIONS), refused_option)?;
+    let words = lx.words.clone();
+    let endpoint = lx.one("--endpoint");
+    let ca_file = lx.one("--ca-file");
+    let token_file = lx.one("--token-file");
+    let resume = lx.one("--resume");
+    let username = lx.one("--username");
+    let password_file = lx.one("--password-file");
+    let mut password_ssm = lx.one("--password-ssm");
+    let subject = lx.one("--subject");
+    let mut key_file = lx.one("--key-file");
+    // S2.19 slice 2: the key's SSM source, and the session token's instead of `--token-file`
+    let mut key_ssm = lx.one("--key-ssm");
+    let token_ssm = lx.one("--token-ssm");
+    let output_flag = lx.one("--output");
+    let file = lx.one("--file");
+    let if_match = lx.one("--if-match");
+    let key = lx.one("--idempotency-key");
+    let timestamp = lx.one("--timestamp");
+    let node_flag = lx.one("--node");
+    let mut page_size = lx.one("--page-size");
+    let mut cursor = lx.one("--cursor");
+    let min_level = lx.one("--min-level");
+    let last_event_id = lx.one("--last-event-id");
+    let max_seconds = lx.one("--max-seconds");
+    let duration = lx.one("--duration");
+    let tenant = lx.one("--tenant");
+    let namespace = lx.one("--namespace");
+    let bucket = lx.one("--bucket");
+    let bucket_id = lx.one("--bucket-id");
+    let user = lx.one("--user");
+    let prefix = lx.one("--prefix");
+    let login = lx.one("--login");
+    let roles = lx.one("--roles");
+    let secret_out = lx.one("--secret-out");
+    let ticket_out = lx.one("--ticket-out");
+    let publisher = lx.one("--publisher");
+    let content_type = lx.one("--content-type");
+    let size_min = lx.one("--size-min");
+    let size_max = lx.one("--size-max");
+    let output_file = lx.one("--output-file");
+    let instance = lx.one("--instance");
+    let expected_generation = lx.one("--expected-generation");
+    let url = lx.one("--url");
+    let ca_sha256 = lx.one("--ca-sha256");
+    let spki_sha256 = lx.one("--spki-sha256");
+    let groups = lx.one("--groups");
+    let expected_core = lx.one("--expected-core-generation");
+    let expected_config = lx.one("--expected-config-generation");
+    let expected_epoch = lx.one("--expected-development-epoch");
+    let drain_deadline = lx.one("--drain-deadline");
+    let share_fd_flag = lx.one("--share-fd");
+    let mut su_kind = lx.one("--kind");
+    let wait_timeout_s = lx.one("--wait-timeout-s");
+    let desired = lx.one("--desired");
+    let teardown = lx.one("--teardown");
+    let reason = lx.one("--reason");
+    let revoke_mode = lx.one("--mode");
+    let ns_principal = lx.one("--principal");
+    let ns_role = lx.one("--role");
+    let not_after = lx.one("--not-after");
+    let frontend = lx.one("--frontend");
+    let verify_seq = lx.one("--seq");
+    let trust_anchor = lx.one("--trust-anchor");
+    let hooks_flag = lx.one("--hooks");
+    let backup_policy = lx.one("--policy");
     // S2.19 slice C19: `namespace restores create`'s target mode, `bucket plugin-bindings config options`' field and
     // search text
-    let (mut target_mode, mut field, mut search) = (None, None, None);
-    // S4.2 h: `search`'s size range
-    let (mut size_min, mut size_max) = (None, None);
-    // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
-    let (mut count, mut facets) = (false, Vec::new());
-    // G2-R4: `system support-bundle create`'s file
-    let mut output_file = None;
-    // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
-    let (mut instance, mut expected_generation) = (None, None);
-    // WP-D1-16 task 1: `console register`'s own options (with --idempotency-key)
-    let (mut url, mut ca_sha256, mut spki_sha256, mut groups) = (None, None, None, None);
-    // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
-    let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
-        (None, None, None, None);
-    // WP-D3-14 task 5: `keys unseal-share submit`'s descriptor
-    let mut share_fd_flag = None;
-    // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
-    let (mut count_value, mut duration) = (None, None);
-    // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
-    let (mut su_kind, mut wait_timeout_s) = (None, None);
-    // S2.19 slice 9: `plugins installations set-state|remove|revoke`'s own options
-    let (mut desired, mut teardown, mut reason, mut revoke_mode) = (None, None, None, None);
-    // S2.19 slice 11: `namespace role-bindings grant`'s subject and role
-    let (mut ns_principal, mut ns_role) = (None, None);
-    // S2.19 slice 13: `system role-bindings grant`'s expiry and `system ingress-groups frontend-config`'s frontend
-    let (mut not_after, mut frontend) = (None, None);
-    // S2.19 slice 16: `namespace backup-policies verify`'s checkpoint and trust anchor
-    let (mut verify_seq, mut trust_anchor) = (None, None);
-    // S2.19 slice C17: `tenant plugin-installations create`'s hooks and `namespace backups create`'s policy
-    let (mut hooks_flag, mut backup_policy) = (None, None);
-    let mut it = argv.iter();
-    let mut words = Vec::new();
-    while let Some(&a) = it.next() {
-        if a == "--count" {
-            // a decimal right after it is `racks watch`'s value; `search --count` takes none (and no word follows it)
-            if let Some(&v) = it
-                .as_slice()
-                .first()
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-            {
-                if count_value.replace(v).is_some() {
-                    return Err("--count given twice".to_owned());
-                }
-                it.next();
-                continue;
-            }
-            if count {
-                return Err("--count given twice".to_owned());
-            }
-            count = true;
-            continue;
-        }
-        if a == "--facet" {
-            let v = it
-                .next()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| "--facet needs a value".to_owned())?;
-            facets.push((*v).to_owned());
-            continue;
-        }
-        if is_wait_flag(a) {
-            if wait_flag.replace(a).is_some() {
-                return Err("--wait given twice".to_owned());
-            }
-            continue;
-        }
-        if a == "--password-prompt" {
-            if password_prompt {
-                return Err("--password-prompt given twice".to_owned());
-            }
-            password_prompt = true;
-            continue;
-        }
-        let slot = match a {
-            "--endpoint" => &mut endpoint,
-            "--ca-file" => &mut ca_file,
-            "--token-file" => &mut token_file,
-            "--token-ssm" => &mut token_ssm,
-            "--resume" => &mut resume,
-            "--username" => &mut username,
-            "--password-file" => &mut password_file,
-            "--password-ssm" => &mut password_ssm,
-            "--subject" => &mut subject,
-            "--key-file" => &mut key_file,
-            "--key-ssm" => &mut key_ssm,
-            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
-            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
-            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
-                return Err(login::PASSWORD_ARGUMENT.to_owned());
-            }
-            "--key" | "--private-key" => return Err(login::KEY_FILE_ARGUMENT.to_owned()),
-            // SEAM-17 INV-MGT-37: an officer share only ever comes from a descriptor (per SEAM-22 INV-KMS-13)
-            "--share" | "--share-file" => return Err(unseal::SHARE_ARGUMENT.to_owned()),
-            _ if a.starts_with("--share=") || a.starts_with("--share-file=") => {
-                return Err(unseal::SHARE_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--key=")
-                || a.starts_with("--private-key=")
-                || a.starts_with("--key-file=") =>
-            {
-                return Err(login::KEY_FILE_ARGUMENT.to_owned());
-            }
-            _ if a.starts_with("--") && a.contains('=') => {
-                return Err(format!(
-                    "{}=…: an option and its value are two arguments (the value is not shown)",
-                    a.split('=').next().unwrap_or("--")
-                ));
-            }
-            "--output" => &mut output_flag,
-            "--file" => &mut file,
-            "--if-match" => &mut if_match,
-            "--idempotency-key" => &mut key,
-            "--timestamp" => &mut timestamp,
-            "--node" => &mut node_flag,
-            "--page-size" => &mut page_size,
-            "--cursor" => &mut cursor,
-            "--min-level" => &mut min_level,
-            "--last-event-id" => &mut last_event_id,
-            "--max-seconds" => &mut max_seconds,
-            "--duration" => &mut duration,
-            "--tenant" => &mut tenant,
-            "--namespace" => &mut namespace,
-            "--bucket" => &mut bucket,
-            "--bucket-id" => &mut bucket_id,
-            "--user" => &mut user,
-            "--prefix" => &mut prefix,
-            "--login" => &mut login,
-            "--roles" => &mut roles,
-            "--secret-out" => &mut secret_out,
-            "--ticket-out" => &mut ticket_out,
-            "--publisher" => &mut publisher,
-            "--target-mode" => &mut target_mode,
-            "--field" => &mut field,
-            "--search" => &mut search,
-            // WP-D1-14: one token, no value; repeating it is a usage error
-            "--retry" => {
-                if retry {
-                    return Err("--retry given twice".to_owned());
-                }
-                retry = true;
-                continue;
-            }
-            "--dry-run" => {
-                if dry_run {
-                    return Err("--dry-run given twice".to_owned());
-                }
-                dry_run = true;
-                continue;
-            }
-            "--content-type" => &mut content_type,
-            "--size-min" => &mut size_min,
-            "--size-max" => &mut size_max,
-            "--output-file" => &mut output_file,
-            "--instance" => &mut instance,
-            "--expected-generation" => &mut expected_generation,
-            "--url" => &mut url,
-            "--ca-sha256" => &mut ca_sha256,
-            "--spki-sha256" => &mut spki_sha256,
-            "--groups" => &mut groups,
-            "--expected-core-generation" => &mut expected_core,
-            "--expected-config-generation" => &mut expected_config,
-            "--expected-development-epoch" => &mut expected_epoch,
-            "--drain-deadline" => &mut drain_deadline,
-            "--share-fd" => &mut share_fd_flag,
-            "--kind" => &mut su_kind,
-            "--wait-timeout-s" => &mut wait_timeout_s,
-            "--desired" => &mut desired,
-            "--teardown" => &mut teardown,
-            "--reason" => &mut reason,
-            "--mode" => &mut revoke_mode,
-            "--principal" => &mut ns_principal,
-            "--role" => &mut ns_role,
-            "--not-after" => &mut not_after,
-            "--frontend" => &mut frontend,
-            "--seq" => &mut verify_seq,
-            "--trust-anchor" => &mut trust_anchor,
-            "--hooks" => &mut hooks_flag,
-            "--policy" => &mut backup_policy,
-            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
-            _ => {
-                words.push(a);
-                continue;
-            }
-        };
-        let v = it
-            .next()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("{a} needs a value"))?;
-        if slot.replace(*v).is_some() {
-            return Err(format!("{a} given twice"));
-        }
-    }
+    let target_mode = lx.one("--target-mode");
+    let field = lx.one("--field");
+    let search = lx.one("--search");
+    let facets = lx
+        .all("--facet")
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let count_value = lx.one("--count");
+    let count = lx.on("--count");
+    let wait_flag = lx.one("--wait");
+    let password_prompt = lx.on("--password-prompt");
+    let retry = lx.on("--retry");
+    let dry_run = lx.on("--dry-run");
     let installing = matches!(words.as_slice(), ["plugins", "install", _]);
     if !installing && (instance, expected_generation) != (None, None) {
         return Err(

@@ -1,7 +1,8 @@
 //! The failure-domain feasibility evaluator and the `replica3-server1` copies layout (SEAM-11 §3.11, §3.12; S4.32 slice
 //! S1). CT-TOP-08 (EC feasibility, exhaustive), CT-TOP-09 (replica feasibility), CT-TOP-11 (infeasible is refused,
 //! never downgraded; NodeOnly carried), CT-TOP-46 (pure and deterministic) and the shared-server fixture proposed as
-//! CT-TOP-57.
+//! CT-TOP-57; the unit parts of CT-TOP-13 (re-evaluation on a corrected tag) and CT-DM-20 (cards in one server, missing
+//! rack tags) for S5.14.
 #![allow(clippy::unwrap_used)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use std::collections::BTreeSet;
@@ -345,6 +346,7 @@ fn ct_top_11_every_step_1_failure_is_reported_never_downgraded() {
     assert_eq!(r.unknown_slots, 1);
 }
 
+/// CT-TOP-11, and CT-DM-20 (unit part): a rack-protected policy is refused while the snapshot carries no rack tags.
 #[test]
 fn ct_top_11_a_rack_level_policy_is_never_passed_without_rack_tags() {
     let mut rack = replica3();
@@ -352,6 +354,51 @@ fn ct_top_11_a_rack_level_policy_is_never_passed_without_rack_tags() {
     let s = snapshot(vec![view(1, Some(1)), view(2, Some(2)), view(3, Some(3))]);
     let r = check(&rack, &slots(&[1, 2, 3]), &s);
     assert_eq!(fails(&r.data), &[Infeasibility::DomainNotEvaluated]);
+}
+
+// --- check: CT-TOP-13 (unit part) and CT-DM-20 (unit part) ----------------------------------------------------------
+
+/// CT-TOP-13 (unit part): a corrected server tag is re-evaluated from the new snapshot alone. The placement that passed
+/// under the old bindings fails once node 3 is corrected onto server 2, and the old label (server 3) is not counted
+/// anywhere in the new verdict. The drain and the under-protection report are not built yet (S5.14 PR2, on S4.32).
+#[test]
+fn ct_top_13_a_corrected_server_tag_is_re_evaluated_and_the_old_label_not_counted() {
+    let before = snapshot(vec![view(1, Some(1)), view(2, Some(2)), view(3, Some(3))]);
+    let sl = slots(&[1, 2, 3]);
+    assert_eq!(check(&replica3(), &sl, &before).data, DataVerdict::Pass);
+
+    let mut after = snapshot(vec![view(1, Some(1)), view(2, Some(2)), view(3, Some(2))]);
+    after.generation = TopologyGeneration::new(10).unwrap();
+    let r = check(&replica3(), &sl, &after);
+    assert!(!r.data_feasible());
+    assert!(fails(&r.data).contains(&Infeasibility::SharedServer {
+        server: server(2),
+        slots: 2
+    }));
+    assert!(fails(&r.data).contains(&Infeasibility::TooFewDomains { have: 2, need: 3 }));
+    assert_eq!(r.per_domain_counts, vec![(server(1), 1), (server(2), 2)]);
+    assert!(r.per_domain_counts.iter().all(|(s, _)| *s != server(3)));
+    // the verdict names the snapshot it was evaluated on
+    assert_eq!(r.topology_generation, after.generation);
+}
+
+/// CT-DM-20 (unit part): two cards (two `NodeId`s) declared in one server share its `ServerId` and count as one
+/// failure domain. Deriving the shared `ServerId` from the cards' server tags is S4.32's server binding (S5.14 PR2).
+#[test]
+fn ct_dm_20_deny_two_cards_in_one_server_are_one_failure_domain() {
+    let s = snapshot(vec![view(1, Some(1)), view(2, Some(7)), view(3, Some(7))]);
+    let r = check(&replica3(), &slots(&[1, 2, 3]), &s);
+    assert!(fails(&r.data).contains(&Infeasibility::SharedServer {
+        server: server(7),
+        slots: 2
+    }));
+    assert_eq!(r.per_domain_counts, vec![(server(1), 1), (server(7), 2)]);
+    // ALLOW: the same three cards in three servers pass
+    let ok = snapshot(vec![view(1, Some(1)), view(2, Some(7)), view(3, Some(8))]);
+    assert_eq!(
+        check(&replica3(), &slots(&[1, 2, 3]), &ok).data,
+        DataVerdict::Pass
+    );
 }
 
 #[test]
