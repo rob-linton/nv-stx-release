@@ -3103,6 +3103,7 @@ dependencies = [
  "nv-stx-kernel",
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
+ "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-malloc-trim",
  "nv-stx-metadata",

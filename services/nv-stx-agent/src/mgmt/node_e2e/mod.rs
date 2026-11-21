@@ -95,6 +95,8 @@ const FOOTPRINT: &[&str] = &["node", "footprint"];
 const CONFIG_SHOW: &[&str] = &["config", "show"];
 const CONFIG_EXPORT: &[&str] = &["config", "export"];
 const TRUST_SHOW: &[&str] = &["trust", "show"];
+/// S2.19 slice 13: the declarative read, the same request as `trust show`.
+const TRUST_GET: &[&str] = &["trust", "get"];
 const TRUST_UPDATE: &[&str] = &[
     "trust",
     "update",
@@ -108,7 +110,8 @@ const TRUST_UPDATE: &[&str] = &[
 const OPS_LIST: &[&str] = &["operations", "list"];
 const OPS_SHOW: &[&str] = &["operations", "show", "{op}"];
 
-/// The 12 system verbs. Order matters only for `trust`: `trust show` rows run before the `trust update` ALLOW.
+/// The 12 system verbs (`trust get` is `system.trust.get` again, the declarative read of S2.19 slice 13). Order matters
+/// only for `trust`: the `trust show` and `trust get` rows run before the `trust update` ALLOW.
 #[rustfmt::skip]
 const SYSTEM: &[Case] = &[
     allow("discovery.health.get", HEALTH),
@@ -137,6 +140,10 @@ const SYSTEM: &[Case] = &[
     deny("system.trust.get", TRUST_SHOW, Who::Unknown, UNAUTH),
     deny("system.trust.get", TRUST_SHOW, Who::Restricted, DENIED),
     deny("system.trust.get", TRUST_SHOW, Who::Operator, DENIED),
+    allow("system.trust.get", TRUST_GET),
+    deny("system.trust.get", TRUST_GET, Who::Unknown, UNAUTH),
+    deny("system.trust.get", TRUST_GET, Who::Restricted, DENIED),
+    deny("system.trust.get", TRUST_GET, Who::Operator, DENIED),
     deny("system.trust.update", TRUST_UPDATE, Who::Unknown, UNAUTH),
     deny("system.trust.update", TRUST_UPDATE, Who::Restricted, DENIED),
     deny("system.trust.update", TRUST_UPDATE, Who::Operator, DENIED),

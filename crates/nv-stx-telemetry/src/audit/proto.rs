@@ -550,16 +550,10 @@ pub struct Development {
     pub signature_policy: i32,
 }
 
-/// `AuditDetails`: member field number = kind code.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuditDetails {
-    /// The member.
-    #[prost(
-        oneof = "audit_details::Details",
-        tags = "65541, 65542, 65543, 65544, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458782, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 589827, 589828, 589829, 589830, 589834, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
-    )]
-    pub details: Option<audit_details::Details>,
-}
+// `AuditDetails` (member field number = kind code) is generated: its oneof tag list is the code of every registry
+// kind whose details member is a message of audit-event.v1.proto and is not owed (`cargo xtask codegen`, generator
+// `audit-kinds`). A new member is a variant below plus its registry row.
+pub use crate::generated::audit_details::AuditDetails;
 
 /// `AuditDetails` members (65537 `s3.access.allowed`, 65538 `s3.access.denied` and 458753
 /// `mgt.session.bootstrap_consumed` are SEAM-14's and owed).

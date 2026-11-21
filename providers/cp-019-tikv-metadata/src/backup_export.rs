@@ -56,7 +56,7 @@ use nv_stx_types::id::{
 };
 
 use crate::authority::{TikvAuthority, decode_record};
-use crate::backup_snapshot::{probe, ticket_ns, walk};
+use crate::backup_snapshot::{has_live_record, probe, ticket_ns, walk};
 use crate::backup_ticket::{ReaderLeases, release};
 use crate::count_versions::{leased_ts, within};
 use crate::gc_safepoint::{NamespaceLease, physical_ms};
@@ -314,7 +314,10 @@ where
     let deadline = scope.deadline();
     let (_, mut snap) = store.raw_snapshot(Some(at)).await?;
     // SEAM-24 INV-BAK-20: (XO R6) T5-1 exports inline, unencrypted namespaces only; refused before any write
-    if probe(&mut snap, t, n, deadline).await?.planned {
+    // (merge with e-2: the shared probe no longer refuses encrypted or keyed records, so the export checks for any record)
+    if probe(&mut snap, t, n, deadline).await?.planned
+        || has_live_record(&mut snap, t, n, deadline).await?
+    {
         return Err(code(err::ERR_FEATURE_PLANNED));
     }
     drop(snap);

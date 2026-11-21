@@ -142,6 +142,15 @@ fn corruption_is_detected_by_the_trailer_and_the_header_crc() {
 #[test]
 fn every_field_rule_refuses_on_decode() {
     let good = encode(&plain(), &sha).unwrap();
+    // ALLOW: kind 13 (EnvelopePart) decodes
+    let mut env = plain();
+    env.header.kind = ObjectKind::EnvelopePart;
+    let bytes = encode(&env, &sha).unwrap();
+    assert_eq!(bytes[4], 13);
+    assert_eq!(
+        decode(&bytes, &sha).unwrap().header.kind,
+        ObjectKind::EnvelopePart
+    );
     let at = |offset: usize, patch: &[u8]| {
         let mut b = good.clone();
         b[offset..offset + patch.len()].copy_from_slice(patch);
@@ -150,7 +159,8 @@ fn every_field_rule_refuses_on_decode() {
     let cases: Vec<(Vec<u8>, ContainerError)> = vec![
         (at(0, b"NXBX"), ContainerError::BadMagic),
         (at(4, &[0]), ContainerError::UnknownKind(0)),
-        (at(4, &[13]), ContainerError::UnknownKind(13)),
+        // (S4.18 T2-1e-2) 13 is EnvelopePart now (the SEAM-24 owner's ruling); the first unknown kind is 14
+        (at(4, &[14]), ContainerError::UnknownKind(14)),
         (
             at(5, &[2]),
             ContainerError::UnsupportedFormat { major: 2, minor: 0 },

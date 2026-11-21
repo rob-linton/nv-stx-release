@@ -17,7 +17,11 @@
 //! - `console devices desired-state get <node_id>` and `console devices desired-state put <node_id> --if-match <rev>
 //!   --file <json>` (S2.1 task 5; SEAM-23 §3.15.2): `GET` and `PUT /v1/system/registered-devices/{node_id}/desired-state`,
 //!   the card's desired state and its ETag `"r<revision>"`; the `PUT` replaces the whole document under `If-Match`
-//!   ([`devices_desired`]).
+//!   ([`devices_desired`]). `console devices desired-state apply <node_id> --file <json> [--dry-run]
+//!   [--idempotency-key <key>]` (S2.19 slice 13) is the declarative form: it reads first, sends nothing when the
+//!   canonical documents are equal (`changed:false`), else one `PUT` under `If-Match` = the revision read and an
+//!   `Idempotency-Key` (the caller's or generated, echoed); `--dry-run` prints the RFC 6902 diff with
+//!   `"validated_by":"none"` (the console has no validate route) and writes nothing.
 //! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
 //!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
 //!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
@@ -291,6 +295,10 @@ impl ConsoleCommand {
                 | Self::Trust(trust::TrustCommand::Set { .. })
                 | Self::DevicesSet(_)
                 | Self::DevicesDesired(devices_desired::DesiredCommand::Put { .. })
+                | Self::DevicesDesired(devices_desired::DesiredCommand::Apply {
+                    dry_run: false,
+                    ..
+                })
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
@@ -478,6 +486,8 @@ pub(crate) fn parse_argv_with(
     let mut wait_flag = None;
     // WP-D1-02 task 8: `console profile deploy`'s card and its repeated `--install`, in argv order
     let (mut device_flag, mut install_flags) = (None, Vec::new());
+    // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`
+    let mut dry_run = false;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -497,6 +507,14 @@ pub(crate) fn parse_argv_with(
             if wait_flag.replace(a).is_some() {
                 return Err("--wait given twice".to_owned());
             }
+            continue;
+        }
+        // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`, a bare flag
+        if a == "--dry-run" {
+            if dry_run {
+                return Err("--dry-run given twice".to_owned());
+            }
+            dry_run = true;
             continue;
         }
         // S2.19 slice 2 (D2): `login`'s opt-in prompt, a bare flag
@@ -642,9 +660,16 @@ pub(crate) fn parse_argv_with(
             actions_flag.take(),
             &std::mem::take(&mut set_flags),
         )?),
-        ["console", "devices", "desired-state", rest @ ..] => ConsoleCommand::DevicesDesired(
-            devices_desired::parse(rest, if_match.take(), file_flag.take())?,
-        ),
+        // S2.19 slice 13: `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `apply`
+        // takes it here, with `--dry-run`
+        ["console", "devices", "desired-state", rest @ ..] => {
+            ConsoleCommand::DevicesDesired(devices_desired::parse(
+                rest,
+                if_match.take(),
+                file_flag.take(),
+                (idempotency_key.take(), std::mem::take(&mut dry_run)),
+            )?)
+        }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -832,7 +857,8 @@ pub(crate) fn parse_argv_with(
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
-                 --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 --if-match <rev> --file <json>`, `console devices desired-state apply <node_id> --file <json> \
+                 [--dry-run] [--idempotency-key <key>]`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
                  <file.nvx> [--resume <upload_id>]`, `console packages import-dir <dir>`, `console packages cache`, `console packages cache evict \
                  <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
@@ -862,10 +888,17 @@ pub(crate) fn parse_argv_with(
     if wait_flag.is_some() {
         return Err("--wait belongs to `console deploy` among the console verbs".to_owned());
     }
+    // `devices_desired::parse` takes the switch; one still here was given to another verb
+    if dry_run {
+        return Err(
+            "--dry-run belongs to `console devices desired-state apply` among the console verbs"
+                .to_owned(),
+        );
+    }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
             "--targets and --action belong to `console deploy` only, --idempotency-key to it, `console profile \
-             deploy` and `console dev deployments create`"
+             deploy`, `console dev deployments create` and `console devices desired-state apply`"
                 .to_owned(),
         );
     }
@@ -943,7 +976,7 @@ pub(crate) fn parse_argv_with(
     if file_flag.is_some() {
         return Err(
             "--file belongs to `console trust set`, `console sources create|update` and `console devices \
-             desired-state put` only"
+             desired-state put|apply` only"
                 .to_owned(),
         );
     }

@@ -108,6 +108,9 @@ pub enum ObjectKind {
     ExportObject = 11,
     /// 12 Export manifest.
     ExportManifest = 12,
+    /// 13 EnvelopePart (S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17 November 2026): the `WRAPPED_DEK` envelopes of
+    /// one checkpoint's encrypted records ([`crate::envelope`]), in the attempt's prefix.
+    EnvelopePart = 13,
 }
 
 impl ObjectKind {
@@ -127,6 +130,7 @@ impl ObjectKind {
             10 => Self::ExportHeader,
             11 => Self::ExportObject,
             12 => Self::ExportManifest,
+            13 => Self::EnvelopePart,
             _ => return None,
         })
     }
@@ -194,7 +198,7 @@ pub enum ContainerError {
     Truncated,
     /// `magic` is not "NXBK".
     BadMagic,
-    /// `object_kind` is not 1..=12.
+    /// `object_kind` is not 1..=13.
     UnknownKind(u8),
     /// `format_major` is not 1, or `format_minor` not 0.
     UnsupportedFormat { major: u8, minor: u16 },
@@ -623,18 +627,30 @@ pub fn merkle_root(
     if leaves.windows(2).any(|w| w[0] >= w[1]) {
         return Err(MerkleError::NotSorted);
     }
+    let level: Vec<[u8; 32]> = leaves.iter().map(|e| leaf_hash(e, sha256)).collect();
+    Ok(merkle_root_of_leaf_hashes(&level, sha256))
+}
+
+/// The §3.10.3 leaf hash of one entry: `SHA-256(0x00 ‖ entry)`.
+#[must_use]
+pub fn leaf_hash(entry: &[u8], sha256: &dyn Fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(1 + entry.len());
+    pre.push(0x00);
+    pre.extend_from_slice(entry);
+    sha256(&pre)
+}
+
+/// The §3.10.3 tree over leaf hashes already in their entries' order ([`leaf_hash`]); the empty root for none. The
+/// caller checks the entries' order ([`merkle_root`] does).
+#[must_use]
+pub fn merkle_root_of_leaf_hashes(
+    leaves: &[[u8; 32]],
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> [u8; 32] {
     if leaves.is_empty() {
-        return Ok(sha256(MERKLE_EMPTY_PREIMAGE));
+        return sha256(MERKLE_EMPTY_PREIMAGE);
     }
-    let mut level: Vec<[u8; 32]> = leaves
-        .iter()
-        .map(|e| {
-            let mut pre = Vec::with_capacity(1 + e.len());
-            pre.push(0x00);
-            pre.extend_from_slice(e);
-            sha256(&pre)
-        })
-        .collect();
+    let mut level = leaves.to_vec();
     while level.len() > 1 {
         level = level
             .chunks(2)
@@ -651,7 +667,7 @@ pub fn merkle_root(
             })
             .collect();
     }
-    Ok(level[0])
+    level[0]
 }
 
 #[cfg(test)]

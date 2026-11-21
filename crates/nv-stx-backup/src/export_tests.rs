@@ -454,14 +454,14 @@ fn deny_an_unknown_field_kind_mode_or_encryption_as_schema_unsupported() {
         unsupported
     );
     // an object kind byte this build does not know (the container's CRC and digest recomputed, so only the kind
-    // decides)
+    // decides; 13 is EnvelopePart since main's e-2, so 14 is the first unknown)
     let b = rekind(
         raw(
             ObjectKind::ExportHeader,
             header_body().encode_to_vec(),
             None,
         ),
-        13,
+        14,
     );
     assert_eq!(code(decode_header(&b)), unsupported);
     // PRESERVE: a known kind in the wrong place is integrity, not schema
