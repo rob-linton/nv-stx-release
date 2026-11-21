@@ -5,6 +5,11 @@
 //! manifest digest. DENY: a non-owner, another tenant's namespace and an unknown policy are the one concealed 404 with
 //! nothing opened; a busy policy is `ERR_REVISION_CONFLICT` with nothing started; XO R6 is `ERR_FEATURE_PLANNED`; an
 //! unknown checkpoint and a node-authority principal are the concealed 404.
+//!
+//! S4.18 stranded ticket (module docs step 8), over a modelled policy ticket (CP-019's `Expired` abandon itself is
+//! tested in `backup_ticket_tests`): ALLOW an open ticket whose lease is over is abandoned and the open retried once
+//! (202, one build); DENY a ticket still leased keeps the 412 with nothing started; RACE two nodes reclaiming the same
+//! stranded ticket get exactly one 202.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::{Cell, RefCell};
@@ -45,9 +50,22 @@ enum Next {
     Refused(ErrorCode),
 }
 
+/// The modelled policy ticket (module docs step 8): the open one, and whether its snapshot lease still protects it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Model {
+    open: Option<(CheckpointId, bool)>,
+}
+
+/// Another node's whole open, run once just before this fake's next abandon applies (the two-node race).
+type Race = Box<dyn FnOnce(&Fake)>;
+
 /// The scripted CP-019: one policy, owned by [`PRINCIPAL`] at [`PSG`] in [`grant_scope`].
 struct Fake {
     next: Cell<Next>,
+    /// `Some`: opens and abandons follow the modelled ticket; `None`: opens follow `next`, an abandon is `StillLeased`.
+    model: Cell<Option<Model>>,
+    abandons: RefCell<Vec<CheckpointId>>,
+    race: RefCell<Option<Race>>,
     /// The ticket every open answers (the first open's IDs: a replay answers the first ticket).
     first: Cell<Option<(CheckpointId, BackupAttemptId)>>,
     opens: Cell<u32>,
@@ -59,6 +77,9 @@ impl Fake {
     fn new(next: Next) -> Self {
         Self {
             next: Cell::new(next),
+            model: Cell::new(None),
+            abandons: RefCell::new(Vec::new()),
+            race: RefCell::new(None),
             first: Cell::new(None),
             opens: Cell::new(0),
             drafts: RefCell::new(Vec::new()),
@@ -100,6 +121,13 @@ impl BackupOps for Fake {
         assert_eq!(req.idem.operation, dispatch::OPERATION_BACKUPS_CREATE);
         assert_eq!(req.idem.key_fingerprint, FP);
         let epoch = NamespaceEpoch::new(5).unwrap();
+        if let Some(mut m) = self.model.get() {
+            if let Some((open, _)) = m.open {
+                return Ok((TicketOpen::Busy { open }, epoch));
+            }
+            m.open = Some((req.checkpoint, true));
+            self.model.set(Some(m));
+        }
         let (checkpoint, attempt) = match self.next.get() {
             Next::Refused(c) => return Err(nv_stx_errors::NvStxError::builder(c).build()),
             Next::Busy => {
@@ -148,6 +176,33 @@ impl BackupOps for Fake {
             return Ok(None);
         }
         Ok(self.rows.borrow().get(ask.checkpoint.as_bytes()).cloned())
+    }
+    fn abandon_expired(&self, ask: &Stranded) -> Result<TicketClose, MdError> {
+        assert_eq!(ask.scope, grant_scope());
+        assert_eq!(ask.policy, policy());
+        assert_eq!(ask.boot_epoch, 2);
+        let race = self.race.borrow_mut().take();
+        if let Some(other) = race {
+            other(self);
+        }
+        self.abandons.borrow_mut().push(ask.checkpoint);
+        let Some(mut m) = self.model.get() else {
+            return Ok(TicketClose::StillLeased);
+        };
+        Ok(match m.open {
+            Some((open, true)) if open == ask.checkpoint => TicketClose::StillLeased,
+            Some((open, false)) if open == ask.checkpoint => {
+                m.open = None;
+                self.model.set(Some(m));
+                TicketClose::Abandoned {
+                    audit: OutboxPosition {
+                        partition: 0,
+                        commit_order: 40,
+                    },
+                }
+            }
+            _ => TicketClose::NotOpen,
+        })
     }
 }
 
@@ -437,4 +492,83 @@ fn s418_t21d3b_an_accepted_row_without_its_digest_is_internal() {
         (&v["state"], &v["code"]),
         (&"rejected".into(), &"BAK_MANIFEST_INVALID".into())
     );
+}
+
+/// The ticket a lost node left open.
+fn stranded() -> CheckpointId {
+    CheckpointId::from_bytes([0x5A; 16]).unwrap()
+}
+
+/// ALLOW (S4.18 stranded ticket): the policy's open ticket has no lease left (its node was lost mid-build), so the open
+/// abandons it for expiry and is retried once: 202 at a new checkpoint, recorded and started once.
+#[test]
+fn s418_a_stranded_ticket_is_abandoned_and_the_open_retried_once() {
+    let f = Fake::new(Next::Opened(false));
+    f.model.set(Some(Model {
+        open: Some((stranded(), false)),
+    }));
+    let s = Starter::default();
+    let r = run_open(&f, &s, &open_request(&policy().to_text()));
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(*f.abandons.borrow(), vec![stranded()]);
+    assert_eq!(f.opens.get(), 2, "one busy open and one retry");
+    let (new, _) = f.first.get().unwrap();
+    assert_ne!(new, stranded());
+    assert_eq!(f.model.get().unwrap().open, Some((new, true)));
+    assert_eq!(json(&r)["checkpoint_id"], new.to_text());
+    assert_eq!(s.opened.lock().unwrap().len(), 1);
+    assert_eq!(s.started.lock().unwrap().len(), 1);
+}
+
+/// DENY (S4.18 stranded ticket): an open ticket whose lease still protects it (a build in flight) is never abandoned:
+/// 412, one open, nothing recorded or started, the ticket unchanged.
+#[test]
+fn s418_a_ticket_still_leased_keeps_the_412() {
+    let f = Fake::new(Next::Opened(false));
+    let held = Model {
+        open: Some((stranded(), true)),
+    };
+    f.model.set(Some(held));
+    let s = Starter::default();
+    let r = run_open(&f, &s, &open_request(&policy().to_text()));
+    assert_eq!(r.status, 412, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(detail(&r), "ERR_REVISION_CONFLICT");
+    assert_eq!(*f.abandons.borrow(), vec![stranded()]);
+    assert_eq!(f.opens.get(), 1);
+    assert_eq!(f.model.get(), Some(held));
+    assert!(s.opened.lock().unwrap().is_empty());
+    assert!(s.started.lock().unwrap().is_empty());
+}
+
+/// RACE (S4.18 stranded ticket): two nodes find the same stranded ticket; the other node abandons it and reopens
+/// between this node's busy open and its abandon. This node's abandon is `NotOpen`, its one retry finds the other's
+/// new ticket: exactly one 202 (the other's), one build, and this node answers 412 with nothing started.
+#[test]
+fn s418_two_nodes_reclaiming_a_stranded_ticket_get_one_202() {
+    use std::rc::Rc;
+    let f = Fake::new(Next::Opened(false));
+    f.model.set(Some(Model {
+        open: Some((stranded(), false)),
+    }));
+    let other: Rc<RefCell<Option<(u32, usize)>>> = Rc::new(RefCell::new(None));
+    let seen = Rc::clone(&other);
+    *f.race.borrow_mut() = Some(Box::new(move |f: &Fake| {
+        let s2 = Starter::default();
+        let r = run_open(f, &s2, &open_request(&policy().to_text()));
+        *seen.borrow_mut() = Some((r.status, s2.started.lock().unwrap().len()));
+    }));
+    let s = Starter::default();
+    let mine = run_open(&f, &s, &open_request(&policy().to_text()));
+    assert_eq!(
+        *other.borrow(),
+        Some((202, 1)),
+        "the other node opens and starts its build"
+    );
+    assert_eq!(mine.status, 412, "{}", String::from_utf8_lossy(&mine.body));
+    assert!(s.started.lock().unwrap().is_empty());
+    // the other node's abandon took it; this node's found it closed (NotOpen) and retried once
+    assert_eq!(*f.abandons.borrow(), vec![stranded(), stranded()]);
+    assert_eq!(f.opens.get(), 4, "two opens per node");
+    let (new, _) = f.first.get().unwrap();
+    assert_eq!(f.model.get().unwrap().open, Some((new, true)));
 }
