@@ -123,7 +123,8 @@ fn fragment_rows(text: &str) -> Vec<Vec<String>> {
 /// process never swaps, as the workers' R-14 line), the root start step that sets the supervisor directory's setgid
 /// mode (pinned exactly by the q121 test below) and the restart-storm cap `StartLimitIntervalSec=300`/
 /// `StartLimitBurst=10` (S0.9 task 5, XO GO of 20 November 2026: a native fail-stop exits for a supervised restart, and a
-/// storm of them leaves the unit failed; the agent, kms and verifier units' values); the docs PR brings them into the
+/// storm of them leaves the unit failed; the agent, kms and verifier units' values), and (S4.23 task 5) `Wants=`/
+/// `After=` on the release's own `nv-stx-worker-ctl-storage.socket`; the docs PR brings them into the
 /// §3.5 sketch (contracts following code); anything else would be a drift from the seam document.
 #[test]
 fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
@@ -135,7 +136,10 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         .collect();
     let extra = |s: &str, k: &str| -> Vec<&str> {
         match (s, k) {
-            ("Unit", "After") => vec!["nv-stx-worker-slots.service"],
+            ("Unit", "After") => vec![
+                "nv-stx-worker-slots.service",
+                "nv-stx-worker-ctl-storage.socket",
+            ],
             ("Service", "ExecStartPre") => {
                 vec!["+/usr/bin/chmod", "2750", "/run/nv-stx/supervisor/storage"]
             }
@@ -156,6 +160,8 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         .cloned()
         .chain([
             ("Unit".to_owned(), "Requires".to_owned()),
+            // S4.23 task 5: the release's own worker unit control socket
+            ("Unit".to_owned(), "Wants".to_owned()),
             ("Unit".to_owned(), "StartLimitIntervalSec".to_owned()),
             ("Unit".to_owned(), "StartLimitBurst".to_owned()),
             ("Service".to_owned(), "UMask".to_owned()),
@@ -174,6 +180,10 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     assert_eq!(
         tokens(&unit, "Unit", "Requires"),
         ["nv-stx-worker-slots.service"]
+    );
+    assert_eq!(
+        tokens(&unit, "Unit", "Wants"),
+        ["nv-stx-worker-ctl-storage.socket"]
     );
     assert_eq!(service_value(&unit, "UMask"), "0077");
     assert_eq!(service_value(&unit, "MemorySwapMax"), "0");

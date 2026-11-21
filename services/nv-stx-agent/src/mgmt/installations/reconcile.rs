@@ -27,6 +27,12 @@
 //! reported ([`super::finish`]). Either `failed` record ends the in-flight state, so later creates and the DELETE are
 //! served again.
 //!
+//! **Without a restart** (S4.22; card row 43r8: a create whose helper never answered settled `Unknown`, and the DELETE
+//! was `EXT_INSTALLATION_ACTIVE` until an agent restart): a `DELETE …/{installation_id}` that finds the installation
+//! pending only because its create's operation is `awaiting_reconciliation` (never `running`) first runs this same
+//! reconciliation scoped to that one installation ([`reconcile_installation`]), then applies the removal's own rules
+//! to the settled record. No answer in time leaves it pending, as at start.
+//!
 //! A plugin removal whose withdrawal never settled (SEAM-19 ruling of 20 November 2026: its operation, batched with
 //! the `removed` record, not terminal) is asked again the same way: queued requests bound to that record withdrawn,
 //! then one `WithdrawRelease` bound to it ([`reconcile_withdrawal`]); the helper's own check makes a withdrawal a
@@ -47,7 +53,7 @@ use nv_stx_errors::{dep, err};
 use nv_stx_mgmt_api::installation::installation_path;
 use nv_stx_mgmt_api::operation::{OperationKind, Origin};
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{InstallationId, NodeId};
 
 use super::{
     ACTION_PLUGIN_INSTALLATION, Bound, PackageHost, Started, Step, Withdrawal, ask, batch_record,
@@ -106,6 +112,18 @@ pub(crate) fn reconcile_at_start(p: &std::sync::Arc<PackageHost>) {
 
 /// The module's reconciliation, blocking (the helper waits). Returns how many installations it settled.
 pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
+    reconcile_scoped(p, None)
+}
+
+/// The module's reconciliation of installation `id` alone (S4.22, "Without a restart"), blocking (the helper waits):
+/// the same collection, decision and settlement as [`reconcile_pending`], with every other installation left out.
+/// True when its outcome was journalled.
+pub(crate) fn reconcile_installation(p: &PackageHost, id: InstallationId) -> bool {
+    reconcile_scoped(p, Some(id)) > 0
+}
+
+/// [`reconcile_pending`] over every installation (`only` `None`) or the one `only` names.
+fn reconcile_scoped(p: &PackageHost, only: Option<InstallationId>) -> usize {
     let pending = match p.install_txn(|t| {
         if t.ops.unreadable() {
             return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
@@ -119,6 +137,10 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
             .ok_or(err::ERR_INTERNAL)?;
         let mut latest: Vec<(usize, &InstallationRecord)> = Vec::new();
         for (i, r) in &records {
+            // scoped: only that installation's records decide (the previous generation is read from `records`)
+            if only.is_some_and(|o| o != r.installation_id) {
+                continue;
+            }
             latest.retain(|(_, l)| l.installation_id != r.installation_id);
             latest.push((*i, r));
         }
@@ -252,7 +274,8 @@ pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
         Err(code) => {
             tracing::error!(
                 f.code = code.name().unwrap_or("?"),
-                "installations: the store could not be read at start; nothing reconciled"
+                scoped = only.is_some(),
+                "installations: the store could not be read for the reconciliation; nothing reconciled"
             );
             return 0;
         }

@@ -365,6 +365,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
         (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_KEY_REWRAP_STEP, &LEAF),
@@ -511,6 +512,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
         Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
         Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
@@ -1808,6 +1810,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 !(m.first_grant && m.not_after_ns != 0),
                 "details.not_after_ns",
             )
+        }
+        Details::MgtBucketOwnershipTransferred(m) => {
+            common_ok(m.common.as_ref())?;
+            // S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(id16(&m.from_principal_id), "details.from_principal_id")?;
+            ensure(id16(&m.to_principal_id), "details.to_principal_id")
         }
         Details::MgtNamespaceKeyRewrapStep(m) => {
             // SEAM-18 INV-TEL-07: (S4.3) the namespace and its key by their 16-byte IDs only, never key or DEK bytes

@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// S4.19 T3: the owner-only bucket ownership transfer
+pub mod bucket_ownership;
 // q143 PR 3: one bucket's integrity setting (`get`, `update`)
 pub mod bucket_integrity;
 // S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)

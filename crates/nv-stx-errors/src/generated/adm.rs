@@ -23,6 +23,11 @@ pub const ADM_QUOTA_EXCEEDED: ErrorCode = ErrorCode::registered(DOMAIN, 1);
 /// Source: \[ARCH\] (ADMIN §6 L208); SEAM-21 §6.1 row 3, §3.5 "PATCH validation" (a value above the effective parent ceiling; INV-ADM-18); SEAM-20 §3.6 ADM row
 pub const ADM_PARENT_LIMIT: ErrorCode = ErrorCode::registered(DOMAIN, 3);
 
+/// The new owner has no room for this bucket's usage. Kind `insufficient_capacity`.
+///
+/// Source: \[ARCH\] (ADMIN §6 L218); SEAM-21 §6.1 row 5, §3.10 "Ownership transfer" (the target lacks room; INV-ADM-15); SEAM-20 §3.6 ADM row
+pub const ADM_TRANSFER_TARGET_CAPACITY: ErrorCode = ErrorCode::registered(DOMAIN, 5);
+
 /// Rate limit reached; retry later. Kind `overloaded`.
 ///
 /// Source: \[PROPOSED\]; SEAM-21 §6.1 row 6 (rate or concurrency share exhausted; honour Retry-After); SEAM-20 §3.6 ADM row; SEAM-20 §3.21 approved http = 429
@@ -54,7 +59,7 @@ pub const ADM_DIMENSION_UNKNOWN: ErrorCode = ErrorCode::registered(DOMAIN, 15);
 pub const ADM_LIMIT_ENCODING_INVALID: ErrorCode = ErrorCode::registered(DOMAIN, 19);
 
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 8] = [
+pub(crate) static ENTRIES: [CodeEntry; 9] = [
     CodeEntry::new(
         ADM_QUOTA_EXCEEDED,
         "ADM_QUOTA_EXCEEDED",
@@ -77,6 +82,18 @@ pub(crate) static ENTRIES: [CodeEntry; 8] = [
         &[],
         "adm.parent_limit",
         "The limit exceeds the ceiling of its parent scope.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        ADM_TRANSFER_TARGET_CAPACITY,
+        "ADM_TRANSFER_TARGET_CAPACITY",
+        ErrorKind::InsufficientCapacity,
+        RetryClass::AfterChange,
+        &[RetryClass::AfterChange],
+        Effect::None,
+        &[],
+        "adm.transfer_target_capacity",
+        "The new owner has no room for this bucket's usage.",
         CodeStatus::Active,
     ),
     CodeEntry::new(
