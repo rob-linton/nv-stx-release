@@ -530,3 +530,35 @@ fn s432_s2b_stage_accepted_round_trips_byte_exact() {
     assert_eq!(back.encode_to_vec(), b);
     assert_eq!(format!("{:?}", r.body.unwrap()), "StageAccepted(8 windows)");
 }
+
+/// CT-RPC-40 (unit part): a receipt that echoes another topology generation than the stage's is refused as
+/// inconsistent, never counted as a durable copy, while the same receipt at the stage's generation is accepted.
+#[test]
+fn ct_rpc_40_deny_a_receipt_from_a_moved_topology_generation() {
+    let stage_id = [0x51; 16];
+    let node = [0x77; 16];
+    let records = [([1u8; 16], [0xD1u8; 32]), ([2u8; 16], [0xD2u8; 32])];
+    let x = ReceiptExpect {
+        stage_id: &stage_id,
+        target_node: &node,
+        placement_generation: 3,
+        topology_generation: 1,
+        records: &records,
+    };
+    // ALLOW: the stage's own topology generation
+    assert_eq!(validate_stage_receipt(&receipt(), &x), Ok(()));
+    // DENY: the topology moved on (or back) between the stage and its receipt
+    for g in [2, u64::MAX] {
+        let mut r = receipt();
+        r.topology_generation = g;
+        assert!(
+            matches!(
+                validate_stage_receipt(&r, &x),
+                Err(ExecError::Inconsistent {
+                    rule: "the receipt echoes other generations"
+                })
+            ),
+            "topology generation {g}"
+        );
+    }
+}

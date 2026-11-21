@@ -107,7 +107,16 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
-dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "nv-stx-kernel/backup-read-mint"]
+# (S4.18 B3a) It implies backup-loopback below, the backup read mint's one enabler.
+dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "backup-loopback"]
+# S4.18 F1 (nv-stx3's SEAM-19 ruling and nv-stx's feature ruling, 21 November 2026): storage may qualify a
+# `development_loopback` backup destination, and serve CP-005's `repository.get` under the kernel's backup read mint,
+# while and only while its CURRENT agent-served admission decision says development (mode key 20) with a
+# development_epoch (key 38) above 0 (`scc_metadata::backup_policy::BackupDevelopment`, re-read on every call). A product
+# build may carry it (no bed identity or config source); in neither `default` nor `generic`, `dev-gate` is the only
+# entry that names it, check-layers lets only this feature enable `nv-stx-kernel/backup-read-mint`, and `xtask dist`
+# refuses it by name in every release-signed role artifact (`service_nvx::BED_ONLY_FEATURES`).
+backup-loopback = ["nv-stx-kernel/backup-read-mint"]
 # WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
 # (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
 # Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
