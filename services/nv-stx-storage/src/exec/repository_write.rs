@@ -22,6 +22,9 @@
 //!    writes its own keys. **Seal** (step 2a, M2): after acceptance the storage kernel itself puts `ckpt/<seq>.seal`
 //!    (the signed acceptance) through the same writer; its publication is admitted on [`TicketRows`]' seal branch (the
 //!    Checkpoint row Accepted with this attempt, BackupState.accepted at this sequence), never on the closed ticket.
+//!    (S4.18) Before the seal, at the repository's first accepted checkpoint (activation), the kernel puts the
+//!    repository descriptor `repository` (`NXBK` kind 1, signed by storage's leaf) the same way, on the same branch;
+//!    a later acceptance finds it present and writes nothing.
 //! 3. **Destination**: the ticket's policy, its Destination and that Destination's bucket in the ticket's own namespace,
 //!    in one snapshot (CP-019 `read_backup_write_target`; another namespace's bucket is concealed). A Destination that
 //!    is not a `DevelopmentLoopback` this storage qualifies is `BAK_DESTINATION_NOT_QUALIFIED`.
@@ -296,12 +299,27 @@ impl PutInput {
     /// The kernel's own seal put of `binding`'s accepted checkpoint: the signed acceptance `bytes` at
     /// `ckpt/<seq:016x>.seal` (module docs step 2a).
     pub(crate) fn seal(binding: &AttemptBinding, bytes: Vec<u8>) -> Self {
+        Self::kernel(binding, nv_stx_backup::verify::seal_key(binding.seq), bytes)
+    }
+
+    /// (S4.18) The kernel's own put of the repository descriptor `bytes` at `repository`, at `binding`'s accepted
+    /// checkpoint, the repository's activation (module docs step 2a).
+    pub(crate) fn descriptor(binding: &AttemptBinding, bytes: Vec<u8>) -> Self {
+        Self::kernel(
+            binding,
+            nv_stx_backup::verify::DESCRIPTOR_KEY.to_owned(),
+            bytes,
+        )
+    }
+
+    /// A kernel-written object `bytes` at `key` of `binding`'s accepted checkpoint.
+    fn kernel(binding: &AttemptBinding, key: String, bytes: Vec<u8>) -> Self {
         let sha256 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
         let mut d = [0u8; 32];
         d.copy_from_slice(sha256.as_ref());
         Self {
             attempt: binding.attempt,
-            key: nv_stx_backup::verify::seal_key(binding.seq),
+            key,
             scope: KeyScope::Attempt {
                 seq: binding.seq,
                 checkpoint: binding.checkpoint,
@@ -320,8 +338,15 @@ pub(crate) fn is_seal_key(key: &str) -> bool {
     )
 }
 
+/// (S4.18) Whether `key` is one only the kernel writes after acceptance, on the seal's admission (module docs step
+/// 2a): the seal, or the repository descriptor `repository`.
+pub(crate) fn is_kernel_key(key: &str) -> bool {
+    is_seal_key(key) || key == nv_stx_backup::verify::DESCRIPTOR_KEY
+}
+
 /// The checkpoint sequence and CheckpointId of a repository-relative `key` of one attempt the loopback put may write
-/// (module docs step 1), an `env/` part included; `None` for any other key, the seal and `rec/` included.
+/// (module docs step 1), an `env/` part included; `None` for any other key, the seal, the descriptor and `rec/`
+/// included.
 pub(crate) fn key_seq(key: &str) -> Option<(u64, CheckpointId)> {
     match key_scope(key)? {
         KeyScope::Attempt { seq, checkpoint } | KeyScope::Env { seq, checkpoint } => {
@@ -432,7 +457,8 @@ pub(crate) struct TicketRows {
     pub(crate) seq: u64,
     pub(crate) policy: BackupPolicy,
     pub(crate) destination: Destination,
-    /// The object is the seal of this attempt's accepted checkpoint ([`is_seal_key`]).
+    /// The object is one the kernel writes for this attempt's accepted checkpoint ([`is_kernel_key`]: the seal, or the
+    /// repository descriptor at activation), admitted on the seal's branch.
     pub(crate) seal: bool,
 }
 
@@ -975,6 +1001,21 @@ where
         })
     }
 
+    /// (S4.18) The Destination `binding`'s repository is written to, as module docs step 3 reads it (the policy's
+    /// Destination in the ticket's namespace, a qualified `DevelopmentLoopback`).
+    ///
+    /// # Errors
+    /// The answer's registered code.
+    pub(crate) async fn destination(
+        &self,
+        binding: &AttemptBinding,
+    ) -> Result<Destination, ErrorCode> {
+        let t = self
+            .target(binding, nv_stx_backup::verify::DESCRIPTOR_KEY)
+            .await?;
+        Ok(t.view.destination)
+    }
+
     /// The bytes now stored at `rel_key` of the open `binding`, read back by the kernel itself (SEAM-24 §3.8 A9; the
     /// review's L4/L5): the current version's inline payload (ObjectVersion field 22), from the same head compare read
     /// the put-if-absent answer takes, under the same write-only context; never CP-005's copy. `None` when the key
@@ -1051,7 +1092,7 @@ where
             seq: binding.seq,
             policy: view.policy,
             destination: view.destination,
-            seal: is_seal_key(&input.key),
+            seal: is_kernel_key(&input.key),
         };
         let publisher = MdPublisher(
             self.meta.authority(),

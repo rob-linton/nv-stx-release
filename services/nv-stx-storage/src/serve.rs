@@ -2378,8 +2378,8 @@ async fn start_and_serve(
         );
     }
     // step 8
-    // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
-    // L2b) the revocation feed's advisories change
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part, (WP-D3-17
+    // L2b) the revocation feed's advisories or (S6.24 V3 (c)) the kept-version part change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
     let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
     let last_feed = std::sync::Mutex::new(feed_part());
@@ -2392,9 +2392,29 @@ async fn start_and_serve(
         *last = now;
         changed
     };
+    // S6.24 V3 (c): a replay floor held by a kept versioned PUT, counts only (empty while none is kept)
+    #[cfg(feature = "data-path")]
+    let kept_part = crate::exec::bench_ack::kept_floor_status;
+    #[cfg(not(feature = "data-path"))]
+    let kept_part = String::new;
+    let last_kept = std::sync::Mutex::new(kept_part());
+    let kept_changed = || {
+        let now = kept_part();
+        let mut last = last_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
     let send_status = |now: &DataReady| {
         let line = engines::status_text(
-            &format!("{base}; {}{}", time_status.text(), feed_part()),
+            &format!(
+                "{base}; {}{}{}",
+                time_status.text(),
+                feed_part(),
+                kept_part()
+            ),
             now,
         );
         let _ = notifier.status(&line);
@@ -2413,8 +2433,9 @@ async fn start_and_serve(
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
             // both are read every beat, so neither change is lost behind the other
-            let (time_moved, feed_moved) = (time_status.take_changed(), feed_changed());
-            if time_moved || feed_moved {
+            let (time_moved, feed_moved, kept_moved) =
+                (time_status.take_changed(), feed_changed(), kept_changed());
+            if time_moved || feed_moved || kept_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

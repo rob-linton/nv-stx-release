@@ -1489,6 +1489,167 @@ fn kms2e_ii_a2_the_scc_queue_is_bounded() {
     );
 }
 
+/// `POST /v1/tenants` (S3.6 slice 1a) with `bearer` and the body `{"name":"acme"}`.
+fn tenant_post(bearer: Option<&str>) -> Vec<u8> {
+    let body = r#"{"name":"acme"}"#;
+    let auth = bearer.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "POST /v1/tenants HTTP/1.1\r\nhost: node\r\n{auth}idempotency-key: {KEY}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A resolve answering `tok`'s session with its principal homed at `home`, standing at generation 3.
+fn resolve_homed(tok: &IssuedToken, home: nv_stx_types::principal::PrincipalHome) -> Answer {
+    let rec = record(tok, 9);
+    Arc::new(move |_req: &DispatchRequest| {
+        let found = ResolvedSession {
+            record: rec.clone(),
+            standing: Some(ClusterStanding {
+                state_generation: PrincipalStateGeneration::new(3).unwrap(),
+                kind: nv_stx_types::principal::PrincipalKind::LocalUser,
+                home,
+            }),
+        };
+        ok(wire::encode_found(&found, cluster(9), &served()))
+    })
+}
+
+/// Storage's Metadata role for the tenant create, as `scc_metadata::tenant_create` answers: 201, the new TenantRecord
+/// (tenant `0x61..`, root `0x62..`, the name sent), revision 1 and the System stream's T2 audit reference.
+fn tenant_storage() -> Answer {
+    Arc::new(|req: &DispatchRequest| {
+        use nv_stx_telemetry::audit::proto::{
+            AuditRef, AuditStreamRef, HeadPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+            audit_ref::Position,
+        };
+        let sent =
+            nv_stx_metadata::records::tenant_record::TenantRecord::decode(req.body.as_slice())
+                .unwrap();
+        let body = nv_stx_metadata::records::tenant_record::TenantRecord {
+            tenant_id: vec![0x61; 16],
+            root_principal: vec![0x62; 16],
+            state: 1,
+            state_generation: 1,
+            name: sent.name,
+        };
+        DispatchResponse {
+            status: 201,
+            body: body.encode_to_vec(),
+            etag_revision: Some(1),
+            audit_ref: AuditRef {
+                stream: Some(AuditStreamRef {
+                    scope: Some(TelemetryScope {
+                        kind: Tel::System as i32,
+                        ..TelemetryScope::default()
+                    }),
+                    stream_kind: StreamKind::T2 as i32,
+                    partition: vec![0, 0],
+                }),
+                event_id: vec![0xae; 16],
+                position: Some(Position::Head(HeadPosition { seq: 1 })),
+            }
+            .encode_to_vec(),
+        }
+    })
+}
+
+/// S3.6 slice 1a: `POST /v1/tenants` through the real listener and a real CP-023 session. DENY (unauthenticated): no
+/// token, a malformed bearer and a refresh token are each the 401 `AUZ_TOKEN_INVALID` before any SCC session is opened.
+/// DENY: a valid cluster session of a tenant-home principal (a tenant's root) is 403 `AUZ_DENIED` with only the resolve
+/// dispatched. ALLOW: a system principal's session reaches CP-023, which relays `metadata.tenant.create` carrying the
+/// name only, and storage's 201 becomes `{tenant_id, name, root_principal_id}`.
+#[test]
+fn s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal() {
+    use nv_stx_types::principal::PrincipalHome;
+    let tok = access();
+    // DENY: unauthenticated
+    let d = tmp("cluster-tenant-unauth");
+    let (h, seen) = routed_host_on(
+        &d.0,
+        53,
+        resolve_homed(&tok, PrincipalHome::System),
+        tenant_storage(),
+    );
+    let refresh = token::issue(TokenKind::Refresh).unwrap();
+    for auth in [
+        None,
+        Some("Bearer".to_owned()),
+        Some(format!("Bearer {}", refresh.text())),
+    ] {
+        let (status, head, body) = ask_on(&h, Authority::Cluster, &tenant_post(auth.as_deref()));
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (401, "AUZ_TOKEN_INVALID"),
+            "{auth:?}: {body}"
+        );
+        assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    }
+    assert_eq!((seen.dials(), seen.packets()), (0, 0));
+    // DENY: a tenant-home principal
+    let d = tmp("cluster-tenant-home");
+    let home = nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap();
+    let (h, seen) = routed_host_on(
+        &d.0,
+        54,
+        resolve_homed(&tok, PrincipalHome::Tenant(home)),
+        tenant_storage(),
+    );
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &tenant_post(Some(&bearer)));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (403, "AUZ_DENIED"),
+        "{body}"
+    );
+    {
+        let d = seen.dispatches.lock().unwrap();
+        assert_eq!(d.len(), 1, "only the resolve");
+        assert_eq!(d[0].2.operation, OP_SESSION_RESOLVE);
+    }
+    // ALLOW: a system principal
+    let d = tmp("cluster-tenant-system");
+    let (h, seen) = routed_host_on(
+        &d.0,
+        55,
+        resolve_homed(&tok, PrincipalHome::System),
+        tenant_storage(),
+    );
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &tenant_post(Some(&bearer)));
+    assert_eq!(status, 201, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        v["tenant_id"],
+        nv_stx_types::id::TenantId::from_bytes([0x61; 16])
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(v["name"], "acme");
+    assert_eq!(
+        v["root_principal_id"],
+        nv_stx_types::id::PrincipalId::from_bytes([0x62; 16])
+            .unwrap()
+            .to_string()
+    );
+    let d = seen.dispatches.lock().unwrap();
+    let inner = d
+        .iter()
+        .find(|(_, _, r)| r.operation == "metadata.tenant.create")
+        .expect("the inner create reached storage");
+    let sent =
+        nv_stx_metadata::records::tenant_record::TenantRecord::decode(inner.2.body.as_slice())
+            .unwrap();
+    assert_eq!(
+        sent,
+        nv_stx_metadata::records::tenant_record::TenantRecord {
+            name: "acme".into(),
+            ..Default::default()
+        }
+    );
+}
+
 // S4.21: the racks snapshot route through the real listeners
 #[path = "racks.rs"]
 mod racks;
