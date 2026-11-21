@@ -366,6 +366,19 @@ const BOOTSTRAP_FUNNEL_FNS: [&str; 3] = [
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
 const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
+/// S3.6 slice 1a (nv-stx's SEAM-02 rulings Q1 and Q2, 19 November 2026): the storage-only kernel feature under which
+/// the storage marker also admits TenantId 0x0001, for the tenant-create funnel alone (never NamespaceId 0x0002).
+const TENANT_CREATE_MINT: &str = "tenant-create-mint";
+/// The one package that may enable [`TENANT_CREATE_MINT`].
+const TENANT_CREATE_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The kernel's tenant-create funnel: the one file besides [`BOOTSTRAP_FUNNEL`] that draws a TenantId, and never a
+/// NamespaceId. The two funnels never share a draw function.
+const TENANT_CREATE_FUNNEL: &str = "src/tenant_create.rs";
+/// The tenant-create funnel's one public function: the grant mint that draws the tenant and its root.
+const TENANT_CREATE_FUNNEL_FNS: [&str; 1] = ["mint_tenant_create_grant"];
+/// `(package, file)` of its one product caller: storage's `metadata.tenant.create` handler.
+const TENANT_CREATE_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/tenant_create.rs")];
 /// S4.18 B3a (nv-stx's condition 2, 15 November 2026): the kernel feature of the backup read mint, granted to
 /// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`].
 const BACKUP_READ_MINT: &str = "backup-read-mint";
@@ -2547,6 +2560,14 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S3.6 slice 1a (nv-stx's Q1 ruling): `tenant-create-mint` is storage's alone, whatever the enabler's row
+            if dep == KERNEL && feat == TENANT_CREATE_MINT && p.name != TENANT_CREATE_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{TENANT_CREATE_MINT}, granted to {TENANT_CREATE_MINT_GRANTEE} \
+                     alone (S3.6 slice 1a)",
+                    p.name
+                ));
+            }
             // S4.18 B3a (nv-stx's condition 2): `backup-read-mint` is storage's alone, whatever the enabler's row
             if dep == KERNEL && feat == BACKUP_READ_MINT && p.name != BACKUP_READ_MINT_GRANTEE {
                 f.err(format!(
@@ -2625,6 +2646,13 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {REPLICA_WRITE_MINT}, granted to \
                          {REPLICA_WRITE_MINT_GRANTEE} alone (S4.32 S2)"
+                    ));
+                }
+                // S3.6 slice 1a: nor `tenant-create-mint`; the two tenant funnels' features never imply each other
+                if name != TENANT_CREATE_MINT && list.iter().any(|x| x == TENANT_CREATE_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {TENANT_CREATE_MINT}, granted to \
+                         {TENANT_CREATE_MINT_GRANTEE} alone (S3.6 slice 1a)"
                     ));
                 }
             }
@@ -5012,6 +5040,10 @@ fn lb_meter_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec
 /// [`BOOTSTRAP_CALLERS`]. (9b-2, #1769 review M1) In the kernel, where the funnel scan reads no kind row, also any
 /// turbofish naming a [`BOOTSTRAP_KINDS`] kind (any callee), and an `ids::mint` whose kind is not a concrete registry
 /// kind marker (`_`, a type parameter, a macro metavariable), which could infer or carry the pair.
+///
+/// (S3.6 slice 1a, nv-stx's Q1 ruling) The kernel's [`TENANT_CREATE_FUNNEL`] may draw the TenantKind, never the
+/// NamespaceKind (every other rule above holds there too), and its [`TENANT_CREATE_FUNNEL_FNS`] are named in product code
+/// only by [`TENANT_CREATE_CALLERS`].
 fn bootstrap_pair_violations(
     pkg: &str,
     rel: &str,
@@ -5023,38 +5055,53 @@ fn bootstrap_pair_violations(
     if pkg == KERNEL && rel == BOOTSTRAP_FUNNEL {
         return v;
     }
+    // SEAM-02 INV-DM-32: (S3.6 slice 1a) the tenant-create funnel draws a tenant, never a namespace
+    let tenant_funnel = pkg == KERNEL && rel == TENANT_CREATE_FUNNEL;
+    let refused: &[&str] = if tenant_funnel {
+        &["NamespaceKind"]
+    } else {
+        &BOOTSTRAP_KINDS
+    };
     let code = scan_code(text);
     if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
         for m in re.find_iter(&code) {
             let named = turbofish_at(&code, m.end()).is_some_and(|args| {
                 args.iter()
-                    .any(|a| last_segment(a).is_some_and(|k| BOOTSTRAP_KINDS.contains(&k)))
+                    .any(|a| last_segment(a).is_some_and(|k| refused.contains(&k)))
             });
             if named {
                 v.push(format!(
                     "{pkg} {rel} draws a {} kind outside {KERNEL} {BOOTSTRAP_FUNNEL} (P9 9b-2, INV-DM-32)",
-                    BOOTSTRAP_KINDS.join(" or ")
+                    refused.join(" or ")
                 ));
             }
         }
     }
     if pkg == KERNEL || pkg == BOOTSTRAP_MINT_GRANTEE {
-        v.extend(pair_kind_violations(pkg, rel, &code, layers));
+        v.extend(pair_kind_violations(pkg, rel, &code, layers, refused));
     }
-    if test || is_dev_target(rel) || BOOTSTRAP_CALLERS.contains(&(pkg, rel)) {
+    if test || is_dev_target(rel) {
         return v;
     }
     let spans = cfg_test_spans(&code);
-    for f in BOOTSTRAP_FUNNEL_FNS {
-        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
-            for m in re.find_iter(&code) {
-                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
-                    v.push(format!(
-                        "{pkg} {rel} names {f} outside its listed callers (P9 9b-2)"
-                    ));
+    let mut names = |fns: &[&str], why: &str| {
+        for f in fns {
+            if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+                for m in re.find_iter(&code) {
+                    if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                        v.push(format!(
+                            "{pkg} {rel} names {f} outside its listed callers ({why})"
+                        ));
+                    }
                 }
             }
         }
+    };
+    if !BOOTSTRAP_CALLERS.contains(&(pkg, rel)) {
+        names(&BOOTSTRAP_FUNNEL_FNS, "P9 9b-2");
+    }
+    if !tenant_funnel && !TENANT_CREATE_CALLERS.contains(&(pkg, rel)) {
+        names(&TENANT_CREATE_FUNNEL_FNS, "S3.6 slice 1a");
     }
     v
 }
@@ -5064,14 +5111,19 @@ fn bootstrap_pair_violations(
 /// `mint_bytes::<TenantKind>()` included). Then, in the kernel, an `ids::mint` without a concrete registry kind
 /// marker; in storage, an `ids::mint::<Storage, _>` (an inferred kind) and a function generic over an `IssuedBy`
 /// kind that returns a `TypedId` (its kind could be inferred as the pair at a call without a turbofish).
-fn pair_kind_violations(pkg: &str, rel: &str, code: &str, layers: &Layers) -> Vec<String> {
+/// `refused` is [`BOOTSTRAP_KINDS`], or (S3.6 slice 1a) the NamespaceKind alone in the tenant-create funnel.
+fn pair_kind_violations(
+    pkg: &str,
+    rel: &str,
+    code: &str,
+    layers: &Layers,
+    refused: &[&str],
+) -> Vec<String> {
     let mut v = Vec::new();
     let names_pair = |args: &[String]| {
         args.iter().any(|a| {
-            Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").is_ok_and(|w| {
-                w.find_iter(a)
-                    .any(|m| BOOTSTRAP_KINDS.contains(&m.as_str()))
-            })
+            Regex::new(r"[A-Za-z_][A-Za-z0-9_]*")
+                .is_ok_and(|w| w.find_iter(a).any(|m| refused.contains(&m.as_str())))
         })
     };
     if let Ok(re) = Regex::new(r"::\s*<") {
@@ -5079,7 +5131,7 @@ fn pair_kind_violations(pkg: &str, rel: &str, code: &str, layers: &Layers) -> Ve
             if turbofish_at(code, m.start()).is_some_and(|a| names_pair(&a)) {
                 v.push(format!(
                     "{pkg} {rel} names a {} turbofish outside {KERNEL} {BOOTSTRAP_FUNNEL} (P9 9b-2, #1769 M1)",
-                    BOOTSTRAP_KINDS.join(" or ")
+                    refused.join(" or ")
                 ));
             }
         }
@@ -8956,6 +9008,138 @@ mod tests {
         );
         assert_eq!(
             lb_meter_call_violations("nv-stx-lb", "src/pipeline/metering.rs", call, false).len(),
+            1
+        );
+    }
+
+    /// S3.6 slice 1a (nv-stx's SEAM-02 rulings Q1 and Q2; the XO's extra test): `nv-stx-kernel/tenant-create-mint` is
+    /// storage's alone; its funnel draws a TenantKind and never a NamespaceKind; a TenantKind or NamespaceKind draw
+    /// anywhere outside the two funnels still fails (the funnel stays closed); and only storage's tenant-create handler
+    /// names the funnel's mint.
+    #[test]
+    fn s36_tenant_create_mint_is_storage_only_and_its_funnel_stays_closed() {
+        let l = layers();
+        assert!(
+            l.kernel_features
+                .get(TENANT_CREATE_MINT_GRANTEE)
+                .is_some_and(|v| v.iter().any(|x| x == TENANT_CREATE_MINT))
+        );
+        let kernel = |implied_by: Option<&str>| {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            p.features.insert("object".into(), vec![]);
+            p.features
+                .insert(TENANT_CREATE_MINT.into(), vec!["object".into()]);
+            if let Some(name) = implied_by {
+                p.features
+                    .insert(name.into(), vec![TENANT_CREATE_MINT.into()]);
+            }
+            p
+        };
+        // ALLOW: storage enables it
+        let ok = ws(vec![
+            kernel(None),
+            test_pkg(
+                TENANT_CREATE_MINT_GRANTEE,
+                json!({}),
+                &["nv-stx-kernel/object,tenant-create-mint"],
+            ),
+        ]);
+        let f = check_feature_grants(&ok, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: another package, and a kernel feature implying it
+        for (name, w) in [
+            (
+                "cp-019",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-cp-019-tikv-metadata",
+                        json!({}),
+                        &["nv-stx-kernel/tenant-create-mint"],
+                    ),
+                ]),
+            ),
+            ("kernel feature", ws(vec![kernel(Some("object-plus"))])),
+        ] {
+            assert!(check_feature_grants(&w, &l).has("INV-WS-40"), "{name}");
+        }
+        // ALLOW: the tenant-create funnel draws the tenant and its root
+        let draw = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, TenantKind>(e); let _ = ids::mint::<Storage, PrincipalKind>(e); }";
+        assert!(
+            bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, draw, false, &l).is_empty()
+        );
+        // DENY: the funnel never draws a namespace (the draw and its turbofish both refused)
+        let ns = "fn draw(e: &mut E) { let _ = ids::mint::<Storage, NamespaceKind>(e); }";
+        assert_eq!(
+            bootstrap_pair_violations(KERNEL, TENANT_CREATE_FUNNEL, ns, false, &l).len(),
+            2
+        );
+        // DENY (the XO's test): a TenantKind or NamespaceKind mint outside the two funnels still fails, in the kernel
+        // and in storage, product and test code alike
+        let tenant =
+            "fn f(e: &mut E) { let _ = nv_stx_kernel::ids::mint::<Storage, TenantKind>(e); }";
+        let namespace = tenant.replace("TenantKind", "NamespaceKind");
+        for (pkg, rel, src, test) in [
+            (KERNEL, "src/authority.rs", tenant, false),
+            (KERNEL, "src/authority.rs", namespace.as_str(), false),
+            (
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                tenant,
+                false,
+            ),
+            (
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                namespace.as_str(),
+                false,
+            ),
+            (TENANT_CREATE_MINT_GRANTEE, "tests/t.rs", tenant, true),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(pkg, rel, src, test, &l).len(),
+                2,
+                "{pkg} {rel} {src}"
+            );
+        }
+        // the funnel's mint: named by storage's handler only; another storage file is refused, a test is not
+        let call = "fn g() { let _ = nv_stx_kernel::tenant_create::mint_tenant_create_grant(a, b, &mut e, d); }";
+        assert!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                call,
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/first_tenant.rs",
+                call,
+                false,
+                &l
+            )
+            .len(),
+            1
+        );
+        assert!(
+            bootstrap_pair_violations(TENANT_CREATE_MINT_GRANTEE, "tests/t.rs", call, true, &l)
+                .is_empty()
+        );
+        // and the bootstrap funnel's functions stay refused in the tenant-create handler
+        let boot = "fn g() { let _ = draw_first_tenant_ids(&mut e); }";
+        assert_eq!(
+            bootstrap_pair_violations(
+                TENANT_CREATE_MINT_GRANTEE,
+                "src/scc_metadata/tenant_create.rs",
+                boot,
+                false,
+                &l
+            )
+            .len(),
             1
         );
     }

@@ -97,6 +97,10 @@ pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
 /// under the same name in field 6.
 pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
 
+/// (S2.9 G3) The config options route's field parameter (`route-registry.v1.json` `path_params`), carried after the
+/// binding under the same name in field 6.
+pub(crate) const FIELD_ID: &str = "field_id";
+
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
 pub(crate) enum RouteFailure {
@@ -1285,6 +1289,29 @@ fn tenant_target(
             let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some((PLUGIN_BINDING_ID, bd.to_text())))
+        }
+        // (S2.9 G3) the binding's config options query: the binding's chain and field 6 as above, then `{field_id}` as
+        // sent (its bounds and declaration are the handler's to judge against the pinned descriptor)
+        [
+            ("namespace_id", ns),
+            ("bucket_id", bk),
+            (PLUGIN_BINDING_ID, bd),
+            (FIELD_ID, field),
+        ] => {
+            let chain = bucket_chain(ns, bk)?;
+            let bd = BindingId::parse_text(bd)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let path_params = vec![
+                dispatch::PathParam {
+                    name: PLUGIN_BINDING_ID.to_owned(),
+                    value: bd.to_text(),
+                },
+                dispatch::PathParam {
+                    name: FIELD_ID.to_owned(),
+                    value: (*field).to_owned(),
+                },
+            ];
+            return Ok((chain, path_params));
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),

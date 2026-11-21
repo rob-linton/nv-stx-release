@@ -339,3 +339,16 @@ message        = "The object version changed while the request was authorized; r
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-03 §3.16 ResolveRead (S4.7 task 3, the orchestrator's MAJOR M1; pin shape and a code of its own agreed with the SEAM-03 owners nv-stx5 and nv-stx; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): ResolveReadRequest.expected_generation differs from the generation the head selects in CP-019's own snapshot (a concurrent write moved it after ReadPolicyState evaluated the owner); nothing is served, never the pinned older version. nv-stx-lb re-runs the policy read and ResolveRead once, then answers it (SlowDown 503 by the kind)"
+
+[[code]]
+name           = "MD_TENANT_NAME_TAKEN"
+ordinal        = 26
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.tenant_name_taken"
+message        = "The tenant name is already held by another tenant."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-03 §3.19 TenantNameIndex 0x02 (S3.6 slice 1a, EN-D2-07; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): POST /v1/tenants names a tenant name the system TenantNameIndex already maps to another tenant; nothing is written (409 by the kind)"

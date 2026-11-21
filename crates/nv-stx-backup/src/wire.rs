@@ -13,6 +13,7 @@ use prost::Message;
 
 use crate::barrier::BarrierVector;
 use crate::destination::{DurabilityClass, ObjectLockMode};
+use crate::envelope::EnvelopeCommitment;
 use crate::proposal::{
     AcceptedRef, BackupEncryption, CheckpointKind, CheckpointProposal, CheckpointTicket,
     InventoryCommitment, KeyDependency, ManifestReadback, ProtectionCommitment, ReceiptCommitment,
@@ -138,7 +139,7 @@ pub struct Protection {
     pub ledger_frontier: Option<u64>,
 }
 
-/// §3.11 `KeyDependency` (the T2-1 subset).
+/// §3.11 `KeyDependency` (S4.18 T2-1e-2: fields 5-7 complete the seven).
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct KeyDep {
     #[prost(bytes = "vec", tag = "1")]
@@ -149,6 +150,23 @@ pub struct KeyDep {
     pub key_id: Vec<u8>,
     #[prost(uint64, tag = "4")]
     pub key_version: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub bep: Vec<u8>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub provider: Vec<u8>,
+    #[prost(uint32, tag = "7")]
+    pub wrap_alg: u32,
+}
+
+/// §3.11 `KeyDependencies.envelopes` (S4.18 T2-1e-2): the envelope root, the encrypted records and the `env/` parts.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct Envelopes {
+    #[prost(bytes = "vec", tag = "1")]
+    pub merkle_root: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub records: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub parts: Vec<Receipt>,
 }
 
 /// `BackupEncryption`: the SEAM-02 §3.11 code, never 0 ([`ENCRYPTION_NONE`] is the explicit none).
@@ -302,6 +320,13 @@ pub struct FetchRecordsAnswer {
     pub representation: u32,
     #[prost(bytes = "vec", tag = "7")]
     pub security_domain: Vec<u8>,
+    /// (S4.18 T2-1e-2) The record's envelope, its stored `WRAPPED_DEK` value verbatim, every answer; empty for a record
+    /// whose encryption is `none`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub envelope: Vec<u8>,
+    /// (S4.18 T2-1e-2) The key version its sealed header names, every answer; absent for a `none` record.
+    #[prost(message, optional, tag = "9")]
+    pub key: Option<KeyDep>,
 }
 
 /// `PutRepositoryObject` request (S4.18 T2-1c, the loopback put): one repository object under the attempt's prefix,
@@ -394,6 +419,9 @@ pub struct Proposal {
     pub extension_state_digest: Vec<u8>,
     #[prost(message, optional, tag = "24")]
     pub encryption: Option<Encryption>,
+    /// (S4.18 T2-1e-2) `KeyDependencies.envelopes`.
+    #[prost(message, optional, tag = "25")]
+    pub envelopes: Option<Envelopes>,
 }
 
 /// `CheckpointAcceptance`, the `ProposeCheckpoint` reply and the seal body (§3.10.3 kind 8). The signature covers
@@ -496,6 +524,34 @@ pub struct Manifest {
     /// Advisory (§3.11), never a recovery ordering input.
     #[prost(uint64, tag = "23")]
     pub created_tso: u64,
+    /// (S4.18 T2-1e-2) `KeyDependencies.envelopes`: the signed manifest binds the envelope root (nv-stx7's I3).
+    #[prost(message, optional, tag = "24")]
+    pub envelopes: Option<Envelopes>,
+}
+
+/// The `repository` object body (§3.10.1, the `NXBK` kind-1 body; S4.18): what the repository is bound to, written once
+/// by the storage kernel at the repository's first accepted checkpoint and signed by storage's service leaf. Its
+/// tenant, namespace and repository are the container header's ([`crate::verify::descriptor_body`]).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct RepositoryDescriptor {
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub repository: Vec<u8>,
+    /// The Destination's `dest_id`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub destination: Vec<u8>,
+    /// SHA-256 of the Destination's encoded backup profile at activation.
+    #[prost(bytes = "vec", tag = "5")]
+    pub destination_profile_sha256: Vec<u8>,
+    /// SHA-256 of the writer's (storage service leaf's) DER SubjectPublicKeyInfo.
+    #[prost(bytes = "vec", tag = "6")]
+    pub writer_spki_sha256: Vec<u8>,
+    /// The `NXBK` `format_major` ([`crate::container::FORMAT_MAJOR`]).
+    #[prost(uint32, tag = "7")]
+    pub format_major: u32,
 }
 
 // ---- domain -> wire ----
@@ -577,6 +633,19 @@ impl From<&KeyDependency> for KeyDep {
             purpose: u32::from(k.purpose),
             key_id: k.key_id.to_vec(),
             key_version: k.key_version,
+            bep: k.bep.to_vec(),
+            provider: k.provider.to_vec(),
+            wrap_alg: u32::from(k.wrap_alg),
+        }
+    }
+}
+
+impl From<&EnvelopeCommitment> for Envelopes {
+    fn from(e: &EnvelopeCommitment) -> Self {
+        Self {
+            merkle_root: e.merkle_root.to_vec(),
+            records: e.records,
+            parts: e.parts.iter().map(Receipt::from).collect(),
         }
     }
 }
@@ -683,6 +752,7 @@ impl From<&CheckpointProposal> for Proposal {
             key_dependencies: p.key_dependencies.iter().map(KeyDep::from).collect(),
             extension_state_digest: p.extension_state_digest.to_vec(),
             encryption: Some(Encryption::from(&p.encryption)),
+            envelopes: Some(Envelopes::from(&p.envelopes)),
         }
     }
 }
@@ -783,12 +853,44 @@ impl TryFrom<&Encryption> for BackupEncryption {
     }
 }
 
-fn key_dep(k: &KeyDep) -> Result<KeyDependency, WireError> {
+/// The domain form of a wire `KeyDep`: every ID 16 non-zero bytes, a non-zero purpose, version and wrap algorithm.
+///
+/// # Errors
+/// [`WireError`] naming the field.
+pub fn key_dep(k: &KeyDep) -> Result<KeyDependency, WireError> {
+    // SEAM-24 INV-BAK-09: a dependency missing a field is refused, never read with a default
+    let nz16 = |b: &[u8], f: &'static str| {
+        d16(b, f).and_then(|a| (a != [0; 16]).then_some(a).ok_or(WireError(f)))
+    };
+    let purpose = u16::try_from(k.purpose).map_err(|_| WireError("key_dependency.purpose"))?;
+    let wrap_alg = u16::try_from(k.wrap_alg).map_err(|_| WireError("key_dependency.wrap_alg"))?;
+    if purpose == 0 || wrap_alg == 0 || k.key_version == 0 {
+        return Err(WireError("key_dependency"));
+    }
     Ok(KeyDependency {
-        security_domain: d16(&k.security_domain, "key_dependency.security_domain")?,
-        purpose: u16::try_from(k.purpose).map_err(|_| WireError("key_dependency.purpose"))?,
-        key_id: d16(&k.key_id, "key_dependency.key_id")?,
+        security_domain: nz16(&k.security_domain, "key_dependency.security_domain")?,
+        bep: nz16(&k.bep, "key_dependency.bep")?,
+        purpose,
+        key_id: nz16(&k.key_id, "key_dependency.key_id")?,
         key_version: k.key_version,
+        provider: nz16(&k.provider, "key_dependency.provider")?,
+        wrap_alg,
+    })
+}
+
+/// The domain form of a wire `Envelopes`.
+///
+/// # Errors
+/// [`WireError`] naming the field.
+pub fn envelopes_of(e: &Envelopes) -> Result<EnvelopeCommitment, WireError> {
+    Ok(EnvelopeCommitment {
+        merkle_root: d32(&e.merkle_root, "envelopes.merkle_root")?,
+        records: e.records,
+        parts: e
+            .parts
+            .iter()
+            .map(ObjectReceipt::try_from)
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -907,6 +1009,7 @@ impl TryFrom<&Proposal> for CheckpointProposal {
                 .collect::<Result<_, _>>()?,
             extension_state_digest: d32(&p.extension_state_digest, "extension_state_digest")?,
             encryption: BackupEncryption::try_from(need(p.encryption.as_ref(), "encryption")?)?,
+            envelopes: envelopes_of(need(p.envelopes.as_ref(), "envelopes")?)?,
         })
     }
 }

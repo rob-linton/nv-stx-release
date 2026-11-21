@@ -17,7 +17,11 @@
 //! - `console devices desired-state get <node_id>` and `console devices desired-state put <node_id> --if-match <rev>
 //!   --file <json>` (S2.1 task 5; SEAM-23 §3.15.2): `GET` and `PUT /v1/system/registered-devices/{node_id}/desired-state`,
 //!   the card's desired state and its ETag `"r<revision>"`; the `PUT` replaces the whole document under `If-Match`
-//!   ([`devices_desired`]).
+//!   ([`devices_desired`]). `console devices desired-state apply <node_id> --file <json> [--dry-run]
+//!   [--idempotency-key <key>]` (S2.19 slice 13) is the declarative form: it reads first, sends nothing when the
+//!   canonical documents are equal (`changed:false`), else one `PUT` under `If-Match` = the revision read and an
+//!   `Idempotency-Key` (the caller's or generated, echoed); `--dry-run` prints the RFC 6902 diff with
+//!   `"validated_by":"none"` (the console has no validate route) and writes nothing.
 //! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
 //!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
 //!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
@@ -77,7 +81,15 @@
 //! - `console profile deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`
 //!   and `console profile show <dj_…>` (WP-D1-02 task 8): a profile deployment, a pinned set of provider digests the
 //!   console installs on one card in dependency order, one install job at a time, nothing auto-installed
-//!   ([`profiles`]).
+//!   ([`profiles`]); `console profile list` reads them all.
+//! - S2.19 plan slice 14 (the console routes the D6 (b) hand list lacked): `console me show` (`GET /v1/me`) and
+//!   `console me login-credentials set --current-password-file <path> --new-password-file <path>`
+//!   (`POST /v1/me/login-credentials`; both passwords only from 0600 files, held in zeroizing buffers, [`me`]);
+//!   `console audit lookup <rq_…>` (`GET /v1/system/audit?request_id=…`) and `console metrics`
+//!   (`GET /v1/system/metrics`, the exposition byte for byte) ([`system`]); `console authorizations show <dz_…>`
+//!   (`GET /v1/system/device-authorizations/{dz}`, one authorization by ID, `console:devices.approve`: an unknown one
+//!   is the concealed 404, 5); `console packages uploads delete <pu_…>` (`DELETE
+//!   /v1/system/plugin-packages/uploads/{pu}`, the caller's own open upload aborted; a lost answer is 12).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -124,7 +136,7 @@ use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId};
+use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId, PackageUploadId};
 
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
@@ -160,6 +172,12 @@ const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
 const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
+/// The refusal of a password given on argv to `console me login-credentials set` (the value is never shown).
+const ME_PASSWORD_ARGUMENT: &str = "a password is never an argument (SEAM-17 §3.24.1): give \
+     --current-password-file <path> and --new-password-file <path>, each a regular 0600 file you own (one line; one \
+     trailing newline is stripped)";
+/// The console's package upload sessions (SEAM-23 §3.22, SEAM-17 §3.14.2).
+const UPLOADS_PATH: &str = nv_stx_mgmt_api::package::UPLOADS_PATH;
 
 /// A console-authority command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +297,15 @@ pub(crate) enum ConsoleCommand {
     PackagesImport(import::ImportCommand),
     /// `console operations show <op>` (WP-D3-29 task 2 slice 3a; [`operations`]).
     OperationsShow(String),
+    /// `console me show|login-credentials set …` (S2.19 plan slice 14; [`me`]).
+    Me(me::MeCommand),
+    /// `console audit lookup <rq_…>` and `console metrics` (S2.19 plan slice 14; [`system`]).
+    System(system::SystemCommand),
+    /// `console authorizations show <dz_…>` (S2.19 plan slice 14): `GET /v1/system/device-authorizations/{dz}`.
+    AuthorizationsShow(String),
+    /// `console packages uploads delete <pu_…>` (S2.19 plan slice 14): `DELETE
+    /// /v1/system/plugin-packages/uploads/{pu}`, an abandoned upload aborted (SEAM-23 INV-CON-22).
+    PackagesUploadsDelete(String),
 }
 
 impl ConsoleCommand {
@@ -291,6 +318,10 @@ impl ConsoleCommand {
                 | Self::Trust(trust::TrustCommand::Set { .. })
                 | Self::DevicesSet(_)
                 | Self::DevicesDesired(devices_desired::DesiredCommand::Put { .. })
+                | Self::DevicesDesired(devices_desired::DesiredCommand::Apply {
+                    dry_run: false,
+                    ..
+                })
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
@@ -298,6 +329,8 @@ impl ConsoleCommand {
                 | Self::Jobs(jobs::JobsCommand::Deploy { .. })
                 | Self::Profile(profiles::ProfileCommand::Deploy { .. })
                 | Self::PackagesCacheEvict(_)
+                | Self::PackagesUploadsDelete(_)
+                | Self::Me(me::MeCommand::LoginCredentialsSet { .. })
         )
     }
 }
@@ -462,6 +495,8 @@ pub(crate) fn parse_argv_with(
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
     // S2.19 slice 2: `login`'s other two password sources
     let (mut password_ssm, mut password_prompt) = (None, false);
+    // S2.19 plan slice 14: `me login-credentials set`'s two password files (the passwords themselves never on argv)
+    let (mut current_password_file, mut new_password_file) = (None, None);
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
@@ -478,6 +513,8 @@ pub(crate) fn parse_argv_with(
     let mut wait_flag = None;
     // WP-D1-02 task 8: `console profile deploy`'s card and its repeated `--install`, in argv order
     let (mut device_flag, mut install_flags) = (None, Vec::new());
+    // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`
+    let mut dry_run = false;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -497,6 +534,14 @@ pub(crate) fn parse_argv_with(
             if wait_flag.replace(a).is_some() {
                 return Err("--wait given twice".to_owned());
             }
+            continue;
+        }
+        // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`, a bare flag
+        if a == "--dry-run" {
+            if dry_run {
+                return Err("--dry-run given twice".to_owned());
+            }
+            dry_run = true;
             continue;
         }
         // S2.19 slice 2 (D2): `login`'s opt-in prompt, a bare flag
@@ -521,8 +566,13 @@ pub(crate) fn parse_argv_with(
             "--username" => &mut username,
             "--password-file" => &mut password_file,
             "--password-ssm" => &mut password_ssm,
+            "--current-password-file" => &mut current_password_file,
+            "--new-password-file" => &mut new_password_file,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
+            "--current-password" | "--new-password" => {
+                return Err(ME_PASSWORD_ARGUMENT.to_owned());
+            }
             _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
                 return Err(login::PASSWORD_ARGUMENT.to_owned());
             }
@@ -642,9 +692,16 @@ pub(crate) fn parse_argv_with(
             actions_flag.take(),
             &std::mem::take(&mut set_flags),
         )?),
-        ["console", "devices", "desired-state", rest @ ..] => ConsoleCommand::DevicesDesired(
-            devices_desired::parse(rest, if_match.take(), file_flag.take())?,
-        ),
+        // S2.19 slice 13: `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `apply`
+        // takes it here, with `--dry-run`
+        ["console", "devices", "desired-state", rest @ ..] => {
+            ConsoleCommand::DevicesDesired(devices_desired::parse(
+                rest,
+                if_match.take(),
+                file_flag.take(),
+                (idempotency_key.take(), std::mem::take(&mut dry_run)),
+            )?)
+        }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -745,6 +802,29 @@ pub(crate) fn parse_argv_with(
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
+        ["console", "authorizations", "show", dz] => ConsoleCommand::AuthorizationsShow(
+            DeviceAuthorizationId::parse_text(dz)
+                .map(|_| (*dz).to_owned())
+                .map_err(|_| format!("{dz} is not a device authorization ID (dz_…)"))?,
+        ),
+        // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
+        ["console", "me", ..] if argv.iter().any(|a| login::looks_secret(a)) => {
+            return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        ["console", "me", rest @ ..] => ConsoleCommand::Me(me::parse(
+            rest,
+            current_password_file.take(),
+            new_password_file.take(),
+        )?),
+        ["console", "audit", "lookup", rq] => {
+            ConsoleCommand::System(system::SystemCommand::AuditLookup(system::request_id(rq)?))
+        }
+        ["console", "metrics"] => ConsoleCommand::System(system::SystemCommand::Metrics),
+        ["console", "packages", "uploads", "delete", pu] => ConsoleCommand::PackagesUploadsDelete(
+            PackageUploadId::parse_text(pu)
+                .map(|_| (*pu).to_owned())
+                .map_err(|_| format!("{pu} is not an upload session ID (pu_…)"))?,
+        ),
         ["console", "authorizations", "approve", code] => {
             let fp = match fingerprints.as_slice() {
                 [fp] => *fp,
@@ -832,7 +912,8 @@ pub(crate) fn parse_argv_with(
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
-                 --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 --if-match <rev> --file <json>`, `console devices desired-state apply <node_id> --file <json> \
+                 [--dry-run] [--idempotency-key <key>]`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
                  <file.nvx> [--resume <upload_id>]`, `console packages import-dir <dir>`, `console packages cache`, `console packages cache evict \
                  <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
@@ -845,7 +926,9 @@ pub(crate) fn parse_argv_with(
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
                  --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`, `console profile show \
-                 <dj_…>`, \
+                 <dj_…>`, `console profile list`, `console authorizations show <dz_…>`, `console me show`, `console \
+                 me login-credentials set --current-password-file <path> --new-password-file <path>`, `console audit \
+                 lookup <rq_…>`, `console metrics`, `console packages uploads delete <pu_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
                  create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
@@ -862,10 +945,17 @@ pub(crate) fn parse_argv_with(
     if wait_flag.is_some() {
         return Err("--wait belongs to `console deploy` among the console verbs".to_owned());
     }
+    // `devices_desired::parse` takes the switch; one still here was given to another verb
+    if dry_run {
+        return Err(
+            "--dry-run belongs to `console devices desired-state apply` among the console verbs"
+                .to_owned(),
+        );
+    }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
             "--targets and --action belong to `console deploy` only, --idempotency-key to it, `console profile \
-             deploy` and `console dev deployments create`"
+             deploy`, `console dev deployments create` and `console devices desired-state apply`"
                 .to_owned(),
         );
     }
@@ -913,6 +1003,13 @@ pub(crate) fn parse_argv_with(
     if password_ssm.is_some() || password_prompt {
         return Err("--password-ssm and --password-prompt belong to `login` only".to_owned());
     }
+    // `me login-credentials set` took both; one left was given to another verb
+    if current_password_file.is_some() || new_password_file.is_some() {
+        return Err(
+            "--current-password-file and --new-password-file belong to `console me login-credentials set` only"
+                .to_owned(),
+        );
+    }
     // `groups::parse`, `devices_set::parse` and `trust::parse` take the flag; one still here belongs to none of them
     if if_match.is_some() {
         return Err(
@@ -943,7 +1040,7 @@ pub(crate) fn parse_argv_with(
     if file_flag.is_some() {
         return Err(
             "--file belongs to `console trust set`, `console sources create|update` and `console devices \
-             desired-state put` only"
+             desired-state put|apply` only"
                 .to_owned(),
         );
     }
@@ -1294,6 +1391,9 @@ pub(crate) fn run(
             Vec::new(),
         )),
         ConsoleCommand::PackagesCacheEvict(d) => Some(("DELETE", cache::evict_path(d), Vec::new())),
+        ConsoleCommand::PackagesUploadsDelete(pu) => {
+            Some(("DELETE", format!("{UPLOADS_PATH}/{pu}"), Vec::new()))
+        }
         _ => None,
     };
     if let Some((method, path, payload)) = mutation {
@@ -1321,13 +1421,22 @@ pub(crate) fn run(
         ConsoleCommand::GrantsList => (ENROLLMENT_GRANTS_PATH.to_owned(), None),
         ConsoleCommand::GrantsShow(id) => (format!("{ENROLLMENT_GRANTS_PATH}/{id}"), None),
         ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
+        // the ID was checked as a DeviceAuthorizationId, so it cannot reshape the path
+        ConsoleCommand::AuthorizationsShow(dz) => {
+            (format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}"), None)
+        }
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
         | ConsoleCommand::PackagesUpload { .. }
         | ConsoleCommand::PackagesImportDir { .. }
-        | ConsoleCommand::PackagesCacheEvict(_) => {
+        | ConsoleCommand::PackagesCacheEvict(_)
+        | ConsoleCommand::PackagesUploadsDelete(_) => {
             return EXIT_INTERNAL;
+        }
+        ConsoleCommand::Me(m) => return me::run(c, m, &host, token.as_deref(), owned, out, err),
+        ConsoleCommand::System(s) => {
+            return system::run(c, s, &host, token.as_deref(), out, err);
         }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
@@ -1514,9 +1623,11 @@ mod grant_writes;
 mod groups;
 mod import;
 pub(crate) mod jobs;
+mod me;
 mod operations;
 mod profiles;
 mod sources;
+mod system;
 mod trust;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
@@ -1526,8 +1637,10 @@ pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 /// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
 /// the command table (S2.19 slice 1a).
 #[cfg(test)]
-pub(crate) const SUB_USAGES: [&str; 16] = [
+pub(crate) const SUB_USAGES: [&str; 18] = [
     admins::USAGE,
+    me::USAGE,
+    system::USAGE,
     dev_artifacts::USAGE,
     dev_builds::USAGE,
     dev_bundles::USAGE,

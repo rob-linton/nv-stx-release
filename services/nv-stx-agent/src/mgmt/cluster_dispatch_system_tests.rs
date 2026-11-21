@@ -1383,9 +1383,15 @@ impl RouteHandler for GrantCp023 {
         relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
     ) -> Result<DispatchResponse, RouteFailure> {
         self.seen.lock().unwrap().push(request.clone());
+        // (S3.6 slice 1a) the tenant create's inner operation, as CP-023's `tenants` builds it
+        let operation = if request.operation == super::OP_TENANTS_CREATE {
+            "metadata.tenant.create"
+        } else {
+            "metadata.system_role_binding.create"
+        };
         let inner = DispatchRequest {
             request_id: request.request_id.clone(),
-            operation: "metadata.system_role_binding.create".into(),
+            operation: operation.into(),
             target_chain: request.target_chain.clone(),
             principal: request.principal.clone(),
             idempotency: request.idempotency.clone(),
@@ -1540,6 +1546,115 @@ fn s42c_deny_a_tenant_principal_or_a_keyless_grant_with_nothing_sent() {
         (&node, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
     ] {
         let (r, h, s) = grant_run(session, key, vec![]);
+        assert_eq!(r.unwrap_err(), want);
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+// ---- S3.6 slice 1a: the tenant create, a system principal's System row decided by CP-019 ----
+
+const TENANT_BODY: &[u8] = br#"{"name":"acme"}"#;
+
+/// One `POST /v1/tenants` with `key` for `session`; storage is never asked an evaluate.
+fn tenant_create_run(
+    session: &VerifiedClusterSession,
+    key: Option<&str>,
+) -> (Result<Routed, Refused>, Arc<GrantCp023>, Arc<Storage>) {
+    let path = "/v1/tenants";
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: TENANT_BODY,
+        query: None,
+    };
+    let h = Arc::new(GrantCp023::default());
+    let s = Arc::new(Storage::new(vec![]));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's: `POST /v1/tenants`, cluster authority only, CP-023's row, key
+/// required, the action `mgmt:tenants.create`; it is a System write row decided by CP-019, not a tenant row.
+#[test]
+fn s36_the_tenant_create_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANTS_CREATE,
+        nv_stx_cp_023_admin::tenant_create::OPERATION
+    );
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", "/v1/tenants").unwrap();
+    assert!(params.is_empty());
+    assert!(super::is_system_grant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_tenant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+    assert_eq!(
+        row.action,
+        nv_stx_mgmt_api::route::ActionSelector::Fixed(nv_stx_mgmt_api::route::ActionName(
+            nv_stx_auth::catalogue::ACTION_TENANTS_CREATE
+        ))
+    );
+}
+
+/// ALLOW: a system principal's create is dispatched to CP-023 with the chain `[System(the session's cluster)]`, field 4
+/// the system-home principal, field 9 bound to the SYSTEM actor scope, field 14 the session's generation, no If-Match,
+/// the body as sent; storage is asked no evaluate (CP-019 decides in its own transaction); the nested create is relayed.
+#[test]
+fn s36_allow_a_system_principals_tenant_create_is_dispatched_on_the_system_chain() {
+    let (r, h, s) = tenant_create_run(&system_session(), Some(KEY));
+    assert!(matches!(r.unwrap(), Routed::Ok(201, _, Some(1))));
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANTS_CREATE);
+    assert_eq!(
+        (
+            o.target_chain.len(),
+            o.target_chain[0].kind,
+            o.target_chain[0].id.as_slice()
+        ),
+        (1, ScopeKind::System as i32, CLUSTER.as_slice())
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, TENANT_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(dispatch::check_request(o).is_ok());
+    assert_eq!(s.asks(), 0, "no evaluate: CP-019 decides");
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+}
+
+/// SEAM-14 INV-AUZ-17 DENY, nothing dispatched and storage asked nothing: a tenant-home principal (a tenant's root
+/// included), `AUZ_DENIED`; no key, `ERR_IDEMPOTENCY_KEY_REQUIRED`; a node session, `AUZ_DENIED`. PRESERVE: the system
+/// principal's create on the same fixture is dispatched (above).
+#[test]
+fn s36_deny_a_tenant_root_or_a_keyless_tenant_create_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0e; 16]).unwrap());
+    for (session, key, want) in [
+        (&tenant, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+        (
+            &system_session(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (&node, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+    ] {
+        let (r, h, s) = tenant_create_run(session, key);
         assert_eq!(r.unwrap_err(), want);
         assert_eq!(s.asks(), 0);
         assert!(h.seen.lock().unwrap().is_empty());

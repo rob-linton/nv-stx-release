@@ -301,8 +301,12 @@ fn s58_a_tenant_binding_is_not_reachable() {
     );
     for p in EVERY_PURPOSE {
         // (S4.2-C) the System grant's scope reads and inserts System 0x06 rows by ruling; its own pairs are in
-        // tests_system_grant.rs
-        if p == ScopePurpose::RoleBindingRead || p == ScopePurpose::SystemRoleBindingAdmin {
+        // tests_system_grant.rs; (S3.6 slice 1a) the tenant create's reads them for its decision, its pairs in
+        // tests_tenant_create.rs
+        if p == ScopePurpose::RoleBindingRead
+            || p == ScopePurpose::SystemRoleBindingAdmin
+            || p == ScopePurpose::TenantCreate
+        {
             continue;
         }
         let other = scope(p, 2);
