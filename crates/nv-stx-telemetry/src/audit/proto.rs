@@ -2182,10 +2182,26 @@ pub enum TopMembershipStatus {
     /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
     /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
     SelfAdded = 7,
+    /// (q163 = B) Written by another member when a Fenced member stayed absent past `membership.unblock_after_ms` and
+    /// its pending bucket list expired (action 111, a system actor): the one record naming every affected bucket
+    /// (`expired_buckets` or `expired_all`) and the key range, the whole bucket.
+    ListExpired = 8,
+}
+
+/// `TopMembershipKeyRange` (q163 = B): the key range a `ListExpired` record's buckets lost; closed and append-only, 0
+/// refused there and required unset in every other status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TopMembershipKeyRange {
+    /// Invalid in a `ListExpired` record; the only value of every other status.
+    Unspecified = 0,
+    /// Every key of each named bucket (q162 C tracks buckets only).
+    WholeBucket = 1,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
-/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a bucket, key or ack.
+/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a key or ack, and never a
+/// bucket outside a `ListExpired` record's `expired_buckets` (q163 = B).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopMembershipChanged {
     /// 16 bytes, the changed member's `NodeId`; required.
@@ -2222,6 +2238,16 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+    /// (q163 = B) `ListExpired` only: the expired list's 16-byte `BucketId`s, concatenated, strictly ascending, at most
+    /// 256; empty with `expired_all`, and in every other status.
+    #[prost(bytes = "vec", tag = "11")]
+    pub expired_buckets: Vec<u8>,
+    /// (q163 = B) `ListExpired` only: the expired list was `pending_all` (every bucket); `false` in every other status.
+    #[prost(bool, tag = "12")]
+    pub expired_all: bool,
+    /// (q163 = B) [`TopMembershipKeyRange`]: `WholeBucket` in a `ListExpired` record, unset in every other.
+    #[prost(enumeration = "TopMembershipKeyRange", tag = "13")]
+    pub key_range: i32,
 }
 
 /// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's

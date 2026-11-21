@@ -860,6 +860,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     member_lease: (Option<[u8; 16]>, u32, u32),
     /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
     release_after_ms: u64,
+    /// q163 = B: `membership.unblock_after_ms` (checked at load: `super::membership::check_unblock_after`).
+    unblock_after_ms: u64,
     /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
@@ -1187,6 +1189,7 @@ impl<S: ExecSource> ExecHost<S> {
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            unblock_after_ms: super::membership::DEFAULT_UNBLOCK_AFTER_MS,
             product_membership: false,
             product_holders: Vec::new(),
             #[cfg(test)]
@@ -1493,6 +1496,12 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// q163 = B: `membership.unblock_after_ms`, the unblock observer's timeout (checked at load; default 24 h).
+    pub(crate) fn with_unblock_after(mut self, ms: u64) -> Self {
+        self.unblock_after_ms = ms;
+        self
+    }
+
     /// S6.23 M9-1: the product start read a ClusterMembership record naming this node (`declared`): this host fences
     /// its commits before its replay and runs the writer lease and the join after it (no window). Only with one-sync
     /// on (a `bench`); `false` changes nothing.
@@ -1783,21 +1792,28 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
+        let membership: Arc<dyn super::membership::MembershipPort> = Arc::new(MdMembership {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+            // q150 P3-3: the release list (activity and release read the same one), never the seed's
+            namespaces: release.to_vec(),
+            product: self.product_membership,
+            floor: std::sync::OnceLock::new(),
+        });
+        // q162 C2: a windowless process lists its buckets through the same port before its one-sync acks
+        if let Some(w) = bench.windowless() {
+            w.list.set_port(Arc::clone(&membership));
+        }
         let join = Join {
-            port: Arc::new(MdMembership {
-                meta: self.meta.clone(),
-                rt: self.rt.clone(),
-                // q150 P3-3: the release list (activity and release read the same one), never the seed's
-                namespaces: release.to_vec(),
-                product: self.product_membership,
-                floor: std::sync::OnceLock::new(),
-            }),
+            port: membership,
             holders,
             // q150 P3-3: the seed semantics from the start list only (a product start's is empty, as before)
             empty: start.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // q163 = B: how long a released member's kept list blocks its buckets before it expires
+            unblock_after: std::time::Duration::from_millis(self.unblock_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
@@ -8384,6 +8400,17 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
+                // SEAM-05 INV-IO-01: (q162 C2, condition 2) the flag period this Complete's bucket was listed in ended
+                // before its answer: the full two-sync path, published here before the answer (the session served
+                // meanwhile)
+                if !slot.listed_still() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = &self.host.rt;
+                    let published = serving(io, move || unsent.publish_inline(publisher, rt))
+                        .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    return Some(complete_answer(published.map(|()| outcome)));
+                }
                 let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
@@ -9591,6 +9618,7 @@ mod tests {
             gate: PeerGate::unread(),
             flaggable: true,
             settled: Arc::new(|| true),
+            list: super::super::membership::PendingList::default(),
         });
         product.set_windowless(Arc::clone(&w));
         for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {
