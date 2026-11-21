@@ -62,6 +62,13 @@ pub(crate) struct PeerDirectory {
 }
 
 impl PeerDirectory {
+    #[cfg_attr(
+        test,
+        allow(
+            dead_code,
+            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
+        )
+    )]
     pub(crate) fn new(rows: Vec<(NodeId, SocketAddr)>) -> Self {
         Self { rows }
     }
@@ -435,6 +442,13 @@ pub(crate) struct DialConnector {
 }
 
 impl DialConnector {
+    #[cfg_attr(
+        test,
+        allow(
+            dead_code,
+            reason = "S4.32: S5 constructs it when it wires storage peers; no test does yet"
+        )
+    )]
     pub(crate) fn new(me: DialIdentity, directory: PeerDirectory, connect_ms: u64) -> Self {
         Self {
             me,
