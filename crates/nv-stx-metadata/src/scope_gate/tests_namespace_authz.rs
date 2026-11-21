@@ -11,12 +11,14 @@ use crate::records::role_binding::{BindingScope, BindingScopeKind, binding_subje
 use nv_stx_types::id::{PrincipalId, RoleBindingId};
 
 /// The purpose's whole table: 0x43 get and range read, NsPolicy 0x05 get (namespace domain), Principal 0x04 get
-/// (administrative domain). Nothing else in any domain.
+/// (administrative domain), and (S3.6 slice 1b, nv-stx5's read-side condition) its own pair's NamespaceOwnership 0x02
+/// get (infrastructure domain). Nothing else in any domain.
 const ALLOWS: &[(DomainClass, u8, FamilyOp)] = &[
     (DomainClass::Namespace, 0x05, Get),
     (DomainClass::Namespace, 0x43, Get),
     (DomainClass::Namespace, 0x43, Scan),
     (DomainClass::Administrative, 0x04, Get),
+    (DomainClass::Infrastructure, 0x02, Get),
 ];
 
 fn subject() -> PrincipalId {

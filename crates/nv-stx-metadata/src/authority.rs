@@ -29,6 +29,7 @@ use nv_stx_types::context::IngressGroupWriteGrant;
 use nv_stx_types::context::LimitsAdminGrant;
 use nv_stx_types::context::NamespaceAdminOp;
 use nv_stx_types::context::NamespaceAuthzReadGrant;
+use nv_stx_types::context::NamespaceCreateGrant;
 use nv_stx_types::context::NamespaceProfileGrant;
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::context::OutboxScanGrant;
@@ -557,6 +558,20 @@ pub enum ScopePurpose {
     /// the `0x22` newest-batch range). Every delete, overwrite, other family, other tenant or principal is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     TenantCreate = 51,
+    /// (S3.6 slice 1b, EN-D2-07; 52 reserved for this slice by the XO's SEAM-03 ruling of 19 November 2026; 53 is
+    /// nv-stx6's BindingState) One forwarded `metadata.tenant.namespace.create` under a kernel-minted
+    /// [`NamespaceCreateGrant`] ([`MetadataScope::for_namespace_create`]): namespace domain, the grant's tenant (the
+    /// route's path) and NEW namespace, self-marked, naming its actor. It reaches, each by its exact key: the actor's
+    /// system-home Principal `0x04` (point get) and the System RoleBinding `0x06` rows (point get, the one bounded range
+    /// read) for the super-admin decision; the tenant's TenantRecord `0x01` (point get: the tenant must exist and be
+    /// Active); the tenant's NamespaceNameIndex `0x2E` row (point get, insert-if-absent; the name-index write runs under
+    /// this purpose, so 54 stays unused); the infrastructure NamespaceOwnership `0x02` row of (tenant, namespace) (point
+    /// get, insert-if-absent); the new namespace's NamespaceFence `0x0F`, NamespaceSecurityProfile `0xC0` version 1 and
+    /// namespace PolicyStripe `0x05` rows (point get, insert-if-absent); its actor's AdminIdempotency `0x0B` rows under
+    /// the System header (point get, insert-if-absent); and the system's T2 append rows (`0x20` insert-if-absent, `0x21`
+    /// compare-and-set, the `0x22` newest-batch range). Every delete, overwrite, other family, other tenant, namespace or
+    /// principal is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceCreate = 52,
     /// (S4.19 T1 slice 5, `GET /v1/tenants[/{tenant_id}]` for a system caller; SEAM-03 owner nv-stx5, purpose 44; 43 is
     /// held by nv-stx6) One forwarded `metadata.system_tenants.get` / `.list` dispatch's read-only SYSTEM tenant
     /// inventory read under a kernel-minted [`SystemInventoryReadGrant`] ([`MetadataScope::for_system_inventory_read`]):
@@ -2639,6 +2654,52 @@ impl MetadataScope {
             tenant: Some(tenant),
             purpose: ScopePurpose::TenantCreate,
             binding_subject: Some(root),
+            profile_actor: Some(actor),
+            self_marked: Some(commit),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (S3.6 slice 1b) The `NamespaceCreate` scope of a kernel-minted [`NamespaceCreateGrant`] (consumed: one grant, one
+    /// dispatch): namespace domain, the grant's tenant (the dispatch's chain) and NEW namespace (so the namespace rows'
+    /// key encoders take both from the scope, never from a row), `actor` (the dispatch's verified principal) as the one
+    /// actor whose system-home `0x04` and AdminIdempotency `0x0B` rows it reaches, `commit` its reconcile identity
+    /// (self-marked: the idempotency record names it), the grant's deadline. The store admits under it only what
+    /// [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant, whose namespace the kernel drew, and the
+    // dispatch's verified principal), never from a request field
+    pub fn for_namespace_create(
+        grant: NamespaceCreateGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        Self::namespace_create(grant.scope(), actor, commit, grant.deadline())
+    }
+
+    /// (S3.6 slice 1b) A test `NamespaceCreate` scope that no kernel minted, as [`MetadataScope::for_namespace_create`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_create(
+        scope: NamespaceScope,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::namespace_create(scope, actor, commit, deadline)
+    }
+
+    fn namespace_create(
+        scope: NamespaceScope,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Namespace,
+            tenant: Some(scope.tenant),
+            namespace: Some(scope.namespace),
+            purpose: ScopePurpose::NamespaceCreate,
             profile_actor: Some(actor),
             self_marked: Some(commit),
             ..Self::cluster_session_read(deadline)
@@ -5010,11 +5071,13 @@ impl RecordKey for TenantRecordKey {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
         // (P9 9b-3) or the bootstrap scope's latched tenant's, the tenant taken from the scope
         // (S3.6 slice 1a) or the TenantCreate scope's own new tenant's, the tenant taken from the scope
+        // (S3.6 slice 1b) or the NamespaceCreate scope's tenant's (read only: the tenant must exist and be Active)
         // (S4.19 T1 slice 5, purpose 44) or the system inventory read's, any tenant's 0x01 by its exact key (the read
         // reaches every tenant by design; its gate pins the key shape)
         if !profile_admin_of(scope, &self.tenant)
             && bootstrap_tenant(scope) != Some(&self.tenant)
             && crate::admin_audit::created_tenant(scope) != Some(self.tenant)
+            && crate::admin_audit::created_namespace(scope).map(|s| s.tenant) != Some(self.tenant)
             && !system_inventory_of(scope)
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
@@ -5239,6 +5302,116 @@ impl Record for crate::records::tenant_name_index::TenantNameIndex {
     }
 }
 
+/// (S3.6 slice 1b) The administrative NamespaceNameIndex family tag (pending §3.4.6 row `0x2E`, tuple `name:esc`,
+/// tenant scope; the row follows in the daily docs PR).
+pub const FAMILY_NAMESPACE_NAME_INDEX: u8 = 0x2E;
+
+/// (S3.6 slice 1b; SEAM-03 owner nv-stx5's condition (iii)) NamespaceNameIndex `0x2E` key: `01 20 01 ‖ tenant ‖ 2E ‖
+/// esc(name)`, the canonical SEAM-02 `NamespaceName` escaped. It names no tenant: the tenant is always the verified
+/// scope's own (a `NamespaceCreate` scope's, from its grant's chain), so another tenant's name row cannot be named; the
+/// name is the type, so an unchecked or folded spelling never reaches a key. Every other purpose is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceNameIndexKey {
+    pub name: nv_stx_types::name::NamespaceName,
+}
+
+impl RecordKey for NamespaceNameIndexKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S3.6 slice 1b) only the NamespaceCreate scope, under its own tenant's header
+        let Some(ns) = crate::admin_audit::created_namespace(scope) else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*ns.tenant.as_bytes()),
+            FAMILY_NAMESPACE_NAME_INDEX,
+        )?;
+        k.esc(self.name.as_str().as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::namespace_create::NamespaceNameIndex {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_NAMESPACE_NAME_INDEX;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::namespace_create::NAMESPACE_NAME_INDEX_SCHEMA_VERSION;
+    type Key = NamespaceNameIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // the key's name is not in the body: no self-key check (the namespace is the value, the name the key)
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        Ok(None)
+    }
+}
+
+/// (S3.6 slice 1b) The infrastructure NamespaceOwnership family tag (§3.4.5 row `0x02`, tuple `tenant_id,
+/// namespace_id`).
+pub const FAMILY_NAMESPACE_OWNERSHIP: u8 = 0x02;
+
+/// (S3.6 slice 1b; SEAM-03 owner nv-stx5's condition (i)) NamespaceOwnership `0x02` key, the registered tuple
+/// `(tenant_id, namespace_id)` under the infrastructure header. The pair must be the verified scope's own: only the
+/// `NamespaceCreate` scope (its own new namespace, insert-if-absent) and the `NamespaceAuthzRead` scope (its own
+/// namespace, read only: the namespace-authority lookup) build it, and a pair other than the scope's is refused, so a
+/// caller can never name another tenant's or namespace's row. Every other purpose is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceOwnershipKey {
+    pub scope: NamespaceScope,
+}
+
+impl RecordKey for NamespaceOwnershipKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: the pair is the verified scope's only, of the two purposes above
+        let own = match (scope.purpose, scope.tenant, scope.namespace) {
+            (ScopePurpose::NamespaceCreate, ..) => crate::admin_audit::created_namespace(scope),
+            (ScopePurpose::NamespaceAuthzRead, Some(tenant), Some(namespace)) => {
+                Some(NamespaceScope { tenant, namespace })
+            }
+            _ => None,
+        };
+        if own != Some(self.scope) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut k = KeyBuf::infrastructure(FAMILY_NAMESPACE_OWNERSHIP);
+        k.id(self.scope.tenant.as_bytes())?
+            .id(self.scope.namespace.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::namespace_create::NamespaceOwnership {
+    const DOMAIN: DomainClass = DomainClass::Infrastructure;
+    const FAMILY: u8 = FAMILY_NAMESPACE_OWNERSHIP;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::namespace_create::NAMESPACE_OWNERSHIP_SCHEMA_VERSION;
+    type Key = NamespaceOwnershipKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, the body names its own key: a row is stored and read only under its own (tenant, namespace)
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let tenant = TenantId::from_bytes(body_id16(&self.tenant_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("tenant_id"))?;
+        let namespace = NamespaceId::from_bytes(body_id16(&self.namespace_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("namespace_id"))?;
+        Ok(Some(NamespaceOwnershipKey {
+            scope: NamespaceScope { tenant, namespace },
+        }))
+    }
+}
+
 /// Only the `ClusterSessionRead` scope and (S1.18 issuer, nv-stx5's ruling Q3) the `ClusterSessionIssue` scope, both
 /// administrative with no tenant or namespace, build a cluster session key.
 fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
@@ -5405,6 +5578,11 @@ impl RecordKey for PrincipalKey {
             (self.home.is_none() && scope.profile_actor() == Some(&self.principal))
                 || (self.home == Some(t) && scope.binding_subject() == Some(&self.principal))
         });
+        // SEAM-03 INV-MD-02: (S3.6 slice 1b) a NamespaceCreate scope names exactly one row: its actor's at the system home
+        // (the super-admin decision)
+        let namespace_create = crate::admin_audit::created_namespace(scope).is_some()
+            && self.home.is_none()
+            && scope.profile_actor() == Some(&self.principal);
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
         if !own_actor
@@ -5420,6 +5598,7 @@ impl RecordKey for PrincipalKey {
             && !time_policy_principal
             && !system_grant
             && !tenant_create
+            && !namespace_create
         {
             cluster_session_scope(scope)?;
         }
@@ -6213,6 +6392,11 @@ impl RecordKey for AdminIdempotencyKey {
             // (S3.6 slice 1a) the TenantCreate scope's own actor under the System header, never its new tenant's: a
             // retried create (a new tenant drawn) finds the first one's record
             Some(_) if crate::admin_audit::created_tenant(scope).is_some() && own_actor => {
+                crate::key::AdminScope::System
+            }
+            // (S3.6 slice 1b) the NamespaceCreate scope's own actor under the System header, never the tenant's or the new
+            // namespace's: a retried create (a new namespace drawn) finds the first one's record
+            Some(_) if crate::admin_audit::created_namespace(scope).is_some() && own_actor => {
                 crate::key::AdminScope::System
             }
             // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (i)) a grant-built tenant-user PrincipalAdmin scope's
@@ -8476,7 +8660,9 @@ impl<R: Record> ScopedRange<R> {
                 // (S4.2-C) and the System grant's: its decision's and its first-grant check's one bounded range
                 || crate::admin_audit::is_system_role_binding_admin(scope)
                 // (S3.6 slice 1a) and the tenant create's: its super-admin decision's one bounded range
-                || crate::admin_audit::created_tenant(scope).is_some())
+                || crate::admin_audit::created_tenant(scope).is_some()
+                // (S3.6 slice 1b) and the namespace create's, likewise
+                || crate::admin_audit::created_namespace(scope).is_some())
             && self.lead.is_none()
             && self.lead_byte.is_none();
         // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov) the one tenant administrative range: an

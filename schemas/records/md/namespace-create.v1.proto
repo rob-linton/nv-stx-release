@@ -1,0 +1,29 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record bodies (S3.6 slice 1b, EN-D2-07; SEAM-03 owner nv-stx5's binding conditions): the two rows a super
+// administrator's POST /v1/tenants/{tenant_id}/namespaces writes besides the namespace's fence, security profile and
+// policy stripes, insert-if-absent, in the create's one CP-019 transaction with its AdminIdempotency 0x0B record and its
+// T2 audit event. Pilot `schema_id` allocations in MD's 0x03xx range (checked free against main and every open PR branch,
+// 20 November 2026), `schema_version` 1. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED.
+// Field numbers are never reused. Rust: nv_stx_metadata::records::namespace_create.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x034C, infrastructure family 0x02 NamespaceOwnership, key (tenant_id, namespace_id). The value repeats both, so a
+// reader checks the stored tenant against its scope's tenant (a mismatch is concealed, never an allow). As every
+// infrastructure record, the value header's owner is all-zero (INV-MD-05); the pair is in the key and the value.
+message NamespaceOwnership {
+  bytes namespace_id = 1;    // SEAM-02 0x0002 `ns`, 16 B, never all-zero
+  bytes tenant_id = 2;       // SEAM-02 0x0001 `tn`, 16 B, never all-zero
+  uint64 created_unix_ms = 3; // at least 1
+  uint32 state = 4;          // 1 Active; any other value is malformed until registered
+}
+
+// 0x034D, administrative family 0x2E NamespaceNameIndex, tenant scope, key `01 20 01 tenant 2E esc(name)` with the
+// canonical SEAM-02 NamespaceName (never folded). A name the tenant already holds refuses the create
+// (MD_NAMESPACE_NAME_TAKEN, 409); another tenant may hold the same name. The value header's owner is (tenant, 0).
+message NamespaceNameIndex {
+  bytes namespace_id = 1;    // the namespace holding the name, 16 B, never all-zero
+}

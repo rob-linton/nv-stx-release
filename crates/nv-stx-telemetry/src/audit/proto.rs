@@ -753,6 +753,9 @@ pub mod audit_details {
         /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
         #[prost(message, tag = "458784")]
         MgtTenantCreated(super::MgtTenantCreated),
+        /// 0x00070021 `mgt.tenant.namespace_created` (SEAM-17; S3.6 slice 1b).
+        #[prost(message, tag = "458785")]
+        MgtTenantNamespaceCreated(super::MgtTenantNamespaceCreated),
         /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
         #[prost(message, tag = "458786")]
         MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
@@ -1445,6 +1448,22 @@ pub struct MgtTenantCreated {
     /// 16 B: its root PrincipalId, never all zero.
     #[prost(bytes = "vec", tag = "3")]
     pub root_principal_id: Vec<u8>,
+}
+
+/// `MgtTenantNamespaceCreated` (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator, its
+/// rows committed by CP-019 in the create's own transaction (the system's T2 stream). The namespace is the envelope's
+/// target; the actor is the creator. No namespace name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTenantNamespaceCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the owning TenantId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 B: the new NamespaceId, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace_id: Vec<u8>,
 }
 
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share

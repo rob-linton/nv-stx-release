@@ -190,6 +190,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 1a (EN-D2-07; nv-stx3's SEAM-18 ledger row 141, 19 November 2026): POST /v1/tenants. 137-140 are the
     // ledger's rows on main or open PR branches
     (141, "tenants.create"),
+    // S3.6 slice 1b (EN-D2-07; nv-stx3's SEAM-18 ledger row 142, 20 November 2026): POST
+    // /v1/tenants/{tenant_id}/namespaces
+    (142, "tenants.namespaces.create"),
     // Test-clock slice (c) (owner ruling "(C)" and the XO, 19 November 2026, ledger row 143): the console's PUT
     // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
     // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
