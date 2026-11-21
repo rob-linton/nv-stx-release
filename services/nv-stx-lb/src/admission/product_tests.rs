@@ -381,11 +381,39 @@ impl World {
         ca: &pki::Ca,
         signer: &EcdsaKeyPair,
         point: &[u8],
-        (leaf_node, role): ([u8; 16], &str),
+        leaf_name: ([u8; 16], &str),
         node: [u8; 16],
         admission_id: [u8; 16],
         generation: u64,
         instance: Option<[u8; 16]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        self.storage_rpc_session_uris(
+            ca,
+            signer,
+            point,
+            leaf_name,
+            (node, admission_id, generation),
+            instance,
+            true,
+        )
+    }
+
+    /// [`Self::storage_rpc_session`], with the leaf's admission URI (SAN URI 2) only when `admission_uri` (S6.29 H2:
+    /// the DENY of a leaf that names no admission, as provision-identity issued before H2).
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one input each departs from the ALLOW"
+    )]
+    pub(crate) fn storage_rpc_session_uris(
+        &self,
+        ca: &pki::Ca,
+        signer: &EcdsaKeyPair,
+        point: &[u8],
+        (leaf_node, role): ([u8; 16], &str),
+        (node, admission_id, generation): ([u8; 16], [u8; 16], u64),
+        instance: Option<[u8; 16]>,
+        admission_uri: bool,
     ) -> (Vec<u8>, Vec<u8>) {
         let admission = format!(
             "nvstx://{TD}/{}/admission/{}",
@@ -394,13 +422,14 @@ impl World {
                 .unwrap()
                 .to_text()
         );
+        let identity = uri(leaf_node, role);
+        let uris: Vec<&str> = if admission_uri {
+            vec![&identity, &admission]
+        } else {
+            vec![&identity]
+        };
         let leaf = ca
-            .issue_leaf_with_uris(
-                point,
-                "storage",
-                &[&uri(leaf_node, role), &admission],
-                (TLS_NB, NOW_S + 86_400),
-            )
+            .issue_leaf_with_uris(point, "storage", &uris, (TLS_NB, NOW_S + 86_400))
             .unwrap();
         let mut d = self.decision(
             ServiceRole::Storage,

@@ -305,6 +305,7 @@ message AuditDetails {
     BakCheckpointAccepted bak_checkpoint_accepted = 589827;           // 0x00090003, SEAM-24 (S4.18 T2-1b)
     BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
     BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -523,6 +524,18 @@ message BakCheckpointAbandoned {
   uint64 seq = 3;                               // >= 1
   uint32 attempt = 4;                           // >= 1
   string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+}
+
+// bak.checkpoint.opened (S4.18 T2-1d-3b; SEAM-24 §3.7.2): the namespace owner's POST N/backups opened a checkpoint
+// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+message BakCheckpointOpened {
+  MgtCommon common = 1;                         // required
+  bytes checkpoint_id = 2;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  uint32 kind = 5;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 6;                        // the barrier's PD TSO, >= 1
+  bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured

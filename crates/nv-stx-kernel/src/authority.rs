@@ -189,6 +189,12 @@ pub mod op {
     /// `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of [`super::mint_scrub_context`] only: the
     /// lb's issuer never admits it (it is no SEAM-07 code), and `nv-stx-metadata`'s request scope refuses it.
     pub const PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+    /// (B5-18 M1, SEAM-14 owner nv-stx7's yes of 17 November 2026, condition 2, pilot allocation) internal, no
+    /// `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of `mint_audit_seal_context` only
+    /// (never `PARITY_SCRUB` reused): the lb's issuer never admits it, no other mint mints it, a claim naming it is
+    /// refused, and `nv-stx-metadata` opens only the namespace audit-seal scope for it. No authorization, bucket-policy
+    /// or ACL decision is ever taken on it, and it never stands in for a tenant principal or an audit event's actor.
+    pub const AUDIT_SEAL: OperationCode = OperationCode(0x7F02);
     /// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02
     /// is held by #2873) internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
     /// [`super::mint_scrub_open_context`] only, its one minter: the scrub's open of one sealed stripe member of the
@@ -445,11 +451,14 @@ pub fn mint_request_context(
     }
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) only `mint_scrub_context` mints the internal scrub
     // operation; `nv-stx-metadata`'s maintenance scope tells a scrub context apart by that operation alone
+    // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's conditions 2 and 3) likewise only `mint_audit_seal_context` mints the
+    // internal audit-seal operation; a request never carries it
     // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) nor the scrub-open operation, whose one minter is
     // `mint_scrub_open_context`
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) nor the key-rewrap operation, whose one minter is
     // `mint_rewrap_context`
     if req.operation == op::PARITY_SCRUB
+        || req.operation == op::AUDIT_SEAL
         || req.operation == op::SCRUB_OPEN
         || req.operation == op::KEY_REWRAP
     {
@@ -1109,6 +1118,13 @@ pub trait LiveAuthority {
     fn endpoint(&self, scope: &NamespaceScope, endpoint: EndpointId) -> Option<EndpointGeneration>;
     /// The current bucket context of a bucket that namespace owns (never another namespace's bucket).
     fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext>;
+    /// (B5-18 M1) Whether this node serves `scope` now (holds an allocation of it on an open pool). Only
+    /// `mint_audit_seal_context` (feature `audit-seal-mint`) asks. `false` unless the view says so, so a view that does not know refuses the mint
+    /// (fail closed).
+    fn serves(&self, scope: &NamespaceScope) -> bool {
+        let _ = scope;
+        false
+    }
 }
 
 /// Re-validate a received [`ContextClaim`] and mint a fresh local context (SEAM-02 §3.13; D36 D9-0). A claim is never
@@ -1159,11 +1175,14 @@ pub fn revalidate(
     }
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) the internal scrub operation is minted only by
     // `mint_scrub_context`, on the node that scrubs; it never crosses a hop, so a claim naming it is refused
+    // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 2) the internal audit-seal operation likewise never crosses a
+    // hop: it is minted on the node that seals, for one sealer pass
     // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) likewise the scrub-open operation: minted only by
     // `mint_scrub_open_context` on the node that scrubs, so a claim naming it is refused
     // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) likewise the key-rewrap operation, minted only by
     // `mint_rewrap_context` on the node that runs the step
     if claim.operation == op::PARITY_SCRUB
+        || claim.operation == op::AUDIT_SEAL
         || claim.operation == op::SCRUB_OPEN
         || claim.operation == op::KEY_REWRAP
     {
@@ -1564,6 +1583,93 @@ pub fn mint_rewrap_context(
             operation: op::KEY_REWRAP,
             access: AccessClass::Write,
             bucket: Some(bucket),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// B5-18 M1 (design S1, XO GO (B) of 17 November 2026; SEAM-14 owner nv-stx7's yes and conditions 1-6; kernel feature
+/// `audit-seal-mint`, enabled only by nv-stx-storage's data path): the context the storage T1 audit sealer seals one
+/// namespace's committed `audit.required` events under after a restart, when no PUT or replayed carrier has handed it
+/// one (a versioned-only namespace, one whose carriers are below the replay floor or refused). Shaped as
+/// [`mint_scrub_context`]: every value comes from the live view or this instance's own admission, never from the
+/// caller, who names only the namespace and `cluster`, this instance's own admitted cluster. The principal is this
+/// storage instance's admitted identity (its admission's ID and generation), kind `ServiceIdentity`, authority the
+/// cluster's (never a node's, INV-AUZ-13), homed in the scope's tenant; the operation is the internal
+/// [`op::AUDIT_SEAL`], access `Write` (the narrowest class that writes the AuditBatch `0x90` rows and the sealer's
+/// cursor), with no bucket, endpoint, object, range, writer fence or placement pin. It is a kernel-internal context: no
+/// authorization, bucket-policy or ACL decision is taken on it, it never stands in for a tenant principal, and it is
+/// never an audit event's actor (the sealer only seals events other actors' commits wrote). The caller mints one per
+/// sealer pass, with a fresh `request_id` and a bounded `deadline`, and never holds it past that pass.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, the namespace is unknown to the live view or not `Active` (the view keys by tenant and namespace and
+///   answers only an active one), or this node does not serve it ([`LiveAuthority::serves`]).
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: an audit-seal context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "audit-seal-mint")]
+pub fn mint_audit_seal_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-34: (nv-stx7's condition 5) only an admitted storage instance, whose admission names it, mints one
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-14 INV-AUZ-55: (nv-stx7's condition 5) a namespace this node does not serve is never sealed from here
+    if !live.serves(&scope) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-02 INV-DM-09: (SEAM-14 owner nv-stx7's condition 1) the principal is this instance's own admitted identity,
+    // never a user's, a record's or a request's
+    let identity = *local.admission.admission.as_bytes();
+    let principal = PrincipalContext {
+        principal: PrincipalId::from_bytes(identity)?,
+        kind: PrincipalKind::ServiceIdentity,
+        home: PrincipalHome::Tenant(scope.tenant),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes(identity)?,
+            generation: CredentialGeneration::new(local.admission.generation.get())
+                .ok_or(DomainError::InvalidId)?,
+        },
+        // SEAM-14 INV-AUZ-13: the cluster's authority, never a node's
+        authority: AuthorityScope::Cluster(cluster),
+    };
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::AUDIT_SEAL,
+            access: AccessClass::Write,
+            bucket: None,
             object: None,
             authorized_range: None,
             fencing: FencingRef {
@@ -3903,6 +4009,7 @@ mod tests {
             feature = "backup-policy-mint",
             feature = "bucket-binding-mint",
             feature = "installation-admin-mint",
+            feature = "audit-seal-mint",
             feature = "scrub-open-mint",
             feature = "retire-census-mint"
         ))]
@@ -4156,6 +4263,269 @@ mod tests {
             assert!(scrub(&l, &local(), ns(2)).is_ok());
             let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
             assert!(MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).is_ok());
+        }
+
+        /// B5-18 M1: a live view that serves exactly `served` (the storage host's: the namespaces with allocations on
+        /// its open pools), over `inner` for everything else.
+        #[cfg(feature = "audit-seal-mint")]
+        struct Served<'a> {
+            inner: &'a Live,
+            served: BTreeSet<NamespaceScope>,
+        }
+
+        #[cfg(feature = "audit-seal-mint")]
+        impl LiveAuthority for Served<'_> {
+            fn admission(&self, s: &ServiceInstanceRef) -> Option<AdmissionRef> {
+                self.inner.admission(s)
+            }
+            fn namespace(&self, s: &NamespaceScope) -> Option<LiveNamespace> {
+                self.inner.namespace(s)
+            }
+            fn endpoint(&self, s: &NamespaceScope, e: EndpointId) -> Option<EndpointGeneration> {
+                self.inner.endpoint(s, e)
+            }
+            fn bucket(&self, s: &NamespaceScope, b: BucketId) -> Option<BucketContext> {
+                self.inner.bucket(s, b)
+            }
+            fn serves(&self, s: &NamespaceScope) -> bool {
+                self.served.contains(s)
+            }
+        }
+
+        /// B5-18 M1: the audit-seal mint over `l`, serving `served`, for this instance's cluster.
+        #[cfg(feature = "audit-seal-mint")]
+        fn audit_seal(
+            l: &Live,
+            served: &[NamespaceScope],
+            local: &LocalService,
+            scope: NamespaceScope,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            let view = Served {
+                inner: l,
+                served: served.iter().copied().collect(),
+            };
+            mint_audit_seal_context(
+                &view,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                RequestId::from_bytes([62; 16]).unwrap(),
+                deadline(),
+            )
+        }
+
+        /// B5-18 M1 ALLOW (SEAM-14 owner nv-stx7's conditions 1 and 2, 17 November 2026): an admitted storage instance
+        /// mints an audit-seal context for an Active namespace it serves: its principal is this instance's admitted
+        /// identity (kind ServiceIdentity, the cluster's authority, homed in the scope's tenant), its operation the
+        /// internal AUDIT_SEAL (0x7F02, no SEAM-07 code, never PARITY_SCRUB), access Write, every authority value the
+        /// live view's, and it names no bucket, endpoint, object, range, writer fence or placement pin. Its scope is
+        /// NamespaceAuditSeal, self-marked with the caller's CommitId.
+        #[cfg(feature = "audit-seal-mint")]
+        #[test]
+        fn b518_an_audit_seal_context_is_this_instances_own_identity_for_a_served_namespace() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_AUDIT_SEAL, ScopePurpose};
+            use nv_stx_types::id::CommitId;
+            // independent oracle: the pilot allocation as a literal, and no S3 operation has it
+            assert_eq!(op::AUDIT_SEAL, OperationCode(0x7F02));
+            assert_eq!(op::AUDIT_SEAL, OP_AUDIT_SEAL);
+            assert_ne!(op::AUDIT_SEAL, op::PARITY_SCRUB);
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F02).is_none());
+            let ctx = audit_seal(&storage_live(), &[ns(2)], &local(), ns(2)).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes(),
+                "the principal is this instance's admitted identity"
+            );
+            assert_eq!(
+                p.credential.generation.get(),
+                local().admission.generation.get()
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+                "the cluster's authority, never a node's"
+            );
+            assert_eq!(ctx.operation(), op::AUDIT_SEAL);
+            assert_eq!(ctx.access(), AccessClass::Write);
+            assert_eq!(ctx.request_id(), RequestId::from_bytes([62; 16]).unwrap());
+            assert_eq!(ctx.policy_generation(), authority(2, 1).policy_generation);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert_eq!(*ctx.admission(), local().admission);
+            assert!(ctx.bucket().is_none() && ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.authorized_range().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            // the sealer's scope: NamespaceAuditSeal, self-marked, carrying the operation
+            let commit = CommitId::from_bytes([0xC9; 16]).unwrap();
+            let s = MetadataScope::for_audit_seal(&ctx, commit, deadline()).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::NamespaceAuditSeal);
+            assert_eq!(s.operation(), Some(op::AUDIT_SEAL));
+            assert_eq!(s.self_marked_commit(), Some(&commit));
+            assert_eq!(s.namespace_id(), Some(ns(2).namespace));
+            // the maintenance constructor maps the operation to the same restricted purpose, never GcPlanning
+            assert_eq!(
+                MetadataScope::for_maintenance(&ctx, deadline()).purpose(),
+                ScopePurpose::NamespaceAuditSeal
+            );
+        }
+
+        /// B5-18 M1 DENY (SEAM-14 owner nv-stx7's condition 5): a wrong role (an lb), an admission that names another
+        /// instance, an unadmitted storage instance, a stale admission (StaleGeneration), an inactive namespace, another
+        /// tenant's namespace of the same ID, and a namespace this node does not serve (or a view that does not say)
+        /// mint nothing. PRESERVE on the same fixtures: the served, Active namespace mints.
+        #[cfg(feature = "audit-seal-mint")]
+        #[test]
+        fn b518_an_audit_seal_context_is_refused_for_a_wrong_role_unadmitted_stale_inactive_or_unserved()
+         {
+            let l = storage_live();
+            let both = [ns(2), ns(3)];
+            // wrong role: an admitted lb instance
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                audit_seal(&lb_admitted, &both, &lb(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an lb never mints an audit-seal context"
+            );
+            // an admission naming another instance
+            let mut borrowed = local();
+            borrowed.admission.service = lb().issuer;
+            assert_eq!(
+                audit_seal(&l, &both, &borrowed, ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "admission.service != issuer"
+            );
+            // unadmitted: the live view holds no admission of this instance
+            assert_eq!(
+                audit_seal(&live(), &both, &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "storage not admitted"
+            );
+            // stale: the live admission is another generation
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                audit_seal(&stale, &both, &local(), ns(2)).unwrap_err(),
+                DomainError::StaleGeneration,
+                "a stale admission"
+            );
+            // not Active: the live view answers only an active namespace
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                audit_seal(&inactive, &both, &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an inactive namespace"
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                audit_seal(&l, &[other_tenant], &local(), other_tenant).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "another tenant's namespace of the same ID"
+            );
+            // not served: Active, but this node holds no allocation of it, or the view does not say
+            assert_eq!(
+                audit_seal(&l, &[ns(3)], &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a namespace this node does not serve"
+            );
+            assert_eq!(
+                mint_audit_seal_context(
+                    &l,
+                    &local(),
+                    ns(2),
+                    ClusterId::from_bytes([18; 16]).unwrap(),
+                    RequestId::from_bytes([62; 16]).unwrap(),
+                    deadline(),
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a view that does not answer `serves` refuses (fail closed)"
+            );
+            // PRESERVE
+            assert!(audit_seal(&l, &both, &local(), ns(2)).is_ok());
+            assert!(audit_seal(&l, &[ns(2)], &local(), ns(2)).is_ok());
+        }
+
+        /// B5-18 M1 DENY (SEAM-14 owner nv-stx7's conditions 2 and 3, both directions): an audit-seal context opens no
+        /// other ScopePurpose (no request, bucket, principal, identity or folder-security scope; the maintenance
+        /// constructor gives only NamespaceAuditSeal), and NamespaceAuditSeal opens for no other context (a PutObject
+        /// context, the scrub's). No other mint produces the operation: a request naming it and a claim carrying it are
+        /// refused. PRESERVE: the audit-seal context opens its own scope; the PutObject context its request scope.
+        #[cfg(all(feature = "audit-seal-mint", feature = "recovery-mint"))]
+        #[test]
+        fn b518_the_audit_seal_operation_and_its_purpose_are_paired_both_ways() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::CommitId;
+            let l = storage_live();
+            let commit = CommitId::from_bytes([0xC9; 16]).unwrap();
+            let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+            let ctx = audit_seal(&l, &[ns(2)], &local(), ns(2)).unwrap();
+            // direction 1: the audit-seal context opens no other purpose
+            assert_eq!(
+                MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
+                    .unwrap_err()
+                    .code(),
+                violation,
+                "a publication or delete"
+            );
+            for e in [
+                MetadataScope::for_bucket_admin(&ctx).map(|_| ()),
+                MetadataScope::for_principal_admin(&ctx).map(|_| ()),
+                MetadataScope::for_identity_admin(&ctx).map(|_| ()),
+                MetadataScope::for_folder_security_admin(&ctx).map(|_| ()),
+            ] {
+                assert_eq!(e.unwrap_err().code(), violation);
+            }
+            assert_ne!(
+                MetadataScope::for_maintenance(&ctx, deadline()).purpose(),
+                ScopePurpose::GcPlanning
+            );
+            // direction 2: NamespaceAuditSeal opens for no other context
+            let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
+            assert_eq!(
+                MetadataScope::for_audit_seal(&put, commit, deadline())
+                    .unwrap_err()
+                    .code(),
+                violation,
+                "a PutObject context"
+            );
+            let scrub_ctx = scrub(&l, &local(), ns(2)).unwrap();
+            assert_eq!(
+                MetadataScope::for_audit_seal(&scrub_ctx, commit, deadline())
+                    .unwrap_err()
+                    .code(),
+                violation,
+                "the scrub's context"
+            );
+            // no other mint produces the operation
+            let mut p = parts(2);
+            p.operation = op::AUDIT_SEAL;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "mint_request_context never mints the audit-seal operation"
+            );
+            let mut c = claim();
+            c.operation = op::AUDIT_SEAL;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a claim never carries the audit-seal operation"
+            );
+            // PRESERVE on the same fixtures
+            assert!(MetadataScope::for_audit_seal(&ctx, commit, deadline()).is_ok());
+            assert!(MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).is_ok());
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
         }
 
         /// S4.12b part (b): the scrub-open mint on the same live view, for this instance's cluster and bucket `bucket`.

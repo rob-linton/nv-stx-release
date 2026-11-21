@@ -607,6 +607,10 @@ pub(crate) struct ProductExec {
     meta: crate::meta_serve::SharedAuthority,
     /// This storage's instance from the catalog's `holders[]` row for its node (ResolveRead's candidate).
     instance: nv_stx_types::topology::InstanceRef,
+    /// (S4.18 T2-1d-3b) The one set of open attempts CP-005's session serves and `POST N/backups` records into, and the
+    /// session that handler starts builds on (attached once the session starts).
+    #[cfg_attr(feature = "bed-file-identity", allow(dead_code))]
+    backups: Arc<crate::recovery_host::runs::BackupRuns>,
     /// S3.4: the binding resolver the exec server consults, kept so step 9 stops its supervisors before the final seal.
     resolver: Arc<crate::exec::resolver::Resolver>,
     /// S3.4 (A): the resolver's plugin-work producer (`None`: nothing is counted), drained at step 9 after the resolver
@@ -1293,6 +1297,10 @@ pub(crate) async fn product_prestart(
                 };
                 #[cfg(not(feature = "dev-gate"))]
                 let staged_descriptor = None;
+                // S4.18 T2-1d-3b: the attempts the recovery session serves are the ones `POST N/backups` records into
+                let backups = Arc::new(crate::recovery_host::runs::BackupRuns::default());
+                let starter: Arc<dyn crate::recovery_host::runs::CheckpointStarter> =
+                    Arc::clone(&backups) as _;
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
                 let capability = crate::capability::at_activation(
@@ -1327,6 +1335,7 @@ pub(crate) async fn product_prestart(
                     |h| {
                         let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
+                        let h = h.with_backups(starter);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
@@ -1351,6 +1360,7 @@ pub(crate) async fn product_prestart(
                     host: Arc::new(e),
                     meta: authority,
                     instance,
+                    backups,
                     resolver,
                     plugin_meters,
                 });
@@ -1411,6 +1421,17 @@ fn product_exec_inputs(
     Ok((instance, service, digest))
 }
 
+/// The exec server, storage's seal signer and (S4.18 T2-1d-3b) the process's one set of open attempts.
+#[cfg(any(
+    feature = "bed-config-source",
+    all(feature = "data-path", not(feature = "bed-file-identity"))
+))]
+type RecoveryInputs<S> = (
+    Arc<crate::exec::serve::ExecHost<S>>,
+    Option<crate::recovery_methods::seal::BackupSealer>,
+    Arc<crate::exec::repository_write::OpenAttempts>,
+);
+
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
 /// signer); `None` (every method planned) otherwise.
 #[cfg(any(
@@ -1419,17 +1440,15 @@ fn product_exec_inputs(
 ))]
 fn recovery_methods<S: crate::exec::source::ExecSource>(
     cfg: &StorageConfig,
-    exec: Option<(
-        Arc<crate::exec::serve::ExecHost<S>>,
-        Option<crate::recovery_methods::seal::BackupSealer>,
-    )>,
+    exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer) = exec?;
+    let (host, sealer, attempts) = exec?;
     Some(host.recovery_methods(
         crate::scc_metadata::backup_policy::backup_development(cfg),
         rp.release_digest,
         sealer,
+        attempts,
     ))
 }
 
@@ -2093,17 +2112,30 @@ async fn start_and_serve(
         .unwrap_or_default();
     // S4.18 T2-1c-2: CP-005's host methods over this start's exec server and storage's own svc leaf (taken before the
     // identity moves into the acceptor); a start without an exec server keeps every method planned
+    // S4.18 T2-1d-3b: a product start shares its open attempts with `POST N/backups` (the bed serves no such route)
+    #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+    let backup_runs = product
+        .as_ref()
+        .and_then(|p| p.exec.as_ref().map(|e| Arc::clone(&e.backups)));
     let recovery_methods = recovery_methods(
         cfg,
         #[cfg(feature = "bed-config-source")]
-        exec_host
-            .as_ref()
-            .map(|h| (Arc::clone(h), ident.backup_seal_key())),
+        exec_host.as_ref().map(|h| {
+            (
+                Arc::clone(h),
+                ident.backup_seal_key(),
+                Arc::new(crate::exec::repository_write::OpenAttempts::default()),
+            )
+        }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
         product.as_ref().and_then(|p| {
-            p.exec
-                .as_ref()
-                .map(|e| (Arc::clone(&e.host), p.start.identity.backup_seal_key()))
+            p.exec.as_ref().map(|e| {
+                (
+                    Arc::clone(&e.host),
+                    p.start.identity.backup_seal_key(),
+                    e.backups.attempts(),
+                )
+            })
         }),
     );
     // the accept threads run before READY, so a peer that connects at READY is served
@@ -2201,6 +2233,11 @@ async fn start_and_serve(
         cfg.recovery_provider.as_ref(),
         recovery_methods,
     );
+    // S4.18 T2-1d-3b: `POST N/backups` starts its builds on this session (weakly held: this handle still ends it)
+    #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+    if let (Some(runs), Some(session)) = (&backup_runs, &_recovery) {
+        runs.attach(session);
+    }
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
     let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {

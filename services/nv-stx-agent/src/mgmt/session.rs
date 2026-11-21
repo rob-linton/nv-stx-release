@@ -2350,6 +2350,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             }
         }
         Ok(Ok(Routed::Ok(status, body, None))) => Answer::Json(status, body),
+        // S4.18 T2-1d-3b: the backup 202 names the opened checkpoint's URL
+        Ok(Ok(Routed::Located(status, body, location))) => Answer::Located(status, body, location),
         Ok(Ok(Routed::Problem(status, body))) => {
             Answer::Text(status, "application/problem+json", body)
         }
@@ -2517,7 +2519,9 @@ async fn racks_route(
     .await;
     match routed {
         Ok(Ok(Racks::Stream(stream))) => Answer::RacksStream(stream),
-        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _)))) => Answer::Json(status, body),
+        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _) | Routed::Located(status, body, _)))) => {
+            Answer::Json(status, body)
+        }
         Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }
