@@ -3,12 +3,14 @@
 //!
 //! - **Agent.** A fresh node identity (MK, MTK leaf, host journal) under a temporary directory, its claim host wired with
 //!   the stores the 9 node and 12 system verbs read (packages with a staging budget, footprint, ownership, topology,
-//!   resource policy, inventory), served by `listener::serve` at node authority on a loopback port, as
+//!   resource policy, inventory) and, for S2.19 plan slice 15, the export-sink configuration store
+//!   `lifecycle/serve.rs` wires (folded from the same journal), served by `listener::serve` at node authority on a loopback port, as
 //!   `listener/tests.rs` serves it.
 //! - **Callers.** The claim's restricted host-maintenance session (claimed by uid 0 through `local::respond`, the
 //!   tests' door, as harness setup only); the administrator's session; full sessions of a `node.operator` and a
 //!   `node.read-only` account the administrator creates through `system.accounts.create`; and a token the node never
-//!   issued. Each has a 0600 token file.
+//!   issued. Each has a 0600 token file. A third `node.read-only` account no caller logs in as is the target of
+//!   `accounts disable` (S2.19 plan slice 15).
 //! - **Oracle.** [`NodeStack::ask`] is this test's own client: `mgmt_client_config` pinned by the MK certificate the
 //!   identity wrote, over std TCP, never the CLI's code (as `tools/nv-stxctl/tests/console_e2e.rs:5-6`).
 //! - **nv-stxctl.** Built once per test binary by [`build_bin`] with the cargo that runs the tests (`$CARGO`), the
@@ -48,6 +50,8 @@ const WALL_ORIGIN_MS: u64 = 1_762_400_000_000;
 const STAGING_BUDGET: u64 = 1 << 30;
 /// The trust policy generation in force when the stack starts (`trust update` moves it to the next one).
 pub(crate) const TRUST_GENERATION: u64 = 5;
+/// The export-sink document `system observability validate|apply` send (S2.19 plan slice 15): one OTLP metrics sink.
+const SINKS_DOC: &str = r#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"otel","kind":"otlp","endpoint":"https://c.example/v1","planes":["metrics"],"audit_ack":"none"}]}"#;
 /// The SEAM-20 §3.26 exit table in its machine form.
 const EXIT_TOML: &str = include_str!("../../../../../schemas/errors/cli-exit-codes.v1.toml");
 
@@ -124,6 +128,14 @@ pub(crate) struct NodeStack {
     pub(crate) node_id: String,
     /// An operation the administrator initiated (a one-byte upload's completion), terminal before any test runs.
     pub(crate) op_id: String,
+    /// The upload session whose completion is [`Self::op_id`] (S2.19 plan slice 15: `plugins uploads show`).
+    pub(crate) upload_id: String,
+    /// The `pr_` ID of the account no caller uses, `accounts disable`'s target (S2.19 plan slice 15).
+    pub(crate) spare_id: String,
+    /// The 0600 file holding [`PW`], `accounts create --password-file` (S2.19 plan slice 15).
+    pub(crate) password_file: PathBuf,
+    /// A valid `nv-stx.telemetry-sinks.v1` document, `system observability validate|apply --file` (S2.19 plan slice 15).
+    pub(crate) sinks_file: PathBuf,
     /// The policy `trust update` sends: generation [`TRUST_GENERATION`] + 1.
     pub(crate) next_policy: PathBuf,
 }
@@ -219,6 +231,10 @@ impl NodeStack {
             tokens: BTreeMap::new(),
             node_id,
             op_id: String::new(),
+            upload_id: String::new(),
+            spare_id: String::new(),
+            password_file: dir.join("account-password"),
+            sinks_file: dir.join("sinks.json"),
             next_policy: dir.join("policy-next.json"),
             dir,
         };
@@ -247,6 +263,23 @@ impl NodeStack {
             let t = stack.login(login);
             stack.set_token(who, t);
         }
+        // S2.19 plan slice 15: the account `accounts disable` disables; nobody logs in as it
+        let body =
+            json!({"login": "spare1", "password": PW, "roles": ["node.read-only"]}).to_string();
+        let r = stack.ask(
+            "POST",
+            nv_stx_mgmt_api::accounts::ACCOUNTS_PATH,
+            Some(Who::Admin),
+            &[
+                ("idempotency-key", "ik_nodee2eaccount0000000003"),
+                ("content-type", "application/json"),
+            ],
+            body.as_bytes(),
+        );
+        assert_eq!(r.status, 201, "harness: account spare1: {}", r.body);
+        stack.spare_id = r.json()["principal_id"].as_str().unwrap().to_owned();
+        write_secret(&stack.password_file, &format!("{PW}\n"));
+        std::fs::write(&stack.sinks_file, SINKS_DOC).unwrap();
         // the node profile (SEAM-17 §3.24.1): endpoint and CA file; the token file is passed per run
         let cfg = stack.dir.join("xdg-config/nv-stxctl");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -265,7 +298,7 @@ impl NodeStack {
         )
         .unwrap();
         std::fs::write(&stack.next_policy, policy_json(TRUST_GENERATION + 1)).unwrap();
-        stack.op_id = stack.one_operation();
+        (stack.upload_id, stack.op_id) = stack.one_operation();
         tracing::info!(
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "node e2e: stack up"
@@ -293,8 +326,9 @@ impl NodeStack {
     }
 
     /// Reserves, sends and completes a one-byte upload as the administrator, then waits (bounded) for its operation to
-    /// be terminal, so `operations list|show` answer the same body to the CLI and to the oracle.
-    fn one_operation(&self) -> String {
+    /// be terminal, so `operations list|show` answer the same body to the CLI and to the oracle: the upload ID and the
+    /// operation ID.
+    fn one_operation(&self) -> (String, String) {
         use nv_stx_mgmt_api::package::{CHUNK_SHA256_HEADER, UPLOADS_PATH};
         let digest: String = nv_stx_package::sha256(b"x")
             .iter()
@@ -349,7 +383,7 @@ impl NodeStack {
             assert_eq!(r.status, 200, "harness: operation {op}: {}", r.body);
             let state = r.json()["state"].as_str().unwrap_or_default().to_owned();
             if matches!(state.as_str(), "succeeded" | "failed" | "cancelled") {
-                return op;
+                return (id, op);
             }
             assert!(
                 Instant::now() < deadline,
@@ -407,6 +441,23 @@ pub(crate) fn node_identity(root: &Path) -> NodeIdentity {
 pub(crate) fn bare_host(id: &NodeIdentity) -> ClaimHost {
     let j: Arc<Mutex<dyn Journal>> = id.journal.clone();
     ClaimHost::open(j, id.node_id, WALL_ORIGIN_MS).unwrap().0
+}
+
+/// The development-mode state machine over `id`'s journal and identity floors, opened as `lifecycle/serve.rs` opens it
+/// (not a dedicated card; its development root under `dir`), for `agent.admin.local` (S2.19 plan slice 15).
+pub(crate) fn dev_mode(id: &NodeIdentity, dir: &Path) -> Arc<crate::devmode::DevMode> {
+    let j: Arc<Mutex<dyn Journal>> = id.journal.clone();
+    Arc::new(
+        crate::devmode::DevMode::open(
+            id.floors.clone(),
+            j,
+            *id.node_id.as_bytes(),
+            false,
+            WALL_ORIGIN_MS,
+            dir.join("dev-identity"),
+        )
+        .unwrap(),
+    )
 }
 
 /// The claim host with the stores the node and system verbs read, as `lifecycle/serve.rs` wires them on a generic host.
@@ -489,7 +540,15 @@ fn wired_host(dir: &Path, id: &NodeIdentity) -> Arc<ClaimHost> {
                 state_budget_bytes: std::num::NonZeroU64::new(1 << 30).unwrap(),
                 staging_budget_bytes: staging,
             }))
-            .with_inventory(Some(inventory)),
+            .with_inventory(Some(inventory))
+            // S2.19 plan slice 15: the export-sink configuration, folded from the same journal (as lifecycle/serve.rs)
+            .with_observability(Some(Arc::new(
+                crate::mgmt::observability_store::ObservabilityHost::open(
+                    Arc::clone(&j),
+                    WALL_ORIGIN_MS,
+                )
+                .unwrap(),
+            ))),
     )
 }
 
