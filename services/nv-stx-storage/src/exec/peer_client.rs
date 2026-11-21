@@ -1,0 +1,506 @@
+//! S4.32 slice S4: the COORDINATOR side of the storage-to-storage write path, SEAM-08 §3.23 C4 `PEER` (the target is
+//! S2's [`super::peer_stage`]). It is a callable API only: no product write path calls it in this slice (S5 does), so
+//! one-member and today's multi-member PUTs are unchanged.
+//!
+//! - [`stage_once`] sends one `StageProtected` for one slot over a Ready C4 session ([`PeerCall`]), awaits the
+//!   `StageReceipt` and checks it with S2's [`nv_stx_rpc::peer::validate_stage_receipt`] against what it sent: the
+//!   stage, the generations, the node of the session's VERIFIED peer (the node the coordinator dialled from its bed
+//!   source or catalog, never a field of the answer), one receipt per record in order, and each record's synced
+//!   digest equal to the SHA-256 the coordinator computed over the payload it sent. On any failure (a refusal, a
+//!   transport error, a deadline, a receipt that does not check) it sends `AbandonStage` for that stage.
+//! - [`stage_peer_slots`] runs a [`plan::CopyPlan`]'s peer slots under the slot deadline and the per-peer breaker of
+//!   [`breaker::PeerHealth`] (design §3.7 step 1), and re-places a failed slot once (design §3.5).
+//!
+//! The `ReplicaWrite` (kind 6) token for each target is minted by the caller through the coordinator kernel's issuer
+//! (`nv_stx_kernel::authority::replica_write`), under the target session's capability key ([`PeerCall::cap_key`]);
+//! this module never mints.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S4: a callable API; S5's replica3-server1 PUT is the first product caller"
+    )
+)]
+
+pub(crate) mod breaker;
+pub(crate) mod plan;
+
+#[cfg(test)]
+mod breaker_tests;
+#[cfg(test)]
+mod plan_tests;
+
+use aws_lc_rs::digest;
+use nv_stx_auth::capability::SessionCapKey;
+use nv_stx_rpc::exec::service;
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::peer::{self, ReceiptExpect, method};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::envelope::Body as Req;
+use nv_stx_rpc::proto::peer as pp;
+use nv_stx_rpc::proto::response_envelope::Body as Resp;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::id::NodeId;
+
+use breaker::{PeerHealth, Transition};
+use plan::{CopyPlan, Replace};
+
+/// Why one C4 call did not answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallError {
+    /// No session to the peer could be opened (dial, TLS or HELLO refused; or no directory row for it).
+    Unreachable,
+    /// The answer did not arrive within the deadline.
+    Deadline,
+    /// The session failed mid-call (reset, SESSION_ERROR, GOAWAY, a frame the machine refused).
+    Transport,
+}
+
+/// One Ready C4 session to a peer storage node (the initiator's end).
+pub(crate) trait PeerCall {
+    /// The peer's node, from its VERIFIED admission decision, which the session checked equals the node dialled.
+    fn peer_node(&self) -> NodeId;
+    /// The session's capability key (SEAM-14 §3.15), which the coordinator kernel's `ReplicaWrite` issuer MACs under.
+    fn cap_key(&self) -> &SessionCapKey;
+    /// The negotiated features (bit 6 `peer.protect-v1` on every C4 session).
+    fn negotiated(&self) -> FeatureSet;
+    /// Sends `env` as one REQUEST and returns its RESPONSE, within `deadline_ms`.
+    ///
+    /// # Errors
+    /// [`CallError`] when no answer arrived.
+    fn call(
+        &mut self,
+        env: &proto::Envelope,
+        deadline_ms: u64,
+    ) -> Result<proto::ResponseEnvelope, CallError>;
+}
+
+/// The coordinator's C4 sessions, one per peer node, dialled at the address the bed source or catalog gives for that
+/// node.
+pub(crate) trait PeerConnector {
+    /// The Ready session to `node`, opened if needed.
+    ///
+    /// # Errors
+    /// [`CallError::Unreachable`] when it cannot be opened.
+    fn session(&mut self, node: NodeId) -> Result<&mut dyn PeerCall, CallError>;
+    /// Forgets the session to `node` (after a transport failure), so the next use dials again.
+    fn drop_session(&mut self, node: &NodeId);
+}
+
+/// The request scope every PEER envelope of one commit carries (SEAM-08 §3.4): the namespace and its authority view,
+/// from the coordinator's verified request context, never from a peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerScope {
+    pub(crate) tenant: [u8; 16],
+    pub(crate) namespace: [u8; 16],
+    pub(crate) profile_id: [u8; 16],
+    pub(crate) profile_version: u64,
+    pub(crate) policy_generation: u64,
+    pub(crate) namespace_epoch: u64,
+    pub(crate) storage_format_version: u32,
+    pub(crate) request_id: [u8; 16],
+    pub(crate) commit_id: [u8; 16],
+    /// The W3C trace context bytes (SEAM-08 `TRACE_LEN`).
+    pub(crate) trace: Vec<u8>,
+    pub(crate) config_generation: u64,
+}
+
+/// One stage for one target: what the coordinator kernel minted for it, and the records.
+#[derive(Clone, Debug)]
+pub(crate) struct StageInput<'a> {
+    pub(crate) scope: &'a PeerScope,
+    /// A fresh stage ID for this target (never reused across a re-place).
+    pub(crate) stage_id: [u8; 16],
+    /// The target's own allocation of the namespace (the catalog's), which the token binds.
+    pub(crate) allocation: [u8; 16],
+    /// `StageProtected.role` ([`nv_stx_rpc::peer::role`]): 1 Replica (a whole copy, every S4 caller) or 2 Fragment
+    /// (an EC member, for a later slice).
+    pub(crate) role: u32,
+    /// The slot index (0 = the coordinator's own copy, so a peer slot is ≥ 1).
+    pub(crate) index: u32,
+    pub(crate) placement_generation: u64,
+    pub(crate) topology_generation: u64,
+    /// The `ReplicaWrite` token the coordinator kernel minted for this target and stage.
+    pub(crate) capability: Vec<u8>,
+    /// The SEAM-04 `RecordWrite` wire forms, in object order.
+    pub(crate) records: &'a [pp::StagedRecord],
+}
+
+/// Why one stage did not give a held receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StageError {
+    /// The call did not answer.
+    Call(CallError),
+    /// The target refused (its status and SEAM-20 code).
+    Refused(RpcStatus, u32),
+    /// The target answered OK without a `StageReceipt`.
+    NoReceipt,
+    /// The receipt failed [`nv_stx_rpc::peer::validate_stage_receipt`] (a digest mismatch, another node, another stage).
+    BadReceipt(&'static str),
+    /// The coordinator's own input is unusable (a record whose stated digest is not its payload's); nothing was sent.
+    Input(&'static str),
+    /// The stage does not fit one inline `StageProtected` frame (SEAM-08 §3.3, 64 KiB): it needs the windowed path of
+    /// slice S2b, which is not built. Refused, fail closed; nothing was sent and nothing may be acked on it.
+    NeedsS2b,
+    /// No ReplicaWrite token could be minted for the target.
+    Mint,
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, b);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// A PEER envelope of `scope`'s commit (SEAM-08 §3.4 header, bit 6 required).
+pub(crate) fn envelope(
+    scope: &PeerScope,
+    method: u32,
+    budget_ms: u64,
+    body: Req,
+) -> proto::Envelope {
+    proto::Envelope {
+        service: service::PEER,
+        method,
+        required: Some(
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::PEER_PROTECT_V1)
+                .into(),
+        ),
+        ids: Some(proto::RequestIds {
+            request_id: scope.request_id.to_vec(),
+            route_attempt: 1,
+            // SEAM-08 INV-RPC-31: fan-out is direct, never chained
+            delegation_depth: 1,
+            commit_id: scope.commit_id.to_vec(),
+        }),
+        scope: Some(proto::EnvelopeScope {
+            tenant: scope.tenant.to_vec(),
+            namespace: scope.namespace.to_vec(),
+            profile_id: scope.profile_id.to_vec(),
+            profile_version: scope.profile_version,
+            policy_generation: scope.policy_generation,
+            namespace_epoch: scope.namespace_epoch,
+            storage_format_version: scope.storage_format_version,
+        }),
+        // SEAM-08 INV-RPC-27: the deadline crosses the wire as a relative budget, never a wall-clock time
+        budget_ms: u32::try_from(budget_ms.max(1)).unwrap_or(u32::MAX),
+        trace: scope.trace.clone(),
+        config_generation: scope.config_generation,
+        ext: Vec::new(),
+        body: Some(body),
+    }
+}
+
+/// Sends `AbandonStage` for `stage_id` (best effort: the target also abandons a stage whose write failed, and an
+/// unanswered abandon leaves the records orphans under the expired staging lease, SEAM-05 §3.25).
+pub(crate) fn abandon(
+    call: &mut dyn PeerCall,
+    scope: &PeerScope,
+    stage_id: [u8; 16],
+    budget_ms: u64,
+) {
+    let env = envelope(
+        scope,
+        method::ABANDON_STAGE,
+        budget_ms,
+        Req::AbandonStage(pp::AbandonStage {
+            stage_id: stage_id.to_vec(),
+        }),
+    );
+    match call.call(&env, budget_ms) {
+        Ok(r) if r.status == RpcStatus::Ok.to_wire() => {}
+        Ok(r) => tracing::warn!(
+            status = r.status,
+            code = r.error.as_ref().map_or(0, |e| e.code),
+            "C4 AbandonStage refused by the target; its records stay orphans for the reclaimer"
+        ),
+        Err(e) => tracing::warn!(
+            error = ?e,
+            "C4 AbandonStage unanswered; the records stay orphans for the reclaimer"
+        ),
+    }
+}
+
+/// One `StageProtected` to the session's peer, its receipt checked; `AbandonStage` on any failure.
+///
+/// # Errors
+/// [`StageError`] for every outcome that is not a receipt the coordinator may count.
+pub(crate) fn stage_once(
+    call: &mut dyn PeerCall,
+    s: &StageInput<'_>,
+    deadline_ms: u64,
+) -> Result<pp::StageReceipt, StageError> {
+    // the coordinator's own oracle: the digest of the bytes it sends, never the record's stated one alone
+    let mut expect = Vec::with_capacity(s.records.len());
+    for r in s.records {
+        let sent = sha256(&r.payload);
+        if r.payload_sha256.as_slice() != sent.as_slice() {
+            return Err(StageError::Input(
+                "a record's stated digest is not its payload's",
+            ));
+        }
+        let id = <[u8; 16]>::try_from(r.record_id.as_slice())
+            .map_err(|_| StageError::Input("a record id is not 16 bytes"))?;
+        expect.push((id, sent));
+    }
+    let env = envelope(
+        s.scope,
+        method::STAGE_PROTECTED,
+        deadline_ms,
+        Req::StageProtected(pp::StageProtected {
+            stage_id: s.stage_id.to_vec(),
+            allocation: s.allocation.to_vec(),
+            role: s.role,
+            index: s.index,
+            placement_generation: s.placement_generation,
+            topology_generation: s.topology_generation,
+            capability: s.capability.clone(),
+            records: s.records.to_vec(),
+        }),
+    );
+    // SEAM-08 §3.3: a REQUEST over the 64 KiB bound is refused by the target's machine; never sent
+    if !nv_stx_rpc::exec::body_within_bound(
+        nv_stx_rpc::frame::FrameType::Request,
+        &prost::Message::encode_to_vec(&env),
+    ) {
+        tracing::warn!(
+            records = s.records.len(),
+            "C4 stage over the inline frame bound refused: it needs the windowed path (S2b), not built"
+        );
+        return Err(StageError::NeedsS2b);
+    }
+    let node = *call.peer_node().as_bytes();
+    let outcome = match call.call(&env, deadline_ms) {
+        Err(e) => Err(StageError::Call(e)),
+        Ok(r) if r.status != RpcStatus::Ok.to_wire() => Err(StageError::Refused(
+            RpcStatus::from_wire(r.status).unwrap_or(RpcStatus::Internal),
+            r.error.as_ref().map_or(0, |e| e.code),
+        )),
+        Ok(r) => match r.body.as_ref() {
+            Some(Resp::StageReceipt(receipt)) => {
+                let x = ReceiptExpect {
+                    stage_id: &s.stage_id,
+                    // SEAM-08 INV-RPC-05: the expected node is the session's verified peer, never the answer's claim
+                    target_node: &node,
+                    placement_generation: s.placement_generation,
+                    topology_generation: s.topology_generation,
+                    records: &expect,
+                };
+                match peer::validate_stage_receipt(receipt, &x) {
+                    Ok(()) => Ok(receipt.clone()),
+                    Err(e) => Err(StageError::BadReceipt(match e {
+                        nv_stx_rpc::exec::ExecError::Inconsistent { rule } => rule,
+                        _ => "the receipt is malformed",
+                    })),
+                }
+            }
+            _ => Err(StageError::NoReceipt),
+        },
+    };
+    if let Err(e) = &outcome {
+        tracing::warn!(error = ?e, "C4 stage failed; abandoning it");
+        if !matches!(
+            e,
+            StageError::Call(CallError::Transport | CallError::Unreachable)
+        ) {
+            abandon(call, s.scope, s.stage_id, deadline_ms);
+        }
+    }
+    outcome
+}
+
+/// What the coordinator kernel must mint for one target: the caller's issuer (`authority::replica_write`) runs under
+/// the session's key.
+pub(crate) struct MintFor<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) slot: usize,
+    pub(crate) cap_key: &'a SessionCapKey,
+}
+
+/// What the caller minted for one target.
+pub(crate) struct Minted {
+    pub(crate) stage_id: [u8; 16],
+    pub(crate) allocation: [u8; 16],
+    pub(crate) capability: Vec<u8>,
+}
+
+/// The fixed part of every stage of one PUT.
+pub(crate) struct SlotRequest<'a> {
+    pub(crate) scope: &'a PeerScope,
+    pub(crate) placement_generation: u64,
+    pub(crate) topology_generation: u64,
+    pub(crate) records: &'a [pp::StagedRecord],
+    /// The PUT's remaining budget: every slot deadline is capped at it.
+    pub(crate) put_deadline_ms: u64,
+}
+
+/// One peer slot's result.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SlotOutcome {
+    /// A receipt the coordinator holds, from `node`.
+    Held {
+        slot: usize,
+        node: NodeId,
+        receipt: pp::StageReceipt,
+    },
+    /// No receipt: the last error, after at most one re-place.
+    Failed { slot: usize, error: StageError },
+}
+
+fn log_transition(node: &NodeId, t: Option<Transition>, health: &PeerHealth) {
+    if let Some(t) = t {
+        tracing::warn!(
+            peer = ?node,
+            transition = ?t,
+            open_breakers = health.open_count(),
+            "C4 peer breaker transition"
+        );
+    }
+}
+
+/// Stages `req`'s records on each peer slot of `plan` (local slots are the local PUT session's), under the slot
+/// deadline and breaker of `health` on the injected clock `now_ms`, re-placing a failed slot once on the next peer of
+/// `eligible` (the W4 snapshot) the breaker admits. Each slot ends held or failed; nothing here acks a PUT.
+pub(crate) fn stage_peer_slots(
+    plan: &mut CopyPlan,
+    eligible: &[NodeId],
+    health: &mut PeerHealth,
+    now_ms: &mut dyn FnMut() -> u64,
+    connector: &mut dyn PeerConnector,
+    mint: &mut dyn FnMut(&MintFor<'_>) -> Option<Minted>,
+    req: &SlotRequest<'_>,
+) -> Vec<SlotOutcome> {
+    let bytes: u64 = req
+        .records
+        .iter()
+        .map(|r| u64::try_from(r.payload.len()).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add);
+    let mut out = Vec::new();
+    for (slot, first) in plan.peer_slots() {
+        let mut node = first;
+        loop {
+            let now = now_ms();
+            let (admitted, t) = health.admit(&node, now);
+            log_transition(&node, t, health);
+            let result = if admitted {
+                attempt(health, now_ms, connector, mint, req, slot, node, bytes)
+            } else {
+                // an open breaker: not a target (no failure counted), re-placed like a failed slot
+                Err(StageError::Call(CallError::Unreachable))
+            };
+            match result {
+                Ok(receipt) => {
+                    out.push(SlotOutcome::Held {
+                        slot,
+                        node,
+                        receipt,
+                    });
+                    break;
+                }
+                // the coordinator's own input, or a stage that needs S2b, fails on every peer alike: no re-place
+                Err(error @ (StageError::Input(_) | StageError::NeedsS2b | StageError::Mint)) => {
+                    out.push(SlotOutcome::Failed { slot, error });
+                    break;
+                }
+                Err(error) => {
+                    let now = now_ms();
+                    let live: Vec<NodeId> = eligible
+                        .iter()
+                        .copied()
+                        .filter(|n| health.eligible(n, now))
+                        .collect();
+                    match plan.replace(slot, &live) {
+                        Replace::Replaced(n) => {
+                            tracing::warn!(slot, from = ?node, to = ?n, "C4 slot re-placed once");
+                            node = n;
+                        }
+                        Replace::NoneLeft | Replace::AlreadyReplaced | Replace::NotPeer => {
+                            out.push(SlotOutcome::Failed { slot, error });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one slot attempt's inputs, all borrowed from the caller"
+)]
+fn attempt(
+    health: &mut PeerHealth,
+    now_ms: &mut dyn FnMut() -> u64,
+    connector: &mut dyn PeerConnector,
+    mint: &mut dyn FnMut(&MintFor<'_>) -> Option<Minted>,
+    req: &SlotRequest<'_>,
+    slot: usize,
+    node: NodeId,
+    bytes: u64,
+) -> Result<pp::StageReceipt, StageError> {
+    let deadline = health.slot_deadline_ms(bytes, req.put_deadline_ms);
+    let started = now_ms();
+    let result = match connector.session(node) {
+        Err(e) => Err(StageError::Call(e)),
+        Ok(call) => match mint(&MintFor {
+            node,
+            slot,
+            cap_key: call.cap_key(),
+        }) {
+            None => Err(StageError::Mint),
+            Some(m) => stage_once(
+                call,
+                &StageInput {
+                    scope: req.scope,
+                    stage_id: m.stage_id,
+                    allocation: m.allocation,
+                    // a whole copy (S4); a Fragment member is a later slice's
+                    role: peer::role::REPLICA,
+                    index: u32::try_from(slot).unwrap_or(u32::MAX),
+                    placement_generation: req.placement_generation,
+                    topology_generation: req.topology_generation,
+                    capability: m.capability,
+                    records: req.records,
+                },
+                deadline,
+            ),
+        },
+    };
+    let now = now_ms();
+    let elapsed = now.saturating_sub(started);
+    let t = match &result {
+        Ok(_) => health.on_complete(&node, bytes, elapsed, deadline, now),
+        // the coordinator's own input or its kernel's refusal is no fault of the peer
+        Err(StageError::Input(_) | StageError::NeedsS2b | StageError::Mint) => None,
+        Err(_) => health.on_failure(&node, now),
+    };
+    log_transition(&node, t, health);
+    if matches!(
+        result,
+        Err(StageError::Call(CallError::Transport | CallError::Deadline))
+    ) {
+        connector.drop_session(&node);
+    }
+    // a receipt that arrived after its deadline is not counted (design §3.5 rule 1)
+    match result {
+        Ok(_) if elapsed > deadline => {
+            if let Ok(call) = connector.session(node) {
+                abandon(call, req.scope, stage_of(&result), deadline);
+            }
+            Err(StageError::Call(CallError::Deadline))
+        }
+        r => r,
+    }
+}
+
+fn stage_of(r: &Result<pp::StageReceipt, StageError>) -> [u8; 16] {
+    r.as_ref()
+        .ok()
+        .and_then(|x| <[u8; 16]>::try_from(x.stage_id.as_slice()).ok())
+        .unwrap_or([0; 16])
+}
