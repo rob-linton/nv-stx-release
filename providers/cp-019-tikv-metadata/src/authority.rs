@@ -1144,10 +1144,15 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
         // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
+        // SEAM-03 INV-MD-05: (S3.6 slice 1a) the tenant create's likewise: its new tenant's 0x01 and root 0x04 (tenant,
+        // 0), its system-scope 0x02, 0x0B and T2 rows all-zero
         (DomainClass::Administrative, Some(t), None)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose()
-                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap
+                        | nv_stx_metadata::authority::ScopePurpose::TenantCreate
+                ) =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
                 ([0u8; 16], [0u8; 16])
