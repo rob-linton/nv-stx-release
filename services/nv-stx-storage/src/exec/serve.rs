@@ -4848,12 +4848,38 @@ pub(crate) enum MaterialRefused {
 pub(crate) fn mint_principal_material(
     created_at_ms: Option<u64>,
 ) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, None)
+}
+
+/// (S3.6 slice 3) Draws one more S3 key's identifiers and secret for the existing `principal` (the management
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, `scc_metadata::tenant_user_credential`): a new
+/// credential, the `CommitId`, the access key ID and the secret, by the same draw as [`mint_principal_material`]; the
+/// principal is the request's, never drawn.
+///
+/// # Errors
+/// As [`mint_principal_material`].
+pub(crate) fn mint_credential_material(
+    created_at_ms: Option<u64>,
+    principal: nv_stx_types::id::PrincipalId,
+) -> Result<PrincipalMaterial, MaterialRefused> {
+    draw_material(created_at_ms, Some(principal))
+}
+
+/// The one draw behind [`mint_principal_material`] and [`mint_credential_material`]: `existing` is the principal a new
+/// credential joins, `None` draws a new one.
+fn draw_material(
+    created_at_ms: Option<u64>,
+    existing: Option<nv_stx_types::id::PrincipalId>,
+) -> Result<PrincipalMaterial, MaterialRefused> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
     // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for a tenant
-    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slice 2 shares
-    // it, never a second call site)
+    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slices 2 and 3
+    // share it, never a second call site)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
-        ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+        existing.map_or_else(
+            || ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+            Ok,
+        ),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {

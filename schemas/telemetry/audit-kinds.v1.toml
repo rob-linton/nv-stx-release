@@ -345,6 +345,22 @@ details_schema = "audit-event.v1.proto#AuzPrincipalCreated"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
 
+# S3.6 slice 3 (the SEAM-14 owner's ruling Q5 of 20 November 2026, the next free code of the SEAM-18 ledger):
+# `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials` (cluster authority, MGT audit_code 147) added one S3
+# credential to an existing tenant user. Written by CP-019 as the `audit.required` outbox event of the add's own
+# transaction (T1, outbox partition 0, the namespace the credential is for), so the rows and their record commit together
+# or not at all; never sampled. Actor the dispatch's principal, target the namespace, `action` 147, origin
+# http-cluster. Details: the user's and the credential's 16-byte IDs and the access key ID (`NX` and 18 base32
+# characters), never the secret, its hash or the sealed blob.
+[[kind]]
+code           = 0x00010008
+name           = "auz.s3_credential.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AuzS3CredentialCreated"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential issue is audited, the secret never)"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.
