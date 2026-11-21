@@ -393,6 +393,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE,
         ),
+        // S3.6 slice 4 (nv-stx's SEAM-03 rulings 14a and 14d, nv-stx7's SEAM-14 rulings 14b, 20 November 2026): the revoke
+        // of one S3 key of a tenant user; the kernel mints its evaluate read grant and its revoke grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE,
+        ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2118,6 +2125,17 @@ impl MetadataHandler for ProductHandler {
                     self.sealer.as_deref(),
                 )
             }
+            // S3.6 slice 4: admitted for CP-023 only (`allowed`, then the kernel's two mints); no sealer
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE => {
+                tenant_user_credential_revoke::answer(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                    self.boot_epoch,
+                )
+            }
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -2347,6 +2365,9 @@ pub(crate) mod tenant_user;
 // S3.6 slice 3: one more S3 key of an existing tenant user (its end-to-end tests run over the same store,
 // `scc_session::evaluate_system_tests::tenant_user_credential`)
 pub(crate) mod tenant_user_credential;
+// S3.6 slice 4: the revoke of one S3 key of a tenant user (its end-to-end tests run over the same store,
+// `scc_session::evaluate_system_tests::tenant_user_credential_revoke`)
+pub(crate) mod tenant_user_credential_revoke;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard

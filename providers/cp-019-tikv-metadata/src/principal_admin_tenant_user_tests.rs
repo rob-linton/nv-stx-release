@@ -880,3 +880,9 @@ fn s36u_the_created_credential_resolves_through_its_namespaces_endpoint_only() {
 #[cfg(test)]
 #[path = "principal_admin_tenant_user_credential_tests.rs"]
 mod credential;
+
+// (S3.6 slice 4) The revoke route's unit half, a child of this one so it shares the fixture. `#[cfg(test)]` on the
+// declaration itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
+#[cfg(test)]
+#[path = "principal_admin_tenant_user_credential_revoke_tests.rs"]
+mod credential_revoke;
