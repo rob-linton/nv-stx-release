@@ -5066,11 +5066,13 @@ mod tests {
     /// A timeline driven from outside the workload's group, from the moment the workload has swapped the PSI file for a
     /// FIFO (`swapped`): each `(offset, action)` runs at that offset; `None` writes the ASIC input (`Some(v)`) or
     /// releases the PSI read. Returns the thread and the instants (from the swap) each action had ended (`None` if the
-    /// swap never came). A step that ran late moves the steps after it ([`due`]), so no gap between two steps is ever
-    /// shorter than the offsets give it.
+    /// swap never came). Every step runs at its absolute offset, except a step whose index is in `keep`: it keeps its
+    /// gap to the step before it ([`due`]), however late that one ended. Absolute offsets let lateness cancel out, which
+    /// is what a check on a total span needs; `keep` is for a check on one gap.
     fn timeline(
         fx: &Fx,
         steps: Vec<(f64, Option<&'static str>)>,
+        keep: &'static [usize],
     ) -> std::thread::JoinHandle<Option<Vec<f64>>> {
         let (swapped, asic, psi) = (fx.dir.join("swapped"), fx.dir.join(ASIC0), fx.dir.join(PSI));
         std::thread::spawn(move || {
@@ -5084,8 +5086,9 @@ mod tests {
             let s = Instant::now();
             let mut done = Vec::new();
             let mut last = None;
-            for (at, what) in steps {
-                let wait = Duration::from_secs_f64(due(at, last)).saturating_sub(s.elapsed());
+            for (i, (at, what)) in steps.into_iter().enumerate() {
+                let when = if keep.contains(&i) { due(at, last) } else { at };
+                let wait = Duration::from_secs_f64(when).saturating_sub(s.elapsed());
                 std::thread::sleep(wait);
                 match what {
                     Some(v) => fs::write(&asic, format!("{v}\n")).unwrap(),
@@ -5099,8 +5102,9 @@ mod tests {
         })
     }
 
-    /// When a timeline step at offset `at` runs, given the previous step's `(offset, end)`: at its offset, or later by
-    /// as much as the previous step ran late, so the gap between the two is never shorter than `at - offset`. Merge-
+    /// When a kept timeline step at offset `at` runs, given the previous step's `(offset, end)`: at its offset, or later
+    /// by as much as the previous step ended late (its late wake-up plus its action's own run time), so the gap between
+    /// the two ends is never shorter than `at - offset`. Merge-
     /// queue units u1204 (20 Nov) and u1943 (21 Nov): a wake-up 0.13-0.18 s late under load put the 1.3 s step at
     /// 1.43/1.48 s while the 3.8 s step ran on time, a 2.32-2.37 s stretch under the 2.4 s the blind-stretch test needs.
     fn due(at: f64, last: Option<(f64, f64)>) -> f64 {
@@ -5144,10 +5148,14 @@ mod tests {
             .collect();
         let offsets = [0.02, 0.12, 0.15];
         for i in 0..25 {
-            let done = timeline(&fx, offsets.iter().map(|&at| (at, Some("70000"))).collect())
-                .join()
-                .unwrap()
-                .expect("the swap file exists");
+            let done = timeline(
+                &fx,
+                offsets.iter().map(|&at| (at, Some("70000"))).collect(),
+                &[1, 2],
+            )
+            .join()
+            .unwrap()
+            .expect("the swap file exists");
             for k in 1..offsets.len() {
                 let (gap, want) = (done[k] - done[k - 1], offsets[k] - offsets[k - 1]);
                 assert!(
@@ -5183,7 +5191,8 @@ mod tests {
                 ),
             );
             let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
-            let tl = timeline(&fx, steps);
+            // only the 70 °C step keeps its gap (the >= 2.4 s check); the release stays absolute (`done[2] < 4.9`)
+            let tl = timeline(&fx, steps, &[1]);
             let r = run_bounded(d, fx.env(), Duration::from_secs(40));
             let done = tl.join().ok().flatten().expect("harness: the timeline ran");
             (r, done, marker(&fx).exists())
@@ -5257,9 +5266,11 @@ mod tests {
         );
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
         d.ip_accounting_units = vec!["nv-stx-fx.service".into()];
+        // absolute offsets: the check is on the span `done[2] - done[0]`, where lateness cancels out
         let tl = timeline(
             &fx,
             vec![(3.3, Some("0")), (4.0, None), (4.4, Some("70000"))],
+            &[],
         );
         let r = run_bounded(d, env, Duration::from_secs(40));
         let done = tl.join().ok().flatten().expect("harness: the timeline ran");
