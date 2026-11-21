@@ -3207,14 +3207,15 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
-        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) an installation and an idempotency record are
-        // inserted only if absent, never overwritten
+        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) an idempotency record is inserted only if absent,
+        // never overwritten; an installation is inserted only if absent or (S2.7 task 3 lend, its enable and disable)
+        // replaced by a compare-and-set at the revision this transaction read, never by a plain put
         if self.purpose == ScopePurpose::InstallationAdmin
-            && matches!(
-                R::FAMILY,
-                FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY
-            )
-            && expected != Some(None)
+            && match R::FAMILY {
+                FAMILY_ADMIN_IDEMPOTENCY => expected != Some(None),
+                FAMILY_TENANT_INSTALLATION => expected.is_none(),
+                _ => false,
+            }
         {
             return Err(violation());
         }

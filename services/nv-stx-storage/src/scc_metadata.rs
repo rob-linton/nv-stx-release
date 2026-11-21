@@ -130,6 +130,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // S2.7 task 3 lend: the tenant root's installation enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_DISABLE,
+        ),
         // S3.6 task 1: the tenant root's installation get and list (read-only, owner-checked by CP-019)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -199,8 +210,9 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             restores::CP_005,
             dispatch::OPERATION_RESTORE_ABORT,
         ),
-        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
-        #[cfg(feature = "dev-gate")]
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; (F1) a `backup-loopback` build
+        // only (`dev-gate` implies it)
+        #[cfg(feature = "backup-loopback")]
         (
             nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
             repository_get::CP_005,
@@ -1075,14 +1087,14 @@ pub(crate) struct ProductHandler {
     /// (S2.8) The runner of a release's declared `config.validate` callback (the binding resolver on a product start),
     /// or `None`: a binding create under such a release is refused `MGT_VALIDATION_UNAVAILABLE`.
     callback: Option<Arc<dyn descriptor::SettingsCallback>>,
-    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
-    /// ([`backup_policy::backup_development`]); never a request field.
-    backup_development: bool,
+    /// (S4.18 B4, F1) Storage's own development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::BackupDevelopment`], read on every use); never a request field. Default: off.
+    backup_development: backup_policy::BackupDevelopment,
     /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     repository: Option<Arc<dyn repository_get::RepositoryRead>>,
     /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
@@ -1557,10 +1569,10 @@ impl ProductHandler {
             staged_descriptor: None,
             releases: None,
             callback: None,
-            backup_development: false,
-            #[cfg(feature = "dev-gate")]
+            backup_development: backup_policy::BackupDevelopment::default(),
+            #[cfg(feature = "backup-loopback")]
             repository: None,
-            #[cfg(feature = "dev-gate")]
+            #[cfg(feature = "backup-loopback")]
             authz: None,
             statement_digest: None,
             rewrap: None,
@@ -1603,7 +1615,7 @@ impl ProductHandler {
     }
 
     /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
-    #[cfg(feature = "dev-gate")]
+    #[cfg(feature = "backup-loopback")]
     #[must_use]
     pub(crate) fn with_repository_reader(
         mut self,
@@ -1615,10 +1627,13 @@ impl ProductHandler {
         self
     }
 
-    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    /// (S4.18 B4, F1) This handler with storage's own development switch for a backup destination, read on every use.
     #[must_use]
-    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
-        self.backup_development = on;
+    pub(crate) fn with_backup_development(
+        mut self,
+        development: backup_policy::BackupDevelopment,
+    ) -> Self {
+        self.backup_development = development;
         self
     }
 
@@ -2016,6 +2031,12 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_CONFIG_OPTIONS => self.config_options(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            tenant_installation::OP_INSTALLATION_ENABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Enable)
+            }
+            tenant_installation::OP_INSTALLATION_DISABLE => {
+                self.change_installation(&id, request, tenant_installation::Verb::Disable)
+            }
             tenant_installation::OP_INSTALLATION_GET
             | tenant_installation::OP_INSTALLATION_LIST => self.read_installations(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
@@ -2029,7 +2050,7 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
             dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
             dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
-            #[cfg(feature = "dev-gate")]
+            #[cfg(feature = "backup-loopback")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
@@ -2206,7 +2227,7 @@ pub(crate) fn start(
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
     staged: Staged,
-    backup_development: bool,
+    backup_development: backup_policy::BackupDevelopment,
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
@@ -2328,7 +2349,7 @@ pub(crate) mod backups;
 pub(crate) mod descriptor;
 mod plugin_binding;
 pub(crate) mod policy_get;
-#[cfg(feature = "dev-gate")]
+#[cfg(feature = "backup-loopback")]
 pub(crate) mod repository_get;
 // S4.18 T4-1c: `metadata.restore.create`, `.get` and `.abort`, behind `N/restores`
 pub(crate) mod restores;

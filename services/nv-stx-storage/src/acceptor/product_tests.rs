@@ -4173,3 +4173,144 @@ fn ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover() {
     live.storage.join().unwrap();
     let _ = fs::remove_dir_all(&live.w.dir);
 }
+
+// ---- S4.18 F1: storage's backup development switch reads its current own decision ---------------------------------
+
+/// The `dev-*` trust domain [`F1Identity`]'s served decisions name.
+const F1_DEV_TD: &str = "dev-0123456789abcdef";
+
+/// S4.18 F1 (nv-stx3's SEAM-19 ruling, 21 November 2026; borrowed by the backup-policy and repository-read tests): a
+/// product identity started on its provisioned production decision (generation 1, not agent-served), then held to a
+/// `dev-*` domain's trust so that a development decision verifies, and the agent's next served decisions through the
+/// real refresh path ([`Identity::accept_served`], which swaps the decision every reader shares).
+pub(crate) struct F1Identity {
+    pub(crate) ident: Identity,
+    w: World,
+    s: IdentityStore,
+}
+
+impl F1Identity {
+    pub(crate) fn new(tag: &str) -> Self {
+        let w = World::new(&format!("s418-f1-{tag}"));
+        let s = w.storage(&w.content());
+        let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+        ident.peers.trust_domain = F1_DEV_TD.to_owned();
+        ident.peers.require_production = false;
+        assert!(
+            !ident.held.current().served,
+            "harness: the provisioned file at start"
+        );
+        Self { ident, w, s }
+    }
+
+    /// The agent serves storage a development decision at `generation` and `epoch`, through the real refresh path; gives
+    /// what it answers.
+    pub(crate) fn serve_development(
+        &self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<u64, &'static str> {
+        let bytes = served_for(&self.w, &self.s, &self.w.member, |d| {
+            d.common.trust_domain = F1_DEV_TD.to_owned();
+            d.common.generation = generation;
+            d.common.mode = DecisionMode::Development;
+            d.service.as_mut().unwrap().development_epoch = epoch;
+        });
+        self.ident.accept_served(&bytes)
+    }
+
+    /// A refresh into production at `generation`: an agent-served production decision becomes the current one. The
+    /// decision codec refuses to sign a production decision in a `dev-*` domain ("production mode in a dev trust
+    /// domain"), so no such bytes verify here; this is the swap [`Identity::accept_served`] makes once its check passed,
+    /// over the current decision with its mode set to production. Gives `generation`.
+    pub(crate) fn refresh_into_production(&self, generation: u64) -> u64 {
+        let mut d = (*self.ident.held.current()).clone();
+        d.decision_mode = DecisionMode::Production;
+        d.generation = generation;
+        d.served = true;
+        self.ident.held.swap(d);
+        generation
+    }
+
+    /// The decision of [`Self::ident`] with its clock, as `scc_metadata::backup_policy::backup_development` takes them.
+    pub(crate) fn decision(&self) -> Option<(std::sync::Arc<super::HeldDecision>, super::Clock)> {
+        Some((std::sync::Arc::clone(&self.ident.held), self.ident.clock))
+    }
+
+    /// A clock two days on: every decision here has expired (they last at most one day).
+    pub(crate) fn expired_clock() -> super::Clock {
+        two_days_on
+    }
+
+    /// A clock that reads 0 (no trusted time).
+    pub(crate) fn zero_clock() -> super::Clock {
+        || (0, UnixTime::since_unix_epoch(core::time::Duration::ZERO))
+    }
+
+    /// A provisioned (never agent-served) development decision at epoch 1, as a `dev-*` start may load from its file.
+    pub(crate) fn provisioned_development() -> std::sync::Arc<super::HeldDecision> {
+        std::sync::Arc::new(super::HeldDecision::new(super::OwnDecision {
+            bytes: Vec::new(),
+            admission_id: [0xA1; 16],
+            generation: 1,
+            node_id: STORAGE_NODE,
+            device_admission: [0xD1; 16],
+            service_key_spki_sha256: [0; 32],
+            decision_mode: DecisionMode::Development,
+            development_epoch: 1,
+            issued_at_ms: NOW_MS - 1_000,
+            not_after_ms: NOW_MS + 600_000,
+            served: false,
+            revocation: super::OwnRevocation(None),
+        }))
+    }
+}
+
+impl Drop for F1Identity {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.w.dir);
+    }
+}
+
+/// S4.18 F1, the decision's half: [`super::OwnDecision::backup_development`] holds only for an agent-served,
+/// unexpired development decision at an epoch above 0. DENY: the provisioned production decision at start, a
+/// provisioned development one, a served production one, a served development one at epoch 0, and (R10a part B) the
+/// served development one read at or past its `not_after`, or on a 0 clock. ALLOW: a served development one at epoch 1
+/// before its `not_after`. FLIP: a later refresh into production, or to a development decision at epoch 0, turns it off
+/// on the same shared decision.
+#[test]
+fn s418_f1_only_a_served_development_decision_at_a_live_epoch_is_backup_development() {
+    let f1 = F1Identity::new("predicate");
+    let held = std::sync::Arc::clone(f1.ident.held());
+    let on = || held.current().backup_development(NOW_MS);
+    assert!(!on(), "provisioned production");
+    assert!(
+        !F1Identity::provisioned_development()
+            .current()
+            .backup_development(NOW_MS),
+        "provisioned development"
+    );
+    assert_eq!(f1.refresh_into_production(2), 2);
+    assert!(!on(), "served production");
+    assert_eq!(f1.serve_development(0, 3), Ok(3));
+    assert!(!on(), "served development, epoch 0");
+    // ALLOW
+    assert_eq!(f1.serve_development(1, 4), Ok(4));
+    assert!(held.current().served && on());
+    // DENY (R10a B): the same decision once expired (`served_for`: valid until NOW_MS + 600 s), and with no time
+    let not_after = NOW_MS + 600_000;
+    assert!(held.current().backup_development(not_after - 1));
+    assert!(
+        !held.current().backup_development(not_after),
+        "at not_after"
+    );
+    assert!(!held.current().backup_development(not_after + 1), "expired");
+    assert!(!held.current().backup_development(0), "no time");
+    // FLIP: into production, and (the verified path) into a development decision at epoch 0
+    assert_eq!(f1.refresh_into_production(5), 5);
+    assert!(!on(), "refreshed into production");
+    assert_eq!(f1.serve_development(1, 6), Ok(6));
+    assert!(on());
+    assert_eq!(f1.serve_development(0, 7), Ok(7));
+    assert!(!on(), "refreshed to epoch 0");
+}

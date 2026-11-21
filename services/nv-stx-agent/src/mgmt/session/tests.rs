@@ -1202,6 +1202,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S3.6 slice 1a: the super administrator's tenant create
         "POST /v1/tenants",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
+        "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
         // S3.6 slice 3: a tenant user's added S3 key (ProductAdmin)
