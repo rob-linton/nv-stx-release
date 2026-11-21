@@ -31,7 +31,8 @@
         "nvstx:PutBucketLimits",
         "mgmt:namespaces.observability.racks.read",
         "mgmt:namespaces.observability.metrics.get",
-        "mgmt:namespaces.jobs.create"
+        "mgmt:namespaces.jobs.create",
+        "mgmt:namespaces.buckets.ownership.transfer"
       ],
       "never_combined_with": [
         "namespace.key-admin"
@@ -68,7 +69,8 @@
         "mgmt:system.ingress_groups.write",
         "mgmt:system.time_policy.read",
         "mgmt:system.time_policy.update",
-        "mgmt:tenants.create"
+        "mgmt:tenants.create",
+        "mgmt:tenants.namespaces.create"
       ],
       "never_combined_with": []
     },

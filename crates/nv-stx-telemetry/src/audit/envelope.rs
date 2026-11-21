@@ -367,11 +367,13 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_JOB_REQUESTED, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED, &MGT_MEMBER),
         (kinds::ADM_BUDGET_GRANT_ISSUED, &LEAF),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_KEY_REWRAP_STEP, &LEAF),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
         (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
+        (kinds::MGT_TENANT_NAMESPACE_CREATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
@@ -514,6 +516,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::MgtNamespaceJobRequested(_) => kinds::MGT_NAMESPACE_JOB_REQUESTED,
+        Details::MgtBucketOwnershipTransferred(_) => kinds::MGT_BUCKET_OWNERSHIP_TRANSFERRED,
         Details::AdmBudgetGrantIssued(_) => kinds::ADM_BUDGET_GRANT_ISSUED,
         Details::AuzSystemReadAllowed(_) => kinds::AUZ_SYSTEM_READ_ALLOWED,
         Details::AuzSystemReadDenied(_) => kinds::AUZ_SYSTEM_READ_DENIED,
@@ -523,6 +526,7 @@ fn member_number(d: &Details) -> u32 {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
         }
         Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
+        Details::MgtTenantNamespaceCreated(_) => kinds::MGT_TENANT_NAMESPACE_CREATED,
         Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
@@ -1760,6 +1764,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.tenant_id), "details.tenant_id")?;
             ensure(id16(&m.root_principal_id), "details.root_principal_id")
         }
+        Details::MgtTenantNamespaceCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 1b) the tenant and the new namespace by their 16-byte IDs, never a name
+            ensure(id16(&m.tenant_id), "details.tenant_id")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")
+        }
         Details::AuzPrincipalCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
@@ -1816,6 +1826,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtBucketOwnershipTransferred(m) => {
+            common_ok(m.common.as_ref())?;
+            // S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(id16(&m.from_principal_id), "details.from_principal_id")?;
+            ensure(id16(&m.to_principal_id), "details.to_principal_id")
         }
         Details::MgtNamespaceKeyRewrapStep(m) => {
             // SEAM-18 INV-TEL-07: (S4.3) the namespace and its key by their 16-byte IDs only, never key or DEK bytes

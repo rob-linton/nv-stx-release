@@ -1184,6 +1184,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/backups",
+        // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         // S2.9 G3: the binding config options query (ProductAdmin, non-mutating)
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
@@ -1204,6 +1206,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/role-bindings",
         // S3.6 slice 1a: the super administrator's tenant create
         "POST /v1/tenants",
+        // S3.6 slice 1b: the super administrator's namespace create in the path's tenant
+        "POST /v1/tenants/{tenant_id}/namespaces",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable",
         "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",

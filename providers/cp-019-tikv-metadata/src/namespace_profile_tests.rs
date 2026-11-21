@@ -1186,6 +1186,10 @@ mod jobs_admin;
 #[path = "job_mint_tests.rs"]
 mod job_mint;
 
+// S4.19 T3: the bucket ownership transfer (purpose 40), on these fixtures
+#[path = "bucket_ownership_tests.rs"]
+mod bucket_ownership;
+
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;

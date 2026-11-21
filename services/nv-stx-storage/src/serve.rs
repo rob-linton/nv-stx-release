@@ -1361,6 +1361,9 @@ pub(crate) async fn product_prestart(
                     |h| {
                         // S4.20 P1b-2a: the one served set the 0x0101 operations answer from (SEAM-19 condition (5))
                         let h = h.with_served(served);
+                        // S4.19 T3 (nv-stx8): the ownership transfer reads this exec host's EFFECTIVE metering switch,
+                        // the value its PUT publishers pass to `capture_put`
+                        let h = h.with_metering(e.metering());
                         let h = h.with_kms_minter(kms_minter);
                         let h = h.with_sealer(scc_sealer);
                         let h = h.with_backups(starter);

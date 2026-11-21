@@ -334,6 +334,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      user create --tenant <tenant_id> --namespace <namespace_id> --secret-out <new file> [--idempotency-key <key>]   (--authority cluster, a system super administrator; the user and its first S3 credential in a namespace of the tenant, body {\"namespace_id\":…,\"initial_s3_credential\":true}; the secret goes only to --secret-out, a new 0600 file in the s3 --credentials form, and is never printed; a replay of a committed create answers its IDs with no secret; key generated when absent)\n          \
      namespace keys list --namespace <namespace_id>   (--authority cluster, namespace.key-admin; the key lineages, metadata only: Active and next version)\n          \
      namespace keys show --namespace <namespace_id> <key_id>   (--authority cluster, namespace.key-admin; one lineage and its versions' states, metadata only)\n          \
+     tenant create <tenant_name> [--idempotency-key <key>]   (--authority cluster, a system super administrator; body {\"name\":…}, a SEAM-02 tenant name; the 201 names the tenant and its root principal, which has no credential yet; key generated when absent)\n          \
+     namespace restores create --namespace <namespace_id> <policy_id> --target-mode replace|rollback --trust-anchor <spki_base64> [--seq <n>] [--idempotency-key <key>]   (--authority cluster, the tenant root; plans a restore of the policy's latest accepted checkpoint, or of checkpoint n, into the same namespace, scope namespace; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; key generated when absent)\n          \
+     namespace restores show --namespace <namespace_id> <restore_id>   (--authority cluster, the tenant root; the anchor only as its fingerprint)\n          \
+     namespace restores abort --namespace <namespace_id> <restore_id> [--idempotency-key <key>]   (--authority cluster, the tenant root; a planned restore; no body; key generated when absent)\n          \
+     bucket plugin-bindings config options --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> --field <field_id> [--search <text>] [--cursor <cursor>] [--page-size <n>]   (--authority cluster, the bucket owner; one page of the field's dynamic choices; non-mutating, no key; page size 1..=200, the cursor a next_cursor an earlier page answered)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      racks sessions create --namespace <namespace_id> --ticket-out <new file> [--publisher <publisher_id>]   (--authority cluster; a 30 Hz fast-session ticket for a native client, no key: it changes no state; the ticket is a credential and goes only to --ticket-out, a new 0600 file; its expiry, URL and endpoint digest are printed)\n          \
@@ -421,7 +426,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants show <eg_id>   (--authority console)\n          \
      console authorizations show <authorization_id>   (--authority console; one device authorization by its dz_ ID)\n          \
      console me show   (--authority console; the administrator the token belongs to)\n          \
-     console me login-credentials set --current-password-file <path> --new-password-file <path>   (--authority console; each a 0600 file you own; the console then ends every session of this administrator)\n          \
+     console me login-credentials set --current-password-file <path> --new-password-file <path>   (--authority console; each a 0600 file you own, or instead --current-password-ssm <parameter> and --new-password-ssm <parameter>, each through the profile's ssm_helper, one source per password; the console then ends every session of this administrator)\n          \
      console audit lookup <request_id>   (--authority console; whether the console's audit holds a record of that request)\n          \
      console metrics   (--authority console; console.admin only; the Prometheus text, byte for byte)\n          \
      console profile list   (--authority console)\n          \
@@ -553,6 +558,16 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("user create", "tenants.users.create"),
     ("namespace keys list", "namespaces.keys.list"),
     ("namespace keys show", "namespaces.keys.get"),
+    // S2.19 slice C19: the tenant create, the namespace's restores and a binding field's option query (cluster
+    // authority)
+    ("tenant create", "tenants.create"),
+    ("namespace restores create", "namespaces.restores.create"),
+    ("namespace restores show", "namespaces.restores.get"),
+    ("namespace restores abort", "namespaces.restores.abort"),
+    (
+        "bucket plugin-bindings config options",
+        "namespaces.buckets.plugin_bindings.config_options.query",
+    ),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     (
@@ -1048,6 +1063,74 @@ pub(crate) enum Command {
         namespace: String,
         /// The canonical `ky_…` text.
         key_id: String,
+    },
+    /// `tenant create <tenant_name> [--idempotency-key <key>]` (S2.19 slice C19): `POST /v1/tenants` with the
+    /// `TenantCreate` body `{"name"}` ([`tenant_create_body`]), keyed, no `If-Match` (the row has no revision rule), at
+    /// cluster authority only. The tenant and root IDs are the storage kernel's; the answer carries no secret (the root
+    /// has no credential yet), so it is printed as received.
+    TenantCreate {
+        /// The SEAM-02 tenant name, checked at parse ([`nv_stx_types::name::TenantName`], never folded).
+        name: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace restores create --namespace <ns_…> <bp_…> --target-mode replace|rollback --trust-anchor
+    /// <spki_base64> [--seq <n>] [--idempotency-key <key>]` (S2.19 slice C19): `POST
+    /// /v1/namespaces/{namespace_id}/restores` with the `RestoreCreate` body ([`restore_create_body`]), keyed, no
+    /// `If-Match`, at cluster authority only. The anchor is a public key; nothing secret travels.
+    RestoreCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+        /// The checkpoint sequence (at least 1), or `None` for the latest accepted checkpoint.
+        seq: Option<u64>,
+        /// `replace` or `rollback`, the schema's two words.
+        target_mode: &'static str,
+        /// The base64 DER SubjectPublicKeyInfo, checked against [`TRUST_ANCHOR_LEN`]'s form.
+        trust_anchor: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace restores show --namespace <ns_…> <rd_…>` (S2.19 slice C19): `GET
+    /// /v1/namespaces/{namespace_id}/restores/{restore_id}`, at cluster authority only.
+    RestoreShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `rd_…` text.
+        restore: String,
+    },
+    /// `namespace restores abort --namespace <ns_…> <rd_…> [--idempotency-key <key>]` (S2.19 slice C19): `POST
+    /// /v1/namespaces/{namespace_id}/restores/{restore_id}/abort` with no body (the row's is `none`), keyed, no
+    /// `If-Match`, at cluster authority only.
+    RestoreAbort {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `rd_…` text.
+        restore: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings config options --namespace <ns_…> --bucket-id <bk_…> <bd_…> --field <field_id>
+    /// [--search <text>] [--cursor <cursor>] [--page-size <n>]` (S2.19 slice C19): `POST
+    /// …/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries` with the
+    /// `PluginBindingConfigOptionsQuery` body ([`config_options_body`]), at cluster authority only. Non-mutating: the
+    /// row reads no `Idempotency-Key` and no `If-Match`, so none is sent.
+    PluginBindingConfigOptions {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// The field, of [`field_id_arg`]'s path-safe form.
+        field: String,
+        /// The search text, at most [`OPTIONS_SEARCH_MAX_CHARS`] characters with no control character.
+        search: Option<String>,
+        /// A `next_cursor` an earlier page answered, 1-512 printable ASCII bytes.
+        cursor: Option<String>,
+        /// The page size, `1..=`[`OPTIONS_PAGE_MAX`].
+        page_size: Option<u16>,
     },
     /// `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): `GET
     /// /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority. A 2xx body is written to stdout
@@ -2613,6 +2696,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::KeyShow { namespace, key_id } => {
             Some(format!("{}/{key_id}", keys_path(namespace)))
         }
+        // S2.19 slice C19: the IDs were checked at parse (canonical `ns_…`, `rd_…`), never percent-encoded
+        Command::RestoreShow { namespace, restore } => {
+            Some(format!("{}/{restore}", restores_path(namespace)))
+        }
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
@@ -2757,6 +2844,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::RacksWatch { .. }
         | Command::RacksSessionCreate { .. }
         | Command::UserCreate { .. }
+        | Command::TenantCreate { .. }
+        | Command::RestoreCreate { .. }
+        | Command::RestoreAbort { .. }
+        | Command::PluginBindingConfigOptions { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::ImportDir { .. }
@@ -3505,6 +3596,176 @@ fn reserve_secret_out(flag: &str, path: &Path) -> Result<crate::secrets::SecretO
     })
 }
 
+/// `tenants.create`'s path (S2.19 slice C19).
+pub(crate) const TENANTS_PATH: &str = "/v1/tenants";
+
+/// `namespaces.restores.create`'s path (S2.19 slice C19), the prefix of the get and abort paths, for a checked `ns_…`
+/// text.
+fn restores_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/restores")
+}
+
+/// A `rd_…` argument (S2.19 slice C19): the canonical SEAM-02 `RestoreId` text only, so no value can reshape the path.
+fn restore_id_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::id::RestoreId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a restore ID (rd_…)"))
+}
+
+/// `tenant create`'s name (S2.19 slice C19): a SEAM-02 §3.3 tenant name exactly as given (lowercase, never folded:
+/// an uppercase name is refused, as CP-023 refuses it).
+fn tenant_name_arg(s: &str) -> Result<String, String> {
+    nv_stx_types::name::TenantName::parse(s)
+        .ok()
+        .filter(|n| n.as_str() == s)
+        .map(|_| s.to_owned())
+        .ok_or_else(|| {
+            format!(
+                "{s:?} is not a tenant name (1-63 of [a-z0-9-], starting and ending with a letter or digit)"
+            )
+        })
+}
+
+/// `RestoreCreate.target_mode`'s two words (S2.19 slice C19; the schema's enum).
+pub(crate) const RESTORE_TARGET_MODES: [&str; 2] = ["replace", "rollback"];
+
+/// `namespace restores create`'s `--target-mode` (S2.19 slice C19): required, one of [`RESTORE_TARGET_MODES`].
+fn target_mode_arg(v: Option<&str>) -> Result<&'static str, String> {
+    let m = v.ok_or("namespace restores create needs --target-mode replace|rollback")?;
+    RESTORE_TARGET_MODES
+        .into_iter()
+        .find(|w| *w == m)
+        .ok_or_else(|| format!("--target-mode {m} is not replace or rollback"))
+}
+
+/// `namespace restores create`'s `--seq` (S2.19 slice C19): the selector's checkpoint sequence, a decimal u64 of at
+/// least 1 with no leading zero (the schema's `^[1-9][0-9]{0,19}$`).
+fn restore_seq_arg(v: &str) -> Result<u64, String> {
+    seq_arg(v).and_then(|n| {
+        (n >= 1)
+            .then_some(n)
+            .ok_or_else(|| format!("--seq {v}: a restored checkpoint's sequence is at least 1"))
+    })
+}
+
+/// The longest field ID the options query takes (SEAM-17 §3.16.7, `nv_stx_extension`'s `MAX_FIELD_ID_BYTES`).
+pub(crate) const FIELD_ID_MAX_BYTES: usize = 128;
+/// The longest `PluginBindingConfigOptionsQuery.search`, in characters (its schema's `maxLength`).
+pub(crate) const OPTIONS_SEARCH_MAX_CHARS: usize = 128;
+/// The longest `PluginBindingConfigOptionsQuery.cursor`, in bytes (its schema's `maxLength`).
+pub(crate) const OPTIONS_CURSOR_MAX_BYTES: usize = 512;
+/// The largest `PluginBindingConfigOptionsQuery.page_size` (its schema's `maximum`).
+pub(crate) const OPTIONS_PAGE_MAX: u16 = 200;
+
+/// `--field` (S2.19 slice C19): the `{field_id}` path segment, 1 to [`FIELD_ID_MAX_BYTES`] of `[A-Za-z0-9._-]`
+/// starting with a letter or digit, so it is never percent-encoded and cannot reshape the path (`.`, `..`, `/`, `?`
+/// and `%` never reach it). The descriptor profile's field IDs (`^[a-z][a-z0-9_.]{0,63}$`) all fit; whether the field
+/// has an options callback is the server's to judge.
+fn field_id_arg(v: &str) -> Result<String, String> {
+    let ok = (1..=FIELD_ID_MAX_BYTES).contains(&v.len())
+        && v.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    ok.then(|| v.to_owned()).ok_or_else(|| {
+        format!(
+            "--field {v:?} is not a field ID (1-{FIELD_ID_MAX_BYTES} of [A-Za-z0-9._-], starting with a letter or \
+             digit)"
+        )
+    })
+}
+
+/// `--search` (S2.19 slice C19): at most [`OPTIONS_SEARCH_MAX_CHARS`] characters, no control character.
+fn options_search_arg(v: &str) -> Result<String, String> {
+    (v.chars().count() <= OPTIONS_SEARCH_MAX_CHARS && !v.chars().any(char::is_control))
+        .then(|| v.to_owned())
+        .ok_or_else(|| {
+            format!(
+                "--search is longer than {OPTIONS_SEARCH_MAX_CHARS} characters or holds a control character"
+            )
+        })
+}
+
+/// The options query's `--cursor` (S2.19 slice C19): the schema's 1 to [`OPTIONS_CURSOR_MAX_BYTES`] printable ASCII
+/// bytes, sent inside the JSON body (never in the target).
+fn options_cursor_arg(v: &str) -> Result<String, String> {
+    ((1..=OPTIONS_CURSOR_MAX_BYTES).contains(&v.len())
+        && v.bytes().all(|b| (b' '..=b'~').contains(&b)))
+    .then(|| v.to_owned())
+    .ok_or_else(|| "--cursor is not a next_cursor an options page answered".to_owned())
+}
+
+/// The options query's `--page-size` (S2.19 slice C19): a decimal `1..=`[`OPTIONS_PAGE_MAX`], sent as a JSON integer.
+fn options_page_size_arg(v: &str) -> Result<u16, String> {
+    v.parse::<u16>()
+        .ok()
+        .filter(|n| v.bytes().all(|b| b.is_ascii_digit()) && (1..=OPTIONS_PAGE_MAX).contains(n))
+        .ok_or_else(|| format!("--page-size {v} is not a decimal in 1..={OPTIONS_PAGE_MAX}"))
+}
+
+/// The largest `TenantCreate` the tenant create takes (S2.19 slice C19; held equal to its row).
+pub(crate) const TENANT_CREATE_MAX_BYTES: usize = 1024;
+/// The largest `RestoreCreate` the restore create takes (S2.19 slice C19; held equal to its row).
+pub(crate) const RESTORE_CREATE_MAX_BYTES: usize = 1024;
+/// The largest `PluginBindingConfigOptionsQuery` the options query takes (S2.19 slice C19; held equal to its row).
+pub(crate) const CONFIG_OPTIONS_MAX_BYTES: usize = 32768;
+
+/// The `tenant create` body (S2.19 slice C19): `TenantCreate`, `{"name": "<tenant name>"}` and nothing else (the IDs
+/// are the storage kernel's, never the client's). `None` when it does not encode or is over
+/// [`TENANT_CREATE_MAX_BYTES`] (a 63-byte name always fits).
+pub(crate) fn tenant_create_body(name: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({ "name": name }))
+        .ok()
+        .filter(|b| b.len() <= TENANT_CREATE_MAX_BYTES)
+}
+
+/// The `namespace restores create` body (S2.19 slice C19): `RestoreCreate` with the policy, the selector (`{"latest":
+/// {}}` without `--seq`, `{"seq": "<n>"}` with it), the target mode, scope `namespace` (the only scope served) and the
+/// trust anchor; `allow_unsealed` is never sent (true is not served). `None` when it does not encode or is over
+/// [`RESTORE_CREATE_MAX_BYTES`].
+pub(crate) fn restore_create_body(
+    policy: &str,
+    seq: Option<u64>,
+    target_mode: &str,
+    trust_anchor: &str,
+) -> Option<Vec<u8>> {
+    let selector = match seq {
+        Some(n) => serde_json::json!({ "seq": n.to_string() }),
+        None => serde_json::json!({ "latest": {} }),
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "policy_id": policy,
+        "selector": selector,
+        "target_mode": target_mode,
+        "scope": "namespace",
+        "trust_anchor": trust_anchor,
+    }))
+    .ok()
+    .filter(|b| b.len() <= RESTORE_CREATE_MAX_BYTES)
+}
+
+/// The `bucket plugin-bindings config options` body (S2.19 slice C19): `PluginBindingConfigOptionsQuery` with only the
+/// members given (`{}` when none); no `draft` (the admitted descriptor profile declares no callback dependency, so the
+/// server sends none on). `None` when it does not encode or is over [`CONFIG_OPTIONS_MAX_BYTES`].
+pub(crate) fn config_options_body(
+    search: Option<&str>,
+    cursor: Option<&str>,
+    page_size: Option<u16>,
+) -> Option<Vec<u8>> {
+    let mut m = serde_json::Map::new();
+    if let Some(s) = search {
+        m.insert("search".to_owned(), s.into());
+    }
+    if let Some(c) = cursor {
+        m.insert("cursor".to_owned(), c.into());
+    }
+    if let Some(n) = page_size {
+        m.insert("page_size".to_owned(), n.into());
+    }
+    serde_json::to_vec(&serde_json::Value::Object(m))
+        .ok()
+        .filter(|b| b.len() <= CONFIG_OPTIONS_MAX_BYTES)
+}
+
 /// The length of `BackupPolicyVerify.trust_anchor`: the base64 of a P-256 SubjectPublicKeyInfo's 91 DER bytes.
 pub(crate) const TRUST_ANCHOR_LEN: usize = 124;
 
@@ -3636,8 +3897,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let key = lx.one("--idempotency-key");
     let timestamp = lx.one("--timestamp");
     let node_flag = lx.one("--node");
-    let page_size = lx.one("--page-size");
-    let cursor = lx.one("--cursor");
+    let mut page_size = lx.one("--page-size");
+    let mut cursor = lx.one("--cursor");
     let min_level = lx.one("--min-level");
     let last_event_id = lx.one("--last-event-id");
     let max_seconds = lx.one("--max-seconds");
@@ -3691,6 +3952,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let trust_anchor = lx.one("--trust-anchor");
     let hooks_flag = lx.one("--hooks");
     let backup_policy = lx.one("--policy");
+    // S2.19 slice C19: `namespace restores create`'s target mode, `bucket plugin-bindings config options`' field and
+    // search text
+    let target_mode = lx.one("--target-mode");
+    let field = lx.one("--field");
+    let search = lx.one("--search");
     let facets = lx
         .all("--facet")
         .into_iter()
@@ -3798,9 +4064,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         words.as_slice(),
         ["namespace", "backup-policies", "verify", _]
     );
-    if (verify_seq, trust_anchor) != (None, None) && !s16_verify {
+    // S2.19 slice C19: the restore create takes them too (its selector's sequence and the operator's anchor)
+    let restore_create = matches!(words.as_slice(), ["namespace", "restores", "create", _]);
+    if (verify_seq, trust_anchor) != (None, None) && !s16_verify && !restore_create {
         return Err(
-            "--seq and --trust-anchor belong to `namespace backup-policies verify` only".to_owned(),
+            "--seq and --trust-anchor belong to `namespace backup-policies verify` and `namespace restores create` \
+             only"
+                .to_owned(),
         );
     }
     // S2.19 slice C17: the two creates take the key; each takes its own option, which no other verb takes
@@ -3837,6 +4107,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--ticket-out and --publisher belong to `racks sessions create` only".to_owned(),
+        );
+    }
+    // S2.19 slice C19: the restore create and the options query own their options
+    if target_mode.is_some() && !restore_create {
+        return Err("--target-mode belongs to `namespace restores create` only".to_owned());
+    }
+    if (field, search) != (None, None)
+        && !matches!(
+            words.as_slice(),
+            ["bucket", "plugin-bindings", "config", "options", _]
+        )
+    {
+        return Err(
+            "--field and --search belong to `bucket plugin-bindings config options` only"
+                .to_owned(),
         );
     }
     let core_planning = matches!(words.as_slice(), ["upgrades", "plan", _]);
@@ -3877,6 +4162,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             words.as_slice(),
             ["accounts", "create"]
                 | ["user", "create"]
+                | ["tenant", "create", _]
+                | ["namespace", "restores", "abort", _]
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
@@ -3889,6 +4176,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     _
                 ]
         )
+        || restore_create
         || ns_keyed
         || pb_keyed
         || s16_file
@@ -3927,6 +4215,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
              `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
+             `tenant create`, `namespace restores create|abort`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
              `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
              `bucket integrity set`, `namespace backup-policies create`, `namespace backups create`, \
@@ -4204,6 +4493,61 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             namespace: ns_arg("keys show", namespace)?,
             key_id: key_id_arg(id)?,
         },
+        // S2.19 slice C19: the super administrator's tenant create; the name checked before any body is built
+        (["tenant", "create", name], None) => Command::TenantCreate {
+            name: tenant_name_arg(name)?,
+            key: valid_key(key)?,
+        },
+        // S2.19 slice C19: the namespace's restores; each ID checked before any path or body is built
+        (["namespace", "restores", "create", id], None) => {
+            let namespace = ns_arg("restores create", namespace)?;
+            let policy = backup_policy_id(id)?;
+            let target_mode = target_mode_arg(target_mode)?;
+            let Some(a) = trust_anchor else {
+                return Err(
+                    "namespace restores create needs --trust-anchor <spki_base64>: the operator's anchor, never \
+                     trust on first use"
+                        .to_owned(),
+                );
+            };
+            Command::RestoreCreate {
+                namespace,
+                policy,
+                seq: verify_seq.map(restore_seq_arg).transpose()?,
+                target_mode,
+                trust_anchor: trust_anchor_arg(a)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "restores", "show", id], None) => Command::RestoreShow {
+            namespace: ns_arg("restores show", namespace)?,
+            restore: restore_id_arg(id)?,
+        },
+        (["namespace", "restores", "abort", id], None) => Command::RestoreAbort {
+            namespace: ns_arg("restores abort", namespace)?,
+            restore: restore_id_arg(id)?,
+            key: valid_key(key)?,
+        },
+        // S2.19 slice C19: a binding field's dynamic choices, non-mutating. Its --page-size and --cursor are the body's
+        // (taken here, so the list verbs' ownership check below sees none), checked against the body schema's bounds
+        (["bucket", "plugin-bindings", "config", "options", id], None) => {
+            let (namespace, bucket_id) = pb_scope("config options", namespace, bucket_id)?;
+            let binding = plugin_binding_id(id)?;
+            let Some(f) = field else {
+                return Err(
+                    "bucket plugin-bindings config options needs --field <field_id>".to_owned(),
+                );
+            };
+            Command::PluginBindingConfigOptions {
+                namespace,
+                bucket_id,
+                binding,
+                field: field_id_arg(f)?,
+                search: search.map(options_search_arg).transpose()?,
+                cursor: cursor.take().map(options_cursor_arg).transpose()?,
+                page_size: page_size.take().map(options_page_size_arg).transpose()?,
+            }
+        }
         (["search"], None) => {
             let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
                 return Err("search needs --tenant, --namespace and --bucket".to_owned());
@@ -5064,6 +5408,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::RacksSessionCreate { .. }
             | Command::KeyList { .. }
             | Command::KeyShow { .. }
+            | Command::RestoreCreate { .. }
+            | Command::RestoreShow { .. }
+            | Command::RestoreAbort { .. }
             | Command::NsSecurityProfileSet { .. }
             | Command::NsRoleBindingGrant { .. }
             | Command::NsRoleBindingRevoke { .. }
@@ -5084,6 +5431,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::PluginBindingDisable { .. }
             | Command::PluginBindingConfigShow { .. }
             | Command::PluginBindingConfigSet { .. }
+            | Command::PluginBindingConfigOptions { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb && !pb_verb))
         && !matches!(
@@ -6794,6 +7142,10 @@ pub(crate) fn run_paced(
         | Command::NsSecurityProfileSet { key, .. }
         | Command::NsRoleBindingGrant { key, .. }
         | Command::NsRoleBindingRevoke { key, .. }
+        // S2.19 slice C19: the typed tenant and restore creates and the bodiless abort
+        | Command::TenantCreate { key, .. }
+        | Command::RestoreCreate { key, .. }
+        | Command::RestoreAbort { key, .. }
         | Command::PluginBindingCreate { key, .. }
         | Command::PluginBindingEnable { key, .. }
         | Command::PluginBindingDisable { key, .. }
@@ -6926,8 +7278,9 @@ pub(crate) fn run_paced(
                 true,
             )
         }
-        // S2.19 slice 16: the non-mutating verify, its typed body and no key or If-Match (the row reads neither)
-        Command::BackupPolicyVerify { .. } => {
+        // S2.19 slice 16: the non-mutating verify, its typed body and no key or If-Match (the row reads neither); S2.19
+        // slice C19: the options query likewise
+        Command::BackupPolicyVerify { .. } | Command::PluginBindingConfigOptions { .. } => {
             let Some((method, path, _, body, _)) = installation_request(&command) else {
                 return EXIT_INTERNAL;
             };
@@ -7628,6 +7981,73 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             None,
             Some(racks_session_body(publisher.as_deref())?),
             format!("racks sessions create --namespace {namespace} --ticket-out <a new file>"),
+        ),
+        // S2.19 slice C19: the typed bodies, each held to its row's bound, and the abort's none; no If-Match (no row
+        // has a revision rule). The replay line names every input, so the replay sends the same body
+        Command::TenantCreate { name, .. } => (
+            Method::Post,
+            TENANTS_PATH.to_owned(),
+            None,
+            Some(tenant_create_body(name)?),
+            format!("tenant create {name}"),
+        ),
+        Command::RestoreCreate {
+            namespace,
+            policy,
+            seq,
+            target_mode,
+            trust_anchor,
+            ..
+        } => (
+            Method::Post,
+            restores_path(namespace),
+            None,
+            Some(restore_create_body(
+                policy,
+                *seq,
+                target_mode,
+                trust_anchor,
+            )?),
+            format!(
+                "namespace restores create --namespace {namespace} {policy} --target-mode {target_mode} \
+                 --trust-anchor {trust_anchor}{}",
+                seq.map(|n| format!(" --seq {n}")).unwrap_or_default()
+            ),
+        ),
+        Command::RestoreAbort {
+            namespace, restore, ..
+        } => (
+            Method::Post,
+            format!("{}/{restore}/abort", restores_path(namespace)),
+            None,
+            // the row's body is `none`
+            None,
+            format!("namespace restores abort --namespace {namespace} {restore}"),
+        ),
+        Command::PluginBindingConfigOptions {
+            namespace,
+            bucket_id,
+            binding,
+            field,
+            search,
+            cursor,
+            page_size,
+        } => (
+            Method::Post,
+            format!(
+                "{}/config-options/{field}/queries",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            None,
+            Some(config_options_body(
+                search.as_deref(),
+                cursor.as_deref(),
+                *page_size,
+            )?),
+            format!(
+                "bucket plugin-bindings config options --namespace {namespace} --bucket-id {bucket_id} {binding} \
+                 --field {field}"
+            ),
         ),
         Command::StagedDelete { artifact, .. } => (
             Method::Delete,

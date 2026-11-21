@@ -14,6 +14,11 @@ After=nv-stx-agent.service nv-stx-storage.service time-sync.target
 # ruling of 10 November 2026): a unit of this release, not another role, so INV-DEP-23 allows the Requires=
 Requires=nv-stx-lbworker-slots.service
 After=nv-stx-lbworker-slots.service
+# the lb release's own worker unit control socket (S4.23 task 5): the lb starts, stops and kills its worker units only
+# through it, so it listens whenever the lb runs, with no operator step. Wants=, not Requires=: without it the lb still
+# starts, and every lb worker start is refused (fail closed)
+Wants=nv-stx-worker-ctl-lb.socket
+After=nv-stx-worker-ctl-lb.socket
 # a start that never reaches READY (no storage session, no synchronised clock) stops after 10 starts in 300 s, never
 # an endless loop; with RestartSec=30 below, those 10 exit-75 starts span about 300 s (10 x 30 s), long enough for NTP
 # to synchronise the clock before the limit is reached

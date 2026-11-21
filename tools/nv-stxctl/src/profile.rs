@@ -535,14 +535,16 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
     // the S4.2 broker verbs (XO ruling A, 17 November 2026: search, index list, bucket versions), (S3.9 slice 5) `job
-    // reprocess`, the S4.19 inventory verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11
-    // namespace writes (security-profile set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding
-    // verbs (create, show, enable, disable, config show|set), the S2.19 slice 13 system verbs (membership
-    // show|declare|drain|remove, role-bindings grant, ingress-groups show|frontend-config|apply), the S2.19 slice 14
-    // limits verbs (tenant, namespace and user limits show and set), the S2.19 slice 16 verbs (system time-policy
-    // show|set, bucket integrity show|set, namespace backup-policies create|show|verify), the S2.19 slice C18 verbs
-    // (user create, namespace keys list|show, racks sessions create), `api call` of a cluster row, and the login that
-    // gives their session and the logout that ends it; anything else at cluster
+    // reprocess`, the S4.19 inventory
+    // verbs (tenant, namespace, bucket and user show and list), the S2.19 slice 11 namespace writes (security-profile
+    // set, role-bindings grant|revoke), the S2.19 slice 15 bucket plugin-binding verbs (create, show, enable, disable,
+    // config show|set), the S2.19 slice 13 system verbs (membership show|declare|drain|remove, role-bindings grant,
+    // ingress-groups show|frontend-config|apply), the S2.19 slice 14 limits verbs (tenant, namespace and user limits
+    // show and set), the S2.19 slice 16 verbs (system time-policy show|set, bucket integrity show|set, namespace
+    // backup-policies create|show|verify), the S2.19 slice C18 verbs (user create, namespace keys list|show, racks
+    // sessions create), the S2.19 slice C19 verbs (tenant create, namespace restores create|show|abort, bucket
+    // plugin-bindings config options), `api call` of a cluster row, and the login that gives their session and the
+    // logout that ends it; anything else at cluster
     // authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
@@ -555,6 +557,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 | ["racks", "sessions", "create"]
                 | ["user", "create"]
                 | ["namespace", "keys", ..]
+                | ["tenant", "create", ..]
+                | ["namespace", "restores", ..]
                 | ["metrics"]
                 | ["usage", "metered"]
                 | ["search"]
@@ -597,6 +601,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::UserCreate { .. }
             | remote::Command::KeyList { .. }
             | remote::Command::KeyShow { .. }
+            | remote::Command::TenantCreate { .. }
+            | remote::Command::RestoreCreate { .. }
+            | remote::Command::RestoreShow { .. }
+            | remote::Command::RestoreAbort { .. }
+            | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
             | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
@@ -647,6 +656,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             | remote::Command::UserCreate { .. }
             | remote::Command::KeyList { .. }
             | remote::Command::KeyShow { .. }
+            | remote::Command::TenantCreate { .. }
+            | remote::Command::RestoreCreate { .. }
+            | remote::Command::RestoreShow { .. }
+            | remote::Command::RestoreAbort { .. }
+            | remote::Command::PluginBindingConfigOptions { .. }
             | remote::Command::NsMetrics { .. }
             | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
@@ -697,6 +711,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
                                    `racks watch`, `racks sessions create`, `user create`, `namespace keys list|show`, \
+                                   `tenant create`, `namespace restores create|show|abort`, `bucket plugin-bindings \
+                                   config options`, \
                                    `metrics`, `usage metered`, `search`, `index list`, `bucket versions`, \
                                    `job reprocess`, the `tenant`, `namespace`, `bucket` and `user` show and list verbs, \
                                    `namespace security-profile set`, `namespace role-bindings grant|revoke`, `bucket plugin-bindings \

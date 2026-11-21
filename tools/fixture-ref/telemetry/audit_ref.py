@@ -830,11 +830,22 @@ def validate_member(name, m):
         need(id16(m.get("principal_id", b"")), "details.principal_id")
         need(id16(m.get("role_id", b"")), "details.role_id")
         need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
+    elif name == "mgt_bucket_ownership_transferred":
+        # S4.19 T3: IDs only, the bucket and the owners before and after; never a name, key or policy
+        common_ok(m.get("common"))
+        need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+        need(id16(m.get("from_principal_id", b"")), "details.from_principal_id")
+        need(id16(m.get("to_principal_id", b"")), "details.to_principal_id")
     elif name == "mgt_tenant_created":
         # S3.6 slice 1a: the new tenant and its root by their 16-byte IDs; never a name
         common_ok(m.get("common"))
         need(id16(m.get("tenant_id", b"")), "details.tenant_id")
         need(id16(m.get("root_principal_id", b"")), "details.root_principal_id")
+    elif name == "mgt_tenant_namespace_created":
+        # S3.6 slice 1b: the tenant and the new namespace by their 16-byte IDs; never a name
+        common_ok(m.get("common"))
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
     elif name == "auz_principal_created":
         # S3.6 slice 2: the new principal and its credential by their 16-byte IDs and the access key ID (`NX` + 18
         # base32); never the secret, its hash or the sealed blob
@@ -1474,6 +1485,9 @@ MINT_REFUSAL_EVENT_TRIMMED = 4
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved within one namespace; MGT audit_code 120
+K_BUCKET_OWNERSHIP_TRANSFERRED, BUCKET_OWNERSHIP_TRANSFER = 0x0007001A, 120
+NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's target principal
 # S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
 K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
 TENANTS_GET, TENANTS_LIST = 127, 128
@@ -1498,6 +1512,9 @@ BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 Gr
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 # S3.6 slice 1a: POST /v1/tenants's T2 record, action 141 (SEAM-17 MGT audit_code; SEAM-18 ledger row 141)
 K_TENANT_CREATED, TENANTS_CREATE = 0x00070020, 141
+# S3.6 slice 1b: POST /v1/tenants/{tenant_id}/namespaces's T2 record, action 142 (SEAM-17 MGT audit_code; SEAM-18
+# ledger row 142)
+K_TENANT_NAMESPACE_CREATED, TENANTS_NAMESPACES_CREATE = 0x00070021, 142
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 # S4.3: POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap's T1 record, action 139 (SEAM-17 MGT audit_code)
 K_NS_KEY_REWRAP_STEP, NAMESPACE_KEYS_REWRAP = 0x0007001E, 139
@@ -2632,6 +2649,19 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # S4.19 T3: CP-019 moves a bucket's owner from the dispatch's principal to another member, its T1 record the
+    # transfer transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket; details IDs only
+    ev = base(86, K_BUCKET_OWNERSHIP_TRANSFERRED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_OWNERSHIP_TRANSFER, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_ownership_transferred": {
+        "common": common("namespaces.buckets.ownership.transfer", origin=2), "bucket_id": BUCKET,
+        "from_principal_id": PRINCIPAL, "to_principal_id": NEW_OWNER}}
+    g["kind-mgt-bucket-ownership-transferred"] = ev
     # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
     # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
     # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
@@ -2740,6 +2770,20 @@ def goldens():
     ev["details"] = {"mgt_namespace_key_rewrap_step": {
         "namespace_id": NAMESPACE, "key_id": REWRAP_KEY, "to_version": 2}}
     g["kind-mgt-namespace-key-rewrap-step"] = ev
+    # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
+    # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
+    # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
+    # in field 15; the details name the tenant and the namespace by ID, never the namespace's name
+    ev = base(90, K_TENANT_NAMESPACE_CREATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE},
+                      "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_NAMESPACES_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_tenant_namespace_created": {
+        "common": common("tenants.namespaces.create", origin=2), "tenant_id": TENANT, "namespace_id": NAMESPACE}}
+    g["kind-mgt-tenant-namespace-created"] = ev
     # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
     # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
     # no details, no request ID
@@ -3326,6 +3370,12 @@ def refusals(g):
            lambda e: e["details"][jmm].update(outcome=0))
     mutate("refuse-job-mint-request-audit-id-short", jm, "Invalid(details.request_audit_event_id)",
            lambda e: e["details"][jmm].update(request_audit_event_id=bytes([1] * 15)))
+    # S4.19 T3: an ownership record whose bucket is not a 16-byte ID, or that names no new owner
+    bot = "mgt_bucket_ownership_transferred"
+    mutate("refuse-bucket-ownership-bucket-short", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.bucket_id)", lambda e: e["details"][bot].update(bucket_id=b"\x01" * 15))
+    mutate("refuse-bucket-ownership-to-missing", "kind-mgt-bucket-ownership-transferred",
+           "Invalid(details.to_principal_id)", lambda e: e["details"][bot].update(to_principal_id=b""))
     # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
     # no count or a count past the cap, a denial with no reason or an unknown one
     sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
@@ -3431,6 +3481,12 @@ def refusals(g):
            "Invalid(details.key_id)", lambda e: e["details"][nkr].update(key_id=bytes(16)))
     mutate("refuse-key-rewrap-step-version-0", "kind-mgt-namespace-key-rewrap-step",
            "Invalid(details.to_version)", lambda e: e["details"][nkr].update(to_version=0))
+    # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
+    tnc = "mgt_tenant_namespace_created"
+    mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.tenant_id)", lambda e: e["details"][tnc].update(tenant_id=bytes(16)))
+    mutate("refuse-tenant-namespace-created-no-namespace", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.namespace_id)", lambda e: e["details"][tnc].update(namespace_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

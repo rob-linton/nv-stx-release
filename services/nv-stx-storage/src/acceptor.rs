@@ -3758,12 +3758,13 @@ fn handshake<S: Wire>(
                 instance_id: ctx.instance_id.to_vec(),
                 generation: ctx.instance_generation,
             }),
-            // SEAM-11 OD-TOP-04: no cluster topology counter yet; generation 1 in the bed, as the lb sends
+            // SEAM-11 OD-TOP-04: no cluster topology counter yet. SEAM-08 INV-RPC-24: the worker's one topology
+            // generation (`exec::topology_generation`), the one its placement snapshot holds and its Dispatch pins match
             topology: Some(proto::Topology {
                 site: t.site.clone(),
                 rack: t.rack.clone(),
                 server: t.server.clone(),
-                topology_generation: 1,
+                topology_generation: crate::exec::topology_generation().get(),
             }),
             admission_result: own.bytes.clone(),
             admission_ref: Some(ident.admission_ref(&own)),

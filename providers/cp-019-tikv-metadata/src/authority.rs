@@ -1167,6 +1167,21 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
                 (*t.as_bytes(), [0u8; 16])
             }
         }
+        // SEAM-03 INV-MD-05: (S3.6 slice 1b) the namespace create's non-namespace rows: its infrastructure
+        // NamespaceOwnership 0x02 and its system-scope 0x0B and T2 rows all-zero, its tenant's NamespaceNameIndex 0x2E
+        // (tenant, 0); its namespace rows take the default arm below, (tenant, namespace)
+        (DomainClass::Namespace, Some(t), Some(_))
+            if R::DOMAIN != DomainClass::Namespace
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::NamespaceCreate =>
+        {
+            if R::DOMAIN == DomainClass::Infrastructure
+                || nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY)
+            {
+                ([0u8; 16], [0u8; 16])
+            } else {
+                (*t.as_bytes(), [0u8; 16])
+            }
+        }
         // SEAM-03 INV-MD-05: (S1.18 (C)) any other tenant-scope administrative value's owner is the tenant, its
         // namespace all-zero; the read path checks the tenant against the key's `01 20 01 ‖ tenant` header
         (DomainClass::Administrative, Some(t), None)

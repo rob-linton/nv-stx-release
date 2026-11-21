@@ -341,6 +341,12 @@ pub fn route_full(
             ),
         ));
     }
+    // S4.19 T3: the owner-only bucket ownership transfer
+    if crate::bucket_ownership::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::bucket_ownership::route(&request, forward),
+        ));
+    }
     // q143 PR 3: one bucket's integrity setting; the owner decision is CP-019's, behind the same pre-check
     if crate::bucket_integrity::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(
@@ -380,6 +386,10 @@ pub fn route_full(
         // (S3.6 slice 1a) the tenant create: a system-home pre-check, then CP-019's in-transaction decision
         crate::tenant_create::OPERATION => crate::tenant_create::create(&request, forward),
         crate::jobs::OPERATION => crate::jobs::create(&request, &TenantHomePrecheck, forward),
+        // (S3.6 slice 1b) the tenant namespace create: the same pre-check, then CP-019's in-transaction decision
+        crate::tenant_namespace_create::OPERATION => {
+            crate::tenant_namespace_create::create(&request, forward)
+        }
         // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
         crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
         // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision

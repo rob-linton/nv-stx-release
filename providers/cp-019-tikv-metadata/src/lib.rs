@@ -42,6 +42,8 @@ pub mod binding_state;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// (S4.19 T3) A bucket's ownership transfer within its namespace, owner-only (purpose 40).
+pub mod bucket_ownership;
 /// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
 pub mod budget_grant;
 /// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
@@ -116,6 +118,9 @@ pub mod meta_health;
 pub mod meta_roll_lease;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
+/// S3.6 slice 1b: a new namespace in a tenant, created by a super administrator under the kernel-minted NamespaceCreate
+/// grant scope, with its T2 audit event; and the namespace-authority lookup's NamespaceOwnership read.
+pub mod namespace_admin;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// S4.19 task 1 slice 2: a namespace's own BucketRecord `0x03` rows, get and list, read for its tenant's Active root

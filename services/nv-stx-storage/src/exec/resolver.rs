@@ -122,7 +122,8 @@ pub(crate) fn webhook_reach(
     Ok((Arc::new(set), net))
 }
 
-/// The production slots: storage's `nvstx-worker@<uid>` units through systemd and polkit ([`crate::workers::POOL`]).
+/// The production slots: storage's `nvstx-worker@<uid>` units through systemd and storage's `nv-stx-worker-ctl` helper
+/// ([`crate::workers::POOL`]).
 /// (S4.23 task 5) Each launch's host grant is its release's declared capabilities narrowed to the unit's set
 /// (`HostGrant::of`, SEAM-16 INV-EXT-14), with an egress only when the release declares `egress:https-webhook-v1`, to
 /// the destinations of the worker key's own namespace only (INV-EXT-15, INV-EXT-60); a key with no namespace, or a
@@ -240,7 +241,7 @@ pub(crate) fn grant_of(
 }
 
 /// (S4.23 task 5; nv-stx2's SEAM-19 answer 10) Stops each of `slots`' worker units before storage serves, so a unit a
-/// crashed storage left running is never adopted; each `stop` is allowed by the shipped polkit rule. A failed stop is
+/// crashed storage left running is never adopted; each `stop` is one the `nv-stx-worker-ctl` helper allows. A failed stop is
 /// logged and the start goes on: the resolver never reuses a slot's running unit (each launch starts it afresh).
 pub(crate) fn stop_slots(slots: impl IntoIterator<Item = u32>) {
     use nv_stx_extension::sandbox::unit_launch::systemd::WorkerUnits;

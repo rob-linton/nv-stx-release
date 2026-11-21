@@ -997,6 +997,14 @@ impl Flat {
                     f.b(&format!("{p}tenant_id"), &x.tenant_id);
                     f.b(&format!("{p}root_principal_id"), &x.root_principal_id);
                 }
+                Some(Details::MgtTenantNamespaceCreated(x)) => {
+                    let p = f.m("details.mgt_tenant_namespace_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
                     if let Some(c) = &x.common {
@@ -1017,6 +1025,15 @@ impl Flat {
                     f.b(&format!("{p}bucket_id"), &x.bucket_id);
                     f.s(&format!("{p}source_version_id"), &x.source_version_id);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::MgtBucketOwnershipTransferred(x)) => {
+                    let p = f.m("details.mgt_bucket_ownership_transferred");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.b(&format!("{p}from_principal_id"), &x.from_principal_id);
+                    f.b(&format!("{p}to_principal_id"), &x.to_principal_id);
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");

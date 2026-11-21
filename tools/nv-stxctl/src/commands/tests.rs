@@ -181,7 +181,8 @@ fn parse(c: &Command, argv: &[&str], profiles: &ProfileDir) -> Result<(), String
                 return Err(format!("main hands it to the {family} family first"));
             }
             let console = c.transport == Transport::Console;
-            // S2.19 slice 2: `--password-ssm` and `--key-ssm` need a profile's ssm_helper, so they parse under one
+            // S2.19 slice 2: every `-ssm` twin (`--password-ssm`, `--key-ssm`, C19's console password twins) needs a
+            // profile's ssm_helper, so it parses under one
             if argv.iter().any(|a| crate::secrets::is_ssm_flag(a)) {
                 let name = match (console, c.authority) {
                     (true, _) => "con",

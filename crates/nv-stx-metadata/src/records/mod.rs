@@ -77,6 +77,9 @@ pub mod tenant_record;
 pub mod tenant_name_index;
 // P9 9b-3: the shared pure builder of a new tenant's 0x01, 0x02 and root 0x04 rows (bootstrap T1 and S1.18).
 pub mod tenant_create;
+// S3.6 slice 1b: the NamespaceOwnership infrastructure 0x02 and NamespaceNameIndex administrative 0x2E bodies (schemas
+// 0x034C, 0x034D, SEAM-03 owner nv-stx5) a super administrator's namespace create writes, and its inner dispatch body.
+pub mod namespace_create;
 // S1.18 cluster-session issuer (codecs slice): the product realm's local account rows, PrincipalByLoginName 0x05,
 // LocalCredential 0x25 and ProductRealm 0x03 (pilot schemas 0x0336-0x0338); P9 9b-3 writes the root's, a later S1.18
 // slice reads them.

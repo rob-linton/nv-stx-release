@@ -39,6 +39,7 @@ fn record(n: u8) -> pp::StagedRecord {
             flags: 0,
             value: vec![1, 2],
         }],
+        payload_len: 0,
     }
 }
 
@@ -140,6 +141,11 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("envelope", "ResponseEnvelope", "stage_receipt", 29),
     ("envelope", "ResponseEnvelope", "stage_abandoned", 30),
     ("envelope", "ResponseEnvelope", "stage_status_answer", 31),
+    // S2b
+    ("peer", "StagedRecord", "payload_len", 10),
+    ("peer", "StageAccepted", "windows", 1),
+    ("peer", "StageAccepted", "payload_bind", 2),
+    ("envelope", "ResponseEnvelope", "stage_accepted", 32),
 ];
 
 fn proto_file(file: &str) -> String {
@@ -387,6 +393,142 @@ fn s432_s2_the_coordinators_receipt_check_both_halves() {
         edit(&mut r);
         assert!(validate_stage_receipt(&r, &x).is_err(), "{what}");
     }
+}
+
+/// A windowed record (S2b): no payload bytes, its length and digest declared.
+fn windowed(n: u8, len: u64) -> pp::StagedRecord {
+    pp::StagedRecord {
+        payload: vec![],
+        payload_len: len,
+        ..record(n)
+    }
+}
+
+/// S2b: the windowed form, both halves. ALLOW a stage whose records each declare 64 KiB + 1, 1 MiB, 4 MiB and 16 MiB
+/// (and a small one beside them); DENY a record split across forms (a mixed stage, either way round), a windowed record
+/// carrying bytes, a declared length of 0 or over 16 MiB. PRESERVE: an inline stage is not windowed.
+#[test]
+fn s432_s2b_windowed_stage_checks_both_halves() {
+    let mut b = stage();
+    b.records = vec![
+        windowed(1, 64 * 1024 + 1),
+        windowed(2, 1 << 20),
+        windowed(3, 4 << 20),
+        windowed(4, MAX_WINDOWED_PAYLOAD),
+        windowed(5, 1),
+    ];
+    assert!(is_windowed(&b));
+    let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(b.clone()));
+    assert_eq!(name(&e, negotiated()), "ok");
+    // the request itself stays a small control frame
+    assert!(e.encoded_len() < 2048);
+    assert!(!is_windowed(&stage()));
+
+    type StageEdit = fn(&mut pp::StageProtected);
+    #[rustfmt::skip]
+    let deny: &[(&str, StageEdit, &str)] = &[
+        ("inline record in a windowed stage", |b| b.records[1] = record(2), "Inconsistent"),
+        ("windowed record in an inline stage", |b| { b.records = vec![record(1), windowed(2, 1 << 20)]; }, "Inconsistent"),
+        ("windowed record carrying bytes", |b| b.records[2].payload = vec![1; 10], "Inconsistent"),
+        ("declared 16 MiB + 1", |b| b.records[3].payload_len = MAX_WINDOWED_PAYLOAD + 1, "Length"),
+        ("declared u64::MAX", |b| b.records[0].payload_len = u64::MAX, "Length"),
+        // a later record of 0 is an inline record with no bytes in a windowed stage
+        ("declared 0", |b| b.records[4].payload_len = 0, "Length"),
+    ];
+    for (what, edit, want) in deny {
+        let mut s = b.clone();
+        edit(&mut s);
+        let e = envelope(method::STAGE_PROTECTED, Req::StageProtected(s));
+        assert_eq!(name(&e, negotiated()), *want, "{what}");
+    }
+}
+
+fn posted(seq: u32, offset: u64, bytes: Vec<u8>) -> px::StreamEvent {
+    px::StreamEvent {
+        event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq,
+            logical_offset: offset,
+            len: u32::try_from(bytes.len()).unwrap(),
+            window: bytes,
+            crc32c: u32::MAX,
+        })),
+    }
+}
+
+/// S2b: a coordinator's window event, both halves, and the INV-RPC-28 fit: a `WindowPosted` of [`MAX_WINDOW_POST`]
+/// bytes with every other field at its longest encoding is within `WINDOW_BODY_MAX` and admitted by
+/// `exec::body_within_bound` (the existing window exception, no new one); one byte more is refused here.
+#[test]
+fn s432_s2b_a_window_event_fits_the_existing_bound_and_checks_both_halves() {
+    let max = posted(
+        u32::MAX,
+        u64::MAX - u64::from(MAX_WINDOW_POST),
+        vec![7; MAX_WINDOW_POST as usize],
+    );
+    let body = max.encode_to_vec();
+    assert!(body.len() <= WINDOW_BODY_MAX as usize, "{}", body.len());
+    assert!(crate::exec::body_within_bound(
+        crate::frame::FrameType::Event,
+        &body
+    ));
+    assert!(
+        matches!(stage_window(&max), Ok(StageWindow::Posted { bytes, .. }) if bytes.len() == MAX_WINDOW_POST as usize)
+    );
+    let end = px::StreamEvent {
+        event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd {
+            total_len: 9,
+        })),
+    };
+    assert_eq!(stage_window(&end), Ok(StageWindow::End { total_len: 9 }));
+
+    let name_of = |e: &px::StreamEvent| stage_window(e).map(|_| "ok").unwrap_or_else(|e| e.name());
+    assert_eq!(
+        name_of(&posted(0, 0, vec![1; MAX_WINDOW_POST as usize + 1])),
+        "Length"
+    );
+    assert_eq!(name_of(&posted(0, 0, vec![])), "Length");
+    let mut short = posted(0, 0, vec![1; 10]);
+    if let Some(px::stream_event::Event::WindowPosted(w)) = short.event.as_mut() {
+        w.len = 11;
+    }
+    assert_eq!(name_of(&short), "Unexpected");
+    assert_eq!(name_of(&posted(0, u64::MAX, vec![1])), "Inconsistent");
+    for other in [
+        px::stream_event::Event::WindowGrant(px::WindowGrant { grants: vec![] }),
+        px::stream_event::Event::WindowReleased(px::WindowReleased { seq: 0 }),
+    ] {
+        assert_eq!(
+            name_of(&px::StreamEvent { event: Some(other) }),
+            "Unexpected"
+        );
+    }
+    assert_eq!(name_of(&px::StreamEvent { event: None }), "Missing");
+}
+
+/// S2b: `StageAccepted` round-trips byte-exact in its `ResponseEnvelope` member 32.
+#[test]
+fn s432_s2b_stage_accepted_round_trips_byte_exact() {
+    let r = proto::ResponseEnvelope {
+        status: 0,
+        error: None,
+        required: Some(negotiated().into()),
+        body: Some(proto::response_envelope::Body::StageAccepted(
+            pp::StageAccepted {
+                windows: (0..8u32)
+                    .map(|window_seq| px::WindowGrantEntry {
+                        window_seq,
+                        remote_window: vec![],
+                    })
+                    .collect(),
+                payload_bind: None,
+            },
+        )),
+    };
+    let b = r.encode_to_vec();
+    let back = proto::ResponseEnvelope::decode(b.as_slice()).expect("decode");
+    assert_eq!(back, r);
+    assert_eq!(back.encode_to_vec(), b);
+    assert_eq!(format!("{:?}", r.body.unwrap()), "StageAccepted(8 windows)");
 }
 
 /// CT-RPC-40 (unit part): a receipt that echoes another topology generation than the stage's is refused as

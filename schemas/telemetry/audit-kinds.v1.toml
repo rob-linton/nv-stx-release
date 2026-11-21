@@ -1127,6 +1127,23 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+# `ownership_transferred` (WP-D3-19 task 3):
+# `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership` (cluster authority, MGT audit_code 120) moved a
+# bucket's owner_principal within one namespace. Written by CP-019 as the `audit.required` outbox event of the
+# transfer's own transaction (T1, outbox partition 0), with the BucketRecord and BucketNameEntry owner compare-and-set,
+# the BucketPolicy generation bump and the idempotency record, so all commit together or not at all. Never sampled.
+# Actor the dispatch's principal, target the bucket (`resource_kind` "bucket", its 16-byte ID), `action` 120, origin
+# http-cluster (a route). Details: IDs only, the bucket_id, from_principal_id and to_principal_id (the actor is the
+# event's actor); never a bucket name, a key or a policy.
+# (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)
+[[kind]]
+code           = 0x0007001A
+name           = "mgt.bucket.ownership_transferred"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtBucketOwnershipTransferred"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-21 §3.10 (bucket ownership transfer)"
 
 # S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17/18 ruling): an infrastructure administrator created or replaced one ingress
 # group (`PUT /v1/system/ingress-groups/{ingress_group_id}`, MGT audit_code 136). Written by CP-019 into the system's T2
@@ -1189,6 +1206,22 @@ name           = "mgt.tenant.created"
 stream         = "administrative"
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtTenantCreated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §2 L87 (the super administrator's tenant lifecycle); SEAM-14 §3.9 row 1; SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+# S3.6 slice 1b (EN-D2-07; nv-stx3's SEAM-18 ledger row 142, 20 November 2026): a super administrator created a
+# namespace in a tenant (`POST /v1/tenants/{tenant_id}/namespaces`, MGT audit_code 142). Written by CP-019 into the
+# SYSTEM's T2 administrative stream (partition 0) by `append_admin_audit`, in the create's own transaction with the
+# namespace's rows; never sampled. Actor the dispatch's principal, target the new namespace (`resource_kind`
+# "namespace", its namespace scope: tenant + namespace), the request key's binding the field 15 `idempotency_digest`
+# (never the key). Details: the tenant's ID and the new namespace's ID; no name. Code 0x00070021, the ledger's next
+# free after 0x00070020 (row 141).
+[[kind]]
+code           = 0x00070021
+name           = "mgt.tenant.namespace_created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtTenantNamespaceCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §2 L87 (the super administrator's tenant lifecycle); SEAM-14 §3.9 row 1; SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 

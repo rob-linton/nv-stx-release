@@ -73,6 +73,8 @@ const BODIES: &[(&str, u16)] = bodies![
     member_lease::MemberLease,
     multipart::MultipartPart,
     multipart::MultipartUpload,
+    namespace_create::NamespaceNameIndex,
+    namespace_create::NamespaceOwnership,
     namespace_fence::NamespaceFence,
     namespace_security_profile::NamespaceSecurityProfile,
     node_md_capabilities::NodeMdCapabilities,

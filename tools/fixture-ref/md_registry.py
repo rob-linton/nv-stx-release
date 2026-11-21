@@ -127,7 +127,13 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # role; tag cleared against main and every open PR branch (20 Nov 2026); the §3.4.5 row follows in the daily
            # docs PR
            dict(domain="infrastructure", tag=0x25, name="MetaRollLease",
-                tuple=[], alt=[], shape="plain", optional=False)]
+                tuple=[], alt=[], shape="plain", optional=False),
+           # S3.6 slice 1b (EN-D2-07; SEAM-03 owner nv-stx5's condition (iii)): the per-tenant NamespaceNameIndex, a
+           # namespace name unique within its tenant (tenant scope, key the canonical SEAM-02 NamespaceName); tag 0x2E
+           # cleared against main and every open PR branch (0x2D is SystemRoot's on #2957/#3116, 20 November 2026);
+           # the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2E, name="NamespaceNameIndex",
+                tuple=["name:esc"], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -247,10 +253,11 @@ def rows(exact=True):
     # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 149 with the pending infrastructure MetaRollLease 0x25 (OQ-D0-17
     # (B) slice 3); 153 with the pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage 0x16 and
     # GapRecord 0x1A (S4.20 P1b-1); 155 with the pending administrative IntervalStatus 0x17 and LevelCarry 0x18 (S4.20
-    # P2-2); 156 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5). --check-lead lets the document
-    # lead: more rows there than in the code is not an error.
+    # P2-2); 156 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5); 157 with the pending administrative
+    # NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the document lead: more rows there than in the code is
+    # not an error.
     if exact:
-        assert len(out) == 156, f"expected 156 families, found {len(out)}"
+        assert len(out) == 157, f"expected 157 families, found {len(out)}"
     return out
 
 

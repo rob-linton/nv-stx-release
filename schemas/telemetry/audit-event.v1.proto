@@ -316,6 +316,7 @@ message AuditDetails {
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtNamespaceJobRequested mgt_namespace_job_requested = 458780;    // 0x0007001C, SEAM-16 (S3.9 slice 5)
+    MgtBucketOwnershipTransferred mgt_bucket_ownership_transferred = 458778;  // 0x0007001A, SEAM-14 (S4.19 T3)
     AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
     AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
     AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
@@ -323,6 +324,7 @@ message AuditDetails {
     MgtNamespaceKeyRewrapStep mgt_namespace_key_rewrap_step = 458782;  // 0x0007001E, SEAM-17 (S4.3)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
+    MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
@@ -686,6 +688,16 @@ message MgtTenantCreated {
   bytes root_principal_id = 3;                  // 16 B: its root PrincipalId, created with it, never all zero
 }
 
+// mgt.tenant.namespace_created (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator
+// (POST /v1/tenants/{tenant_id}/namespaces), its rows committed by CP-019 in the create's own transaction (the system's
+// T2 stream). The namespace itself is the envelope's target (resource_kind "namespace", its namespace scope); the actor
+// is the creator. No namespace name.
+message MgtTenantNamespaceCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the owning SEAM-02 TenantId, never all zero
+  bytes namespace_id = 3;                       // 16 B: the new SEAM-02 NamespaceId, never all zero
+}
+
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
 // failpoint to nv-stx-storage over the supervisor channel. An arm or disarm is recorded before the send (no record, no
 // send); a disarm-all after storage answers, only when it removed at least one arm. Never the key prefix's bytes, a
@@ -731,6 +743,16 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// mgt.bucket.ownership_transferred (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
+// within one namespace, committed by CP-019 in the transfer's own transaction (T1). IDs only: never a bucket name, a
+// key or a policy; the actor is the event's actor.
+message MgtBucketOwnershipTransferred {
+  MgtCommon common = 1;                         // required
+  bytes bucket_id = 2;                          // 16 B, required: the bucket
+  bytes from_principal_id = 3;                  // 16 B, required: the owner before the transfer
+  bytes to_principal_id = 4;                    // 16 B, required: the owner after it
 }
 
 // mgt.namespace.key_rewrap_step (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the

@@ -157,6 +157,27 @@ const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x43, Scan),
 ];
 
+/// BucketOwnershipAdmin (S4.19 T3, nv-stx5's conditions C1-C6 of 18 November 2026, purpose 40): BucketNameCatalog
+/// 0x02 and BucketRecord 0x03 get and put (pinned to its one bucket, narrowed by `ScopeGate::put` to an owner
+/// compare-and-set), PolicyStripe 0x05 get and put (its bucket's stripes; its target's mirror read only),
+/// Idempotency 0x0B get and put, NamespaceRoleBinding 0x43 get and range read, OutboxEvent 0x70 put and
+/// OutboxPartitionHead 0x71 get and put. No delete, no other family. Its administrative reads are the profile scope's.
+const BUCKET_OWNERSHIP_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x02, Get),
+    (0x02, Put),
+    (0x03, Get),
+    (0x03, Put),
+    (0x05, Get),
+    (0x05, Put),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x43, Get),
+    (0x43, Scan),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -263,6 +284,18 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             deadline(),
         );
     }
+    // (S4.19 T3) a transfer's scope always names its bucket and target, as its product constructor does
+    if purpose == ScopePurpose::BucketOwnershipAdmin {
+        return MetadataScope::for_test_bucket_ownership_admin(
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+            nv_stx_types::id::PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+            BucketId::from_bytes([0x3B; 16]).unwrap(),
+        );
+    }
     // (S3.6 slice 1a) the tenant create's scope, as its product constructor builds it
     if purpose == ScopePurpose::TenantCreate {
         return tenant_create::create_scope();
@@ -277,6 +310,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
             deadline(),
         );
+    }
+    // (S3.6 slice 1b) the namespace create's scope, as its product constructor builds it
+    if purpose == ScopePurpose::NamespaceCreate {
+        return namespace_create::create_scope(n);
     }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
@@ -394,6 +431,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             for op in OPS {
                 // listed by purpose name, one per entry
                 for (purpose, allows) in [
+                    (ScopePurpose::BucketOwnershipAdmin, BUCKET_OWNERSHIP_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
                     (ScopePurpose::JobRequestAdmin, JOB_REQUEST_ALLOWS),
                     (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
@@ -410,7 +448,8 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     let admin_reads = domain == DomainClass::Administrative
                         && match purpose {
                             // (5b review HIGH) a job request's owner check reads the same two rows
-                            ScopePurpose::NamespaceProfileAdmin
+                            ScopePurpose::BucketOwnershipAdmin
+                            | ScopePurpose::NamespaceProfileAdmin
                             | ScopePurpose::RoleBindingAdmin
                             | ScopePurpose::JobRequestAdmin => {
                                 NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
@@ -441,7 +480,8 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        3 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+        4 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+            + BUCKET_OWNERSHIP_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
             + JOB_REQUEST_ALLOWS.len()
             + LB_METER_ALLOWS.len()
@@ -1710,6 +1750,7 @@ every_purpose! {
     BudgetGrantAdmin,
     BucketAdmin,
     BucketIntegrityAdmin,
+    BucketOwnershipAdmin,
     Catalog,
     ClusterAccountLookup,
     ClusterBootstrap,
@@ -1752,6 +1793,7 @@ every_purpose! {
     TenantCreate,
     TenantInventoryRead,
     TimePolicyWrite,
+    NamespaceCreate,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2281,6 +2323,10 @@ mod job_mint;
 #[path = "tests_role_binding.rs"]
 mod role_binding;
 
+// (S4.19 T3) the BucketOwnershipAdmin scope (purpose 40)
+#[path = "tests_bucket_ownership.rs"]
+mod bucket_ownership;
+
 // (S4.3 slices (a)+(b)) the KeyRewrapAdmin scope (purpose 48)
 #[path = "tests_key_rewrap.rs"]
 mod key_rewrap;
@@ -2321,6 +2367,12 @@ mod consumer_register;
 // and root 0x04, the system name index 0x02, its AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_tenant_create.rs"]
 mod tenant_create;
+
+// (S3.6 slice 1b) the namespace create's scope: its actor's system-home 0x04, the System 0x06 rows, the tenant's 0x01
+// and NamespaceNameIndex 0x2E, the NamespaceOwnership 0x02, the new namespace's fence, profile and stripes, its
+// AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_namespace_create.rs"]
+mod namespace_create;
 
 // (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
 // SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach

@@ -147,7 +147,8 @@ mod table;
 /// 149 with OQ-D0-17 (B) slice 3's infrastructure MetaRollLease `0x25`; 153 with S4.20 P1b-1's administrative
 /// IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord `0x1A`, SEAM-25's first rows in its
 /// reserved range; 155 with S4.20 P2-2's administrative IntervalStatus `0x17` and LevelCarry `0x18`; 156 with S4.20
-/// P2-5's administrative UsageCorrection `0x1B`, not the namespace-domain `0x1B` NodeWindow).
+/// P2-5's administrative UsageCorrection `0x1B`, not the namespace-domain `0x1B` NodeWindow; 157 with S3.6 slice 1b's
+/// administrative NamespaceNameIndex `0x2E`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -472,7 +473,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 156);
+        assert_eq!(all().len(), 157);
         assert_eq!(
             lookup(Domain::Namespace, 0x1D).unwrap().name,
             "HeldKeyMarker"
@@ -480,6 +481,10 @@ mod tests {
         assert_eq!(
             lookup(Domain::Infrastructure, 0x25).unwrap().name,
             "MetaRollLease"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2E).unwrap().name,
+            "NamespaceNameIndex"
         );
         assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(

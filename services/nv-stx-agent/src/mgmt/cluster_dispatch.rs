@@ -29,6 +29,8 @@
 //!   (S4.2-C) `POST /v1/system/role-bindings` takes a system principal only: the chain `[System(the session's
 //!   cluster)]`, field 9's actor scope the system's, no storage pre-check (CP-019 decides the grant in its own
 //!   transaction, [`system`]); a tenant-home principal on it is `AUZ_DENIED` with nothing sent.
+//!   (S3.6 slice 1b) `POST /v1/tenants/{tenant_id}/namespaces` is built the same way, its chain `[Tenant(the path's
+//!   tenant)]` (canonical `tn_` text only, else the concealed not-found with nothing sent), never a body value.
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -757,7 +759,8 @@ pub(crate) enum Acting {
     /// (S5.8 slice 2) The cluster's `[System(cluster)]` target, for a system principal on a System write row
     /// ([`system::is_system_write_row`]) only, after [`system::system_call`]'s checks ([`ClusterDispatch::run_system`]).
     SystemRow,
-    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only.
+    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only; (S3.6
+    /// slice 1b) the path's tenant on the tenant namespace create.
     SystemGrant,
 }
 
@@ -1203,10 +1206,12 @@ pub(crate) const TENANT_READS: [&str; 8] = [
 ];
 
 /// (S4.2-C) The System grant's chain: `[System(the session's cluster)]`, only on [`system::is_system_grant_row`], only
-/// for a system-home session, and only with no path parameter.
+/// for a system-home session, and only with no path parameter. (S3.6 slice 1b) The tenant namespace create's chain is
+/// `[Tenant(the path's tenant)]` instead, its only path parameter `tenant_id` in canonical `tn_` text.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter.
+/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter;
+/// `ERR_CONCEALED_NOT_FOUND` for the namespace create's missing, unparseable or non-canonical tenant (nothing sent).
 fn system_grant_target(
     session: &VerifiedClusterSession,
     cluster: &nv_stx_types::id::ClusterId,
@@ -1218,6 +1223,27 @@ fn system_grant_target(
         tracing::info!("cluster dispatch: a tenant principal on the System grant; refused");
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
+    // SEAM-14 INV-AUZ-15: (S3.6 slice 1b) the namespace create's tenant is the path's, never a body value; CP-019
+    // looks it up under the System rows it locks, and an unknown tenant is its concealed not-found
+    if input.row.operation.0 == system::OP_TENANTS_NAMESPACES_CREATE {
+        let tenant = match input.params {
+            [("tenant_id", text)] => TenantId::parse_text(text)
+                .ok()
+                .filter(|t| t.to_text() == *text),
+            _ => None,
+        };
+        // SEAM-20 INV-ERR-06: a missing, unparseable or non-canonical tenant answers as an unknown one does
+        let Some(tenant) = tenant else {
+            tracing::info!(
+                "cluster dispatch: a namespace create naming no canonical tenant; refused"
+            );
+            return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        return Ok(vec![ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: tenant.as_bytes().to_vec(),
+        }]);
+    }
     // SEAM-17 INV-MGT-34: the row has no path parameter
     if !input.params.is_empty() {
         return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
@@ -1227,6 +1253,10 @@ fn system_grant_target(
         id: cluster.as_bytes().to_vec(),
     }])
 }
+
+/// (S4.19 T3, XO ruling (a)) The bucket ownership transfer's operation: its `[namespace_id, bucket_id]` row keeps the
+/// namespace's chain with `{bucket_id}` as field 6, where every other bucket row's chain ends in the bucket.
+const OP_BUCKET_OWNERSHIP_TRANSFER: &str = "namespaces.buckets.ownership.transfer";
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6; S4.3: the rewrap row's
@@ -1395,6 +1425,17 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S4.19 T3, XO ruling (a) of 19 November 2026) the bucket ownership transfer keeps the namespace's chain and
+        // its `{bucket_id}` rides as field 6, which CP-019 resolves under the namespace (another namespace's bucket is
+        // its same not-found); a malformed ID is the concealed not-found; moving it onto the Bucket chain is deferred
+        [("namespace_id", ns), ("bucket_id", bk)]
+            if input.row.operation.0 == OP_BUCKET_OWNERSHIP_TRANSFER =>
+        {
+            let chain = namespace_chain(ns)?;
+            let bk = BucketId::parse_text(bk)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", bk.to_text())))
         }
         // (S4.3 slices (a)+(b)) the rewrap row's `{key_id}` rides as field 6, as the policy ID does: a text that is no
         // KeyId is the concealed not-found here, and a key of another namespace is CP-019's
