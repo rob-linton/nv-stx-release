@@ -160,10 +160,16 @@ fn with_callback() -> StagedDescriptor {
 /// One question a runner was asked: the release, the namespace and the candidate's fields.
 type Asked = ([u8; 32], [u8; 16], Vec<String>);
 
-/// A callback runner answering `answer`, recording each question it was asked.
+/// (S2.9 G3) One options question a runner was asked: the release, the namespace and the query.
+type AskedOptions = ([u8; 32], [u8; 16], OptionsQuery);
+
+/// A callback runner answering `answer` to a validate query and `page` to an options query, recording each question
+/// it was asked.
 struct Stub {
     answer: Result<ValidateVerdict, ExtError>,
     asked: std::sync::Mutex<Vec<Asked>>,
+    page: Result<OptionsPage, ExtError>,
+    asked_options: std::sync::Mutex<Vec<AskedOptions>>,
 }
 
 impl Stub {
@@ -171,6 +177,16 @@ impl Stub {
         Self {
             answer,
             asked: std::sync::Mutex::new(Vec::new()),
+            page: Err(ExtError::ProviderUnavailable),
+            asked_options: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// (S2.9 G3) A runner answering `page` to an options query (and no validate verdict).
+    fn options(page: Result<OptionsPage, ExtError>) -> Self {
+        Self {
+            page,
+            ..Self::new(Err(ExtError::ProviderUnavailable))
         }
     }
 }
@@ -188,6 +204,19 @@ impl SettingsCallback for Stub {
             query.fields().map(str::to_owned).collect(),
         ));
         self.answer.clone()
+    }
+
+    fn options(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &OptionsQuery,
+    ) -> Result<OptionsPage, ExtError> {
+        self.asked_options
+            .lock()
+            .unwrap()
+            .push((release, namespace, query.clone()));
+        self.page.clone()
     }
 }
 
@@ -615,5 +644,133 @@ fn s27g_a_descriptor_with_a_secret_field_refuses_the_patch() {
     assert_eq!(
         (next.as_deref(), count),
         (Some(&br#"{"mode":"enforce"}"#[..]), 1)
+    );
+}
+
+/// (S2.9 G3) The probe-like descriptor declaring a `validate` callback `check_mode` and an `options` callback
+/// `mode_choices` for the binding scope.
+fn with_options_callback() -> StagedDescriptor {
+    let mut v: Value =
+        serde_json::from_slice(&descriptor_bytes(&scopes(), SCOPES_DIGEST, false)).unwrap();
+    let decl = |name: &str, kind: &str| {
+        json!({"name": name, "kind": kind, "scope": "bucket_binding",
+            "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+            "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []})
+    };
+    v["callbacks"] = json!([
+        decl("check_mode", "validate"),
+        decl("mode_choices", "options")
+    ]);
+    StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap()
+}
+
+/// (S2.9 G3) A page of two choices, the second unavailable, with a next cursor.
+fn two_choices() -> OptionsPage {
+    let choice = |value: &str, label: &str, available: bool, reason: &str| {
+        nv_stx_extension::rpc::callback::Choice {
+            value: value.into(),
+            label: label.into(),
+            available,
+            reason: reason.into(),
+        }
+    };
+    OptionsPage {
+        options: vec![
+            choice("enforce", "Enforce", true, ""),
+            choice("observe", "Observe only", false, "not on this bucket"),
+        ],
+        next_cursor: Some("p2".into()),
+        options_revision: Some(5),
+    }
+}
+
+/// (S2.9 G3; SEAM-17 §3.16.7, INV-MGT-39) ALLOW: the declared `options` callback answers the page for a declared field
+/// of the binding scope; the runner was asked once, for the pinned release in the binding's namespace, with the
+/// broker's scope (the verified chain, the binding's bucket, the pinned schema digest, the live policy generation) and
+/// the query as sent. DENY: a field the scope does not declare and a descriptor declaring no options callback are
+/// `MGT_FIELD_INVALID` and never reach the runner; a configless binding is `MGT_FIELD_INVALID`; another schema's
+/// descriptor or none is `EXT_PROVIDER_MISSING`; no runner and a runner that fails are `MGT_VALIDATION_UNAVAILABLE`,
+/// never an empty page.
+#[test]
+fn s29_g3_a_declared_options_callback_answers_the_fields_choices() {
+    let d = with_options_callback();
+    let digest = d.schema_digest();
+    let query = || OptionsQuery::new("mode", 20).unwrap().search("o").unwrap();
+    // ALLOW
+    let runner = Stub::options(Ok(two_choices()));
+    let page = binding_options(Some(&d), &digest, query(), &site(&runner)).unwrap();
+    assert_eq!(page, two_choices());
+    let expected = query().scope(CallbackScope {
+        authority: 0,
+        tenant_id: Some([0x11; 16]),
+        namespace_id: Some(NS),
+        bucket_id: Some(BUCKET),
+        schema_digest: Some(digest),
+        policy_generation: 7,
+        development_epoch: 0,
+    });
+    assert_eq!(
+        *runner.asked_options.lock().unwrap(),
+        vec![(RELEASE, NS, expected)]
+    );
+    assert!(runner.asked.lock().unwrap().is_empty());
+    // DENY: no options for the field; the runner is never asked
+    let unasked = Stub::options(Ok(two_choices()));
+    for (descriptor, field) in [
+        (&d, "level"),
+        (&with_callback(), "mode"),
+        (&staged(), "mode"),
+    ] {
+        let q = OptionsQuery::new(field, 20).unwrap();
+        assert_eq!(
+            binding_options(
+                Some(descriptor),
+                &descriptor.schema_digest(),
+                q,
+                &site(&unasked)
+            ),
+            Err(nv_stx_errors::mgt::MGT_FIELD_INVALID),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        binding_options(Some(&d), &[0; 32], query(), &site(&unasked)),
+        Err(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    // DENY: this node holds no descriptor of the pinned schema
+    for descriptor in [None, Some(&d)] {
+        assert_eq!(
+            binding_options(descriptor, &[0xcd; 32], query(), &site(&unasked)),
+            Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+        );
+    }
+    assert!(unasked.asked_options.lock().unwrap().is_empty());
+    // DENY: no runner, or a runner that does not answer
+    assert_eq!(
+        binding_options(Some(&d), &digest, query(), &bed()),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    for e in [
+        ExtError::HookTimeout,
+        ExtError::HookError,
+        ExtError::ProviderUnavailable,
+        ExtError::WorkerCrashed,
+    ] {
+        let failed = Stub::options(Err(e));
+        assert_eq!(
+            binding_options(Some(&d), &digest, query(), &site(&failed)),
+            Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE),
+            "{e:?}"
+        );
+        assert_eq!(failed.asked_options.lock().unwrap().len(), 1, "{e:?}");
+    }
+    // DENY (G3 condition (c)): one choice whose value the field's schema refuses ("off" is not in `mode`'s enum)
+    // refuses the whole page, never a filtered list
+    let mut bad = two_choices();
+    bad.options[1].value = "off".into();
+    let wrong = Stub::options(Ok(bad));
+    assert_eq!(
+        binding_options(Some(&d), &digest, query(), &site(&wrong)),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
     );
 }
