@@ -1938,6 +1938,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // a multi-target pool, the session of the key's holder
                     self.relay_pooled(pool, r, body).await
                 };
+                // CT-RPC-40: storage refused a stale generation (a moved topology among them): the pool's locality
+                // caches go (SEAM-08 INV-RPC-24)
+                if let (Some(pool), Err(e)) = (self.exec.as_ref(), answered.as_ref()) {
+                    pool.note_answer(e.error().code());
+                }
                 // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
                 // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
                 // a relay that wrote a head answers `Streamed`, never `Err`). A PutObject likewise when storage step 6
