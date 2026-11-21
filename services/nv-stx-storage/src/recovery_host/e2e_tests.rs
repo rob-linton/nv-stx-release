@@ -1193,9 +1193,31 @@ fn serve_killable(
     })
 }
 
+/// (S4.18 T6-1b) Every host method CP-005 called on the session, in order: its body and its answer's code (`None` for
+/// an answer). The wire-side record of what CP-005 sent (no proposal made, how many puts), independent of the port.
+struct Logged {
+    inner: Arc<Methods>,
+    log: Mutex<Vec<HostCall>>,
+}
+
+/// One host call: (method, body, answer code; `None` for an answer).
+type HostCall = (u16, Vec<u8>, Option<ErrorCode>);
+
+impl RecoveryMethods for Logged {
+    fn handle(&self, method: u16, body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        let r = self.inner.handle(method, body);
+        self.log
+            .lock()
+            .unwrap()
+            .push((method, body.to_vec(), r.as_ref().err().copied()));
+        r
+    }
+}
+
 /// One session, one provider instance at a time, and the kernel's ticket `t` opened on the policy.
 struct Rig {
     methods: Arc<Methods>,
+    logged: Arc<Logged>,
     host: Option<RecoveryHost>,
     provider: Option<std::thread::JoinHandle<()>>,
     conn: Arc<Mutex<Option<UnixStream>>>,
@@ -1235,13 +1257,18 @@ impl Rig {
             release_digest: RELEASE.0,
             provider_uid: uid,
         };
+        let logged = Arc::new(Logged {
+            inner: Arc::clone(&methods),
+            log: Mutex::new(Vec::new()),
+        });
         let host = RecoveryHost::start_serving(
             Some(&cfg),
-            Some(Arc::clone(&methods) as Arc<dyn RecoveryMethods>),
+            Some(Arc::clone(&logged) as Arc<dyn RecoveryMethods>),
         )
         .expect("a session thread");
         let rig = Self {
             methods,
+            logged,
             host: Some(host),
             provider: Some(provider),
             conn,
@@ -1313,6 +1340,60 @@ impl Rig {
         let l = UnixListener::bind(&self.sock).unwrap();
         self.provider = Some(serve_killable(l, self.uid, Arc::clone(&self.conn)));
         self.until(|s| s == SessionState::Open, "the session never reopened");
+    }
+
+    /// (S4.18 T6-1b) The calls of `method` CP-005 made, in order: (body, answer code).
+    fn calls(&self, method: u16) -> Vec<(Vec<u8>, Option<ErrorCode>)> {
+        self.logged
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| *m == method)
+            .map(|(_, b, c)| (b.clone(), *c))
+            .collect()
+    }
+
+    /// (S4.18 T6-1b) The kernel's next ticket after this one ended: a new attempt, checkpoint and lease, `ts` past the
+    /// first barrier, opened as CP-019's open writes it (none may be open).
+    fn next_ticket(&self, tag: u8, ts: u64) -> CheckpointTicket {
+        let t = CheckpointTicket {
+            attempt: BackupAttemptId::from_bytes([tag; 16]).unwrap(),
+            checkpoint_id: CheckpointId::from_bytes([tag ^ 0x5A; 16]).unwrap(),
+            snapshot_lease: MvccLeaseId::from_bytes([tag ^ 0x0F; 16]).unwrap(),
+            barrier: nv_stx_backup::barrier::BarrierVector {
+                barrier_ts: self.t.barrier.barrier_ts + ts,
+                ..self.t.barrier.clone()
+            },
+            ..self.t.clone()
+        };
+        self.w().open_next(&t);
+        t
+    }
+
+    /// (S4.18 T6-1b) Checkpoint `ck`'s manifest (seq 1) as the kernel reads it back is the one CP-005 sent.
+    fn manifest_reads_back(&self, ck: CheckpointId) {
+        let w = self.w();
+        let key = manifest_key(1, &ck);
+        let binding = w.binding.lock().unwrap().clone().unwrap();
+        let sent = w
+            .sent
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .expect("the manifest");
+        assert_eq!(w.read_stored(&binding, &key).unwrap(), Some(sent));
+    }
+
+    /// (S4.18 T6-1b) The abandons the port recorded (the kernel's and CP-005's that reached CP-019).
+    fn abandons(&self) -> Vec<String> {
+        self.w()
+            .fake()
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("abandon"))
+            .collect()
     }
 
     fn accepts(&self) -> usize {
@@ -1484,9 +1565,10 @@ fn ct_bak_06_1c_killed_after_the_proposal_the_acceptance_stands_once_and_a_resum
 }
 
 /// CT-BAK-06 row 1d (SEAM-24 INV-BAK-05): killed after the data, and the snapshot lease is fenced before the resume.
-/// DENY: the resumed build's snapshot read is `BAK_SNAPSHOT_FENCED` (answered `ERR_SNAPSHOT_EXPIRED`, the registered
-/// code) and nothing is accepted: an expired lease is never continued. ALLOW: the kernel's new attempt on a new lease
-/// (a new checkpoint at the same sequence) is built and accepted once.
+/// DENY: the resumed build's snapshot read is `BAK_SNAPSHOT_FENCED` (registered, S4.18 T6-1b) and nothing is accepted:
+/// an expired lease is never continued. (T6-1b, ruling D-3a) The kernel abandons that attempt itself (its Checkpoint row
+/// `Abandoned` with the code, the ticket closed), so the next ticket opens with none open, as CP-019's open requires.
+/// ALLOW: the kernel's new attempt on a new lease (a new checkpoint at the same sequence) is built and accepted once.
 #[test]
 fn ct_bak_06_1d_a_fenced_lease_is_never_continued_and_a_new_attempt_on_a_new_lease_is_accepted() {
     let _s = serial();
@@ -1504,16 +1586,24 @@ fn ct_bak_06_1d_a_fenced_lease_is_never_continued_and_a_new_attempt_on_a_new_lea
         nv_stx_backup::proposal::BakCode::SnapshotFenced.name(),
         "BAK_SNAPSHOT_FENCED"
     );
-    assert_eq!(r.status, "ERR_SNAPSHOT_EXPIRED");
+    assert_eq!(r.status, "BAK_SNAPSHOT_FENCED");
     rig.nothing_accepted("fenced lease");
-    // ALLOW: a new attempt, checkpoint and lease
+    // (T6-1b D-3a) the kernel's own abandon, in place of a hand reopen over the open ticket
+    assert_eq!(rig.abandons(), ["abandon BAK_SNAPSHOT_FENCED"]);
+    let row = rig.w().checkpoint(rig.t.checkpoint_id).unwrap();
+    assert_eq!(
+        (row.state, row.code.as_str()),
+        (CheckpointState::Abandoned as i32, "BAK_SNAPSHOT_FENCED")
+    );
+    assert!(rig.w().backup_state().unwrap().open.is_none());
+    // ALLOW: the kernel's next ticket: a new attempt, checkpoint and lease (open_next: none is open)
     let t2 = CheckpointTicket {
         attempt: BackupAttemptId::from_bytes([0x2D; 16]).unwrap(),
         checkpoint_id: CheckpointId::from_bytes([0xC6; 16]).unwrap(),
         snapshot_lease: MvccLeaseId::from_bytes([0x2E; 16]).unwrap(),
         ..rig.t.clone()
     };
-    rig.w().reopen(&t2);
+    rig.w().open_next(&t2);
     let r = rig.build().expect("dispatched");
     assert_eq!(r.status, "");
     assert_eq!(rig.accepts(), 1);
@@ -1553,4 +1643,312 @@ fn ct_bak_06_1e_a_stale_builder_fence_is_refused_and_accepts_nothing() {
     assert_eq!(r.status, "ERR_REVISION_CONFLICT");
     rig.nothing_accepted("fence-0 open of a fence-1 ticket");
     // D-1 (residual, no ALLOW on main): a builder at fence 1 needs the CP-019 builder-lease take (owed)
+}
+
+// ---- S4.18 T6-1b (WP-D3-18 task 6): destination outage, fenced snapshot lease, ambiguous acceptance ---------------
+//
+// The same rig as T6-1a: CP-005's REAL provider and builder on a session to storage's REAL host methods over the
+// real-writer port. The destination fault is storage's `bak.destination.put` (cfg(test), at the 0x0219 call site
+// after the binding check, before the writer), keyed by attempt like the builder's points. Every host call CP-005 makes
+// is recorded on the session side ([`Logged`]), which is how "no proposal was made" is read.
+
+/// Disarms the attempt's `bak.destination.put` when the test ends, pass or fail.
+struct DisarmPut([u8; 16]);
+
+impl Drop for DisarmPut {
+    fn drop(&mut self) {
+        crate::recovery_methods::failpoints::disarm(self.0);
+    }
+}
+
+/// T6-1 row 2 (SEAM-24 §6.2 "destination down or slow", INV-BAK-01; CT-BAK-18 part; the owner's ruling D-2). DENY: the
+/// destination refuses every put (`ERR_DEPENDENCY_UNAVAILABLE`, class `backoff`, through `bak.destination.put`): CP-005
+/// retries the same put with backoff, exactly `1 + PUT_RETRIES` times, inside the ticket's deadline and the dispatch
+/// budget; then it abandons, and no manifest is signed or put and no proposal is made; `accepted` does not move (the
+/// lag grows) and nothing reached the repository. ALLOW: after the outage, the kernel's next ticket is built, accepted
+/// once, sealed, and its manifest reads back as sent.
+#[test]
+fn t6_2_a_destination_outage_retries_inside_the_deadline_proposes_nothing_and_the_next_ticket_completes()
+ {
+    use crate::recovery_methods::failpoints::{self as dfp, DestPut};
+    use nv_stx_backup::recovery_family::{
+        PROPOSE_CHECKPOINT, PUT_REPOSITORY_OBJECT, SIGN_MANIFEST,
+    };
+    use nv_stx_cp_005_backup::builder::{PUT_RETRIES, retry_wait};
+    let _s = serial();
+    let attempt = [0x2A; 16];
+    let rig = Rig::new("2a", attempt);
+    let _g = DisarmPut(attempt);
+    let unavailable = nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE;
+    let tries = 1 + PUT_RETRIES;
+    // the outage outlasts the budget by one put: the hit left over shows the count is bounded
+    dfp::arm(attempt, DestPut::Error(unavailable), tries + 1);
+    let before = rig.w().backup_state().unwrap().accepted;
+    let started = Instant::now();
+    let r = rig.build().expect("dispatched");
+    let took = started.elapsed();
+
+    // DENY
+    assert_eq!(r.status, "ERR_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(dfp::remaining(attempt), 1, "exactly {tries} puts");
+    let puts = rig.calls(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts.len(), tries as usize);
+    assert!(
+        puts.iter()
+            .all(|(b, code)| *b == puts[0].0 && *code == Some(unavailable)),
+        "the same put each time, each refused"
+    );
+    let waited: Duration = (0..PUT_RETRIES).map(retry_wait).sum();
+    assert!(took >= waited, "backoff between retries: {took:?}");
+    assert!(
+        took < nv_stx_cp_019_tikv_metadata::backup_ticket::TICKET_LEASE_TTL && took < WITHIN,
+        "inside the ticket's deadline and the dispatch budget: {took:?}"
+    );
+    assert!(rig.calls(SIGN_MANIFEST).is_empty(), "no manifest");
+    assert!(rig.calls(PROPOSE_CHECKPOINT).is_empty(), "no proposal");
+    rig.nothing_accepted("outage");
+    assert_eq!(
+        rig.w().backup_state().unwrap().accepted,
+        before,
+        "lag grows"
+    );
+    assert!(rig.w().sent.lock().unwrap().is_empty(), "nothing stored");
+    // CP-005 abandoned its attempt (AbandonCheckpoint, ERR_CANCELLED): the row Abandoned and the ticket closed
+    let row = rig.w().checkpoint(rig.t.checkpoint_id).unwrap();
+    assert_eq!(
+        (row.state, row.code.as_str()),
+        (CheckpointState::Abandoned as i32, "ERR_CANCELLED")
+    );
+    assert!(rig.w().backup_state().unwrap().open.is_none());
+
+    // ALLOW: the destination is back; the kernel's next ticket completes
+    let t2 = rig.next_ticket(0x2B, 1);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "", "after the outage");
+    assert_eq!(rig.accepts(), 1);
+    rig.sealed(t2.checkpoint_id);
+    rig.manifest_reads_back(t2.checkpoint_id);
+}
+
+/// T6-1 row 2, the ruling's own pair (D-2; SEAM-24 §6.2, INV-BAK-01). ALLOW: one transient destination refusal of the
+/// first put, and CP-005 retries the identical put in the same dispatch: the checkpoint is accepted once and sealed,
+/// nothing abandoned. DENY (paired, the kernel side): the refused put stored nothing, and the proposal names only
+/// objects the kernel stored (A9 reads the manifest back; A8 and A13 hold every receipt to what was put).
+#[test]
+fn t6_2_b_one_transient_put_refusal_is_retried_in_the_same_dispatch_and_accepted_once() {
+    use crate::recovery_methods::failpoints::{self as dfp, DestPut};
+    use nv_stx_backup::recovery_family::{ABANDON_CHECKPOINT, PUT_REPOSITORY_OBJECT};
+    let _s = serial();
+    let attempt = [0x2D; 16];
+    let rig = Rig::new("2b", attempt);
+    let _g = DisarmPut(attempt);
+    let unavailable = nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE;
+    dfp::arm(attempt, DestPut::Error(unavailable), 1);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "");
+    assert_eq!(dfp::remaining(attempt), 0);
+    let puts = rig.calls(PUT_REPOSITORY_OBJECT);
+    assert_eq!(puts[0].1, Some(unavailable), "the first put refused");
+    assert_eq!(
+        (&puts[1].0, puts[1].1),
+        (&puts[0].0, None),
+        "then the same put stored"
+    );
+    assert!(rig.calls(ABANDON_CHECKPOINT).is_empty());
+    assert_eq!(rig.accepts(), 1);
+    rig.sealed(rig.t.checkpoint_id);
+    rig.manifest_reads_back(rig.t.checkpoint_id);
+    // every key the kernel answered a receipt for is stored, and was stored once (the refusal wrote nothing)
+    let answers = rig.w().answers.lock().unwrap().clone();
+    let first = &answers[0];
+    assert!(
+        !first.1,
+        "the retried put is the first write of its key: {answers:?}"
+    );
+    let sent = rig.w().sent.lock().unwrap().clone();
+    assert!(answers.iter().all(|(k, _)| sent.contains_key(k)));
+}
+
+/// T6-1 row 3 (SEAM-24 §6.2 "snapshot lease fenced", INV-BAK-05; CT-BAK-06; the owner's ruling D-3a and the
+/// `BAK_SNAPSHOT_FENCED` registration). The lease is fenced mid-attempt, after the data and before the manifest. DENY:
+/// the proposal is refused `BAK_SNAPSHOT_FENCED` (A4) and nothing is accepted; the kernel abandons the attempt itself
+/// with that code (its Checkpoint row `Abandoned`, the ticket closed) before forgetting it, so CP-005's own abandon
+/// finds nothing; a new build of the policy is never continued from a newer snapshot: it opens nothing and reads no
+/// snapshot. ALLOW: the kernel's next ticket, at a new barrier on a new lease, is built and accepted once.
+#[test]
+fn t6_3_a_lease_fenced_mid_attempt_is_abandoned_by_the_kernel_and_never_continued() {
+    use nv_stx_backup::recovery_family::{ABANDON_CHECKPOINT, PROPOSE_CHECKPOINT, READ_SNAPSHOT};
+    let _s = serial();
+    let attempt = [0x3A; 16];
+    let rig = Rig::new("3a", attempt);
+    let _g = Disarm(attempt);
+    let m = Arc::clone(&rig.methods);
+    let lease = rig.t.snapshot_lease;
+    fp::arm(
+        attempt,
+        Failpoint::AfterData,
+        Action::Continue(Arc::new(move || m.writer.fake().fence_lease(lease))),
+        1,
+    );
+    let r = rig.build().expect("dispatched");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterData), 0);
+
+    // DENY
+    let fenced = nv_stx_errors::bak::BAK_SNAPSHOT_FENCED;
+    assert_eq!(r.status, "BAK_SNAPSHOT_FENCED");
+    assert_eq!(fenced.name(), Some("BAK_SNAPSHOT_FENCED"));
+    rig.nothing_accepted("fenced lease");
+    let proposals = rig.calls(PROPOSE_CHECKPOINT);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].1, Some(fenced));
+    // D-3a: the kernel's abandon, with the code; CP-005's AbandonCheckpoint after it finds the attempt gone
+    assert_eq!(rig.abandons(), ["abandon BAK_SNAPSHOT_FENCED"]);
+    let row = rig.w().checkpoint(rig.t.checkpoint_id).unwrap();
+    assert_eq!(
+        (row.state, row.code.as_str()),
+        (CheckpointState::Abandoned as i32, "BAK_SNAPSHOT_FENCED")
+    );
+    assert!(rig.w().backup_state().unwrap().open.is_none());
+    let cp005 = rig.calls(ABANDON_CHECKPOINT);
+    assert_eq!(cp005.len(), 1);
+    assert_eq!(
+        cp005[0].1,
+        Some(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // never continued: the policy's next build opens nothing and reads no snapshot
+    let reads = rig.calls(READ_SNAPSHOT).len();
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "ERR_CONCEALED_NOT_FOUND");
+    assert_eq!(rig.calls(READ_SNAPSHOT).len(), reads);
+    rig.nothing_accepted("after the fenced attempt");
+
+    // ALLOW: a new ticket at a new barrier on a new lease
+    let t2 = rig.next_ticket(0x3B, 1);
+    assert_ne!(t2.snapshot_lease, rig.t.snapshot_lease);
+    assert!(t2.barrier.barrier_ts > rig.t.barrier.barrier_ts);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "");
+    assert_eq!(rig.accepts(), 1);
+    rig.sealed(t2.checkpoint_id);
+}
+
+/// T6-1 row 4 (SEAM-24 §6.2 "ambiguous acceptance", INV-BAK-04; the owner's ruling D-2 for CP-005's retry). The
+/// kernel commits the acceptance and its answer is dropped (`bak.builder.after_propose`, `DropReply`). ALLOW: CP-005
+/// resends the identical proposal and the kernel answers it from its committed state: the build answers the
+/// acceptance of this checkpoint, whose manifest digest is the one `BackupState.accepted` holds (read as CP-005 would).
+/// DENY: one acceptance and one seal only; nothing abandoned.
+#[test]
+fn t6_4_a_a_dropped_acceptance_answer_is_resolved_by_an_identical_resend_and_accepted_once() {
+    use nv_stx_backup::recovery_family::{ABANDON_CHECKPOINT, PROPOSE_CHECKPOINT};
+    let _s = serial();
+    let attempt = [0x4A; 16];
+    let rig = Rig::new("4a", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(attempt, Failpoint::AfterPropose, Action::DropReply, 1);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterPropose), 0);
+
+    // ALLOW
+    assert_eq!(r.status, "");
+    let acc =
+        <nv_stx_backup::wire::Acceptance as prost::Message>::decode(r.body.as_slice()).unwrap();
+    assert_eq!(
+        (acc.checkpoint_id.as_slice(), acc.seq),
+        (rig.t.checkpoint_id.as_bytes().as_slice(), 1)
+    );
+    let state = rig.w().backup_state().unwrap();
+    assert_eq!(state.accepted.as_ref().map(|a| a.seq), Some(1));
+    assert!(state.open.is_none());
+    assert_eq!(
+        Some(acc.manifest_digest.as_slice()),
+        rig.w().fake().accepted().as_ref().map(<[u8; 32]>::as_slice),
+        "the A-commit's manifest digest"
+    );
+    let proposals = rig.calls(PROPOSE_CHECKPOINT);
+    assert_eq!(proposals.len(), 2, "the proposal and one resend");
+    assert_eq!(proposals[0].0, proposals[1].0, "the resend is identical");
+    assert!(proposals.iter().all(|(_, code)| code.is_none()));
+    assert_eq!(fp::take_dropped(attempt), Some(proposals[0].0.clone()));
+
+    // DENY
+    assert_eq!(rig.accepts(), 1, "accepted once");
+    let seals = rig
+        .w()
+        .answers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == rm::SEAL)
+        .count();
+    assert_eq!(seals, 1, "sealed once");
+    assert!(rig.calls(ABANDON_CHECKPOINT).is_empty());
+    assert!(rig.abandons().is_empty());
+    rig.sealed(rig.t.checkpoint_id);
+}
+
+/// T6-1 row 4, the exhausted case (INV-BAK-04, D-5). Every answer of the proposal and its resends is dropped. DENY: the
+/// build is `ERR_OUTCOME_UNKNOWN`, nothing is abandoned (the kernel committed once), and a proposal of the same
+/// checkpoint with another manifest digest is no replay: it is refused and accepts nothing. ALLOW: CP-005's later replay
+/// of the kept proposal is answered with the kernel's committed acceptance (the stored seal's), accepting nothing more:
+/// acceptance is idempotent by (checkpoint_id, manifest_digest).
+#[test]
+fn t6_4_b_with_every_acceptance_answer_dropped_nothing_is_abandoned_and_a_replay_accepts_nothing_more()
+ {
+    use nv_stx_backup::recovery_family::{ABANDON_CHECKPOINT, PROPOSE_CHECKPOINT};
+    use nv_stx_cp_005_backup::builder::PROPOSE_RESENDS;
+    let _s = serial();
+    let attempt = [0x4B; 16];
+    let rig = Rig::new("4b", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(
+        attempt,
+        Failpoint::AfterPropose,
+        Action::DropReply,
+        1 + PROPOSE_RESENDS,
+    );
+    let r = rig.build().expect("dispatched");
+
+    // DENY
+    assert_eq!(r.status, "ERR_OUTCOME_UNKNOWN");
+    assert_eq!(rig.accepts(), 1, "committed once");
+    assert_eq!(
+        rig.w().backup_state().unwrap().accepted.map(|a| a.seq),
+        Some(1)
+    );
+    let proposals = rig.calls(PROPOSE_CHECKPOINT);
+    assert_eq!(proposals.len(), 1 + PROPOSE_RESENDS as usize);
+    assert!(
+        proposals
+            .iter()
+            .all(|(b, c)| *b == proposals[0].0 && c.is_none())
+    );
+    assert!(
+        rig.calls(ABANDON_CHECKPOINT).is_empty(),
+        "nothing abandoned"
+    );
+    assert!(rig.abandons().is_empty());
+    let kept = fp::take_dropped(attempt).expect("the kept proposal");
+    assert_eq!(kept, proposals[0].0);
+    let mut other =
+        <nv_stx_backup::wire::Proposal as prost::Message>::decode(kept.as_slice()).unwrap();
+    other.manifest.as_mut().unwrap().sha256[0] ^= 1;
+    assert_eq!(
+        rig.methods
+            .handle(PROPOSE_CHECKPOINT, &prost::Message::encode_to_vec(&other)),
+        Err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(rig.accepts(), 1);
+
+    // ALLOW: the replay answers the committed acceptance, the stored seal's body
+    let again = rig.methods.handle(PROPOSE_CHECKPOINT, &kept).unwrap();
+    let w = rig.w();
+    let binding = w.binding.lock().unwrap().clone().unwrap();
+    let seal = w
+        .read_stored(&binding, rm::SEAL)
+        .unwrap()
+        .expect("the seal");
+    let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+    assert_eq!(again, c.body);
+    assert_eq!(rig.accepts(), 1, "the replay accepts nothing more");
+    rig.sealed(rig.t.checkpoint_id);
 }
