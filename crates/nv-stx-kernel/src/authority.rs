@@ -1023,8 +1023,8 @@ pub use accept::{AcceptRefusal, AcceptedDecision};
 mod backup_read;
 #[cfg(feature = "backup-read-mint")]
 pub use backup_read::{
-    ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, backup_repository_root,
-    mint_backup_read_context,
+    ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, ExportReadTarget,
+    backup_export_root, backup_repository_root, mint_backup_read_context, mint_export_read_context,
 };
 
 /// (S4.18 T2-1c-1) The backup write mint: the context storage's recovery host method 0x0219 publishes one repository

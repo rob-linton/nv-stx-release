@@ -20,6 +20,11 @@
 //!    compared byte for byte on the `ObjectKey`: no normalising, no decoding of `/` or `..`, and the root alone is not
 //!    a key under it.
 //!
+//! (S4.18 T5-2; nv-stx5's SEAM-24 ruling (i), nv-stx's kernel conditions) [`mint_export_read_context`] is the import's
+//! sibling: the same steps 1-5 in the same order, its root the export package root `<prefix>/nvstx-exp/v1/<export_id>/`
+//! (SEAM-24 §3.16 L1020, outside every repository root) and its selector `Current`; storage reads only the package's
+//! header and manifest under it, at admission. The repository mint is unchanged byte for byte.
+//!
 //! Every refusal but the stale generation is the concealed `ScopeMismatch`, so a foreign bucket, principal or key reads
 //! like a missing one. The context carries `GetObject` and `AccessClass::Read`, the selector `Current` or a version,
 //! and no endpoint, writer fence, placement pin or range; its deadline is the caller's (the verify DISPATCH's), so the
@@ -35,7 +40,7 @@ use nv_stx_types::context::{
     AccessClass, FencingRef, ObjectTarget, RequestContext, RequestContextParts,
 };
 use nv_stx_types::guard::PolicyGuardKey;
-use nv_stx_types::id::{BucketId, RepositoryId, RequestId};
+use nv_stx_types::id::{BucketId, ExportId, RepositoryId, RequestId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext, PrincipalHome, PrincipalKind};
 use nv_stx_types::scope::NamespaceScope;
@@ -114,6 +119,104 @@ pub fn mint_backup_read_context(
     request_id: RequestId,
     deadline: Deadline,
 ) -> Result<Arc<RequestContext>, DomainError> {
+    let root = backup_repository_root(target.prefix, target.repository);
+    mint_read(
+        live,
+        local,
+        ReadOf {
+            scope: target.scope,
+            bucket: target.bucket,
+            key: target.key,
+            selector: target.selector,
+            root: &root,
+        },
+        principal,
+        accepted,
+        request_id,
+        deadline,
+    )
+}
+
+/// What one import's package read names (S4.18 T5-2; nv-stx5's ruling (i), SEAM-24 §3.16 L1020): the importing
+/// namespace, its Destination's bucket, the key, and the export package root it must lie in. The current version only.
+#[derive(Clone, Debug)]
+pub struct ExportReadTarget<'a> {
+    /// The namespace of the import dispatch's pinned target chain (the destination namespace).
+    pub scope: NamespaceScope,
+    /// This namespace's own Destination's bucket, resolved by name in that namespace.
+    pub bucket: BucketId,
+    /// The full object key: the export root, then the package-relative key.
+    pub key: ObjectKey,
+    /// This namespace's own live Destination profile's key prefix (empty, or without a trailing `/`); never the body's.
+    pub prefix: &'a str,
+    /// The export the operator names, parsed as a canonical typed `ExportId` before this target exists.
+    pub export: ExportId,
+}
+
+/// The export package root `<prefix>/nvstx-exp/v1/<export_id>/` (SEAM-24 §3.16 L1020), outside every repository root;
+/// byte for byte what `nv_stx_backup::export::export_root_in` builds (storage's tests hold the two equal).
+#[must_use]
+pub fn backup_export_root(prefix: &str, export: ExportId) -> String {
+    if prefix.is_empty() {
+        format!("nvstx-exp/v1/{export}/")
+    } else {
+        format!("{prefix}/nvstx-exp/v1/{export}/")
+    }
+}
+
+/// Mints the context of one import's package read (S4.18 T5-2): [`mint_backup_read_context`]'s steps 1-5 in the same
+/// order, with step 5's root the export package root ([`backup_export_root`]) and the selector `Current`.
+///
+/// # Errors
+/// As [`mint_backup_read_context`].
+// SEAM-02 INV-DM-09: authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-21: no context without the kernel's acceptance of this read's decision
+pub fn mint_export_read_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    target: ExportReadTarget<'_>,
+    principal: PrincipalContext,
+    accepted: &AcceptedDecision,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    let root = backup_export_root(target.prefix, target.export);
+    mint_read(
+        live,
+        local,
+        ReadOf {
+            scope: target.scope,
+            bucket: target.bucket,
+            key: target.key,
+            selector: PublicVersionSelector::Current,
+            root: &root,
+        },
+        principal,
+        accepted,
+        request_id,
+        deadline,
+    )
+}
+
+/// One read the two mints check alike: the target and the root its key must lie strictly under.
+struct ReadOf<'a> {
+    scope: NamespaceScope,
+    bucket: BucketId,
+    key: ObjectKey,
+    selector: PublicVersionSelector,
+    root: &'a str,
+}
+
+/// The module docs' steps 1-5 over `target`, then the context.
+fn mint_read(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    target: ReadOf<'_>,
+    principal: PrincipalContext,
+    accepted: &AcceptedDecision,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
     storage_admitted_now(live, local)?;
     let scope = target.scope;
     if !owner_ok(&principal, &scope) {
@@ -164,7 +267,7 @@ pub fn mint_backup_read_context(
         return Err(DomainError::ScopeMismatch);
     }
     // nv-stx (b), SEAM-14 R5: byte-exact prefix on the ObjectKey, in the mint; outside is the concealed not-found
-    let root = backup_repository_root(target.prefix, target.repository);
+    let root = target.root;
     let key = target.key.as_bytes();
     if key.len() <= root.len() || !key.starts_with(root.as_bytes()) {
         return Err(DomainError::ScopeMismatch);
