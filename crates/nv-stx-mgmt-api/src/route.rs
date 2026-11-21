@@ -531,6 +531,80 @@ mod tests {
         ));
     }
 
+    /// S4.18 T4-1c (nv-stx3's SEAM-17 ruling R2 and R7): `POST N/restores` (keyed, a 1024-byte JSON body, audited as
+    /// 149), `GET N/restores/{restore_id}` (a read: no key, no audit) and `POST N/restores/{restore_id}/abort` (keyed, no
+    /// body, audited as 150) are CP-005's (`backup`), at cluster authority only; each binds its own inner metadata
+    /// operation and the others' are refused inside it.
+    #[test]
+    fn the_restores_rows_are_cluster_backup_dispatches() {
+        use crate::discovery::ProviderRole;
+        use crate::dispatch::{
+            OPERATION_BACKUP_OPEN, OPERATION_BACKUPS_CREATE, OPERATION_RESTORE_ABORT,
+            OPERATION_RESTORE_CREATE, OPERATION_RESTORE_GET, OPERATION_RESTORES_ABORT,
+            OPERATION_RESTORES_CREATE, OPERATION_RESTORES_GET, RESTORE_CREATE_MAX_BODY_BYTES,
+            inner_operation_allowed as ok,
+        };
+        let ns = "ns_01h00000000000000000000000";
+        let rd = "rd_01h00000000000000000000000";
+        let create_path = format!("/v1/namespaces/{ns}/restores");
+        let (c, ps) = resolve("POST", &create_path).unwrap();
+        assert_eq!(c.operation.0, OPERATION_RESTORES_CREATE);
+        assert_eq!(ps, vec![("namespace_id", ns)]);
+        let get_path = format!("/v1/namespaces/{ns}/restores/{rd}");
+        let (g, ps) = resolve("GET", &get_path).unwrap();
+        assert_eq!(g.operation.0, OPERATION_RESTORES_GET);
+        assert_eq!(ps, vec![("namespace_id", ns), ("restore_id", rd)]);
+        let abort_path = format!("/v1/namespaces/{ns}/restores/{rd}/abort");
+        let (a, ps) = resolve("POST", &abort_path).unwrap();
+        assert_eq!(a.operation.0, OPERATION_RESTORES_ABORT);
+        assert_eq!(ps, vec![("namespace_id", ns), ("restore_id", rd)]);
+        for r in [c, g, a] {
+            assert_eq!(
+                r.class,
+                RouteClass::ProductDispatch {
+                    role: ProviderRole::Backup
+                }
+            );
+            assert_eq!(
+                r.authorities,
+                AuthoritySet {
+                    node: false,
+                    cluster: true
+                }
+            );
+            assert_eq!(r.revision, RevisionRule::None);
+        }
+        assert_eq!(c.idempotency, IdempotencyRule::Required);
+        assert_eq!(c.audit_code, Some(149));
+        assert_eq!(
+            c.body,
+            BodyKind::Json {
+                max_bytes: u32::try_from(RESTORE_CREATE_MAX_BODY_BYTES).unwrap()
+            }
+        );
+        assert_eq!(g.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(g.audit_code, None);
+        assert_eq!(g.body, BodyKind::None);
+        assert_eq!(a.idempotency, IdempotencyRule::Required);
+        assert_eq!(a.audit_code, Some(150));
+        assert_eq!(a.body, BodyKind::None);
+        assert!(resolve("DELETE", &format!("/v1/namespaces/{ns}/restores/{rd}")).is_none());
+        // ALLOW: each route's own inner operation
+        assert!(ok(OPERATION_RESTORES_CREATE, OPERATION_RESTORE_CREATE));
+        assert!(ok(OPERATION_RESTORES_GET, OPERATION_RESTORE_GET));
+        assert!(ok(OPERATION_RESTORES_ABORT, OPERATION_RESTORE_ABORT));
+        // DENY: another route's inner operation, and a bound inner operation outside its route
+        assert!(!ok(OPERATION_RESTORES_CREATE, OPERATION_RESTORE_ABORT));
+        assert!(!ok(OPERATION_RESTORES_GET, OPERATION_RESTORE_CREATE));
+        assert!(!ok(OPERATION_RESTORES_ABORT, OPERATION_RESTORE_GET));
+        assert!(!ok(OPERATION_RESTORES_CREATE, OPERATION_BACKUP_OPEN));
+        assert!(!ok(OPERATION_BACKUPS_CREATE, OPERATION_RESTORE_CREATE));
+        assert!(!ok(
+            "namespaces.backup_policies.create",
+            OPERATION_RESTORE_ABORT
+        ));
+    }
+
     /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
     /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
     /// audit code 99 (95-98 are taken or reserved on main and in #2458), and its operation is the one the agent lists `repository.get` under.

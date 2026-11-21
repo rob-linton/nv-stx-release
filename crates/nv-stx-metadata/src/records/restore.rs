@@ -1,0 +1,328 @@
+//! SEAM-03 §3.6 / SEAM-24 §3.14.2 (S4.18 T4-1b): the BackupRecord `0xB0` kind `0x06` RestoreRecord body v1
+//! (`schema_id` 0x034F) keyed `(kind 0x06, restore_id)`, and kind `0x0D` RestoreHead (0x0350) keyed `(kind 0x0D, id =
+//! the namespace's own NamespaceId)`; pilot allocations in MD's `0x03xx` range (the SEAM-24/SEAM-03 owner nv-stx5's
+//! ruling R4 of 21 November 2026, both checked free against main and every open `origin/PR/*` branch), the hand-written
+//! prost mirror of `schemas/records/md/restore.v1.proto`.
+//!
+//! The T4-1 subset: a record is stored `Planned`, `Failed` or `Aborted` only. `Planning` is never durable (planning
+//! writes the record already `Planned` or `Failed` in one transaction, ruling R8), and the later states arrive with
+//! their slices. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does
+//! not run rather than store a value nobody enforces. The tenant and namespace are the value header's (INV-MD-05). Only
+//! CP-019's restore create and abort transactions write either row (`ScopePurpose::RestoreAdmin`).
+
+use super::backup_state::MAX_CODE_LEN;
+use super::publication::{Body, bad, id};
+use crate::error::MdCodecError;
+
+/// `schema_id` of [`RestoreRecord`] (pilot allocation).
+pub const RESTORE_RECORD_SCHEMA_ID: u16 = 0x034F;
+/// `schema_id` of [`RestoreHead`] (pilot allocation).
+pub const RESTORE_HEAD_SCHEMA_ID: u16 = 0x0350;
+/// `schema_version` of both bodies.
+pub const RESTORE_SCHEMA_VERSION: u16 = 1;
+
+/// Selector kind `Latest`.
+pub const SELECTOR_LATEST: u32 = 1;
+/// Selector kind `Seq`.
+pub const SELECTOR_SEQ: u32 = 2;
+/// Target mode `Replace` (`nv_stx_backup::restore::TargetMode::code`).
+pub const TARGET_REPLACE: u32 = 1;
+/// Target mode `Rollback`.
+pub const TARGET_ROLLBACK: u32 = 2;
+/// Scope `Namespace` (bucket scope reserved, SEAM-24 OD-BAK-08).
+pub const SCOPE_NAMESPACE: u32 = 1;
+/// The longest trust anchor (DER SubjectPublicKeyInfo) a record stores.
+pub const MAX_ANCHOR_LEN: usize = 2048;
+/// The most entries of each dependency list.
+pub const MAX_DEPENDENCIES: usize = 64;
+/// The longest dependency entry.
+pub const MAX_DEPENDENCY_LEN: usize = 128;
+
+/// A restore's state (SEAM-24 §3.14.2, in the diagram's order). 0 is invalid. v1 stores `Planned`, `Failed` and
+/// `Aborted` only ([`RestoreRecordState::stored_in_v1`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RestoreRecordState {
+    Unspecified = 0,
+    Planning = 1,
+    Planned = 2,
+    Validated = 3,
+    Staging = 4,
+    Staged = 5,
+    Verified = 6,
+    Promoting = 7,
+    Completed = 8,
+    Failed = 9,
+    Aborted = 10,
+}
+
+impl RestoreRecordState {
+    /// Whether v1 stores this state.
+    #[must_use]
+    pub const fn stored_in_v1(self) -> bool {
+        matches!(self, Self::Planned | Self::Failed | Self::Aborted)
+    }
+
+    /// Whether the restore is over (`Completed`, `Failed`, `Aborted`): it no longer holds the namespace's open slot.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        // SEAM-24 INV-BAK-12: a non-terminal restore holds the namespace's one open-restore slot
+        matches!(self, Self::Completed | Self::Failed | Self::Aborted)
+    }
+}
+
+/// SEAM-24 §3.14.2 `source.selector`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RestoreSelectorBody {
+    /// [`SELECTOR_LATEST`] or [`SELECTOR_SEQ`].
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// ≥ 1 exactly when `kind` is [`SELECTOR_SEQ`], else 0.
+    #[prost(uint64, tag = "2")]
+    pub requested_seq: u64,
+}
+
+/// SEAM-24 §3.14.2 `dependencies`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RestoreDependenciesBody {
+    #[prost(string, repeated, tag = "1")]
+    pub missing_plugins: Vec<String>,
+    #[prost(string, repeated, tag = "2")]
+    pub missing_keys: Vec<String>,
+    #[prost(string, repeated, tag = "3")]
+    pub unsupported_schemas: Vec<String>,
+}
+
+/// RestoreRecord v1 (`0x034F`), family `0xB0` kind `0x06`, keyed `(kind 0x06, restore_id)`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RestoreRecord {
+    /// `RestoreId` (`rd`), 16 B, kernel-issued; equal to the key's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// Empty in v1.
+    #[prost(bytes = "vec", tag = "2")]
+    pub operation_id: Vec<u8>,
+    /// The BackupPolicy the request names, 16 B.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The policy's Destination, 16 B.
+    #[prost(bytes = "vec", tag = "4")]
+    pub dest_id: Vec<u8>,
+    /// The policy's `RepositoryId`, 16 B.
+    #[prost(bytes = "vec", tag = "5")]
+    pub repository_id: Vec<u8>,
+    /// Required.
+    #[prost(message, optional, tag = "6")]
+    pub selector: Option<RestoreSelectorBody>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "7")]
+    pub resolved_seq: u64,
+    /// `false` only (OD-BAK-11 default).
+    #[prost(bool, tag = "8")]
+    pub allow_unsealed: bool,
+    /// [`TARGET_REPLACE`] or [`TARGET_ROLLBACK`].
+    #[prost(uint32, tag = "9")]
+    pub target_mode: u32,
+    /// [`SCOPE_NAMESPACE`].
+    #[prost(uint32, tag = "10")]
+    pub scope: u32,
+    /// The operator's trust anchor, DER SubjectPublicKeyInfo, 1..=[`MAX_ANCHOR_LEN`] B.
+    #[prost(bytes = "vec", tag = "11")]
+    pub trust_anchor_spki: Vec<u8>,
+    /// SHA-256 of `trust_anchor_spki`, 32 B (the caller's provider computes it; MD has no crypto).
+    #[prost(bytes = "vec", tag = "12")]
+    pub trust_anchor_sha256: Vec<u8>,
+    /// `CheckpointId`, 16 B: required when `Planned`, empty or 16 B otherwise.
+    #[prost(bytes = "vec", tag = "13")]
+    pub checkpoint_id: Vec<u8>,
+    /// The acceptance's manifest commitment, 32 B: required when `Planned`, empty or 32 B otherwise.
+    #[prost(bytes = "vec", tag = "14")]
+    pub manifest_digest: Vec<u8>,
+    /// `== resolved_seq` when `Planned` (a `Full`).
+    #[prost(uint64, tag = "15")]
+    pub base_seq: u64,
+    /// 32 B: required when `Planned`, empty or 32 B otherwise.
+    #[prost(bytes = "vec", tag = "16")]
+    pub plan_digest: Vec<u8>,
+    /// 0 in v1.
+    #[prost(uint64, tag = "17")]
+    pub stage_generation: u64,
+    #[prost(enumeration = "RestoreRecordState", tag = "18")]
+    pub state: i32,
+    /// A SEAM-20 code name exactly when `Failed`.
+    #[prost(string, tag = "19")]
+    pub failure_code: String,
+    /// Required (may be empty).
+    #[prost(message, optional, tag = "20")]
+    pub dependencies: Option<RestoreDependenciesBody>,
+    /// The caller's `PrincipalId`, 16 B.
+    #[prost(bytes = "vec", tag = "21")]
+    pub requested_by: Vec<u8>,
+}
+
+/// RestoreHead v1 (`0x0350`), family `0xB0` kind `0x0D`, keyed `(kind 0x0D, id = the namespace's own NamespaceId)`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RestoreHead {
+    /// The `RestoreId` of the namespace's non-terminal restore, 16 B; `None` when none is open.
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub open: Option<Vec<u8>>,
+}
+
+/// Whether `code` has the SEAM-20 code-name shape `[A-Z][A-Z0-9_]{0,63}`.
+fn code_shape(code: &str) -> bool {
+    let b = code.as_bytes();
+    b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.len() <= MAX_CODE_LEN
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// Empty, or exactly `len` bytes.
+fn empty_or(b: &[u8], len: usize, what: &'static str) -> Result<(), MdCodecError> {
+    if b.is_empty() || b.len() == len {
+        Ok(())
+    } else {
+        Err(bad(what))
+    }
+}
+
+impl RestoreSelectorBody {
+    fn check(&self) -> Result<(), MdCodecError> {
+        let ok = match self.kind {
+            SELECTOR_LATEST => self.requested_seq == 0,
+            SELECTOR_SEQ => self.requested_seq >= 1,
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(bad("restore selector is not Latest or Seq(n >= 1)"))
+        }
+    }
+}
+
+impl RestoreDependenciesBody {
+    fn check(&self) -> Result<(), MdCodecError> {
+        for list in [
+            &self.missing_plugins,
+            &self.missing_keys,
+            &self.unsupported_schemas,
+        ] {
+            if list.len() > MAX_DEPENDENCIES
+                || list
+                    .iter()
+                    .any(|e| e.is_empty() || e.len() > MAX_DEPENDENCY_LEN)
+            {
+                return Err(bad("restore dependencies exceed their bounds"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Body for RestoreRecord {
+    const SCHEMA_ID: u16 = RESTORE_RECORD_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.restore_id, "restore_id is not a 16-byte non-zero id")?;
+        id(
+            &self.policy_id,
+            "restore policy_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.dest_id,
+            "restore dest_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.repository_id,
+            "restore repository_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.requested_by,
+            "restore requested_by is not a 16-byte non-zero id",
+        )?;
+        if !self.operation_id.is_empty() {
+            return Err(bad("restore operation_id is not empty (v1)"));
+        }
+        self.selector
+            .as_ref()
+            .ok_or_else(|| bad("restore selector absent"))?
+            .check()?;
+        self.dependencies
+            .as_ref()
+            .ok_or_else(|| bad("restore dependencies absent"))?
+            .check()?;
+        if self.resolved_seq == 0 {
+            return Err(bad("restore resolved_seq is 0"));
+        }
+        // SEAM-24 INV-BAK-24 OD-BAK-11: only a sealed checkpoint is restored in v1
+        if self.allow_unsealed {
+            return Err(bad(
+                "restore allow_unsealed is true (v1 restores sealed only)",
+            ));
+        }
+        if !matches!(self.target_mode, TARGET_REPLACE | TARGET_ROLLBACK)
+            || self.scope != SCOPE_NAMESPACE
+        {
+            return Err(bad("restore target_mode or scope unknown"));
+        }
+        if self.trust_anchor_spki.is_empty() || self.trust_anchor_spki.len() > MAX_ANCHOR_LEN {
+            return Err(bad("restore trust_anchor_spki is empty or too long"));
+        }
+        if self.trust_anchor_sha256.len() != 32 {
+            return Err(bad("restore trust_anchor_sha256 is not 32 bytes"));
+        }
+        if self.stage_generation != 0 {
+            return Err(bad("restore stage_generation is not 0 (v1)"));
+        }
+        let state = RestoreRecordState::try_from(self.state)
+            .ok()
+            .filter(|s| s.stored_in_v1())
+            .ok_or_else(|| bad("restore state is not Planned, Failed or Aborted (v1)"))?;
+        empty_or(
+            &self.checkpoint_id,
+            16,
+            "restore checkpoint_id is not 16 bytes",
+        )?;
+        if !self.checkpoint_id.is_empty() {
+            id(&self.checkpoint_id, "restore checkpoint_id is all zero")?;
+        }
+        empty_or(
+            &self.manifest_digest,
+            32,
+            "restore manifest_digest is not 32 bytes",
+        )?;
+        empty_or(&self.plan_digest, 32, "restore plan_digest is not 32 bytes")?;
+        // SEAM-24 INV-BAK-07: a planned restore names the one sealed Full checkpoint its plan digest binds
+        if state == RestoreRecordState::Planned
+            && (self.checkpoint_id.is_empty()
+                || self.manifest_digest.is_empty()
+                || self.plan_digest.is_empty()
+                || self.base_seq != self.resolved_seq)
+        {
+            return Err(bad(
+                "a Planned restore lacks its checkpoint, manifest digest, plan digest or Full base",
+            ));
+        }
+        let failed = state == RestoreRecordState::Failed;
+        if failed != !self.failure_code.is_empty() || (failed && !code_shape(&self.failure_code)) {
+            return Err(bad(
+                "restore failure_code is not a code name exactly when Failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Body for RestoreHead {
+    const SCHEMA_ID: u16 = RESTORE_HEAD_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        if let Some(open) = &self.open {
+            id(open, "restore head open is not a 16-byte non-zero id")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod tests;

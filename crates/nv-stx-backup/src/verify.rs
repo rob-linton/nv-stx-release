@@ -246,6 +246,38 @@ pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> Str
     )
 }
 
+/// The key of the repository descriptor (`NXBK` kind 1) under the repository root (SEAM-24 §3.10.1).
+pub const DESCRIPTOR_KEY: &str = "repository";
+
+/// The [`crate::wire::RepositoryDescriptor`] a kind-1 container of header `h` carries in `body`, when the body is its
+/// one canonical protobuf form, names the header's own tenant, namespace and repository, and this codec's `NXBK` major.
+///
+/// # Errors
+/// `ForeignScope` for a body naming another tenant, namespace or repository than the header; `Object(Container(
+/// BodyMismatch))` for a header of another kind, a body that is not one canonical descriptor, or another major.
+pub fn descriptor_body(
+    h: &container::ContainerHeader,
+    body: &[u8],
+) -> Result<crate::wire::RepositoryDescriptor, ObjectRefused> {
+    use prost::Message as _;
+    let mismatch = ObjectRefused::Object(Refused::Container(ContainerError::BodyMismatch));
+    if h.kind != ObjectKind::Repository {
+        return Err(mismatch);
+    }
+    let d = crate::wire::RepositoryDescriptor::decode(body).map_err(|_| mismatch.clone())?;
+    if d.encode_to_vec() != body || d.format_major != u32::from(container::FORMAT_MAJOR) {
+        return Err(mismatch);
+    }
+    // SEAM-24 INV-BAK-07: the descriptor binds the one repository of one namespace its header names
+    if d.tenant.as_slice() != h.tenant.as_bytes().as_slice()
+        || d.namespace.as_slice() != h.namespace.as_bytes().as_slice()
+        || d.repository.as_slice() != h.subject.as_bytes().as_slice()
+    {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    Ok(d)
+}
+
 /// (S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17 November 2026) The key of envelope part `part` of `checkpoint` at
 /// `seq`: `env/<seq:016x>/<ck:032x>/<part:08x>.ev`, in the attempt's prefix.
 #[must_use]
@@ -417,19 +449,30 @@ pub fn verify_sealed_manifest(
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
 ) {
-    let checked = repository_object(key, bytes, scope, anchor, crypto).and_then(|(v, m)| {
-        let m = m.ok_or(ObjectRefused::KindMismatch)?;
-        let sha = |b: &[u8]| crypto.sha256(b);
-        // SEAM-24 INV-BAK-07: the manifest of the accepted attempt and no other (S4.18 T2-1d review HIGH)
-        if m.checkpoint_id.as_slice() != sealed.checkpoint.as_bytes().as_slice()
-            || crate::manifest::commitment(&crate::manifest::strip(&m), &sha)
-                != sealed.manifest_digest
-        {
-            return Err(ObjectRefused::NotSealed);
-        }
-        Ok(v)
-    });
+    let checked = sealed_manifest(key, bytes, scope, sealed, anchor, crypto).map(|(v, _)| v);
     tally(report, key, checked);
+}
+
+/// The checks of [`verify_sealed_manifest`], handing back the verified manifest body (the restore planner,
+/// [`crate::restore::check_plan`], reads its fields).
+pub(crate) fn sealed_manifest(
+    key: &str,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    sealed: &Sealed,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<(Verified, crate::wire::Manifest), ObjectRefused> {
+    let (v, m) = repository_object(key, bytes, scope, anchor, crypto)?;
+    let m = m.ok_or(ObjectRefused::KindMismatch)?;
+    let sha = |b: &[u8]| crypto.sha256(b);
+    // SEAM-24 INV-BAK-07: the manifest of the accepted attempt and no other (S4.18 T2-1d review HIGH)
+    if m.checkpoint_id.as_slice() != sealed.checkpoint.as_bytes().as_slice()
+        || crate::manifest::commitment(&crate::manifest::strip(&m), &sha) != sealed.manifest_digest
+    {
+        return Err(ObjectRefused::NotSealed);
+    }
+    Ok((v, m))
 }
 
 /// Adds one object's outcome to `report`.
@@ -450,7 +493,7 @@ fn tally(report: &mut RepositoryReport, key: &str, checked: Result<Verified, Obj
 }
 
 /// The checks of [`verify_repository_object`]; a manifest comes back with its decoded body.
-fn repository_object(
+pub(crate) fn repository_object(
     key: &str,
     bytes: &[u8],
     scope: &RepositoryScope,
@@ -469,6 +512,11 @@ fn repository_object(
     // SEAM-24 INV-BAK-07: one namespace per repository; an object of another scope is never part of it
     if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
         return Err(ObjectRefused::ForeignScope);
+    }
+    // SEAM-24 INV-BAK-07: (S4.18) a signed descriptor, as the storage kernel writes it, binds the same scope in its
+    // signed body; trailer bit 1 stays optional on kind 1 (container rules), so an unsigned one is not decoded here
+    if kind == ObjectKind::Repository && v.signed {
+        descriptor_body(&c.header, &c.body)?;
     }
     if kind != ObjectKind::Manifest {
         return Ok((v, None));
@@ -498,12 +546,7 @@ pub fn verify_seal(
     crypto: &dyn TrailerCrypto,
 ) -> Option<Sealed> {
     report.objects = report.objects.saturating_add(1);
-    let refused = match key_kind(key) {
-        Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
-        Some(_) => Err(ObjectRefused::KindMismatch),
-        None => Err(ObjectRefused::UnknownKey),
-    };
-    match refused {
+    match seal(key, bytes, anchor, crypto) {
         Ok(sealed) => {
             report.verified = report.verified.saturating_add(1);
             report.signed = report.signed.saturating_add(1);
@@ -513,6 +556,20 @@ pub fn verify_seal(
             report.refused.push((key.to_owned(), r));
             None
         }
+    }
+}
+
+/// The checks of [`verify_seal`] as a result: what the seal under `key` accepted, or why it was refused.
+pub(crate) fn seal(
+    key: &str,
+    bytes: &[u8],
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<Sealed, ObjectRefused> {
+    match key_kind(key) {
+        Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
+        Some(_) => Err(ObjectRefused::KindMismatch),
+        None => Err(ObjectRefused::UnknownKey),
     }
 }
 

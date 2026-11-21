@@ -3,10 +3,11 @@
 //
 // What this proves: the shim's control flow and status contract over the DOCA glue (SEAM-10 §3.8-§3.10: one
 // completion per accepted task, QUIESCED only with proof, pinned memory never released early, fence without proof is
-// FENCE_UNPROVEN, teardown never fails open). What it does not prove: anything about DOCA's arithmetic, matrix layout
-// or recover rule (the fake computes with codec::, under the shim's own assumptions), or about the real device's
-// fence behaviour. Results are SIMULATED. Every negative case is paired with a positive one on the same path; a run
-// with zero cases exits 2 (NO DATA).
+// FENCE_UNPROVEN, teardown never fails open), and that the raw EC matrix goes to DOCA in the byte order the card showed
+// (test_matrix_layout; the fake reads it as card row 50s09-r2 observed). What it does not prove: anything about DOCA's
+// arithmetic or recover rule (the fake computes with codec::, under the shim's own assumptions), or about the real
+// device's fence behaviour. Results are SIMULATED. Every negative case is paired with a positive one on the same
+// path; a run with zero cases exits 2 (NO DATA).
 //
 // One context per process (msg::kOneContextPerProcess): every case shares one context and one device; the cases that
 // quarantine memory on purpose run last, on regions of their own, and those regions are never freed.
@@ -217,6 +218,46 @@ void test_encode_decode() {
   CHECK(T.region_deregister(s.r, nullptr) == NVSTX_OK);
   CHECK(T.region_deregister(w.r, nullptr) == NVSTX_OK);
   CHECK(fake_doca::live_mmaps() == 0);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
+// ---------------------------------------------------------------- the raw matrix byte order (card row 50s09-r2)
+// DOCA 3.5.0098 reads the raw coding matrix column-major by data (card row 50s09-r2, 21 November 2026, EC VERDICT
+// TRANSPOSED). The oracle is codec::ec_parity_coef itself, not doca_ec::raw_parity_matrix (which the backend calls):
+// the bytes handed to doca_ec_matrix_create_from_raw must be P[r][c] at c * m + r, and for m >= 2 that order differs
+// from the row-major one, so the old layout fails here, and the fake (which reads the bytes the same way) then turns
+// them into codec::ec_encode's parity.
+void test_matrix_layout() {
+  nvstx_handle_t eng = open_engine();
+  const uint32_t shapes[][2] = {{4, 2}, {8, 3}};
+  for (const auto &sh : shapes) {
+    const uint32_t k = sh[0], m = sh[1];
+    static Stripe s;
+    s.init(k, 3 + k);
+    nvstx_handle_t task{};
+    nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, s.blk, k, s.blk + k, m, static_cast<uint16_t>(k),
+                          static_cast<uint16_t>(m));
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+    std::vector<nvstx_completion_t> c = poll_all(eng);
+    CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == m * B);
+    const std::vector<uint8_t> &raw = fake_doca::last_raw_matrix();
+    const bool sized = raw.size() == static_cast<size_t>(k) * m;
+    CHECK(sized);
+    bool column_major = sized, row_major = sized;
+    for (uint32_t r = 0; sized && r < m; ++r)
+      for (uint32_t col = 0; col < k; ++col) {
+        const uint8_t want = nvstx::codec::ec_parity_coef(k, r, col);
+        column_major = column_major && raw[col * m + r] == want;
+        row_major = row_major && raw[r * k + col] == want;
+      }
+    CHECK(column_major);
+    CHECK(!row_major);  // paired: at m >= 2 the two orders differ, so this case tells them apart
+    uint8_t want[8 * B];
+    expected_parity(s, k, m, want);
+    CHECK(std::memcmp(s.mem + k * B, want, m * B) == 0);
+    CHECK(T.region_deregister(s.r, nullptr) == NVSTX_OK);
+  }
+  CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
   CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
@@ -673,6 +714,7 @@ int main() {
   if (g_failures == 0) {
     test_discovery();
     test_encode_decode();
+    test_matrix_layout();
     test_recover_refusals();
     test_submit_failures();
     test_delayed_and_batched();
