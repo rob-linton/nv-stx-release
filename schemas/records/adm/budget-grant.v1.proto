@@ -1,0 +1,57 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.8.1 record body of one budget grant or envelope (S4.19, WP-D3-19 task 3, BudgetGrant issuance): SEAM-03
+// BudgetGrant `0x0A` (infrastructure domain), keyed `(tenant_id:id128, grant_kind:u8, namespace_id:id128|zero,
+// user_id:id128|zero)`, `schema_id` 0x1505 (a pilot allocation in SEAM-21's 0x15xx range), `schema_version` 1. The
+// SEAM-03 §3.6.11 row and the key-layout `schemas` entry are owed in the daily docs PR.
+//
+// The Rust mirror is `nv-stx-metadata::records::budget_grant::BudgetGrant` (hand-written; shape checks only, OD-MD-25).
+// CP-019 writes it under a BudgetGrantAdmin scope (§3.8.2 two-step: issue writes it Issued, accept moves it to Accepted
+// by compare-and-set); nv-stx-admission decodes the amounts.
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - grant_id: SEAM-02 GrantId (0x00B1, prefix qg), 16 bytes, not all zero. The fence is never part of it.
+// - grant_kind: 0x01 NamespaceGrant, 0x02 PrincipalNamespaceGrant or 0x03 TenantEnvelope in this release (0x00 and 0x04
+//   have no writer yet and are refused); tenant_id is non-zero; namespace_id is non-zero exactly for 0x01 and 0x02 and
+//   all zero for 0x03; user_id is non-zero exactly for 0x02. All four equal the key's.
+// - amounts / pending: dimension strictly ascending in 1..=0xFFFF, at most 64; amount is the SEAM-21 §3.5 LimitValue
+//   record form (as a limits document's ceiling); a grant (0x01, 0x02) is never Disabled (tag 1), an envelope may be.
+//   pending is empty unless state is Reclaiming (3).
+// - guaranteed: envelopes and namespace grants only; dimension strictly ascending, bytes > 0.
+// - burst (a BurstPolicy record form or empty), allowed_classes (at most 16) and service_class: envelope only; a grant
+//   carries them empty / 0. This slice writes them empty.
+// - grant_generation >= 1, fence >= 1, state 1 Issued, 2 Accepted, 3 Reclaiming, 4 Reclaimed.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+message GrantAmount {
+  uint32 dimension = 1;  // SEAM-21 DimensionCode
+  bytes amount = 2;      // LimitValue record form
+}
+
+message GrantGuarantee {
+  uint32 dimension = 1;
+  uint64 bytes = 2;      // > 0
+}
+
+message BudgetGrant {
+  bytes grant_id = 1;                     // GrantId 0x00B1
+  uint32 grant_kind = 2;                  // 0x01, 0x02, 0x03
+  bytes tenant_id = 3;                    // TenantId
+  bytes namespace_id = 4;                 // NamespaceId or 16 zero bytes
+  bytes user_id = 5;                      // PrincipalId or 16 zero bytes
+  repeated GrantAmount amounts = 6;       // dimension strictly ascending
+  repeated GrantGuarantee guaranteed = 7; // envelopes and namespace grants only
+  bytes burst = 8;                        // envelope only; BurstPolicy record form or empty
+  repeated uint32 allowed_classes = 9;    // envelope only
+  uint32 service_class = 10;              // envelope only; 0 = none
+  uint64 grant_generation = 11;           // >= 1
+  uint64 fence = 12;                      // >= 1
+  uint32 state = 13;                      // 1 Issued, 2 Accepted, 3 Reclaiming, 4 Reclaimed
+  repeated GrantAmount pending = 14;      // Reclaiming only
+  uint64 source_generation = 15;          // LimitsGeneration applied
+  uint64 issued_tso_ms = 16;
+  uint64 accepted_tso_ms = 17;
+}

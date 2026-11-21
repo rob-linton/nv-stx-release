@@ -9,6 +9,7 @@
 
 /// OQ-D0-17 (B) slice 1: the quorum verdict on restarting one PD member or TiKV store (§3.15, one-member case).
 pub mod meta_quorum;
+pub mod meta_roll;
 pub mod placement;
 pub mod rack_pool;
 pub mod report;

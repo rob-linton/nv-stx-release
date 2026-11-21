@@ -4,7 +4,10 @@
 //!
 //! * **TLS.** SEAM-12 `tls.service` (`nv_stx_net::tls::service_server_config`: TLS 1.3 only, the service groups, no
 //!   0-RTT, ALPN `http/1.1` required), the lb's own `svc` leaf as the server certificate, and [`verify`]'s client
-//!   verifier: only a SEAM-13 `frontend` certificate chained to the trust bundle's `frontend` plane.
+//!   verifier: only a SEAM-13 `frontend` certificate chained to the trust bundle's `frontend` plane whose qualifier is
+//!   this lb's ingress group.
+//! * **Sources.** (slice 7) Only TCP from `[readiness] allowed_sources` ([`sources`]); any other source is reset at
+//!   accept, before the pre-auth gate and the TLS acceptor.
 //! * **Evaluation.** nv-stx-net's [`Evaluator`] every [`EVALUATION_PERIOD_MS`] over [`LbInputs`]; probes are answered
 //!   from the cached report, never evaluated at probe time (INV-NET-10).
 //! * **Requests.** One HTTP/1.1 request per connection: `GET /readiness/v1/pools/{pool}` is 200, 404 or 503 with the
@@ -15,16 +18,23 @@
 //! `not_assigned` (INV-NET-11); the service decision missing or past its `not_after` is `authority_invalid` or
 //! `admission_expired`, and an unsynchronised kernel clock `clock_untrusted` (each fail closed); a storage session down
 //! (`STATUS=` degraded) is `metadata_unreachable` (transient); a stop is `draining` (404). Transport capacity and RDMA
-//! have no source yet and read as available. The pool and member come from the configuration until the agent's frontend
-//! reconciler delivers the ingress-group record.
+//! have no source yet and read as available. The pool, the member and the ingress group come from the configuration until
+//! the agent's frontend reconciler delivers the ingress-group record.
+//!
+//! Drain (slice 8, WP-D4-08 task 3). On a stop the cached report is re-evaluated at once ([`Signals::drain`]) and
+//! [`drain_window`] keeps this listener and `lb.s3` open until every frontend source that probed in the last
+//! `[readiness] drain_s` has been answered non-200 since the stop and no `lb.s3` connection is open, never past
+//! `drain_s`; a second stop signal ends it at once.
 
 use core::convert::Infallible;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use nv_stx_net::bind::{BindPlan, plan_bind};
+use nv_stx_net::egress::IpNet;
 use nv_stx_net::plane::NodeNetworkConfig;
 use nv_stx_net::readiness::{
     EVALUATION_PERIOD_MS, Evaluator, OpaquePoolRef, ReadinessInputs, ReadinessReport,
@@ -45,6 +55,7 @@ use crate::config::{LB_READINESS, LbConfigError, ReadinessConfig, field};
 use crate::serve::gate::{ConnPermit, Gate, Limits};
 use crate::serve::respond::{Head, HeadSource, read_head};
 
+pub(crate) mod sources;
 pub(crate) mod verify;
 
 /// The listener's registry name (SEAM-12 §3.3 0x0012).
@@ -55,6 +66,10 @@ pub(crate) const HTTP_ALPN: &[&[u8]] = &[b"http/1.1"];
 const HEAD_CAP: usize = 4 * 1024;
 /// SEAM-12 §3.2: the effective-config schema of a `NodeNetworkConfig`.
 const NODE_NETWORK_SCHEMA: u16 = 1;
+/// The most probe sources remembered for the drain window (slice 8); past it the longest-silent one is forgotten.
+/// `lb.readiness` answers verified `frontend` certificates only, and a group has at most 16 frontends
+/// (`nv_stx_net::ingress::MAX_FRONTENDS`).
+const MAX_PROBE_SOURCES: usize = 64;
 
 /// SEAM-12 §3.3 row 0x0012 `lb.readiness`, from nv-stx-net's generated `LISTENERS` table; `None` only if the
 /// registry lost the row.
@@ -110,6 +125,17 @@ pub(crate) struct Signals {
     not_after_ms: AtomicU64,
     leaf: RwLock<Option<Arc<CertifiedKey>>>,
     changed: Notify,
+    /// Slice 8: each probe source's last answer and whether one since the stop was not 200.
+    sources: Mutex<HashMap<IpAddr, Answered>>,
+    answered: Notify,
+}
+
+/// A probe source's last answer (slice 8).
+#[derive(Clone, Copy, Debug)]
+struct Answered {
+    at: Instant,
+    /// Answered non-200 (404 `draining`, or a fail-closed 503) since the stop.
+    told: bool,
 }
 
 impl core::fmt::Debug for Signals {
@@ -132,6 +158,53 @@ impl Signals {
     pub(crate) fn drain(&self) {
         self.draining.store(true, Ordering::Release);
         self.changed.notify_one();
+    }
+
+    /// Slice 8: a probe from `source` was answered `status`. Remembered for the drain window: a non-200 answer once the
+    /// lb is draining tells that frontend of the drain.
+    pub(crate) fn answered(&self, source: IpAddr, status: u16) {
+        let source = source.to_canonical();
+        let told = status != 200 && self.draining.load(Ordering::Acquire);
+        let at = Instant::now();
+        {
+            let mut m = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+            if !m.contains_key(&source) && m.len() >= MAX_PROBE_SOURCES {
+                let oldest = m.iter().min_by_key(|(_, a)| a.at).map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    m.remove(&k);
+                }
+            }
+            let e = m.entry(source).or_insert(Answered { at, told });
+            e.at = at;
+            e.told |= told;
+        }
+        self.answered.notify_waiters();
+    }
+
+    /// Slice 8: the sources answered at or after `since - lookback` that have not been answered non-200 since the
+    /// stop (each is a frontend that may not yet know of the drain).
+    fn untold(&self, since: Instant, lookback: Duration) -> usize {
+        let from = since.checked_sub(lookback).unwrap_or(since);
+        self.sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|a| a.at >= from && !a.told)
+            .count()
+    }
+
+    /// Slice 8: resolves once [`untold`](Self::untold) is 0.
+    async fn told(&self, since: Instant, lookback: Duration) {
+        loop {
+            let answered = self.answered.notified();
+            tokio::pin!(answered);
+            // registered before the table is read, so an answer between the two is not missed
+            answered.as_mut().enable();
+            if self.untold(since, lookback) == 0 {
+                return;
+            }
+            answered.await;
+        }
     }
 
     /// The current service decision's `not_after_ms` and the leaf it certifies (at start and on each refresh).
@@ -309,24 +382,50 @@ enum Outcome {
     Answered(u16),
 }
 
-/// The accept loop of `lb.readiness`; never returns. Dropping it closes the listener and aborts every connection.
+/// The accept loop of `lb.readiness`, taking TCP only from `allowed`; never returns. Dropping it closes the listener
+/// and aborts every connection.
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
+    allowed: Vec<IpNet>,
     cache: watch::Receiver<ReadinessReport>,
+    signals: Arc<Signals>,
 ) -> Infallible {
     let gate = Gate::new(limits);
+    let mut fold = sources::RefusalFold::default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => match accepted {
+                // SEAM-12 INV-NET-18: approved HAProxy frontend sources only (§3.3 row 0x0012), checked first: any
+                // other source is reset before the gate and the TLS acceptor read a byte
+                Ok((tcp, peer)) if !sources::allows(&allowed, peer.ip()) => {
+                    crate::serve::refuse(tcp);
+                    if let Some(r) = fold.refused(peer.ip(), Instant::now()) {
+                        // SEAM-18 INV-TEL-10: a source address is S3 class, so the record names its family only
+                        tracing::info!(
+                            listener = LB_READINESS_NAME,
+                            outcome = "source_not_allowed",
+                            source_family = if peer.ip().to_canonical().is_ipv4() { "ipv4" } else { "ipv6" },
+                            overflow = r.overflow,
+                            suppressed = r.suppressed,
+                            refused_total = r.refused_total,
+                            "probe connection refused: source not in readiness.allowed_sources"
+                        );
+                    }
+                }
                 Ok((tcp, peer)) => match gate.admit(peer.ip()) {
                     Ok(permit) => {
                         let (acceptor, gate, cache) = (acceptor.clone(), Arc::clone(&gate), cache.clone());
+                        let signals = Arc::clone(&signals);
                         tasks.spawn(async move {
                             let o = connection(tcp, acceptor, gate, limits, permit, cache).await;
+                            // slice 8: the drain window waits until each recent prober has seen the drain
+                            if let Outcome::Answered(status) = o {
+                                signals.answered(peer.ip(), status);
+                            }
                             tracing::debug!(listener = LB_READINESS_NAME, outcome = ?o, "probe connection");
                         });
                     }
@@ -439,10 +538,74 @@ pub(crate) fn answer(request: ReadinessRequest, report: &ReadinessReport) -> (u1
     (status, bytes)
 }
 
+/// How a stop's drain window ended (slice 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainEnd {
+    /// Every recent prober was told and no `lb.s3` connection is open.
+    Drained,
+    /// The `drain_s` bound was reached first.
+    Bound,
+    /// A second stop signal ended it.
+    Overridden,
+}
+
+impl DrainEnd {
+    fn as_str(self) -> &'static str {
+        match self {
+            DrainEnd::Drained => "drained",
+            DrainEnd::Bound => "bound",
+            DrainEnd::Overridden => "second_signal",
+        }
+    }
+}
+
+/// The stop's drain window (slice 8, WP-D4-08 task 3), run after [`Signals::drain`] while the caller keeps serving
+/// `lb.readiness` and `lb.s3`: it ends once every source answered within the last `bound` before the stop has been
+/// answered non-200 since (HAProxy's check has seen 404 `draining`; the rendered check carries `http-check
+/// disable-on-404`, `nv_stx_net::haproxy`) and no `lb.s3` connection in `open` is open, never later than `bound`
+/// after it began, or at once when `overridden` resolves (a second stop signal).
+pub(crate) async fn drain_window(
+    signals: &Signals,
+    open: &crate::serve::OpenConnections,
+    bound: Duration,
+    overridden: impl Future<Output = ()>,
+) -> DrainEnd {
+    let since = Instant::now();
+    tracing::info!(
+        listener = LB_READINESS_NAME,
+        drain_bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+        untold_sources = signals.untold(since, bound),
+        open_connections = open.count(),
+        "drain window: lb.readiness answers 404 draining and lb.s3 keeps serving"
+    );
+    // SEAM-12 INV-NET-12: readiness is draining before anything closes, and the drain is bounded
+    let drained = async {
+        signals.told(since, bound).await;
+        open.idle().await;
+    };
+    let end = tokio::select! {
+        r = tokio::time::timeout(bound, drained) => if r.is_ok() { DrainEnd::Drained } else { DrainEnd::Bound },
+        () = overridden => DrainEnd::Overridden,
+    };
+    tracing::info!(
+        listener = LB_READINESS_NAME,
+        outcome = end.as_str(),
+        elapsed_ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+        untold_sources = signals.untold(since, bound),
+        open_connections = open.count(),
+        "drain window ended; lb.readiness closes"
+    );
+    end
+}
+
 /// Everything `lb.readiness` needs, prepared at load (a product start).
 pub(crate) struct Prepared {
     /// The planned address.
     pub(crate) addr: SocketAddr,
+    /// The approved HAProxy frontend sources (slice 7).
+    pub(crate) allowed: Vec<IpNet>,
+    /// The stop's drain window bound (slice 8, `[readiness] drain_s`).
+    pub(crate) drain: Duration,
     /// `tls.service` with the frontend verifier.
     pub(crate) acceptor: TlsAcceptor,
     /// The evaluation and its inputs.
@@ -471,18 +634,13 @@ impl Prepared {
     ) -> Result<Prepared, LbConfigError> {
         let addr = plan(r, cfg_generation, id.admission_ref.service.node)?;
         let verifier =
-            verify::FrontendProbeVerifier::new(bundle, &id.peers.trust_domain).map_err(|_| {
-                field(
-                    "identity.store.trust_bundle",
-                    "lb.readiness needs a usable frontend plane in the trust bundle",
-                )
-            })?;
-        // nv-stx7's SEAM-13 ruling (2): the unmatched qualifier is visible once, at start
-        tracing::warn!(
-            listener = LB_READINESS_NAME,
-            "{}",
-            verify::QUALIFIER_UNBOUND
-        );
+            verify::FrontendProbeVerifier::new(bundle, &id.peers.trust_domain, r.ingress_group)
+                .map_err(|_| {
+                    field(
+                        "identity.store.trust_bundle",
+                        "lb.readiness needs a usable frontend plane in the trust bundle",
+                    )
+                })?;
         let signals = Arc::new(Signals::default());
         let leaf = leaf_of(id).ok_or(field(
             "identity.store.key_store",
@@ -497,6 +655,8 @@ impl Prepared {
             .ok_or(field("identity.store.admission_result", "generation 0"))?;
         Ok(Prepared {
             addr,
+            allowed: r.allowed_sources.clone(),
+            drain: r.drain,
             acceptor,
             evaluator: Evaluator::new(
                 r.member.clone(),
@@ -520,6 +680,8 @@ impl Prepared {
     pub(crate) async fn serve(self, limits: Limits) -> Infallible {
         let Prepared {
             addr,
+            allowed,
+            drain: _,
             acceptor,
             mut evaluator,
             inputs,
@@ -543,13 +705,15 @@ impl Prepared {
             %addr,
             tls_policy = "tls.service",
             pool = evaluator.pool().as_str(),
+            allowed_sources = allowed.len(),
             "lb.readiness bound and accepting probes"
         );
         let (tx, rx) = cache(&mut evaluator, &inputs);
+        let signals = Arc::clone(&inputs.signals);
         let eval = evaluate(evaluator, inputs, tx);
         tokio::select! {
             never = eval => match never {},
-            never = run(listener, acceptor, limits, rx) => match never {},
+            never = run(listener, acceptor, limits, allowed, rx, signals) => match never {},
         }
     }
 }

@@ -2297,7 +2297,8 @@ fn grant_script_with(
 /// ALLOW: the owner's create is 200 with exactly the `CreateDestinationGrantResult` document naming the minted grant's
 /// canonical text; its revoke is 204. Each reached storage as `ReserveCredits` then one `Dispatch` that passes the
 /// receiver's `validate_dispatch` as a `Bucket` target with op 56 / 57 big-endian, the bucket's ID, and the digest /
-/// grant the request named.
+/// grant the request named. (S3.3 task 6) Each `Dispatch` pins the bucket's binding-set generation the policy read
+/// answered (SEAM-03 field 16, 3 here) as `PinnedGenerations.binding`.
 /// DENY: both non-owners are 403 `AccessDenied` at `Stage::Authz` and none of their EXEC requests reached storage; the
 /// malformed digest is 400 `InvalidArgument` at `Stage::Parse`, before any lookup or EXEC request.
 #[test]
@@ -2330,7 +2331,9 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
             0,
         )
     };
-    let d = Arc::new(world());
+    let mut w = world();
+    w.binding_set_generation = 3;
+    let d = Arc::new(w);
     let seen: ExecSeen = Arc::default();
     let (c, storage) = case("p-dgrant-e2e");
     let sc = grant_script(&storage, &d, *minted.as_bytes(), Arc::clone(&seen));
@@ -2449,6 +2452,11 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
             "op {op}: the receiver's structural rules"
         );
         assert_eq!(x.op, op.to_be_bytes().to_vec(), "op {op}, big-endian");
+        assert_eq!(
+            x.pins.as_ref().map(|p| p.binding),
+            Some(3),
+            "op {op}: the head row's binding-set generation is pinned"
+        );
         let Some(px::target_identity::Kind::Bucket(b)) =
             x.target.as_ref().and_then(|t| t.kind.as_ref())
         else {

@@ -36,7 +36,15 @@ message BucketRecord {
                                       // in the CP-019 transaction of the bucket's first FolderSecurity 0x40 create,
                                       // never cleared in v1. ReadPolicyState reads folders only when it is true. Not a
                                       // BucketContext input
-  bytes provider_attachment = 64;    // S4.6 OL slice 2 (owner rulings, 10 Nov 2026): absent, or exactly one SEAM-02
+  bool require_whole_sha256 = 12;     // q143 PR 3 (SEAM-03 owners nv-stx and nv-stx5, 17 Nov 2026): absent = false.
+                                      // Written only when true and cleared by removing the field, never by writing
+                                      // false (an encoded false is non-canonical, R4), so a cleared record is
+                                      // byte-identical to one written before the field. Set and cleared only by
+                                      // CP-019's bucket-integrity stage, which bumps bucket_policy_generation and every
+                                      // bucket PolicyStripe. ReadPolicyState answers it as field 16. Not a BucketContext
+                                      // input. An older release cannot read a record with it set: clear it before a
+                                      // rollback
+  bytes provider_attachment = 64;   // S4.6 OL slice 2 (owner rulings, 10 Nov 2026): absent, or exactly one SEAM-02
                                       // ProviderAttachment (<= 1,096 B, canonical), the version-lifecycle provider's
                                       // Object Lock configuration, never interpreted by MD. Present means the bucket
                                       // is lock-enabled, and then versioning is 2 (Enabled). Not a BucketContext input

@@ -70,14 +70,15 @@ use crate::state::families::{
     META_STORE_SIG, admin_nonce_key, admin_replay_mark_key, admission_feed_key,
     admission_floor_key, assignment_key, assignment_prefix, ausk_key, authority_key, bep_key,
     domain_key, i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key,
-    lineage_prefix, meta_key, policy_key, revocation_key, seal_log_key, version_key,
+    lineage_prefix, meta_key, policy_key, request_dedup_key, revocation_key, seal_log_key,
+    version_key,
 };
 use crate::state::records::{
-    AdminNonceRecord, AdminReplayMark, AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord,
-    AuthorityRecord, BepRecord, DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord,
-    KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord, MAX_DESTROY_APPROVERS,
-    NamespaceKeyDomainRecord, RevocationFloorRecord, RevocationReason, RevocationRecord,
-    StoreMetaRecord, VersionSealLog,
+    AdminDedupOutcome, AdminDedupRecord, AdminNonceRecord, AdminReplayMark, AdmissionFeedRecord,
+    AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord, DestroyIntent,
+    DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
+    MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationFloorRecord, RevocationReason,
+    RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
 mod roots;
@@ -1069,6 +1070,55 @@ impl Store {
         self.write(e, |txn| self.put_admin_nonce(txn, nonce))
     }
 
+    /// Inside `txn`: the committed outcome of the request `d` under `scope` while its `RequestDedup` row is live (on
+    /// trusted time's lower bound, so a row is kept, never dropped, early) and holds the same body digest; `None` when
+    /// there is no row or it expired.
+    ///
+    /// # Errors
+    /// `Conflict(`[`DEDUP_MISMATCH`]`)` for a live row of another digest; the store's own refusals.
+    fn dedup_lookup(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        d: &AdminDedup,
+    ) -> Result<Option<AdminDedupOutcome>, StoreError> {
+        let t = Self::open_table(txn, Family::RequestDedup)?;
+        let Some(rec) =
+            self.get_in::<AdminDedupRecord>(&t, &request_dedup_key(scope, &d.request_id))?
+        else {
+            return Ok(None);
+        };
+        let lower = u64::try_from(e.now.lower().as_millis()).unwrap_or(u64::MAX);
+        if rec.until_ms <= lower {
+            return Ok(None);
+        }
+        if rec.body_digest != d.body_digest {
+            return Err(StoreError::Conflict(DEDUP_MISMATCH));
+        }
+        Ok(Some(rec.outcome))
+    }
+
+    /// Inside `txn`: the `RequestDedup` row of the request `d` that is committing `outcome`, live for
+    /// [`ADMIN_DEDUP_TTL_MS`] past trusted time's upper bound.
+    fn dedup_put(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        d: &AdminDedup,
+        outcome: AdminDedupOutcome,
+    ) -> Result<(), StoreError> {
+        let mut t = Self::open_table(txn, Family::RequestDedup)?;
+        let upper = u64::try_from(e.now.upper().as_millis()).unwrap_or(u64::MAX);
+        let rec = AdminDedupRecord {
+            body_digest: d.body_digest,
+            until_ms: upper.saturating_add(ADMIN_DEDUP_TTL_MS),
+            outcome,
+        };
+        self.put_in(&mut t, &request_dedup_key(scope, &d.request_id), &rec)
+    }
+
     /// Inside `txn`: writes the nonce until its expiry, raises the stored high-water time to the verification's (it
     /// never decreases), and removes every nonce whose expiry is at or before the new high-water time (a key-ordered
     /// prefix range: the family is keyed by expiry). The persisted set therefore stays within the in-memory replay
@@ -1957,18 +2007,36 @@ impl Store {
     /// record, then [`Store::add_version`]'s step (the previous version becomes `DecryptOnly`, INV-KMS-20) and the
     /// admitted `nonce`. Returns the new version's reference and the previous version.
     ///
+    /// With `dedup` (the request's `request_id` and body digest, family 0x22): a live row of the same digest answers
+    /// the rotation it committed and writes only the nonce (no second rotation); the committing rotation writes its
+    /// row in the same transaction.
+    ///
     /// # Errors
-    /// `NotFound("lineage")`; `Conflict("no Active version")`; `material`'s error (nothing is written);
-    /// [`Store::add_version`]'s; [`NonceWriteFailed`], and then nothing commits. On any `Err` nothing is written.
+    /// `NotFound("lineage")`; `Conflict("no Active version")`; `Conflict(`[`DEDUP_MISMATCH`]`)`; `material`'s error
+    /// (nothing is written); [`Store::add_version`]'s; [`NonceWriteFailed`], and then nothing commits. On any `Err`
+    /// nothing is written.
     pub(crate) fn rotate_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
         &self,
         e: &EntryContext,
         scope: &NamespaceScope,
         key_id: &KeyId,
         nonce: &AdmittedNonce,
+        dedup: Option<&AdminDedup>,
         material: impl FnOnce(&KeyVersionRecord, &KeyRef) -> Result<VersionCreate, StoreError>,
     ) -> Result<(KeyRef, KeyVersion), E> {
         self.write_or(e, |txn| {
+            if let Some(d) = dedup {
+                match self.dedup_lookup(txn, e, scope, d)? {
+                    None => {}
+                    Some(AdminDedupOutcome::Rotated { active, previous }) => {
+                        self.put_admin_nonce(txn, nonce)
+                            .map_err(|_| NonceWriteFailed)?;
+                        return Ok((active, previous));
+                    }
+                    // the digest covers the op code, so a row of another op never matches it
+                    Some(_) => return Err(StoreError::Conflict(DEDUP_MISMATCH).into()),
+                }
+            }
             let (current, next) = {
                 let lt = Self::open_table(txn, Family::Lineage)?;
                 let lineage: KeyLineageRecord = self
@@ -1994,6 +2062,13 @@ impl Store {
             let key = self.add_version_in(txn, e, scope, key_id, &c)?;
             if key != next {
                 return Err(StoreError::Invalid("successor reference").into());
+            }
+            if let Some(d) = dedup {
+                let outcome = AdminDedupOutcome::Rotated {
+                    active: key,
+                    previous: current.0,
+                };
+                self.dedup_put(txn, e, scope, d, outcome)?;
             }
             // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
             self.put_admin_nonce(txn, nonce)
@@ -2101,12 +2176,15 @@ impl Store {
 
     /// `RevokeKey` through `KmsAdmin` (SEAM-22 §3.7 "Revoke", op 0x0222): [`Store::transition_version`] to `Revoked`
     /// with `reason`, and the admitted assertion's `nonce`, in one write transaction. The version is read only under
-    /// `scope` (another namespace's version is `NotFound("version")`, like an unknown one).
+    /// `scope` (another namespace's version is `NotFound("version")`, like an unknown one). With `dedup`, as
+    /// [`Store::rotate_admitted`]: a live row of the same digest answers the committed `RevocationSeq` and writes only
+    /// the nonce.
     ///
     /// # Errors
-    /// [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot be written, and then nothing of
-    /// the revocation commits (SEAM-14 OD-AUZ-27). On any `Err` nothing is written: the caller writes the nonce in a
-    /// transaction of its own ([`Store::record_admin_nonce`]).
+    /// `Conflict(`[`DEDUP_MISMATCH`]`)`; [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot
+    /// be written, and then nothing of the revocation commits (SEAM-14 OD-AUZ-27). On any `Err` nothing is written:
+    /// the caller writes the nonce in a transaction of its own ([`Store::record_admin_nonce`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn revoke_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
         &self,
         e: &EntryContext,
@@ -2115,8 +2193,21 @@ impl Store {
         version: KeyVersion,
         reason: RevocationReason,
         nonce: &AdmittedNonce,
+        dedup: Option<&AdminDedup>,
     ) -> Result<RevocationSeq, E> {
         self.write_or(e, |txn| {
+            if let Some(d) = dedup {
+                match self.dedup_lookup(txn, e, scope, d)? {
+                    None => {}
+                    Some(AdminDedupOutcome::Revoked { revocation_seq }) => {
+                        self.put_admin_nonce(txn, nonce)
+                            .map_err(|_| NonceWriteFailed)?;
+                        return Ok(RevocationSeq(revocation_seq));
+                    }
+                    // the digest covers the op code, so a row of another op never matches it
+                    Some(_) => return Err(StoreError::Conflict(DEDUP_MISMATCH).into()),
+                }
+            }
             let seq = self
                 .transition_in(
                     txn,
@@ -2128,6 +2219,12 @@ impl Store {
                     Some(reason),
                 )?
                 .ok_or(StoreError::Invalid("revoke"))?;
+            if let Some(d) = dedup {
+                let outcome = AdminDedupOutcome::Revoked {
+                    revocation_seq: seq.0,
+                };
+                self.dedup_put(txn, e, scope, d, outcome)?;
+            }
             // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
             self.put_admin_nonce(txn, nonce)
                 .map_err(|_| NonceWriteFailed)?;
@@ -2483,6 +2580,13 @@ impl Store {
                 }
             }
         }
+        // Family 0x22 is new in S4.14 (admin request dedup): a store created before it has no such table.
+        match rtx.open_table(table(Family::RequestDedup)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(self.check_family::<AdminDedupRecord>(&rtx, |_| true)?);
+            }
+        }
         let idx = rtx.open_table(table(Family::LeaseExpiry)).map_err(io)?;
         for item in idx.iter().map_err(io)? {
             let (k, v) = item.map_err(io)?;
@@ -2531,6 +2635,22 @@ impl Store {
         }
         Ok(n)
     }
+}
+
+/// How long a committed `KmsAdmin` request deduplicates its retries: SEAM-22 §3.10's `RequestDedup` retention.
+pub(crate) const ADMIN_DEDUP_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// The conflict of a `request_id` already committed under the same scope with another op or op body.
+pub(crate) const DEDUP_MISMATCH: &str = "request_id reused with another op body";
+
+/// A verified `KmsAdmin` request's identity for `RequestDedup` (family 0x22): its `request_id` and the SHA-256 of its
+/// op code and op body. Crate-private: only `admin::verify_admin_request` makes one, like [`AdmittedNonce`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdminDedup {
+    /// `KmsAdminRequest.request_id` (16 bytes, never all zero).
+    pub request_id: [u8; 16],
+    /// SHA-256(op u16 big-endian ‖ op_body).
+    pub body_digest: [u8; 32],
 }
 
 /// A `KmsAdminAssertion` nonce that passed verification, as the store persists it (family 0x41). Crate-private: only

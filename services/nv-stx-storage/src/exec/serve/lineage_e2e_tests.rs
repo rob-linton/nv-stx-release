@@ -350,6 +350,7 @@ fn photos_record(generation: u64) -> (Vec<u8>, Vec<u8>) {
         context: photos_context().to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let v = encode_owned(&s, &k, &rec).unwrap();
     (k, v)
@@ -625,7 +626,7 @@ type Erased = Arc<dyn Any + Send + Sync>;
 struct Captured(Mutex<Option<(Erased, Erased)>>);
 
 impl DataSink for Captured {
-    fn hosted(&self, engine: Erased, store: Erased) {
+    fn hosted(self: Arc<Self>, engine: Erased, store: Erased) {
         *self.0.lock().unwrap() = Some((engine, store));
     }
 }

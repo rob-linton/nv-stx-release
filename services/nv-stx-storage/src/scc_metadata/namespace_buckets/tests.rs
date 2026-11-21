@@ -70,6 +70,7 @@ fn stored() -> NamespaceBucket {
             context: vec![0xCC; 70],
             folders_ever: true,
             provider_attachment: vec![0xA7; 8],
+            require_whole_sha256: false,
         },
         revision: 4,
     }

@@ -1590,6 +1590,9 @@ pub enum NamespaceAdminOp {
     SecurityProfileUpdate,
     /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
     RoleBindingWrite,
+    /// (q143 PR 3) `metadata.bucket_integrity.get` or `.update`: one bucket's BucketRecord `0x03` field 12
+    /// `require_whole_sha256` and, for an update, its `bucket_policy_generation` and bucket PolicyStripes.
+    BucketIntegrity,
 }
 
 impl NamespaceProfileGrant {
@@ -1949,6 +1952,9 @@ pub struct LimitsAdminGrant {
     tenant: crate::id::TenantId,
     /// `Some`: a namespace's document, the namespace live and of `tenant`; `None`: the tenant's own.
     namespace: Option<crate::id::NamespaceId>,
+    /// (S4.19 T3 user grant) `Some(u)`: the TenantUser target (no namespace: the T2 writer of user `u`'s limits) or a
+    /// namespace's install of user `u`'s PrincipalNamespaceGrant; `None`: a tenant or namespace target as before.
+    user: Option<crate::id::PrincipalId>,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
 }
@@ -1967,9 +1973,37 @@ impl LimitsAdminGrant {
         Self {
             tenant,
             namespace,
+            user: None,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S4.19 T3 user grant) The kernel's constructor of a user target: `namespace` `None` for the TenantUser writer,
+    /// `Some` for a namespace's install of `user`'s grant. Its caller checked the namespace against the live view; the
+    /// user's tenancy is CP-019's exact Principal `0x04` read, never this grant's.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_for_user(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: Option<crate::id::NamespaceId>,
+        user: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            user: Some(user),
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S4.19 T3 user grant) The user the grant targets, or `None` for a tenant or namespace target.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
     }
 
     /// The tenant whose administrative scope holds the document.
@@ -1995,6 +2029,107 @@ impl core::fmt::Debug for LimitsAdminGrant {
         f.debug_struct("LimitsAdminGrant")
             .field("tenant", &self.tenant)
             .field("namespace", &self.namespace)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.19, WP-D3-19 task 3) A storage instance's authority to issue or accept ONE namespace's BudgetGrant (SEAM-21
+/// §3.8.2 two-step; SEAM-03 BudgetGrant `0x0A`, infrastructure, under the owning tenant) for a dispatch CP-023
+/// forwarded over the supervisor channel. Like [`LimitsAdminGrant`] it is NOT a [`RequestContext`] and names no
+/// principal: who may change a grant is CP-019's owner check in the write's own transaction, and this grant only binds
+/// the write to an admitted storage instance, now, to a namespace the live view knows live and Active under `tenant`,
+/// and to one `grant_kind` (0x01 NamespaceGrant in this slice). The fields are private and the one constructor takes the
+/// kernel's [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_budget_grant_admin_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BudgetGrantAdminGrant;
+/// let _ = BudgetGrantAdminGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// fn t(g: &nv_stx_types::context::BudgetGrantAdminGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BudgetGrantAdminGrant {
+    tenant: crate::id::TenantId,
+    /// The namespace the grant is for, live and Active under `tenant` when minted.
+    namespace: crate::id::NamespaceId,
+    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits 0x01 (NamespaceGrant) and (S4.19 T3 user grant) 0x02
+    /// (PrincipalNamespaceGrant) only.
+    grant_kind: u8,
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant (the kernel pairs them).
+    user: Option<crate::id::PrincipalId>,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BudgetGrantAdminGrant {
+    /// The kernel's constructor; its caller checked the target against the live view and paired `grant_kind` with
+    /// `user` (0x01 with none, 0x02 with one).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: crate::id::NamespaceId,
+        grant_kind: u8,
+        user: Option<crate::id::PrincipalId>,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            grant_kind,
+            user,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S4.19 T3 user grant) The principal of a 0x02 grant; `None` for a 0x01 grant.
+    pub fn user(&self) -> Option<crate::id::PrincipalId> {
+        self.user
+    }
+
+    /// The tenant whose infrastructure grant rows the write touches.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The namespace the grant is for.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The SEAM-21 `grant_kind` the grant may touch.
+    pub fn grant_kind(&self) -> u8 {
+        self.grant_kind
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BudgetGrantAdminGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BudgetGrantAdminGrant")
+            .field("tenant", &self.tenant)
+            .field("namespace", &self.namespace)
+            .field("grant_kind", &self.grant_kind)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
@@ -2852,6 +2987,103 @@ impl core::fmt::Debug for IngressGroupWriteGrant {
     }
 }
 
+/// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4) CP-023's
+/// authority to replace the cluster's ONE infrastructure TimePolicy `0x0F` row, for ONE management dispatch, under the
+/// System write it was minted from (the evaluator's sealed allow of `mgmt:system.time_policy.update`): the principal,
+/// its state generation and the granting System binding (with its record revision) travel with it as the change's
+/// actor, so CP-019's change transaction can lock and re-check exactly those two rows, as the ingress-group write does
+/// (XO ruling M1, 20 November 2026). Its minter is [`TimePolicyWriteGrant::minted_by`]; it lives no longer than the
+/// dispatch and at most 30 s.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`; the scope built from it
+/// consumes it (`MetadataScope::for_time_policy_write`, purpose `TimePolicyWrite`). Its `Debug` prints nothing but its
+/// name.
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TimePolicyWriteGrant;
+/// let _ = TimePolicyWriteGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TimePolicyWriteGrant>();
+/// ```
+/// Not the ingress-group write grant:
+/// ```compile_fail
+/// use nv_stx_types::context::{IngressGroupWriteGrant, TimePolicyWriteGrant};
+/// fn wants_ingress(_: IngressGroupWriteGrant) {}
+/// fn give(g: TimePolicyWriteGrant) { wants_ingress(g) }
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TimePolicyWriteGrant>();
+/// fn by(g: &nv_stx_types::context::TimePolicyWriteGrant) -> nv_stx_types::id::PrincipalId { g.principal() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority by itself
+pub struct TimePolicyWriteGrant {
+    principal: crate::id::PrincipalId,
+    principal_state_generation: u64,
+    binding: crate::id::RoleBindingId,
+    binding_revision: u64,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TimePolicyWriteGrant {
+    /// The kernel's constructor; it consumes the evaluator's `allow`, and `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            principal: allow.principal,
+            principal_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The principal the change is for: the change's actor.
+    pub fn principal(&self) -> crate::id::PrincipalId {
+        self.principal
+    }
+    /// The principal's state generation the evaluation was decided at; the change re-checks it.
+    pub fn principal_state_generation(&self) -> u64 {
+        self.principal_state_generation
+    }
+    /// The System binding the evaluation decided on; the change re-checks it.
+    pub fn binding(&self) -> crate::id::RoleBindingId {
+        self.binding
+    }
+    /// That binding row's record revision as the evaluation read it.
+    pub fn binding_revision(&self) -> u64 {
+        self.binding_revision
+    }
+    /// The instance that minted it.
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own and at most 30 s.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TimePolicyWriteGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TimePolicyWriteGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// (SEAM-03 owner nv-stx5's ruling of 15 November 2026, item 4; purpose 25) The authority to read, for ONE dispatch,
 /// the System administrative RoleBinding `0x06` rows (exact point gets and one bounded, paged range read of the System
 /// scope's rows; never a tenant's) and the exact Principal `0x04` row of [`RoleBindingReadGrant::subject`] at the system
@@ -2994,6 +3226,133 @@ impl SystemRoleBindingGrant {
 impl core::fmt::Debug for SystemRoleBindingGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SystemRoleBindingGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S3.6 slice 2, EN-D2-07; SEAM-03 owner nv-stx's rulings Q1 (b), Q3 and Q4 of 20 November 2026; SEAM-14 owner
+/// nv-stx7's rulings Q5 and Q6) A storage instance's authority to create, for ONE `metadata.tenant_user.create`
+/// dispatch that CP-023 forwarded, exactly one principal and its first S3 credential in namespace
+/// [`TenantUserCreateGrant::namespace`] of tenant [`TenantUserCreateGrant::tenant`]. It is minted only from the System
+/// evaluator's sealed allow of `mgmt:tenants.users.create` ([`SystemWriteAllow`], consumed), so no allow, no grant; it
+/// carries the allowed principal (the write's actor) with the state generation, System binding and binding record
+/// revision the allow was decided on (the write's transaction re-checks all three, as the ingress-group write does),
+/// the tenant of the path and the namespace of the body (neither is
+/// authority by itself: CP-019 point-reads the namespace's own record in the write's transaction and refuses one that is
+/// not the tenant's), the dispatch's CommitId and a deadline no later than the dispatch's. One grant, one scope
+/// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`).
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`. Its `Debug` prints nothing
+/// but its name.
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantUserCreateGrant;
+/// let _ = TenantUserCreateGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantUserCreateGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantUserCreateGrant>();
+/// fn by(g: &nv_stx_types::context::TenantUserCreateGrant) -> nv_stx_types::id::PrincipalId { g.actor() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority by itself
+pub struct TenantUserCreateGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    actor: crate::id::PrincipalId,
+    actor_state_generation: u64,
+    binding: crate::id::RoleBindingId,
+    binding_revision: u64,
+    commit: crate::id::CommitId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// What a [`TenantUserCreateGrant`] names besides the allow it consumes: the path's tenant, the body's namespace and
+/// the dispatch's CommitId.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantUserTarget {
+    /// The tenant of the route's path.
+    pub tenant: crate::id::TenantId,
+    /// The namespace of the request's body.
+    pub namespace: crate::id::NamespaceId,
+    /// The storage-minted CommitId of the write.
+    pub commit: crate::id::CommitId,
+}
+
+impl TenantUserCreateGrant {
+    /// The kernel's constructor; it consumes the evaluator's `allow`, and `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        target: TenantUserTarget,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        // SEAM-14 INV-AUZ-30: the values the decision was made on, taken from the allow alone (never from the request), so
+        // the write's transaction re-checks exactly them
+        Self {
+            tenant: target.tenant,
+            namespace: target.namespace,
+            actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            commit: target.commit,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant the principal is created in (the route's path).
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The namespace it joins (the request's body); CP-019 checks it is the tenant's.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The principal the System evaluation allowed: the write's actor.
+    pub fn actor(&self) -> crate::id::PrincipalId {
+        self.actor
+    }
+    /// The actor's state generation the evaluation was decided at; the write re-checks it.
+    pub fn actor_state_generation(&self) -> u64 {
+        self.actor_state_generation
+    }
+    /// The System binding the evaluation decided on; the write re-checks it.
+    pub fn binding(&self) -> crate::id::RoleBindingId {
+        self.binding
+    }
+    /// That binding row's record revision as the evaluation read it; the write re-checks it.
+    pub fn binding_revision(&self) -> u64 {
+        self.binding_revision
+    }
+    /// The write's CommitId.
+    pub fn commit(&self) -> crate::id::CommitId {
+        self.commit
+    }
+    /// The storage instance that minted it.
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantUserCreateGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantUserCreateGrant")
             .finish_non_exhaustive()
     }
 }

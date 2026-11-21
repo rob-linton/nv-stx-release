@@ -782,6 +782,8 @@ fn s623_m3_a_completes_one_sync_follows_the_membership_record() {
         instance_generation: 1,
         protocol: 1,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
         fenced_at_generation: 0,
     };
     let record = |members: Vec<Member>| ClusterMembership {

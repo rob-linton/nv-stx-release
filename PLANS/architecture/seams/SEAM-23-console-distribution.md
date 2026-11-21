@@ -2067,21 +2067,29 @@ pub struct DeviceRollout {
 ```
 
 `ServiceUpgrade` [PROPOSED] (code-first, as built on main: S1.10 #2284 for `native-dependency`, the OQ-D0-17 change for
-`data-service`; DEV-0 plan OQ-D0-17, WP-D1-02 follow-up).
+`data-service`, OQ-D0-17 (B) slice 4 for `third-party-runtime`; DEV-0 plan OQ-D0-17, WP-D1-02 follow-up).
 - **Which kinds.** It takes exactly the kinds the card serves on `S/service-upgrades` (SEAM-17 §3.12, §3.14.2):
-  `native-dependency` and `data-service`. Any other `artifact_kind` is refused at create with `MGT_FIELD_INVALID`,
-  nothing recorded and nothing sent (INV-CON-31). That includes `third-party-runtime`, `kms-service`,
-  `management-service` and `profile`, which the card answers `unsupported_feature`.
+  `native-dependency`, `data-service` and `third-party-runtime` (`KINDS`,
+  `services/nv-stx-console/src/api/rollout/service_upgrade.rs:66`). Any other `artifact_kind` is refused at create
+  with `MGT_FIELD_INVALID`, nothing recorded and nothing sent (INV-CON-31; `services/nv-stx-console/src/api/jobs.rs:441`).
+  That includes `kms-service`, `management-service` and `profile`, which the card answers `unsupported_feature`.
+  For a `third-party-runtime`, the card's own quorum gate refuses an unsafe roll at plan with `DEP_ROLL_QUORUM_UNSAFE`,
+  and that is every plan on a 1 PD + 1 TiKV card (SEAM-19 §3.19). A refusal from the card leaves the target `Failed`
+  with the card's code (`rollout/service_upgrade.rs:324`).
 - **How it runs.** After staging (group `packages`), the console, as the binding's delegate under group
   `core_upgrade`, sends one plan `{artifact_kind, staged_artifact_digest}` and one bodiless start, each under its
   derived `Idempotency-Key` (§3.17). It then reads the card's record. The accepted start is never success.
 - **When it is done.** Only the card's own terminal record makes the target `Active` (INV-CON-22):
   - `installed` for a `native-dependency`: installed, never activated;
   - `activated` for a `data-service`: the release is installed and the role's `RoleActivation` names it (SEAM-19
-    INV-DEP-21).
-- **Active roles.** A `data-service` job affects active roles. Its `group_size` is 1, and a larger value is refused,
-  not reduced. It records `offline_safety: not_applicable` while the console has no cluster association (§3.18.3).
-  A `third-party-runtime` job waits for the card to serve that kind with SEAM-19 §3.19's rolling procedure.
+    INV-DEP-21);
+  - `activated` for a `third-party-runtime`: the member is rolled, ready and resumed (SEAM-19 §3.19).
+- **Active roles.** `data-service` and `third-party-runtime` jobs affect active roles. Their `group_size` is 1, and a
+  larger value (2, say) is refused with `MGT_FIELD_INVALID` on `rollout.group_size`, not reduced, with nothing recorded
+  (`jobs.rs:1261`). A `native-dependency` job affects none: it is installed, never activated. As built, only a core
+  upgrade and a `data-service` or `third-party-runtime` service upgrade affect active roles (`affects_active_roles`,
+  `jobs.rs:222`); the general rule below names the kinds as designed. Such a job records
+  `offline_safety: not_applicable` while the console has no cluster association (§3.18.3).
 
 `affects_active_roles` is true when `artifact_kind ∈ {core, data-service, kms-service, management-service, provider,
 native-dependency, third-party-runtime}` (SEAM-19 OD-DEP-09 values) and the target reports any active role
@@ -3171,4 +3179,6 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 11 November 2026 | §3.24 `0xC00C` payload v1: the `change_admin` exception is closed. Since #1710 (folding #1709) the console-administrator create and role change write `con.admin.role_changed` 0x000B000E as a C1 record in the administrator record's batch, so privilege changes are chained; the only v1 writers left are the interim `Rec::InterimAudit` frames of kinds not yet on C1 (trust-policy `PUT`, cache eviction, import). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 13 November 2026 | Daily docs row for merged code (#2124, lane nv-stx, S4.26 slice 1). §3.16.3: a production console's upload and import precheck uses the stored `S/trust` policy (`precheck_trust`) and the console clock, and only while the policy is fresh (INV-CON-53). Stale or absent trust is refused at SEAM-19 step 10 with `CON_UNSIGNED_REJECTED`, and an unreadable store with `ERR_DEPENDENCY_UNAVAILABLE`. A PDK console prechecks in `Development` mode with no trust. The precheck stays non-authoritative (INV-CON-20). [PROPOSED] |
 | 1.0 | 13 November 2026 | Daily docs rows for merged code. §3.16.4: `S/trust` takes a first policy or a changed `freshness` only with the trust-root-signed timestamp in `X-Nv-Stx-Trust-Timestamp` (#2158, F3 of #2150; INV-CON-53): verified against the stored roots (the new policy's own for the first), equal block, strictly greater sequence (`DEP_ROLLBACK_REFUSED`), `issued_at_s` at most 300 s ahead, else the field problem `freshness` with nothing written; `trust_synced_at` is the verified `issued_at_s`; `console trust set --timestamp`; the operator's M1 trust model applies to `S/trust`. C1 development sessions: run submits and cancels (ops 8 and 9, codes 71 and 72) and workspace resets and reseeds (ops 10 and 11, codes 89 and 90) write `con.dev_session.operation`. No ID or code changed; clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 1 (#3336), with the L1 review on #3315. §3.18.1 `ServiceUpgrade`, recorded as built: (1) the console still refuses `third-party-runtime` at create, but the card's answer is no longer `unsupported_feature`: the card refuses every such plan at its SEAM-19 §3.19 step (2) quorum gate and does not roll one. (2) Active roles: the `data-service` text (affects active roles, `group_size` 1) stands. Added: a `native-dependency` job affects none, and as built only a core upgrade and a `data-service` service upgrade affect active roles (`services/nv-stx-console/src/api/jobs.rs:220`). No ID changed. [PROPOSED] |
+| 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 4, recorded as built. §3.18.1 `ServiceUpgrade`: `KINDS` gains `third-party-runtime` (`native-dependency`, `data-service`, `third-party-runtime`; `rollout/service_upgrade.rs:66`), so the console no longer refuses it at create. The job plans and starts it like a `data-service` and is done only on the card's `activated` record (the member rolled, ready and resumed). A card refusal such as `DEP_ROLL_QUORUM_UNSAFE`, which every plan on a 1 PD + 1 TiKV card gets, leaves the target `Failed` with that code. `affects_active_roles` includes a `third-party-runtime` service upgrade (`jobs.rs:222`), so its `group_size` is 1: a larger value, 2 for example, is `MGT_FIELD_INVALID` on `rollout.group_size`, not reduced, with nothing recorded. The job records `offline_safety: not_applicable`. This replaces slice 1's "refused at create" sentence and the "waits for the card" line. |
 <!-- nv-stx:seam-changelog end -->

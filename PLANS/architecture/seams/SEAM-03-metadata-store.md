@@ -504,6 +504,7 @@ Key = `01 10 family` followed by the tuple. [ARCH] The catalog contains only pro
 | `0x1E` | PowerDomain | `power_domain_id` (SEAM-02 `PowerDomainId`) | TOP | [ARCH] common power domains recorded (MVP §11 L791); [PROPOSED] value = SEAM-11 `PowerDomain`, used while SEAM-11 keeps it a record of its own |
 | `0x1F` | Dependency | `dependency_id` (SEAM-02 `DependencyId`) | TOP | [ARCH] actual rack/tray/power dependencies recorded (MVP §3 L82; §12 L846); [PROPOSED] value = SEAM-11 §3.4 `Dependency` |
 | `0x20` | Instance | `instance_id` (SEAM-02 `InstanceId`) | TOP | [ARCH] immutable instance identity (MVP §11 L776); [PROPOSED] value = SEAM-11 §3.4 `Instance` (`node_id`, role, `InstanceGeneration`, membership, admission reference, listener refs) |
+| `0x25` | MetaRollLease | (none) | MD (CP-019 only, for the agent's SEAM-19 §3.19 metadata-member roll) | [PROPOSED] (OQ-D0-17 (B) slice 3, #3375; the SEAM-03 owner's yes for one infrastructure roll-lease key): the cluster's one TiKV/PD member roll lease, key `01 10 25`, body `0x034E` v1 (§3.6.8, §3.6.11; `nv-stx-metadata` `records/meta_roll_lease.rs:22`) |
 
 [PROPOSED] The endpoint (`0x04`, `0x05`, `0x19`, `0x1A`) and topology (`0x07`-`0x09`, `0x0B`, `0x0E`, `0x1B`-`0x20`) families carry SEAM-12 and SEAM-11 logical records; MD owns only their bytes. None holds object names, user metadata, ACLs, key material or lock state (INV-MD-11; CT-MD-31 lints them). Infrastructure records have no outbox (outboxes are namespace-private, §3.12): every infrastructure transaction that changes an endpoint, ingress group, service assignment, membership, inventory or placement record also advances RoutingGeneration `0x06` in the same transaction, and members learn of the change through the SEAM-11 §3.26 management event stream, which carries revision numbers only, then fetch the new signed snapshot through the management host; namespace-scoped hint invalidations still travel through the affected namespaces' outboxes (`routing.invalidate`). SEAM-12 §3.8.4 cites this path.
 
@@ -945,6 +946,29 @@ Endpoint records (bytes only; logical content and lifecycle SEAM-12 §3.8) [PROP
 
 BudgetGrant (`0x0A`) [PROPOSED]: `limit_bytes/ops` per dimension, `grant_generation: u64`, `fence: u64`, `state` (`Issued`, `Accepted`, `Reclaiming`, `Reclaimed`). Semantics SEAM-21.
 
+MetaRollLease (`0x25`) [PROPOSED] (OQ-D0-17 (B) slice 3, #3375; `schemas/records/md/meta-roll-lease.v1.proto`; Rust
+`nv-stx-metadata` `records/meta_roll_lease.rs`):
+- **Bytes.** Key `01 10 25`, with no tuple (`meta_roll_lease_key`, `:98`). The header has an all-zero owner, no
+  protection and no flags. `record_revision` is the stored revision + 1 on every write. The body is `0x034E` v1:
+  `holder` (1, the holding roll's 16-byte operation ID, never all zero), `member` (2, `store:<id>` or `pd:<name>`,
+  1..=256 bytes, for diagnosis only) and `expires_at_ms` (3, non-zero). Decode checks schema, version, protection and
+  flags, then the body (`:46`, `:148`); every refusal is `MD_VALUE_MALFORMED`.
+- **Who.** CP-019 alone reads and writes it, through its own TiKV client, for the broker's `MetaRoll` hold and resume
+  (§3.11). Each transaction is in the broker's active set (§3.14)
+  (`providers/cp-019-tikv-metadata/src/meta_roll_lease.rs`).
+- **Hold.** One optimistic transaction reads the row and writes `{holder, member, expires_at_ms: now + TTL}` when the
+  row is absent, expired (`expires_at_ms` ≤ now) or already the holder's (`lease_step`, `records/meta_roll_lease.rs:71`).
+  Another holder's live lease answers "not held" and writes nothing. Two concurrent takers both write the key, so at
+  most one commits; the other's conflict is an error, never a lease.
+- **Expiry.** `now` is the transaction's PD TSO physical milliseconds (the start timestamp shifted right by 18 logical
+  bits), never a host clock. The TTL is `ROLL_LEASE_TTL` 600 s (`meta_roll_lease.rs:30`), longer than a roll's drain
+  (120 s) and readiness (300 s) bounds together. The gate renews the lease immediately before every restart, so a dead
+  holder blocks the next roll for at most 600 s.
+- **Release.** The holder's resume deletes the row only when the holder holds it (`releases`, `:90`). Another
+  holder's row, live or expired, is never touched.
+- **Failure.** A row that does not decode is never overwritten or read as absent. Every failure (the GC lease refusing
+  the transaction, a client error, a conflict, the deadline) is an error, so the roll's gate refuses.
+
 #### 3.6.9 Deployment records
 
 | Family | Fields [PROPOSED] |
@@ -1000,6 +1024,7 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x82` | Job (WP-D2-04 task 2 slice 1, #1632; `job.v1.proto`; semantics SEAM-16 §3.18.1) | `0x031E` | 1 | `Job` |
 | `0x83` | JobQueueIndex entry (#1632; `job.v1.proto`; key `state:u8, due_ns:u64, job_id:id128`) | `0x031F` | 1 | `JobQueueEntry` |
 | `0x44` | DestinationGrant (WP-D2-05 task 2 PR-1, #1669; pilot allocation; `destination-grant.v1.proto`; semantics SEAM-14 §3.16) | `0x0321` | 1 | `DestinationGrant` |
+| `0x25` | MetaRollLease, Infrastructure domain `0x10` (OQ-D0-17 (B) slice 3, #3375; pilot allocation; `meta-roll-lease.v1.proto`; §3.6.8) | `0x034E` | 1 | `MetaRollLease` |
 
 [PROPOSED] (#1632, WP-D2-04 task 2 slice 1, lane nv-stx6) The Job body (`0x031E` v1, package `nvstx.md.v1`, Rust
 `nv-stx-metadata::records::job`) holds `job_id` (1, a SEAM-02 `JobId`, 16 bytes, never all-zero, equal to the key's
@@ -1906,6 +1931,80 @@ Broker protocol v1 and the first search slice [PROPOSED] (#1389, #1390, S4.2 sli
 - **Cursor and budget.** The kind-6 cursor is bound to the bucket, the namespace, its NsPolicy stripe-0 generation,
   a hash of the principal and the query fingerprint. A page stops within the budget (50,000 examined heads, 3 MiB of
   items, 500 ms; `list::SEARCH_*`) as truncated with a cursor, never an error.
+- **Meta health, the scope-free read** (OQ-D0-17 (B) slice 1, #3336; for the agent's SEAM-19 §3.19 step (2) quorum
+  gate). One more call, `BrokerCall::MetaHealth` (`nv-stx-metadata` `broker.rs:171`; proto field 13 `meta_health`,
+  answer field 5 `health` `MetaHealthAnswer`).
+  - **Request.** It carries only the optional trace. A request that also sets a `principal`, `tenant` or
+    `namespace`, or another operation, is refused (`decode_call`, `broker.rs:1241`). `decode_request`, the scoped
+    decoder, refuses it, and the scoped operations' answer pairing refuses a `health` answer.
+  - **Answer.** PD's own view, read by CP-019 at one moment: 1..=64 PD members, each with a name, 1..=8 client URLs
+    and `healthy`; 0..=1,024 TiKV stores, each with an ID ≥ 1, an address and `up` (tombstones are not listed);
+    `max_replicas` ≥ 1; and the down-peer and miss-peer region counts. Encode and decode run the same bounds
+    (`check_health`, `broker.rs:933`); otherwise the answer is one registered refusal code.
+  - **When a store is `up`** (OQ-D0-17 (B) slice 3, d6b270c30e; XO ruling (a), 20 November 2026). PD's state must be
+    `Up` and the store must have heartbeated since it last started: PD's `last_heartbeat_ts` falls in a later second
+    than its `start_ts`. Only PD's own two RFC 3339 times are compared, never a host clock, and either time missing or
+    unparsable is not up (`meta_health.rs:480`, `heartbeat_since_start`; `parse_stores` `:446`). PD keeps a restarted
+    store `Up` until its last heartbeat is 20 s old, and it registers the new `start_ts` about 10 s before the first new
+    heartbeat. So plain `Up` would pass a store PD has not heard from since its restart. The quorum gate and the roll's
+    readiness (SEAM-19 §3.19) both read this `up`.
+  - **How CP-019 reads PD.** It reads no TiKV key and takes no metadata scope (`providers/cp-019-tikv-metadata/src/meta_health.rs`).
+    - It sends five read-only PD HTTP `GET`s to one PD endpoint: `/pd/api/v1/health`, `/pd/api/v1/stores`,
+      `/pd/api/v1/config/replicate`, `/pd/api/v1/regions/check/down-peer` and `/pd/api/v1/regions/check/miss-peer`.
+      Endpoints are tried in order until one answers all five.
+    - It uses CP-019's own meta-plane credential over its TiKV client's link: mutual TLS 1.3 with the meta-plane CA,
+      client chain and key read at each read. Plaintext is used only when every PD endpoint is a loopback IP
+      (operator ruling q40). No name is resolved.
+    - The whole read must finish within `READ_BUDGET` 800 ms, under storage's 1 s broker call bound, with a 300 ms
+      connect bound and a 4 MiB answer cap.
+  - **Failure.** A failure is an error, never a default healthy value: `MD_QUORUM_UNAVAILABLE`, `MD_DEADLINE`,
+    `ERR_UNSUPPORTED` (plaintext to a non-loopback PD) or `ERR_INTERNAL` (credential unreadable). An adapter with no
+    source wired answers `ERR_FEATURE_DISABLED` (`lb_adapter_search.rs:293`).
+  - **Who may call it.** Only the agent, as for every broker call: the peer role is checked first, from
+    `SO_PEERCRED`, and only `ServiceRole::Agent` passes (`lb_adapter_search.rs:268`, `AUZ_SERVICE_NOT_ASSIGNED`;
+    storage's `admit`, `services/nv-stx-storage/src/broker.rs:113`). The read is answered at decode, before trusted
+    time, namespace views or a snapshot, and it never waits on the storage search barrier
+    (`services/nv-stx-storage/src/meta_serve.rs:583`).
+  - **Why it exists.** The agent holds no meta-plane credential and never dials PD or TiKV (SEAM-13 INV-ID-25: only
+    the CP-019 broker in nv-stx-storage, TiKV and PD hold `meta` identities). This read lets the agent judge a TiKV or
+    PD member roll.
+- **Meta roll, the scope-free member-roll call** (OQ-D0-17 (B) slice 3, #3375; for SEAM-19 §3.19's roll).
+  `BrokerCall::MetaRoll` (`broker.rs:174`; proto request field 14 `meta_roll`, answer field 6 `roll`
+  `RollStateAnswer`, `schemas/rpc/md-broker.v1.proto`).
+  - **Request** (`MetaRollRequest`, `broker.rs:221`). It carries an action, exactly one member and a holder:
+    - the action (`RollAction`, `broker.rs:188`) is 1 read, 2 drain, 3 resume or 4 hold;
+    - the member is a TiKV store by PD store ID ≥ 1 (field 2) or a PD member by name, 1..=256 bytes (field 3);
+    - the holder (field 4) is the roll's 16-byte operation ID, never all zero;
+    - the trace is optional.
+
+    Decode refuses each of these with `ERR_MALFORMED_MESSAGE` (`broker.rs:1246`): another operation, a `principal`,
+    `tenant` or `namespace`, an unknown action, not exactly one of store and PD member, a bad name, holder or trace
+    length, or an all-zero holder. Encode runs the same checks (`broker.rs:1187`). The scoped decoder refuses the call.
+  - **Answer** (`RollState`, `broker.rs:234`). It is the member's state read after the action, or one registered
+    refusal code (`decode_roll_answer`, `broker.rs:1005`). It holds:
+    - `evicting` and `leader_count` for a store; `false` and 0 for a PD member;
+    - `pd_leader`, PD's leader name, 1..=256 bytes;
+    - `store_started`, a store's PD `start_ts` as opaque text of at most 256 bytes, empty for a PD member;
+    - for a hold only, `lease_held` and `other_rolls`, at most `OTHER_ROLLS_MAX` = 1,025 (`broker.rs:216`); `false` and
+      0 for every other action.
+
+    `check_roll` (`broker.rs:989`) holds both directions to these bounds.
+  - **What CP-019 does** (`providers/cp-019-tikv-metadata/src/meta_health.rs:732`, `run_roll`). It uses the read's PD
+    link, credential and `READ_BUDGET` 800 ms. Every action reads before it writes, so it is idempotent. It writes only
+    PD's scheduling state and the roll lease, never another record.
+    - A drain of a store adds PD's `evict-leader-scheduler` for it. A drain of a PD member transfers PD's leadership to
+      the first healthy other member by name, only when that member leads.
+    - A resume removes the store from the scheduler (a PD member has nothing to remove). It then deletes the holder's
+      roll lease when the holder holds it, and never another holder's.
+    - A hold takes or renews the cluster roll lease for the holder (MetaRollLease `0x25`, §3.4.5 and §3.6.8). It then
+      counts `other_rolls`: the stores other than this member that the scheduler lists, plus 1 when another holder's
+      live lease refused the hold. A hold with no lease wired is an error.
+  - **Failure.** It is never a made-up state. With no source wired the answer is `ERR_FEATURE_DISABLED`, and a call past
+    its budget is `MD_DEADLINE` (`lb_adapter_search.rs:309`). Otherwise a failure on every PD endpoint, including a
+    failed lease transaction, is `MD_QUORUM_UNAVAILABLE`. As for the read, a plaintext link to a non-loopback PD is
+    `ERR_UNSUPPORTED` and an unreadable credential is `ERR_INTERNAL`.
+  - **Who may call it.** The caller and bounds are the read's: only `ServiceRole::Agent` (`lb_adapter_search.rs:268`),
+    within storage's 1 s `CALL_BOUND`, never behind the search barrier (`services/nv-stx-storage/src/broker.rs:76`).
 
 Reserved future facades [ARCH] FP-01..FP-04 are broker facades over existing catalog/snapshot/changefeed and jobs, not new databases, vector engines or schedulers (MKT §9 L473; CPD §7 L288-L290); route reservations create no namespace databases or service instances and rebuild is operator-requested (ADMIN §9.6 L354). [ARCH] Each future feature later runs its own contract suite for index snapshot/changefeed recovery, current-authority retrieval, private/session KV reuse, qualified transfer fencing and dataset/reservation publication (MVP §18 L1352). [ARCH] Dataset revisions use manifests and bounded transactions, keep publication records small and page membership (FPC §6 L104; FUTURE-AI-DATA-CENTER-PLAN §5 L68); no TiKV transaction per cache byte (FPC §2 L42). [PROPOSED] MD provides them only `open_snapshot` + `recovery_barrier`/`Frontier` + `read_outbox` + `ScopedCatalog`; their routes are SEAM-17 and their provider traits SEAM-16 (OD-MD-19).
 
@@ -3664,4 +3763,6 @@ When this seam changes, the following change together in one commit or pull requ
 | 1.0 | 16 November 2026 | Daily docs 20261116b: SEAM-03 co-owner rulings of 16 November 2026 (lane nv-stx), recorded as rulings; section text follows each code change when it merges. (D3-a, S6.23 M9 product membership, nv-stx5) The 10 membership/lease methods and the commit fence become product API, renamed without `bed_` and no longer cfg-gated, on conditions: 0x21/0x22 keys and values byte-identical (a rename only; codec and golden tests unchanged); each method keeps its current authority check (holding the storage process's own `TikvAuthority` handle; none takes a `MetadataScope`), with a deny pin (amended 16 November 2026 at nv-stx5's request, since no scoped call path exists to test: the cp-019 scoped request dispatch, `BrokerRequest` and the lb adapter op table, has no operation that reads or writes the infrastructure families 0x21 MemberLease or 0x22 ClusterMembership, which also have no `Record` impl a `MetadataScope` transaction could build keys from) and an allow test (the storage authority still acquires, renews and joins); the node-window writers, the 0x1B rows, `bed_rewrite_index_definitions` and `bed_source` stay out of the product build, with a product-build guard. (D3-b, the SEAM-03 half of SEAM-18 1.0-21 R20) Product may write infra 0x12/0x13 unsealed for the release, FINAL and the declare: the audit append and the membership change commit in one transaction; a budget or reserve refusal refuses the change (`TEL_AUDIT_RESERVE_FULL`), with a deny test (at the budget a declare is refused and the 0x22 revision is unchanged); the audit rows are infra-only, plus the standard AdminIdempotency 0x0B record at `AdminScope::System` in the same transaction (amended 16 November 2026 with SEAM-17 R19: the existing 0x0B codec and replay and fingerprint rules unchanged, a refusal of any of the three writes none of them, and a no-op declare still writes its 0x0B record and audit event with no 0x22 revision bump); no tenant or namespace family; no new family or schema id. (D3-c) Product commits may be refused `MD_INSTANCE_FENCED` (registered) with the withdraw-only exemption: with no member fence installed a commit does no fence read and decodes no write set; the exemption applies only to a write set that is exactly a withdraw, and a mixed or undecodable set is refused (deny test: a fenced node's withdraw-plus-PUT commit is `MD_INSTANCE_FENCED` and writes nothing; allow test: a pure withdraw passes); the code's SEAM-20 retry and S3 rows are checked if a product path renders it. (#2670, S4.12b parity scrub) §3.3 `ScopePurpose::ParityScrub` = 31 is reserved, held by #2670 (a variant row when it merges): `for_maintenance` returns it for operation `OP_PARITY_SCRUB` (0x7F01), otherwise `GcPlanning`; it is restricted to Get and Scan, Put only of RecordDirectory 0x22 and PublicationMarker 0x16, no Delete, no unchecked write; `from_verified` refuses `OP_PARITY_SCRUB` (`MD_SCOPE_VIOLATION`); SEAM-14 owner's standing rule in SEAM-14 1.0-19. No key, value or code changed by this row; clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 16 November 2026 | Daily docs 20261116c: SEAM-03 rows whose code is on main, recorded as built; section text follows in the seam document. (§3.6 RecordDirectory `0x22` `protection_state` 3 `UnderProtected`, SEAM-03 co-owner nv-stx5's ruling of 16 November 2026 on S4.12b R1d-2, XO accepted; code the R1 fold #2698) Transitions: Protected to UnderProtected only by `mark_under_protected`, for a stripe member on a lost pool with no spare, in one pessimistic transaction that locks RecordOwner `0x2B` then the `0x22` row and marks it only while it is Protected, names the same stripe member and still has the lost copy as its one placement (`put_if_revision`, a standalone Committed PublicationMarker `0x16`); a row already UnderProtected is a no-op and a Retiring, moved or absent row is not written; the StripeDescriptor `0x25` is untouched. UnderProtected to Protected only by the repair's placement switch (from Protected or UnderProtected, writing Protected with the durable new copy). Reclaim retires an UnderProtected row exactly as a Protected one, so a DELETE leaves none behind and its stripe stays live until then; compaction and reuse still refuse any row that is not Protected, and a reuse pin on an UnderProtected row is `MD_CONFLICT`. GcPlanning footprint: the mark is written under the reclaimer's `GcPlanning` scope (a `0x22` put and its `0x16` marker); `mark_under_protected` refuses the `ParityScrub` scope at entry (`MD_SCOPE_VIOLATION`, nothing written), so a scrub-found loss is reported only. (§3.6.11 schema_id register; pilot allocation of 15 November 2026 in MD's `0x03xx` block, recorded by lane nv-stx; code #2515, S6.23 C1) `0x033A` v1 is the infrastructure MemberLease `0x21` body (`schemas/records/md/member-lease.v1.proto`, `nv-stx-metadata` `records/member_lease.rs`), keyed `(node_id)`, reached only through CP-019's bed-only acquire and renew calls (no `Record` impl, so no tenant or namespace scope reaches it). The other allocations seen on open heads that day (`0x033B` ClusterMembership, `0x033C` TenantInstallation, `0x033D` the SupersedingEnvelope `0x26` body) are not on main and are not registered by this row. No key or value byte changed by this row; no new INV, CT or OD; clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 19 November 2026 | Daily docs 20261119: SEAM-03 rows whose code is on main, recorded as built; section text follows in the seam document. (1) §3.16 `AppendMeterCheckpoint` (#2725; rulings of nv-stx5 and nv-stx): CP-019 checks every part first, then in one transaction dedups on the producer's `0x0B` row keyed by SHA-256(`"nvstx.meter-ckpt.v1"` ‖ boot_epoch ‖ seq). For operation `md.lb.append_meter_checkpoint` only, `key_fingerprint` is 32 B and the key 64 hex; other operations keep 8 B. A same-digest resend answers `Duplicate`, another digest `BIL_EVIDENCE_REJECTED`; otherwise one partition-0 `metering.evidence` event is written per part (`meter_append.rs`). The new messages carry no critical-extensions map. (2) §3.3: the append's `LbAdapter` scope (`mint-lb-meter`, CP-019 only) reaches only partition 0, its producer's `0x0B` rows and the NsPolicy stripe-0 get. Under #2906 (owners' conditions and XO ruling (A), 17 November 2026), committing seq N > 1 deletes the producer's verified `(boot_epoch, N − 1)` row (`ScopeGate::delete`), so one `0x0B` row is kept per (producer, boot_epoch, namespace). §3.16: when a request's own row is gone and N + 1's row exists, it answers `Duplicate` with N + 1's commit order. (3) #2732: the golden `append-meter-checkpoint-lb-capture` (`md-lb-adapter/v1/cases.hex`) is a real lb seal; the catalog's `producers[]` rows are bed-only. (4) §3.6.11 (#2909): ServiceAssignment `0x0E` body `0x0343` v1 `{revision, state 1 ACTIVE / 2 DRAINING}` (key role u8 widened to u16); TelemetryAssignment `0x11` body `0x0344` v1 `{assignment_generation, producers[] ≤ 4096, disjoint}`; CP-019 only. (5) §3.22 sealed body v1 (#2739; rulings of nv-stx and nv-stx5, 16 November 2026): `0x01 ‖ key_id[16] ‖ key_version u64 BE ‖ salt[16] ‖ nonce[12] ‖ ct ‖ tag[16]`, AES-256-GCM under HKDF-SHA-384(salt, wk, `"nvstx-seal-v1"` ‖ 0x0004 ‖ tenant ‖ ns), AAD = MD key, value-header fixed part, key ID/version (`value_seal.rs`). (6) §3.11 (#2804, XO ruling A, 17 November 2026): `POST /v1/search`, `metadata-indexes` and `version-counts` reach the broker only from a cluster session, whose principal the agent forwards. (7) §3.3 (#2894): `OP_SCRUB_OPEN` 0x7F03 opens only `ParityScrub` (31); `from_verified` refuses it. (8) #2965: every CP-019 storage serves the `0x22` ClusterMembership read on C2 method 14. (9) #2968 (nv-stx5, 17 November 2026): §3.6.2 ObjectHead field 10 `cleared_at_tso` (cap `md.cleared_at` 0x0006); §3.4.5 NodeMdCapabilities infra `0x23` `(node_id)`, body `0x0346` v1 fields 1-7, written with the MemberLease acquire or rejoin. (10) #2977 (nv-stx5, 18 November 2026): UnstampedDeleteMark namespace `0x1C` `(bucket_id)` body `0x0348`; DeleteMarkFloor infra `0x24` body `0x0349`. (11) #2986: UsageCounterShard `0x61` v2 (`0x1503`): signed per-shard `committed` with the scope sum ≥ 0, field 11 `coverage`, field 12 `sealed`, v1 still read; `LimitsAdmin` adds a range read of a bucket's `0x61` shards and gets of `0x04` principals in its own tenant. (12) #2530 (owners' allocation, 15 November 2026): SupersedingEnvelope `0x26` body `0x033D` v1. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 1 (#3336), recorded as built: §3.11 adds the broker's scope-free `BrokerCall::MetaHealth` (`broker.rs:157`; proto request field 13, answer field 5 `MetaHealthAnswer`). (1) Request: the trace only. Any principal, tenant, namespace or second operation is refused, `decode_request` refuses the read, and scoped pairing refuses a `health` answer. (2) Answer: 1..=64 PD members, 0..=1,024 stores, `max_replicas` ≥ 1 and the down-peer and miss-peer counts (`check_health`). (3) CP-019 reads no TiKV key: five PD HTTP `GET`s (`health`, `stores`, `config/replicate`, `regions/check/down-peer`, `regions/check/miss-peer`) with its own meta-plane credential over mTLS 1.3, plaintext only to loopback PD (q40), within an 800 ms `READ_BUDGET` (`providers/cp-019-tikv-metadata/src/meta_health.rs`). Failure is `MD_QUORUM_UNAVAILABLE`, `MD_DEADLINE`, `ERR_UNSUPPORTED` or `ERR_INTERNAL`, and no source wired is `ERR_FEATURE_DISABLED`. (4) The agent role only (`SO_PEERCRED`, `AUZ_SERVICE_NOT_ASSIGNED`), never behind the search barrier. (5) The agent holds no meta-plane credential (SEAM-13 INV-ID-25). No ID or code changed. [PROPOSED] |
+| 1.0 | 20 November 2026 | Docs for OQ-D0-17 (B) slice 3 (#3375), recorded as built. (1) §3.11 adds the scope-free `BrokerCall::MetaRoll` (`broker.rs:174`; request field 14 `meta_roll`, answer field 6 `RollStateAnswer`). Request: an action (1 read, 2 drain, 3 resume, 4 hold), exactly one member (store ID ≥ 1 or PD name 1..=256 bytes), a 16-byte non-zero holder (the roll's operation ID), an optional trace; any scope or second operation is `ERR_MALFORMED_MESSAGE`. Answer: `evicting`, `leader_count`, `pd_leader`, `store_started`, and for a hold `lease_held` and `other_rolls` (at most 1,025). CP-019 runs it against PD with its own credential within 800 ms. A drain adds the evict-leader scheduler or transfers PD leadership. A resume removes the scheduler, then releases the holder's lease. A hold takes or renews the lease, then counts the other stores under the scheduler, plus 1 for another holder's live lease. Only `ServiceRole::Agent` may call it. Failures: `ERR_FEATURE_DISABLED`, `MD_DEADLINE`, `MD_QUORUM_UNAVAILABLE`, `ERR_UNSUPPORTED`, `ERR_INTERNAL`. (2) §3.4.5, §3.6.8 and §3.6.11 add infrastructure `0x25` MetaRollLease: key `01 10 25`, no tuple, body `0x034E` v1 `{holder, member, expires_at_ms}`. Its expiry is PD TSO physical ms and its TTL 600 s. It is written in one optimistic transaction when absent, expired or the holder's, and never over another holder's live lease. Only the holder's resume deletes it, and CP-019 alone reads and writes it. (3) §3.11 MetaHealth (slice 3, d6b270c30e): a store is `up` only when PD's state is `Up` and its `last_heartbeat_ts` falls in a later second than its `start_ts` (PD's own times; missing or unparsable is not up). The slice 1 bullet's citations move to this tree's lines. |
 <!-- nv-stx:seam-changelog end -->

@@ -217,3 +217,61 @@ fn the_last_receipt_must_complete_the_body() {
     ready.push_deferred_receipt(good).unwrap();
     assert_eq!(ready.receipts().len(), 2);
 }
+
+/// S6.29 q121 (i) (XO 20 Nov 2026; s627w3: one direct record per gated 64 MiB object): a one-sync PUT's held record
+/// is written with the PUT's own hint, like its earlier records. Before, the held record was always `Pool`, so the
+/// gate's `Buffered` reached 15 of a 16-record body's records and the pool's own setting wrote the 16th. For a body of
+/// 16 records (15 earlier + the carrier) and of one record, under each gate: every one of the body's records, the held
+/// record's batch last, carries the hint its declared length selects.
+#[test]
+fn s629_every_record_of_a_one_sync_put_carries_its_hint_the_held_one_included() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let ctx = context();
+    for records in [16usize, 1] {
+        let b = body(records * 4096);
+        let n = b.len() as u64;
+        for (gate, want) in [
+            (0, WriteIo::Pool),
+            (n + 1, WriteIo::Buffered),
+            (n, WriteIo::Direct),
+        ] {
+            let limits = EngineLimits {
+                direct_min_object_bytes: gate,
+                ..LIMITS
+            };
+            let st = MemStore::default();
+            let mut s =
+                PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), &BUDGET)
+                    .unwrap();
+            assert_eq!(s.write_io(), want, "{records} records, gate {gate}");
+            let held = if records == 1 {
+                s.defer_single_record()
+            } else {
+                s.defer_last_record()
+            };
+            assert!(held, "{records} records: held");
+            let mut ids = Counter(0);
+            for w in b.chunks(5000) {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+            let (mut ready, held) = s.finish_deferred().unwrap();
+            let held = held.expect("the last record is held");
+            let r = block_on(held.write(RecordId::from_bytes([0x77; 16]).unwrap(), None)).unwrap();
+            ready.push_deferred_receipt(r).unwrap();
+            assert_eq!(ready.receipts().len(), records);
+            let w = st.0.lock().unwrap();
+            assert_eq!(w.payloads.len(), records, "{records} records, gate {gate}");
+            assert_eq!(w.payloads.concat(), b, "{records} records, gate {gate}");
+            assert_eq!(
+                w.batches.last(),
+                Some(&1),
+                "the held record is its own batch"
+            );
+            assert!(
+                w.ios.iter().all(|io| *io == want),
+                "{records} records, gate {gate}: every batch {want:?}, the held one included: {:?}",
+                w.ios
+            );
+        }
+    }
+}

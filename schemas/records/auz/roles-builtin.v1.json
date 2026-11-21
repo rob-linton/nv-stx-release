@@ -10,7 +10,9 @@
       "scope_kind": "namespace",
       "system_only": false,
       "actions": [
-        "mgmt:namespaces.security_profile.update"
+        "mgmt:namespaces.security_profile.update",
+        "mgmt:namespaces.keys.list",
+        "mgmt:namespaces.keys.get"
       ],
       "never_combined_with": [
         "namespace.admin"
@@ -38,7 +40,8 @@
       "system_only": true,
       "actions": [
         "mgmt:system.ingress_groups.read",
-        "mgmt:system.ingress_groups.write"
+        "mgmt:system.ingress_groups.write",
+        "mgmt:system.time_policy.read"
       ],
       "never_combined_with": []
     },
@@ -54,8 +57,21 @@
         "mgmt:tenants.list",
         "mgmt:tenants.namespaces.list",
         "mgmt:namespaces.get",
+        "mgmt:tenants.users.create",
         "mgmt:system.ingress_groups.read",
-        "mgmt:system.ingress_groups.write"
+        "mgmt:system.ingress_groups.write",
+        "mgmt:system.time_policy.read",
+        "mgmt:system.time_policy.update"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000107",
+      "name": "tenant.admin",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "actions": [
+        "mgmt:tenants.users.limits.update"
       ],
       "never_combined_with": []
     },

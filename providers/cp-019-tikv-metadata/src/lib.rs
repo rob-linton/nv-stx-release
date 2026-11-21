@@ -40,6 +40,10 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
+pub mod budget_grant;
+/// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
+pub mod budget_grant_audit;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
@@ -59,6 +63,9 @@ pub mod fence_exemption;
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
+/// S6.23 MAJOR-B (H2 ruled (A)): the HeldKeyMarker `0x1D` write set a returning process commits before its rejoin, and
+/// the answer of a not-found read from the key's marker.
+pub mod held_marker;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
 /// S6.23 M6b-1 / M9-1: the infrastructure T2 stream read a released member's rejoin takes its FINAL record over (every
@@ -75,9 +82,16 @@ pub mod tenant_create;
 /// S4.21 5a: `RecordAcceptance`, the meter acceptance facts and service assignments read from those records (a
 /// bounded, age-limited snapshot that fails closed).
 pub mod assign_cache;
+/// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
+pub mod backup_accept;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
+/// S4.18 T2-1b: a checkpoint's snapshot page and recount at its barrier timestamp.
+pub mod backup_snapshot;
+/// S4.18 T2-1b: a checkpoint ticket opened (BackupReader lease, barrier, BackupState and Checkpoint `0xB0`) and
+/// abandoned.
+pub mod backup_ticket;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
@@ -88,6 +102,8 @@ pub mod layout;
 pub mod lb_adapter;
 /// OQ-D0-17 (B) slice 1: the broker's meta-health read, PD's view of the metadata cluster over CP-019's own link.
 pub mod meta_health;
+/// OQ-D0-17 (B) slice 3, pilot HIGH-2: the cluster's one metadata-member roll lease (MetaRollLease `0x25`).
+pub mod meta_roll_lease;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
@@ -153,6 +169,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.19 T3 user grant: a tenant user's per-namespace grants (SEAM-21 PrincipalNamespaceGrant 0x02 under its
+/// PrincipalEnvelope 0x04), `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+pub mod user_limits;
 /// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
 pub mod value_seal;
 

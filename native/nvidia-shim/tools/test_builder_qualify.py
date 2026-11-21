@@ -3,6 +3,7 @@
 train's own check (tools/build-train/merge_queue.qualify_record_problem, the independent reader) accepts exactly the
 records that prove a full, clean qualification and refuses the rest. No builder is started."""
 import io
+import re
 import tarfile
 import sys
 import tempfile
@@ -153,3 +154,32 @@ class ReproducibleSource(unittest.TestCase):
         self.assertEqual([m.name for m in members], sorted(files))
         self.assertTrue(all(m.mtime == 0 and m.uid == 0 and m.gid == 0 and not m.uname for m in members))
         self.assertTrue(all(not m.pax_headers for m in members))
+
+
+class NixlInputs(unittest.TestCase):
+    """S0.9 task 4: the builder receives exactly the NIXL inputs make-sysroot.sh --with-nixl reads on aarch64, and
+    each has an INDEX.md row (the oracle make-sysroot checks it against). The make-sysroot lists are read from the
+    script's text, independently of builder_qualify.py."""
+
+    def script_inputs(self):
+        text = (HERE / "make-sysroot.sh").read_text()
+        block = text[text.index('if [ "$WITH_NIXL" = 1 ]; then'):]
+        pypi = re.search(r"^ *PYPI=(\S+)$", block, re.M).group(1)
+        wheels = {pypi + "/" + m for m in re.findall(r'\$PYPI/(\S+?\.whl)', block) if "x86_64" not in m}
+        subp = set(re.findall(r'"((?:github\.com|wrapdb\.mesonbuild\.com)/\S+) \S+"', block))
+        return {"vendor/nvidia/upstream/" + p for p in wheels | subp}
+
+    def test_upload_list_is_the_scripts_input_list(self):
+        got = self.script_inputs()
+        self.assertEqual(len(got), 12, sorted(got))  # 4 wheels, 6 wrap-file inputs, 2 git snapshots
+        self.assertEqual(set(bq.NIXL_VENDOR_FILES), got)
+        self.assertTrue(set(bq.NIXL_VENDOR_FILES) <= set(bq.VENDOR_FILES))
+
+    def test_every_input_has_an_index_row(self):
+        index = (REPO / "vendor/nvidia/INDEX.md").read_text()
+        for rel in bq.NIXL_VENDOR_FILES:
+            self.assertIn(f"| `{rel[len('vendor/nvidia/'):]}` |", index, rel)
+
+    def test_a_missing_input_is_seen(self):
+        # DENY: dropping one file from the upload list breaks the equality above
+        self.assertNotEqual(set(bq.NIXL_VENDOR_FILES[1:]), self.script_inputs())
