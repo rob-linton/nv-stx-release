@@ -109,6 +109,8 @@ pub(crate) use clock::SyncedClock;
 pub(crate) use clock::{BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 pub(crate) use md5x::configure_workers as configure_md5_workers;
+/// s627lv md5fill (LAB-ONLY, never pushed): the fill wait this lab lb's MD5 workers use, for its start marker.
+pub(crate) use md5x::lab_fill_wait_us as lab_md5_fill_wait_us;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
 /// `the_op_gate_serves_exactly_what_cp021_normalizes` holds this list to its oracle: for each of the 14 operations

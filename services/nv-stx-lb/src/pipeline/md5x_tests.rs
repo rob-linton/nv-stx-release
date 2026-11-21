@@ -388,3 +388,157 @@ fn an_abandoned_body_does_not_stall_the_pool() {
         );
     });
 }
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the env value as a fill wait: unset or unreadable is the lab default,
+/// 0 is main's take-what-is-ready, and a large value is held to the cap.
+#[test]
+fn lab_fill_wait_env_parses_with_a_default_and_a_cap() {
+    assert_eq!(parse_fill_wait_us(None), LAB_FILL_WAIT_US_DEFAULT);
+    assert_eq!(parse_fill_wait_us(Some("")), LAB_FILL_WAIT_US_DEFAULT);
+    assert_eq!(parse_fill_wait_us(Some("x")), LAB_FILL_WAIT_US_DEFAULT);
+    assert_eq!(parse_fill_wait_us(Some("0")), 0);
+    assert_eq!(parse_fill_wait_us(Some(" 150 ")), 150);
+    assert_eq!(parse_fill_wait_us(Some("99999999")), LAB_FILL_WAIT_US_MAX);
+}
+
+/// The bodies of the md5fill test: the PUT sizes the s627lv kit runs (4 KiB, 1 MiB, 64 MiB cut short to 4 MiB here)
+/// and edge lengths around a block and a window, in the lb's window sizes plus random cuts.
+fn md5fill_bodies() -> Vec<(Vec<u8>, Vec<usize>)> {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let lens = [
+        0usize,
+        1,
+        55,
+        56,
+        63,
+        64,
+        65,
+        127,
+        128,
+        4096,
+        65_535,
+        65_536,
+        65_537,
+        1 << 20,
+        (1 << 20) + 3,
+        4 << 20,
+    ];
+    let mut out = Vec::new();
+    for (k, &len) in lens.iter().enumerate() {
+        let data = r.bytes(len);
+        let mut cuts = Vec::new();
+        let mut at = 0;
+        while at < len {
+            // even bodies in 64 KiB windows (the lb's), odd ones in random windows
+            let n = if k % 2 == 0 {
+                64 * 1024
+            } else {
+                r.below(90_000) + 1
+            }
+            .min(len - at);
+            cuts.push(n);
+            at += n;
+        }
+        out.push((data, cuts));
+    }
+    out
+}
+
+/// Pushes every body concurrently on `pool` and returns each digest.
+fn digests_on(pool: &'static Md5Pool, bodies: &[(Vec<u8>, Vec<usize>)]) -> Vec<[u8; 16]> {
+    crate::session::harness::rt().block_on(async {
+        let tasks: Vec<_> = bodies
+            .iter()
+            .cloned()
+            .map(|(data, cuts)| {
+                tokio::spawn(async move {
+                    let mut body = Md5Body::start_on(pool);
+                    let mut at = 0;
+                    for n in cuts {
+                        body.push(data[at..at + n].to_vec()).await.expect("push");
+                        at += n;
+                        tokio::task::yield_now().await;
+                    }
+                    body.finish().await.expect("finish")
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.expect("task"));
+        }
+        out
+    })
+}
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the same digests (the ETag's MD5) as main's path. Main's take-what-is-ready
+/// pool (fill wait 0), the lab pool at its default wait and at a long wait, with 1 and 4 workers, and the scalar
+/// reference all give md-5's digest for every body, so batching more bodies changes no ETag.
+#[test]
+fn md5fill_digests_equal_mains_path_on_varied_sizes() {
+    let bodies = md5fill_bodies();
+    let want: Vec<[u8; 16]> = bodies.iter().map(|(d, _)| reference(d)).collect();
+    for (k, (d, _)) in bodies.iter().enumerate() {
+        let mut s = Md5State::default();
+        s.update(d);
+        assert_eq!(
+            s.finalize(),
+            want[k],
+            "scalar, body {k} of {} bytes",
+            d.len()
+        );
+    }
+    let pool = |w: usize, us: u64| -> &'static Md5Pool {
+        Box::leak(Box::new(
+            Md5Pool::start_with(w, Duration::from_micros(us)).expect("harness: the pool starts"),
+        ))
+    };
+    let main_path = digests_on(pool(4, 0), &bodies);
+    assert_eq!(main_path, want, "main's take-what-is-ready path");
+    for (w, us) in [
+        (1, LAB_FILL_WAIT_US_DEFAULT),
+        (4, LAB_FILL_WAIT_US_DEFAULT),
+        (4, 5_000),
+        (1, 5_000),
+    ] {
+        let got = digests_on(pool(w, us), &bodies);
+        for (k, (d, _)) in bodies.iter().enumerate() {
+            assert_eq!(
+                got[k],
+                main_path[k],
+                "{w} worker(s), fill wait {us} us: body {k} of {} bytes",
+                d.len()
+            );
+        }
+    }
+}
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the wait does fill batches. One worker with a long fill wait, eight
+/// bodies each handed one window back to back: the worker that takes the first waits and hashes several together.
+#[test]
+fn md5fill_one_worker_with_a_wait_hashes_bodies_together() {
+    let pool: &'static Md5Pool = Box::leak(Box::new(
+        Md5Pool::start_with(1, Duration::from_millis(50)).expect("harness: the pool starts"),
+    ));
+    let mut r = Rng(7);
+    let data: Vec<Vec<u8>> = (0..8).map(|_| r.bytes(64 * 1024)).collect();
+    let got = crate::session::harness::rt().block_on(async {
+        let mut bodies: Vec<Md5Body> = (0..8).map(|_| Md5Body::start_on(pool)).collect();
+        for (b, d) in bodies.iter_mut().zip(&data) {
+            b.push(d.clone()).await.expect("push");
+        }
+        let mut out = Vec::new();
+        for b in bodies {
+            out.push(b.finish().await.expect("finish"));
+        }
+        out
+    });
+    for (k, d) in data.iter().enumerate() {
+        assert_eq!(got[k], reference(d), "body {k}");
+    }
+    let fill = pool.shared.max_fill.load(Ordering::Relaxed);
+    assert!(
+        fill >= 2.min(Level::detected().lanes()),
+        "the fullest batch held {fill} bodies"
+    );
+}

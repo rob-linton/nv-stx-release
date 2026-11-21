@@ -348,6 +348,13 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
     // S6.27: the PUT-ETag MD5 pool's size, before any PUT can start the pool
     #[cfg(feature = "provider-cp-021")]
     pipeline::configure_md5_workers(cfg.md5_workers);
+    // s627lv md5fill (LAB-ONLY, never pushed): the marker the s627lv kit checks in this lb's log and binary
+    #[cfg(feature = "provider-cp-021")]
+    tracing::warn!(
+        build = "s627lv-md5fill",
+        md5_fill_wait_us = pipeline::lab_md5_fill_wait_us(),
+        "lb-md5fill: LAB-ONLY build: md5 workers wait for a fuller batch"
+    );
     // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);

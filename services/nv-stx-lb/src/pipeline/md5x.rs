@@ -207,8 +207,43 @@ struct SlotInner {
 }
 
 struct Shared {
-    ready: Mutex<VecDeque<Arc<Slot>>>,
+    ready: Mutex<Ready>,
+    /// Idle workers wait here for a ready body (and for no other worker to be filling a batch).
     wake: Condvar,
+    /// s627lv md5fill (LAB-ONLY, never pushed): the one worker filling a batch waits here for more ready bodies.
+    more: Condvar,
+    /// s627lv md5fill (LAB-ONLY): how long a worker that holds fewer than [`Level::lanes`] bodies waits for more.
+    fill_wait: Duration,
+    /// s627lv md5fill (LAB-ONLY): the fullest batch this pool hashed (the tests read it).
+    max_fill: std::sync::atomic::AtomicUsize,
+}
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the ready queue, and whether one worker is filling a batch from it.
+#[derive(Default)]
+struct Ready {
+    q: VecDeque<Arc<Slot>>,
+    filling: bool,
+}
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the default fill wait of this lab build, in microseconds.
+pub(crate) const LAB_FILL_WAIT_US_DEFAULT: u64 = 200;
+/// s627lv md5fill (LAB-ONLY): the longest fill wait the env may ask for, in microseconds.
+pub(crate) const LAB_FILL_WAIT_US_MAX: u64 = 10_000;
+
+/// s627lv md5fill (LAB-ONLY, never pushed): the fill wait from `NVSTX_LAB_MD5_FILL_WAIT_US` (microseconds, 0 = main's
+/// take-what-is-ready), else [`LAB_FILL_WAIT_US_DEFAULT`]; held to [`LAB_FILL_WAIT_US_MAX`]. Read once per process.
+pub(crate) fn lab_fill_wait_us() -> u64 {
+    static W: OnceLock<u64> = OnceLock::new();
+    *W.get_or_init(|| {
+        parse_fill_wait_us(std::env::var("NVSTX_LAB_MD5_FILL_WAIT_US").ok().as_deref())
+    })
+}
+
+/// s627lv md5fill (LAB-ONLY): the env value as a fill wait in microseconds (unset or unreadable: the default).
+pub(crate) fn parse_fill_wait_us(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(LAB_FILL_WAIT_US_DEFAULT)
+        .min(LAB_FILL_WAIT_US_MAX)
 }
 
 /// The lb-wide batching hasher: a few worker threads that hash up to [`LANES`] bodies' windows side by side.
@@ -258,35 +293,83 @@ impl Md5Pool {
     pub(crate) fn get() -> Option<&'static Md5Pool> {
         POOL.get_or_init(|| {
             let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let shared = Arc::new(Shared {
-                ready: Mutex::new(VecDeque::new()),
-                wake: Condvar::new(),
-            });
-            let mut started = 0;
-            for n in 0..pool_workers(CONFIGURED_WORKERS.get().copied(), cpus) {
-                let s = Arc::clone(&shared);
-                if std::thread::Builder::new()
-                    .name(format!("lb-md5-{n}"))
-                    .spawn(move || worker(&s))
-                    .is_ok()
-                {
-                    started += 1;
-                }
-            }
-            (started > 0).then_some(Md5Pool { shared })
+            Self::start_with(
+                pool_workers(CONFIGURED_WORKERS.get().copied(), cpus),
+                Duration::from_micros(lab_fill_wait_us()),
+            )
         })
         .as_ref()
     }
 
+    /// s627lv md5fill (LAB-ONLY): a pool of `workers` threads whose workers wait up to `fill_wait` for a fuller batch
+    /// (zero: main's take-what-is-ready). `None` if no worker could start.
+    pub(crate) fn start_with(workers: usize, fill_wait: Duration) -> Option<Md5Pool> {
+        let shared = Arc::new(Shared {
+            ready: Mutex::new(Ready::default()),
+            wake: Condvar::new(),
+            more: Condvar::new(),
+            fill_wait,
+            max_fill: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut started = 0;
+        for n in 0..workers {
+            let s = Arc::clone(&shared);
+            if std::thread::Builder::new()
+                .name(format!("lb-md5-{n}"))
+                .spawn(move || worker(&s))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started > 0).then_some(Md5Pool { shared })
+    }
+
     fn schedule(&self, slot: Arc<Slot>) {
-        let mut q = self
-            .shared
-            .ready
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.push_back(slot);
-        drop(q);
-        self.shared.wake.notify_one();
+        push_ready(&self.shared, slot);
+    }
+}
+
+/// Queues a ready body and wakes one waiter: the filling worker if one is filling a batch (s627lv md5fill), else an
+/// idle worker.
+fn push_ready(shared: &Shared, slot: Arc<Slot>) {
+    let mut r = shared
+        .ready
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    r.q.push_back(slot);
+    let filling = r.filling;
+    drop(r);
+    if filling {
+        shared.more.notify_one();
+    } else {
+        shared.wake.notify_one();
+    }
+}
+
+/// Moves ready bodies, one window each, into `batch` until it holds `lanes` (bodies with nothing left, or abandoned,
+/// are handed back unscheduled).
+fn take_ready(
+    q: &mut VecDeque<Arc<Slot>>,
+    batch: &mut Vec<(Arc<Slot>, Vec<u8>, Md5State)>,
+    lanes: usize,
+) {
+    while batch.len() < lanes {
+        let Some(slot) = q.pop_front() else { break };
+        let mut s = lock(&slot);
+        match s.queue.pop_front() {
+            Some(w) if !s.abandoned => {
+                let st = std::mem::take(&mut s.state);
+                drop(s);
+                batch.push((slot, w, st));
+            }
+            _ => {
+                s.queue.clear();
+                s.scheduled = false;
+                drop(s);
+                slot.hashed.notify_waiters();
+            }
+        }
     }
 }
 
@@ -373,42 +456,56 @@ impl Fill {
 
 /// A worker: takes up to [`Level::lanes`] ready bodies, one window from each, hashes them side by side, hands each
 /// body back (scheduled again if it has more windows) and wakes its waiters.
+///
+/// s627lv md5fill (LAB-ONLY, never pushed): after the first ready body, a worker holding fewer than [`Level::lanes`]
+/// bodies waits up to the pool's `fill_wait` on the `more` condvar for further ready bodies before it hashes. One
+/// worker fills at a time (`Ready::filling`); idle workers wait until it is done. The digests do not depend on how
+/// the bodies were batched (`md5x_tests`).
 fn worker(shared: &Shared) {
     let level = Level::detected();
+    let lanes = level.lanes();
     loop {
-        let mut batch: Vec<(Arc<Slot>, Vec<u8>, Md5State)> = Vec::with_capacity(level.lanes());
+        let mut batch: Vec<(Arc<Slot>, Vec<u8>, Md5State)> = Vec::with_capacity(lanes);
         {
-            let mut q = shared
+            let mut r = shared
                 .ready
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while q.is_empty() {
-                q = shared
+            while r.q.is_empty() || r.filling {
+                r = shared
                     .wake
-                    .wait(q)
+                    .wait(r)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            while batch.len() < level.lanes() {
-                let Some(slot) = q.pop_front() else { break };
-                let mut s = lock(&slot);
-                match s.queue.pop_front() {
-                    Some(w) if !s.abandoned => {
-                        let st = std::mem::take(&mut s.state);
-                        drop(s);
-                        batch.push((slot, w, st));
+            take_ready(&mut r.q, &mut batch, lanes);
+            if !shared.fill_wait.is_zero() && !batch.is_empty() && batch.len() < lanes {
+                r.filling = true;
+                let deadline = Instant::now() + shared.fill_wait;
+                while batch.len() < lanes {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
                     }
-                    _ => {
-                        s.queue.clear();
-                        s.scheduled = false;
-                        drop(s);
-                        slot.hashed.notify_waiters();
+                    if r.q.is_empty() {
+                        r = shared
+                            .more
+                            .wait_timeout(r, deadline - now)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
                     }
+                    take_ready(&mut r.q, &mut batch, lanes);
+                }
+                r.filling = false;
+                // the next worker may fill now: wake one idle worker if bodies are still waiting
+                if !r.q.is_empty() {
+                    shared.wake.notify_one();
                 }
             }
         }
         if batch.is_empty() {
             continue;
         }
+        shared.max_fill.fetch_max(batch.len(), Ordering::Relaxed);
         fill().record(level, batch.len());
         let hashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hash_batch(level, &mut batch);
@@ -426,13 +523,7 @@ fn worker(shared: &Shared) {
             drop(s);
             slot.hashed.notify_waiters();
             if more {
-                let mut q = shared
-                    .ready
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.push_back(slot);
-                drop(q);
-                shared.wake.notify_one();
+                push_ready(shared, slot);
             }
         }
     }
@@ -475,6 +566,18 @@ pub(crate) enum Md5Body {
 pub(crate) struct Md5Failed;
 
 impl Md5Body {
+    /// s627lv md5fill (LAB-ONLY): a body on the given pool (the tests' private pools).
+    #[cfg(test)]
+    pub(crate) fn start_on(pool: &'static Md5Pool) -> Self {
+        Self::Pooled {
+            slot: Arc::new(Slot {
+                inner: Mutex::new(SlotInner::default()),
+                hashed: tokio::sync::Notify::new(),
+            }),
+            pool,
+        }
+    }
+
     pub(crate) fn start() -> Self {
         match Md5Pool::get() {
             Some(pool) => Self::Pooled {
