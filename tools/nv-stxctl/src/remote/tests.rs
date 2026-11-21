@@ -1701,6 +1701,17 @@ fn cli_calls_resolve_to_their_operations() {
             ),
         ),
         (
+            "bucket ownership transfer",
+            slice9(
+                &client,
+                key,
+                &format!(
+                    "bucket ownership transfer --namespace {} --bucket-id bk_00000000000000000000000001 --new-owner pr_00000000000000000000000002 --if-match 2",
+                    namespace_text()
+                ),
+            ),
+        ),
+        (
             "namespace backup-policies create",
             slice9(
                 &client,
@@ -9817,3 +9828,7 @@ mod plan9_wait_tests;
 /// (their own file, with this module's TLS card and helpers).
 #[path = "c19_tests.rs"]
 mod c19_tests;
+
+/// S2.19, the S4.19 gap: `bucket ownership transfer` (its own file, with this module's TLS card and helpers).
+#[path = "ownership_tests.rs"]
+mod ownership_tests;
