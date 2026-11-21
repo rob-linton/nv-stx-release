@@ -1196,3 +1196,66 @@ fn s418_f1_agent_allow_a_storage_and_an_lb_nonce_request_in_development_get_a_no
     }
     drop(d);
 }
+
+/// S4.18 F1 R10a, the socket's bind condition. ALLOW: a passwd file holding only `nvstx-storage` (no KMS account, no
+/// admission source) binds the socket through `start_with`, and that storage account's `NonceRequest` in `Development`
+/// gets a `Nonce` naming the root's trust domain and this node. An lb-only file binds too, and the KMS-only file as
+/// before. DENY (SEAM-12 INV-NET-04): a file with no supervised or admission account binds nothing, so the socket path
+/// does not exist, and neither does an unreadable file.
+#[test]
+fn s418_f1_agent_the_socket_binds_for_a_storage_or_lb_account_and_never_for_none() {
+    let (d, c) = card("r10a-bind", true);
+    let td = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    let units = |name: &str, text: String| {
+        let f = d.0.join(name);
+        std::fs::write(&f, text).unwrap();
+        UnitSource::Passwd(f)
+    };
+    let root_line = "root:x:0:0:root:/root:/bin/bash\n";
+    let none = units(
+        "passwd-none",
+        format!("{root_line}operator:x:1000:1000::/home/operator:/bin/bash\n"),
+    );
+    assert!(!binds(&none));
+    assert!(!binds(&UnitSource::Passwd(d.0.join("absent"))));
+    let lb = units(
+        "passwd-lb",
+        format!("{root_line}nvstx-lb:x:992:992::/nonexistent:/usr/sbin/nologin\n"),
+    );
+    assert!(binds(&lb));
+    assert!(binds(&UnitSource::Passwd({
+        let f = d.0.join("passwd-kms");
+        std::fs::write(&f, PASSWD_TEXT).unwrap();
+        f
+    })));
+    // DENY: nothing is bound with no supervised or admission account
+    let sub = tmp("svcadmit-r10a-bind-none");
+    let (run, gid) = runtime_dir(&sub);
+    assert_eq!(
+        start_with(&run, Arc::clone(&c.dev), node(), None, none, || Ok(gid)),
+        None
+    );
+    assert!(
+        !run.join(SOCKET).exists(),
+        "a socket was bound for no account"
+    );
+    // ALLOW: storage only, this test process's uid standing for its account
+    let storage = units(
+        "passwd-storage",
+        format!(
+            "{root_line}nvstx-storage:x:{}:{gid}::/nonexistent:/usr/sbin/nologin\n",
+            my_uid()
+        ),
+    );
+    assert!(binds(&storage));
+    let sub = tmp("svcadmit-r10a-bind-storage");
+    let (run, gid) = runtime_dir(&sub);
+    let path = start_with(&run, Arc::clone(&c.dev), node(), None, storage, || Ok(gid))
+        .expect("the socket is bound for the storage account");
+    assert_eq!(path, run.join(SOCKET));
+    let Reply::Nonce(g) = probe(&path) else {
+        panic!("the storage account's probe gets a nonce");
+    };
+    assert_eq!(g.trust_domain, td);
+    assert_eq!(g.node, node());
+}

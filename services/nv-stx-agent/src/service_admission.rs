@@ -6,8 +6,9 @@
 //! * **Socket** (`agent.svcadmit.local`; owed SEAM-12 row 0x0008, SEAM-19 §3.9 line). `<runtime_dir>/agent/svcadmit.sock`,
 //!   owner `nvstx-agent`, group [`GROUP`], mode 0660, bound through `nv_stx_net::bind::bind_unix` (the socket, path,
 //!   mode and group of the closed #1511, so #1520's packaging fits unchanged). It is bound only when the development
-//!   state machine is open, an account of a [`SUPERVISED_UNITS`] unit is installed (an empty core binds nothing more,
-//!   SEAM-12 INV-NET-04) and the group exists with the agent as a member; otherwise it is absent (logged). It does not
+//!   state machine is open, an account of a [`SUPERVISED_UNITS`] unit or (S4.18 F1 R10a) of an [`ADMISSION_UNITS`]
+//!   unit (storage, lb) is installed (with neither, an empty core binds nothing more, SEAM-12 INV-NET-04) and the group
+//!   exists with the agent as a member; otherwise it is absent (logged). It does not
 //!   follow the mode (SEAM-12 INV-NET-20): outside `Development` every request is refused.
 //! * **Peer → unit → role** (fail closed, ported from #1511). The uid is the sealed `PeerCred` of the accepted
 //!   connection (SEAM-12 INV-NET-39), never a request field. It must be exactly one `/etc/passwd` account, that account
@@ -901,23 +902,50 @@ pub(crate) fn serve(l: &UnixListenerHandle, issuer: &Arc<LocalIssuer>) {
     }
 }
 
-/// Starts the listener on its own thread (module doc, "Socket"). `None` (logged) when no supervised unit is installed,
-/// or the group, the process ids or the bind are unavailable: nothing is issued.
+/// Whether the socket is bound over `units` (module doc, "Socket"): an account of a [`SUPERVISED_UNITS`] unit or (S4.18
+/// F1 R10a) of an [`ADMISSION_UNITS`] unit (storage, lb) is installed. SEAM-12 INV-NET-04: with neither, an empty core
+/// binds nothing more. An admission source needs an [`ADMISSION_UNITS`] account, so it never binds without one.
+pub(crate) fn binds(units: &UnitSource) -> bool {
+    units.any_installed() || units.any_in(&ADMISSION_UNITS)
+}
+
+/// Starts the listener on its own thread (module doc, "Socket"). `None` (logged) when no supervised or admission
+/// unit's account is installed, or the group, the process ids or the bind are unavailable: nothing is issued.
 pub(crate) fn start(
     runtime_dir: &Path,
     dev: Arc<DevMode>,
     node: NodeId,
     decisions: Option<Arc<ServiceDecisions>>,
 ) -> Option<PathBuf> {
-    let units = UnitSource::Passwd(PathBuf::from(PASSWD));
+    start_with(
+        runtime_dir,
+        dev,
+        node,
+        decisions,
+        UnitSource::Passwd(PathBuf::from(PASSWD)),
+        || read_group_gid(GROUP),
+    )
+}
+
+/// [`start`] over the peer map `units` and the socket group's gid from `gid` (production: [`PASSWD`] and [`GROUP`]'s
+/// gid; a test gives its own passwd file and its primary group).
+pub(crate) fn start_with(
+    runtime_dir: &Path,
+    dev: Arc<DevMode>,
+    node: NodeId,
+    decisions: Option<Arc<ServiceDecisions>>,
+    units: UnitSource,
+    gid: impl FnOnce() -> Result<u32, NetError>,
+) -> Option<PathBuf> {
     let admission = decisions.filter(|_| units.any_in(&ADMISSION_UNITS));
-    if !units.any_installed() && admission.is_none() {
+    if !binds(&units) {
         tracing::info!(
-            "agent.svcadmit.local: no supervised unit's account is installed; the socket is not bound"
+            "agent.svcadmit.local: no supervised or admission unit's account (nvstx-kms, nvstx-storage, nvstx-lb) is \
+             installed; the socket is not bound"
         );
         return None;
     }
-    let gid = match read_group_gid(GROUP) {
+    let gid = match gid() {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!(
