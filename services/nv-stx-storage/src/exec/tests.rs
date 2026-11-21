@@ -1147,6 +1147,7 @@ fn deny_1_scope_outside_the_peer() {
 
 /// Check a (INV-RPC-24): a foreign `route.chosen` with a token held by this worker is caught by row a alone; the same
 /// id at generation + 1 too.
+/// CT-RPC-40 (unit part): a write routed at another instance generation is refused as stale.
 #[test]
 fn deny_a_route_must_name_this_worker() {
     let (mut fx, mut env) = ready();
