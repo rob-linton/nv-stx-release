@@ -230,6 +230,8 @@ fn draw_ids(
 
 /// One repository object read for a restore (module docs step 6): the policy's own Destination and repository, a key
 /// of `nv_stx_backup::verify`'s table, the restore's dispatch.
+// without dev-gate the store's read_object refuses before reading the ask (no backup read mint in that build)
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
 pub(crate) struct ObjectAsk<'a> {
     pub(crate) scope: NamespaceScope,
     pub(crate) principal: PrincipalContext,
