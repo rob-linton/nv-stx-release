@@ -607,5 +607,4 @@ impl<M: RecoveryMethods, P: ExportPort> RecoveryMethods for WithExports<M, P> {
 mod product;
 
 #[cfg(test)]
-#[path = "export_tests.rs"]
 pub(crate) mod tests;

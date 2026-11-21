@@ -799,5 +799,4 @@ impl super::ProductHandler {
 }
 
 #[cfg(test)]
-#[path = "exports_tests.rs"]
 mod tests;
