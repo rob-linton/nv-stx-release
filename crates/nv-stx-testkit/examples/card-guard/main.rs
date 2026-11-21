@@ -5065,7 +5065,9 @@ mod tests {
 
     /// A timeline driven from outside the workload's group, from the moment the workload has swapped the PSI file for a
     /// FIFO (`swapped`): each `(offset, action)` runs at that offset; `None` writes the ASIC input (`Some(v)`) or
-    /// releases the PSI read. Returns the thread and the swap instant it saw (`None` if the swap never came).
+    /// releases the PSI read. Returns the thread and the instants (from the swap) each action had ended (`None` if the
+    /// swap never came). A step that ran late moves the steps after it ([`due`]), so no gap between two steps is ever
+    /// shorter than the offsets give it.
     fn timeline(
         fx: &Fx,
         steps: Vec<(f64, Option<&'static str>)>,
@@ -5081,17 +5083,81 @@ mod tests {
             }
             let s = Instant::now();
             let mut done = Vec::new();
+            let mut last = None;
             for (at, what) in steps {
-                let wait = Duration::from_secs_f64(at).saturating_sub(s.elapsed());
+                let wait = Duration::from_secs_f64(due(at, last)).saturating_sub(s.elapsed());
                 std::thread::sleep(wait);
                 match what {
                     Some(v) => fs::write(&asic, format!("{v}\n")).unwrap(),
                     None => release_psi_to_file(&psi),
                 }
-                done.push(s.elapsed().as_secs_f64());
+                let end = s.elapsed().as_secs_f64();
+                done.push(end);
+                last = Some((at, end));
             }
             Some(done)
         })
+    }
+
+    /// When a timeline step at offset `at` runs, given the previous step's `(offset, end)`: at its offset, or later by
+    /// as much as the previous step ran late, so the gap between the two is never shorter than `at - offset`. Merge-
+    /// queue units u1204 (20 Nov) and u1943 (21 Nov): a wake-up 0.13-0.18 s late under load put the 1.3 s step at
+    /// 1.43/1.48 s while the 3.8 s step ran on time, a 2.32-2.37 s stretch under the 2.4 s the blind-stretch test needs.
+    fn due(at: f64, last: Option<(f64, f64)>) -> f64 {
+        last.map_or(at, |(prev_at, prev_end)| at.max(prev_end + (at - prev_at)))
+    }
+
+    #[test]
+    fn a_late_timeline_step_moves_the_steps_after_it() {
+        assert_eq!(due(1.3, None), 1.3);
+        // on time: the offsets stand
+        assert_eq!(due(3.8, Some((1.3, 1.3))), 3.8);
+        // u1943's late first step (1.482 s): the second follows it by the full 2.5 s
+        assert!((due(3.8, Some((1.3, 1.482))) - 3.982).abs() < 1e-9);
+        // a step never runs before its own offset
+        assert_eq!(due(4.4, Some((3.8, 3.7))), 4.4);
+    }
+
+    /// The slow path under load: the timeline's thread competes with busy threads (two per CPU) for 25 timelines, and
+    /// every gap between two consecutive steps ends at least as long as its offsets give it, however late a step woke.
+    /// Ignored in the suite (it loads every CPU, which would slow the tests beside it); run it alone on the builder:
+    /// `cargo test -p nv-stx-testkit --example card-guard -- --ignored a_timeline_keeps_its_gaps_under_cpu_load`.
+    #[test]
+    #[ignore = "CPU-load stress: run alone with --ignored (it would load the tests beside it)"]
+    fn a_timeline_keeps_its_gaps_under_cpu_load() {
+        let fx = Fx::new("timeline-load", 70_000);
+        fs::write(fx.dir.join("swapped"), "").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let n = 2 * std::thread::available_parallelism().map_or(2, |n| n.get());
+        let hogs: Vec<_> = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        x = std::hint::black_box(
+                            x.wrapping_mul(6364136223846793005).wrapping_add(1),
+                        );
+                    }
+                })
+            })
+            .collect();
+        let offsets = [0.02, 0.12, 0.15];
+        for i in 0..25 {
+            let done = timeline(&fx, offsets.iter().map(|&at| (at, Some("70000"))).collect())
+                .join()
+                .unwrap()
+                .expect("the swap file exists");
+            for k in 1..offsets.len() {
+                let (gap, want) = (done[k] - done[k - 1], offsets[k] - offsets[k - 1]);
+                assert!(
+                    gap >= want - 1e-9,
+                    "timeline {i}: gap {k} {gap} < {want}: {done:?}"
+                );
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        hogs.into_iter().for_each(|h| h.join().unwrap());
     }
 
     /// SEAM-19 0.49 §3.27 (nv-stx's L4: "A 2-5 s blind stretch inside one slow pass is not recorded"). Timeline, from
