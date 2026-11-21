@@ -9,9 +9,11 @@
 //!   pure [`validate`] (A1..A13) over those and the session's [`SessionFacts`], and answers the manifest commitment the
 //!   A-commit records, or the refusal. It does no I/O and never writes.
 
+use nv_stx_backup::inventory::ServedSet;
 use nv_stx_backup::manifest;
 use nv_stx_backup::proposal::{
-    AcceptanceInputs, BakRefusal, CheckpointProposal, ManifestRead, MdReads, validate,
+    AcceptanceInputs, BakCode, BakRefusal, Check, CheckpointProposal, KeyRefParse, ManifestRead,
+    MdReads, key_union, validate,
 };
 use nv_stx_backup::receipt::ReceiptMac;
 use nv_stx_types::DomainError;
@@ -37,7 +39,8 @@ pub fn mint_ticket_ids<E: IdEntropy>(
 }
 
 /// What the proposal's session establishes: A1 (the admitted CP-005 session and its release), A2 (the scope its
-/// session ticket names), A8 (the kernel's receipt MAC) and A9 (the kernel's own readback of the stored manifest).
+/// session ticket names), A8 (the kernel's receipt MAC), A9 (the kernel's own readback of the stored manifest) and A13's
+/// served set (S4.18 T2-1e).
 pub struct SessionFacts<'a> {
     /// A1: the proposal came on the admitted CP-005 session.
     pub admitted_session: bool,
@@ -49,10 +52,16 @@ pub struct SessionFacts<'a> {
     pub namespace: NamespaceId,
     /// A9: the kernel's readback (`None`: nothing could be read).
     pub manifest: Option<&'a ManifestRead>,
+    /// A13 (S4.18 T2-1e): the records the kernel served the attempt (`FetchRecords`) and the `rec/` parts it stored for
+    /// it. Storage's host always passes it, an empty set included; `None` only where no `FetchRecords` is hosted.
+    pub served: Option<&'a ServedSet<'a>>,
     /// A8: the kernel's receipt MAC.
     pub mac: &'a dyn ReceiptMac,
     /// SHA-256 from the caller's crypto provider (the kernel has no crypto edge).
     pub sha256: &'a dyn Fn(&[u8]) -> [u8; 32],
+    /// A13 (S4.18 T2-1e-2b): the strict SEAM-15 `KeyRef v1` parser for `md.key_refs` (the caller's: the kernel links no
+    /// SEAM-15 codec).
+    pub key_ref: KeyRefParse<'a>,
 }
 
 /// SEAM-24 §3.8: whether `p` is accepted against `session` and `md` (read in the acceptance transaction). On
@@ -67,6 +76,16 @@ pub fn accept_checkpoint(
     session: &SessionFacts<'_>,
     md: &MdReads,
 ) -> Result<[u8; 32], BakRefusal> {
+    // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2) the key versions the checkpoint needs are the snapshot's and every served
+    // record's own (from its sealed header, never a KMS call); A13 holds the proposal's list to exactly these
+    let needed = key_union(
+        md.needed_keys.iter().copied().chain(
+            session
+                .served
+                .iter()
+                .flat_map(|s| s.records.iter().filter_map(|r| r.key)),
+        ),
+    );
     let i = AcceptanceInputs {
         admitted_session: session.admitted_session,
         admitted_release: session.admitted_release,
@@ -80,11 +99,27 @@ pub fn accept_checkpoint(
         protection_generation_at_barrier: None,
         manifest: session.manifest,
         recount: md.recount,
-        needed_keys: &md.needed_keys,
+        needed_keys: &needed,
+        // SEAM-24 INV-BAK-01: (T2-1e) the inventory and data are the kernel's own served set, never CP-005's word
+        served: session.served,
         mac: session.mac,
         sha256: session.sha256,
     };
     validate(p, &i)?;
+    // SEAM-24 INV-BAK-28: (S4.18 T2-1e-2b) every key version a live row's key_ref names is one the proposal lists (A13
+    // made it exactly the needed union), agreeing on every field the KeyRef names, in this tenant and namespace; a
+    // key_ref the strict parser refuses is a gap, never skipped (SEAM-15 P1, P3)
+    let gap = BakRefusal {
+        check: Check::A13,
+        code: BakCode::ProposalGap,
+    };
+    for raw in &md.key_refs {
+        let k = (session.key_ref)(raw).ok_or(gap)?;
+        let in_scope = k.tenant == session.tenant && k.namespace == session.namespace;
+        if !in_scope || !needed.iter().any(|d| k.is_met_by(d)) {
+            return Err(gap);
+        }
+    }
     // A9 passed, so the kernel's own read is present and its body is the one the proposal commits to
     readback_commitment(session).ok_or(BakRefusal {
         check: nv_stx_backup::proposal::Check::A9,

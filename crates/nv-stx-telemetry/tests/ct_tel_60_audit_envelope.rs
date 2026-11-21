@@ -14,7 +14,7 @@
     clippy::arithmetic_side_effects
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -847,6 +847,19 @@ impl Flat {
                     f.u(&format!("{p}seq"), x.seq);
                     f.u(&format!("{p}kind"), u64::from(x.kind));
                     f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakExportStarted(x)) => {
+                    let p = f.m("details.bak_export_started");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}scope_digest"), &x.scope_digest);
+                    f.u(&format!("{p}buckets"), x.buckets);
+                    f.u(&format!("{p}trust_class"), u64::from(x.trust_class));
+                    f.u(&format!("{p}snapshot_ts"), x.snapshot_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::BakImportAdmitted(x)) => {
@@ -1754,4 +1767,47 @@ fn ct_tel_60_registry_rows_and_unknown_rendering() {
             .iter()
             .all(|(c, _)| kinds::lookup(*c).is_none())
     );
+}
+
+/// INV-TEL-54: the generated `AuditDetails` oneof tag list (from the registry) and the hand-written `Details` variants
+/// are the same set. The variant tags are read from `proto.rs` itself and must equal the registry's published envelope
+/// members; each such code must then decode as a member and re-encode to the same bytes. A tag missing from the list
+/// decodes as an unknown field (member dropped), and a listed tag without a variant panics in the derived merge.
+#[test]
+fn ct_tel_60_details_oneof_tags_equal_variants() {
+    use prost::Message as _;
+    let published: BTreeSet<u32> = kinds::KINDS
+        .iter()
+        .filter(|k| k.details_in_envelope())
+        .map(|k| k.code)
+        .collect();
+    let src = include_str!("../src/audit/proto.rs");
+    let module = src.split_once("pub mod audit_details {").unwrap().1;
+    let module = module.split_once("\n}\n").unwrap().0;
+    let variants: BTreeSet<u32> = module
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#[prost(message, tag = \""))
+        .map(|r| r.split_once('"').unwrap().0.parse().unwrap())
+        .collect();
+    assert!(!variants.is_empty());
+    assert_eq!(
+        variants, published,
+        "Details variants vs registry envelope members"
+    );
+    for code in &published {
+        let mut bytes = vec![];
+        prost::encoding::encode_key(
+            *code,
+            prost::encoding::WireType::LengthDelimited,
+            &mut bytes,
+        );
+        bytes.push(0);
+        let d = proto::AuditDetails::decode(bytes.as_slice()).unwrap();
+        assert!(
+            d.details.is_some(),
+            "{}: no member decoded",
+            KindName(*code)
+        );
+        assert_eq!(d.encode_to_vec(), bytes, "{}: re-encode", KindName(*code));
+    }
 }

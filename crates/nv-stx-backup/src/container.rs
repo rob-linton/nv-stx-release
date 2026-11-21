@@ -108,6 +108,9 @@ pub enum ObjectKind {
     ExportObject = 11,
     /// 12 Export manifest.
     ExportManifest = 12,
+    /// 13 EnvelopePart (S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17 November 2026): the `WRAPPED_DEK` envelopes of
+    /// one checkpoint's encrypted records ([`crate::envelope`]), in the attempt's prefix.
+    EnvelopePart = 13,
 }
 
 impl ObjectKind {
@@ -127,6 +130,7 @@ impl ObjectKind {
             10 => Self::ExportHeader,
             11 => Self::ExportObject,
             12 => Self::ExportManifest,
+            13 => Self::EnvelopePart,
             _ => return None,
         })
     }
@@ -194,7 +198,7 @@ pub enum ContainerError {
     Truncated,
     /// `magic` is not "NXBK".
     BadMagic,
-    /// `object_kind` is not 1..=12.
+    /// `object_kind` is not 1..=13.
     UnknownKind(u8),
     /// `format_major` is not 1, or `format_minor` not 0.
     UnsupportedFormat { major: u8, minor: u16 },
@@ -202,7 +206,7 @@ pub enum ContainerError {
     BadHeaderLen(usize),
     /// A flag bit other than 0 and 1 is set, or bit 0 disagrees with the code.
     BadFlags(u16),
-    /// A kind that must be signed (2, 8) does not set bit 1, or bit 1 and the trailer disagree.
+    /// A kind that must be signed (2, 8, 12) does not set bit 1, or bit 1 and the trailer disagree.
     TrailerRequired,
     /// The trailer's lengths do not add up or its signature length is outside 1..=256.
     BadTrailer,
@@ -246,8 +250,11 @@ fn check_header(h: &ContainerHeader) -> Result<(), ContainerError> {
         return Err(ContainerError::BadFlags(h.flags));
     }
     // SEAM-24 INV-BAK-09: a manifest (and a seal) is never accepted unsigned (§3.11)
-    if matches!(h.kind, ObjectKind::Manifest | ObjectKind::Seal)
-        && h.flags & FLAG_SIGNED_TRAILER == 0
+    // SEAM-24 INV-BAK-20: (S4.18 T5-1) and an export manifest (kind 12) never either: an import verifies it first
+    if matches!(
+        h.kind,
+        ObjectKind::Manifest | ObjectKind::Seal | ObjectKind::ExportManifest
+    ) && h.flags & FLAG_SIGNED_TRAILER == 0
     {
         return Err(ContainerError::TrailerRequired);
     }
@@ -326,6 +333,8 @@ pub fn encode(
 /// - kind 2: [`crate::manifest::manifest_signing_input`] of the commitment of the body's manifest (SHA-256 by `sha256`
 ///   of its bytes without the advisory fields, [`crate::manifest::strip`]), the manifest digest the acceptance carries;
 /// - kind 8: [`crate::manifest::seal_signing_input`] of the body's acceptance;
+/// - kind 12 (S4.18 T5-1): [`crate::export::manifest_signing_input`] of the SHA-256 of the body, which must be the one
+///   canonical form of an export manifest naming the header's tenant, namespace and export;
 /// - any other kind: [`SIGNING_CONTEXT`] ‖ the header bytes `encode` writes for `h` (its CRC included) ‖ `body`.
 ///
 /// The same bytes on the signer and on the verifier, because the header and the bodies have one encoding.
@@ -365,6 +374,20 @@ pub fn signing_input(
                 return Err(ContainerError::BodyMismatch);
             }
             return Ok(crate::manifest::seal_signing_input(&a));
+        }
+        // SEAM-24 INV-BAK-20: (S4.18 T5-1; the SEAM-24 owner's ruling Q5) an export manifest is signed only over its own
+        // tag, distinct from the backup manifest's and the seal's, so no signature verifies as another's
+        ObjectKind::ExportManifest => {
+            let m = crate::export::ExportManifest::decode(body)
+                .map_err(|_| ContainerError::BodyMismatch)?;
+            if m.encode_to_vec() != body
+                || m.tenant.as_slice() != h.tenant.as_bytes().as_slice()
+                || m.namespace.as_slice() != h.namespace.as_bytes().as_slice()
+                || m.export_id.as_slice() != h.subject.as_bytes().as_slice()
+            {
+                return Err(ContainerError::BodyMismatch);
+            }
+            return Ok(crate::export::manifest_signing_input(&sha256(body)));
         }
         _ => {}
     }
@@ -604,18 +627,30 @@ pub fn merkle_root(
     if leaves.windows(2).any(|w| w[0] >= w[1]) {
         return Err(MerkleError::NotSorted);
     }
+    let level: Vec<[u8; 32]> = leaves.iter().map(|e| leaf_hash(e, sha256)).collect();
+    Ok(merkle_root_of_leaf_hashes(&level, sha256))
+}
+
+/// The §3.10.3 leaf hash of one entry: `SHA-256(0x00 ‖ entry)`.
+#[must_use]
+pub fn leaf_hash(entry: &[u8], sha256: &dyn Fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(1 + entry.len());
+    pre.push(0x00);
+    pre.extend_from_slice(entry);
+    sha256(&pre)
+}
+
+/// The §3.10.3 tree over leaf hashes already in their entries' order ([`leaf_hash`]); the empty root for none. The
+/// caller checks the entries' order ([`merkle_root`] does).
+#[must_use]
+pub fn merkle_root_of_leaf_hashes(
+    leaves: &[[u8; 32]],
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> [u8; 32] {
     if leaves.is_empty() {
-        return Ok(sha256(MERKLE_EMPTY_PREIMAGE));
+        return sha256(MERKLE_EMPTY_PREIMAGE);
     }
-    let mut level: Vec<[u8; 32]> = leaves
-        .iter()
-        .map(|e| {
-            let mut pre = Vec::with_capacity(1 + e.len());
-            pre.push(0x00);
-            pre.extend_from_slice(e);
-            sha256(&pre)
-        })
-        .collect();
+    let mut level = leaves.to_vec();
     while level.len() > 1 {
         level = level
             .chunks(2)
@@ -632,7 +667,7 @@ pub fn merkle_root(
             })
             .collect();
     }
-    Ok(level[0])
+    level[0]
 }
 
 #[cfg(test)]

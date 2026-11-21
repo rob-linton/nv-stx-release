@@ -31,7 +31,16 @@ pub(crate) trait CheckpointStarter: Send + Sync {
     /// Sends `BuildCheckpoint` with `body` under `ids`, without waiting for it. `false` when nothing could be sent
     /// (no session); the caller's answer does not change, the ticket expires.
     fn start(&self, body: Vec<u8>, ids: DispatchIds) -> bool;
+    /// (S4.18 T5-1) Sends `Export` with `body` under `ids`, without waiting for it; `false` when nothing could be sent
+    /// (no session): the export stays `Open` and its snapshot lease ends it. The default sends nothing.
+    fn start_export(&self, body: Vec<u8>, ids: DispatchIds) -> bool {
+        let _ = (body, ids);
+        false
+    }
 }
+
+/// (S4.18 T5-1) How long one `Export` may run: its snapshot lease (CP-019 `EXPORT_LEASE_TTL`, never renewed).
+pub(crate) const EXPORT_DEADLINE: Duration = Duration::from_secs(300);
 
 /// The product's [`CheckpointStarter`] (module docs).
 #[derive(Debug, Default)]
@@ -85,6 +94,30 @@ impl CheckpointStarter for BackupRuns {
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "recovery: the build thread did not start; the ticket's lease ends it");
+            return false;
+        }
+        true
+    }
+
+    fn start_export(&self, body: Vec<u8>, ids: DispatchIds) -> bool {
+        let Some(host) = self.session() else {
+            tracing::warn!(
+                "recovery: no CP-005 session to run the opened export; its lease ends it"
+            );
+            return false;
+        };
+        // the kernel closes the export when CP-005 puts its manifest (`recovery_methods::export`); the answer is logged
+        let spawned = std::thread::Builder::new()
+            .name("storage-backup-export".to_owned())
+            .spawn(move || match host.export(&body, ids, EXPORT_DEADLINE) {
+                Ok(r) if r.status.is_empty() => tracing::info!("recovery: the export answered"),
+                Ok(r) => tracing::warn!(status = %r.status, "recovery: the export refused"),
+                Err(e) => {
+                    tracing::warn!(err.code = e.code_name(), error = ?e, "recovery: the export failed");
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "recovery: the export thread did not start; its lease ends it");
             return false;
         }
         true

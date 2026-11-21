@@ -84,6 +84,9 @@ pub mod tenant_create;
 pub mod assign_cache;
 /// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
 pub mod backup_accept;
+/// S4.18 T5-1: a namespace export opened (Export lease, ExportRecord `0xB0` kind `0x07`), read as logical objects at
+/// its snapshot, and closed.
+pub mod backup_export;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;

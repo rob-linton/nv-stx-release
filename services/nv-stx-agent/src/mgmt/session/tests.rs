@@ -1137,6 +1137,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}",
+        // S4.18 T5-1: the export's state (Backup)
+        "GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}",
         // S4.19 task 1 slice 2: the namespace bucket list and get (ProductAdmin)
         "GET /v1/namespaces/{namespace_id}/buckets",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}",
@@ -1178,6 +1180,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/backups",
+        // S4.18 T5-1: the namespace export (Backup)
+        "POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",

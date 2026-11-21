@@ -4364,6 +4364,23 @@ impl ReadSetKey for CheckpointKey {
     }
 }
 
+/// BackupRecord kind `0x07` ExportRecord (SEAM-24 §3.3, §3.16; S4.18 T5-1).
+pub const BACKUP_KIND_EXPORT: u8 = 0x07;
+
+/// ExportRecord key (SEAM-24 §3.3): `(kind 0x07, id = export_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportRecordKey {
+    pub export: nv_stx_types::id::ExportId,
+}
+
+impl ReadSetKey for ExportRecordKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_EXPORT).id(self.export.as_bytes())?;
+        Ok(())
+    }
+}
+
 /// BackupRecord kind `0x08` ImportRecord (SEAM-24 §3.3, §3.16; S4.18 T5-2).
 pub const BACKUP_KIND_IMPORT: u8 = 0x08;
 
@@ -4387,6 +4404,7 @@ read_set_key!(
     BackupPolicyKey,
     BackupStateKey,
     CheckpointKey,
+    ExportRecordKey,
     ImportRecordKey
 );
 
@@ -4452,6 +4470,14 @@ backup_state_record!(
     nv_stx_types::id::CheckpointKind,
     "checkpoint_id is not a CheckpointId",
     |checkpoint| CheckpointKey { checkpoint }
+);
+backup_state_record!(
+    crate::records::backup_state::ExportRecord,
+    ExportRecordKey,
+    export_id,
+    nv_stx_types::id::ExportKind,
+    "export_id is not an ExportId",
+    |export| ExportRecordKey { export }
 );
 
 impl Record for crate::records::backup_policy::BackupPolicy {
@@ -5635,6 +5661,25 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
     dep_revision: Option<u64>,
     accepted_seq: core::num::NonZeroU64,
 ) -> Result<(), MdError> {
+    upsert_key_dependencies(txn, namespace, &[(*k, dep, dep_revision)], accepted_seq).await
+}
+
+/// (S4.18 T2-1e-2b, F3) [`upsert_key_dependency`] for every row of `deps` (key, row, the revision of the key the caller
+/// read in this transaction) in one acceptance: the namespace's BackupCoverage is read and put ONCE, as accepted, then
+/// each `0x0B` row by compare-and-set. An empty `deps` writes the coverage only.
+///
+/// # Errors
+/// The transaction's read and write errors.
+pub async fn upsert_key_dependencies<T: GuardedTxn>(
+    txn: &mut T,
+    namespace: nv_stx_types::id::NamespaceId,
+    deps: &[(
+        BackupKeyDependencyKey,
+        &backup::BackupKeyDependency,
+        Option<u64>,
+    )],
+    accepted_seq: core::num::NonZeroU64,
+) -> Result<(), MdError> {
     let ck = BackupCoverageKey { namespace };
     let held = txn.get_for_update::<backup::BackupCoverage>(&ck).await?;
     let first = held
@@ -5650,7 +5695,10 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
         },
         held.map(|v| v.revision),
     )?;
-    txn.put_if_revision(k, dep, dep_revision)
+    for (k, dep, dep_revision) in deps {
+        txn.put_if_revision(k, *dep, *dep_revision)?;
+    }
+    Ok(())
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).

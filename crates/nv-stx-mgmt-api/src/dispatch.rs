@@ -120,6 +120,18 @@ pub const OPERATION_BACKUP_OPEN: &str = "metadata.backup.open";
 /// (S4.18 T2-1d-3b) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
 /// [`OPERATION_BACKUPS_GET`] dispatch, and only there: storage's read-only, owner-checked checkpoint read.
 pub const OPERATION_BACKUP_GET: &str = "metadata.backup.get";
+/// (S4.18 T5-1) `POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export`: a logical export of the
+/// namespace's current objects, naming an accepted checkpoint as its provenance.
+pub const OPERATION_BACKUPS_EXPORT: &str = "namespaces.backups.export";
+/// (S4.18 T5-1) `GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}`: one export's state.
+pub const OPERATION_BACKUPS_EXPORTS_GET: &str = "namespaces.backups.exports.get";
+/// (S4.18 T5-1) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_BACKUPS_EXPORT`] dispatch, and only there: storage's kernel opens the export.
+pub const OPERATION_BACKUP_EXPORT: &str = "metadata.backup.export";
+/// (S4.18 T5-1) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_BACKUPS_EXPORTS_GET`] dispatch, and only there: storage's read-only, owner-checked export read.
+pub const OPERATION_BACKUP_EXPORT_GET: &str = "metadata.backup.export_get";
+
 /// (S4.18 T5-2) `POST /v1/namespaces/{namespace_id}/imports`: an operator-directed import of an export package into
 /// this (the destination) namespace (SEAM-24 §3.16, §3.18; SEAM-17 §3.20).
 pub const OPERATION_IMPORTS_CREATE: &str = "namespaces.imports.create";
@@ -135,8 +147,8 @@ pub const OPERATION_IMPORT_GET: &str = "metadata.import.get";
 
 /// The route operations whose open dispatch admits exactly one inner [`METHOD_METADATA_DISPATCH`] operation, and that
 /// inner operation, which is relayed inside no other dispatch (nv-stx's CP-005 verify-ids ruling, condition 3, for the
-/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes; S4.18 T5-2 for the two import
-/// routes).
+/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes; S4.18 T5-1 for the two export
+/// routes; S4.18 T5-2 for the two import routes).
 pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     (OPERATION_BACKUP_POLICY_VERIFY, OPERATION_BACKUP_POLICY_GET),
     (
@@ -145,6 +157,8 @@ pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
     ),
     (OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_OPEN),
     (OPERATION_BACKUPS_GET, OPERATION_BACKUP_GET),
+    (OPERATION_BACKUPS_EXPORT, OPERATION_BACKUP_EXPORT),
+    (OPERATION_BACKUPS_EXPORTS_GET, OPERATION_BACKUP_EXPORT_GET),
     (OPERATION_IMPORTS_CREATE, OPERATION_IMPORT_ADMIT),
     (OPERATION_IMPORTS_GET, OPERATION_IMPORT_GET),
 ];

@@ -32,6 +32,7 @@ const BODIES: &[(&str, u16)] = bodies![
     backup_policy::BackupPolicy,
     backup_state::BackupState,
     backup_state::Checkpoint,
+    backup_state::ExportRecord,
     bucket_limits::BucketLimitsDocument,
     budget_grant::BudgetGrant,
     budget_grant::GrantInstance,

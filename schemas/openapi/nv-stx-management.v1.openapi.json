@@ -203,6 +203,35 @@
         "required": ["policy_id"],
         "type": "object"
       },
+      "BackupExportOpened": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export answered (S4.18 T5-1, API-B21; SEAM-24 §3.16): the export's ID, the accepted checkpoint it names as provenance, the live snapshot's PD TSO as a decimal string and state open",
+        "properties": {
+          "checkpoint_id": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "export_id": { "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["open"], "type": "string" }
+        },
+        "required": ["export_id", "checkpoint_id", "snapshot_ts", "state"],
+        "type": "object"
+      },
+      "BackupExportView": {
+        "additionalProperties": false,
+        "description": "One export as the kernel holds it (S4.18 T5-1, API-B21; SEAM-24 §3.16): its ID, its provenance checkpoint, the snapshot's PD TSO as a decimal string, the package root under the policy destination and state open, completed or failed. manifest_digest (the signed manifest's SHA-256, hex), objects and bytes (decimal strings) are present exactly when completed; code names the SEAM-20 code that ended a failed export",
+        "properties": {
+          "bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "checkpoint_id": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" },
+          "export_id": { "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "export_root": { "maxLength": 1024, "minLength": 1, "type": "string" },
+          "manifest_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "objects": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["open", "completed", "failed"], "type": "string" }
+        },
+        "required": ["export_id", "checkpoint_id", "snapshot_ts", "export_root", "state"],
+        "type": "object"
+      },
       "BackupPolicyCreate": {
         "additionalProperties": false,
         "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
@@ -5315,7 +5344,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover inline, unencrypted namespaces; others are refused until slice e (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
+        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key envelopes (0x26) is refused until their codec exists (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
         "x-nv-stx-action": "mgmt:namespaces.backups.create",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -5348,7 +5377,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover inline, unencrypted namespaces; others are refused until slice e. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
+        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover every namespace as a Full; encrypted objects are copied as ciphertext and the key versions they need are kept while the backup is held; backup encryption is not offered (policies are explicit none); a namespace with superseding key envelopes (0x26) is refused until their codec exists. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
         "x-nv-stx-action": "mgmt:namespaces.backups.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -5371,6 +5400,120 @@
           "name": "checkpoint_id",
           "required": true,
           "schema": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "checkpoint_id",
+          "required": true,
+          "schema": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.backups.export",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupExportOpened" } }
+            },
+            "description": "The export is open and running: its ID, the provenance checkpoint, its snapshot timestamp and state open (or the replay of the same key)",
+            "headers": {
+              "Location": {
+                "description": "the export's URL, `/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Export the namespace's current objects as a signed logical package (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). The checkpoint names the export's provenance: it must be an accepted checkpoint of this namespace. The package is read at a live snapshot under an export lease scoped to the namespace and written under <prefix>/nvstx-exp/v1/<export_id>/ of the checkpoint's policy destination: a header, one object per current object version (decoded payload frames and logical metadata only) and a signed manifest of digests, counts and Merkle root. Exports cover inline, unencrypted namespaces; others are refused (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404; a checkpoint that is not accepted is 412 ERR_FAILED_PREREQUISITE. CP-005 forwards metadata.backup.export to storage, whose kernel records the export open with its T1 audit row and idempotency record in one transaction, then starts the export on CP-005's recovery session without waiting for it. Source retention and holds are untouched. Idempotency-Key is required; a replay answers the first 202",
+        "x-nv-stx-action": "mgmt:namespaces.backups.export",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}": {
+      "get": {
+        "operationId": "namespaces.backups.exports.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupExportView" } }
+            },
+            "description": "The export's state, provenance checkpoint, snapshot timestamp and package root"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One export of the namespace as the kernel holds it (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.export_get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, an export of another namespace or checkpoint and an unknown export are the same 404. Read-only, not audited. state is open, completed (with the manifest digest and the object and byte counts) or failed (with the code that ended it)",
+        "x-nv-stx-action": "mgmt:namespaces.backups.exports.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "checkpoint_id",
+          "required": true,
+          "schema": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "export_id",
+          "required": true,
+          "schema": { "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },

@@ -2103,6 +2103,7 @@ name = "nv-stx-backup"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-types",
  "prost 0.14.4",
@@ -3102,6 +3103,7 @@ dependencies = [
  "nv-stx-kernel",
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
+ "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-malloc-trim",
  "nv-stx-metadata",

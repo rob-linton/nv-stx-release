@@ -500,6 +500,8 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// `BackupAttemptId`, a checkpoint ticket's `ck` and `bt`, which the storage kernel alone issues
 /// ([`crate::protection::recovery::mint_ticket_ids`]); CP-005 only echoes them. The BAK range row's cell says
 /// "Management host / kernel"; the row naming storage's kernel is owed in the same docs PR.
+/// (S4.18 T5-1, pilot allocation) And 0x0084 `ExportId`, which the storage kernel issues at export creation (SEAM-24
+/// §3.3: "Kernel at export creation"; `POST N/backups/{ck}/export`); CP-005 only echoes it. Same BAK range row.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -520,6 +522,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ExportKind as IdKind>::KIND_CODE,
     // S4.18 T5-2: an import's im, minted by the destination's storage kernel before its admission
     <nv_stx_types::id::ImportKind as IdKind>::KIND_CODE,
 ];
@@ -601,6 +604,11 @@ impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+// SEAM-02 INV-DM-32: (S4.18 T5-1, pilot) an export's ExportId 0x0084, the storage marker only
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ExportKind {}
 #[cfg(feature = "object")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 #[cfg(feature = "object")]
@@ -901,6 +909,7 @@ mod tests {
             admits::<nv_stx_types::id::ShardKind>(),
             admits::<nv_stx_types::id::CheckpointKind>(),
             admits::<nv_stx_types::id::BackupAttemptKind>(),
+            admits::<nv_stx_types::id::ExportKind>(),
             admits::<nv_stx_types::id::ImportKind>(),
         ]
         .into();
@@ -909,7 +918,8 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0085,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0084,
+                0x0085,
             ]
             .into()
         );
@@ -1022,6 +1032,9 @@ mod tests {
         assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
         let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
         assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
+        // S4.18 T5-1: an export's xp
+        let xp = mint::<Storage, nv_stx_types::id::ExportKind>(&mut e).unwrap();
+        assert!(xp.to_text().starts_with("xp_"), "{}", xp.to_text());
         // S4.18 T5-2: an import's im
         let im = mint::<Storage, nv_stx_types::id::ImportKind>(&mut e).unwrap();
         assert!(im.to_text().starts_with("im_"), "{}", im.to_text());
@@ -1029,7 +1042,8 @@ mod tests {
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
-                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0085,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086, 0x0084,
+                0x0085,
             ]
         );
     }

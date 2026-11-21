@@ -46,6 +46,23 @@ status         = "active"
 since          = "1.0"
 source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"
 
+# - Ordinal 18, BAK_SCHEMA_UNSUPPORTED, the eighteenth §6.1 code: the export package codec (`nv_stx_backup::export`,
+#   S4.18 T5-1) raises it when an export object names an object kind, format, capability, TLV or body field this build
+#   does not know (never read as a default); import (T5-2) raises it from the same functions. Effect `none`: decoding
+#   reads and writes nothing.
+[[code]]
+name           = "BAK_SCHEMA_UNSUPPORTED"
+ordinal        = 18
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.schema_unsupported"
+message        = "A repository or export object uses a format, schema or capability this build does not support."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 18 (unsupported_feature, no) and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18"
+
 # - Ordinal 19, BAK_TRUST_CLASS_MISMATCH, the nineteenth §6.1 code: the destination kernel's import admission raises it
 #   at I3 when the trust-class transition is not baseline -> baseline (S4.18 T5-2; `nv_stx_backup::import::admit`):
 #   baseline -> confidential needs the confidential layer's admission, confidential -> baseline is refused (OD-BAK-24).

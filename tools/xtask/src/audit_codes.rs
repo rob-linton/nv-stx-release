@@ -201,8 +201,12 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
+    // S4.18 T5-1 (nv-stx3's SEAM-18 allocation, 21 November 2026): POST
+    // /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export, the action of CP-019's bak.export.started record.
+    // 148-150 are taken on open PR branches
+    (151, "namespaces.backups.export"),
     // S4.18 T5-2 (SEAM-24 §3.16; nv-stx3's SEAM-18 allocation of 21 November 2026): POST
-    // /v1/namespaces/{namespace_id}/imports. 148-151 are taken on open PR branches (restore 149/150, export 151)
+    // /v1/namespaces/{namespace_id}/imports. 148-150 are taken on open PR branches (restore 149/150)
     (152, "namespaces.imports.create"),
 ];
 
