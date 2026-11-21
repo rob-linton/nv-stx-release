@@ -126,6 +126,9 @@ struct Host {
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
     leaf: EcdsaKeyPair,
+    /// Storage's 0x021A rule (#2803): one manifest per attempt, a retry of the same body gets the same trailer, and a
+    /// different body is refused. `(manifest_body, answer)` of the attempt's first signature.
+    signed: RefCell<Option<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl Host {
@@ -136,6 +139,7 @@ impl Host {
             calls: RefCell::default(),
             stored: RefCell::default(),
             leaf: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap(),
+            signed: RefCell::default(),
         }
     }
     /// The leaf's DER SubjectPublicKeyInfo (the operator's trust anchor in the verify).
@@ -204,6 +208,13 @@ impl RecoveryCalls for Host {
             SIGN_MANIFEST => {
                 let r = SignManifestRequest::decode(body).unwrap();
                 assert_eq!(r.attempt, ATTEMPT.to_vec());
+                if let Some((first, answer)) = self.signed.borrow().as_ref() {
+                    assert_eq!(
+                        &r.manifest_body, first,
+                        "a second, different manifest in one attempt"
+                    );
+                    return ok(answer.clone());
+                }
                 let m = Manifest::decode(r.manifest_body.as_slice()).unwrap();
                 let digest = manifest::commitment(&manifest::strip(&m), &sha256);
                 let sig = self
@@ -213,13 +224,15 @@ impl RecoveryCalls for Host {
                         &manifest::manifest_signing_input(&digest),
                     )
                     .unwrap();
-                ok(SignManifestAnswer {
+                let answer = SignManifestAnswer {
                     alg: u32::from(SIG_ALG_ECDSA_P256_SHA256),
                     signer_spki_sha256: sha256(&self.leaf_spki()).to_vec(),
                     signature: sig.as_ref().to_vec(),
                     chain: vec![b"leaf DER".to_vec(), b"CA DER".to_vec()],
                 }
-                .encode_to_vec())
+                .encode_to_vec();
+                *self.signed.borrow_mut() = Some((r.manifest_body, answer.clone()));
+                ok(answer)
             }
             PROPOSE_CHECKPOINT => ok(ACCEPTANCE.to_vec()),
             ABANDON_CHECKPOINT => ok(Vec::new()),
@@ -378,6 +391,52 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
         ..inputs
     };
     assert!(validate(&p, &other).is_err());
+}
+
+/// S4.18 T3 (WP-D3-18 task 3: "repeated writes byte-identical; verify detects corruption"), SEAM-24 INV-BAK-22 at the
+/// builder: a resumed build of the same attempt over the same snapshot puts every repository object (snapshot parts,
+/// inventory, manifest with its trailer) under the same key with the same bytes, and asks storage to sign the same
+/// manifest body. DENY: one flipped byte in any stored object fails the verify reader.
+#[test]
+fn s418_t3_a_rebuild_of_the_same_attempt_writes_byte_identical_objects_and_a_flipped_byte_fails_verify()
+ {
+    let (_, pages) = five_frames();
+    let host = Host::new([pages.clone(), pages].concat());
+    let first = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE).unwrap();
+    let n = host.stored.borrow().len();
+    assert_eq!(n, 5);
+    // the retry (CP-005 restarted under the same open attempt): the same request, the same host state
+    let second = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE).unwrap();
+    assert_eq!(first, second);
+    let stored = host.stored.borrow().clone();
+    assert_eq!(stored.len(), 2 * n);
+    let (a, b) = stored.split_at(n);
+    for ((ka, va), (kb, vb)) in a.iter().zip(b) {
+        assert_eq!(ka, kb, "the same key");
+        assert_eq!(va, vb, "{ka}: the same bytes");
+    }
+    // both runs asked storage to sign one manifest body (the host refuses a second, different one)
+    let signs = host.bodies(SIGN_MANIFEST);
+    assert_eq!(signs.len(), 2);
+    assert_eq!(signs[0], signs[1]);
+    // ALLOW: every stored object verifies (the manifest signed under the leaf as the anchor)
+    let anchor = TrustAnchor::from_spki_der(&host.leaf_spki()).unwrap();
+    for (key, bytes) in a {
+        let v = verify_object(bytes, &anchor, &crate::trust_anchor::AwsLc)
+            .unwrap_or_else(|e| panic!("{key}: {e:?}"));
+        assert_eq!(v.signed, key.ends_with(".mf"), "{key}");
+    }
+    // DENY: one flipped byte anywhere in an object (header, body, trailer) is refused
+    for (key, bytes) in a {
+        for at in [0, bytes.len() / 2, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 0x01;
+            assert!(
+                verify_object(&bad, &anchor, &crate::trust_anchor::AwsLc).is_err(),
+                "{key}: byte {at} flipped still verifies"
+            );
+        }
+    }
 }
 
 #[test]
