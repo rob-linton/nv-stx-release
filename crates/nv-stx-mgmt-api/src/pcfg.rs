@@ -20,7 +20,8 @@
 //! **Descriptor** (the SEAM-17 §3.16.2 packed form): at most [`MAX_DESCRIPTOR_BYTES`] bytes; an object with exactly
 //! the keys `descriptor_version` (`"1"`), `schema_version` (1-64 printable ASCII bytes), `schema_digest`
 //! (`"sha256:"` + 64 lowercase hex), `required_features` (`[]`: no descriptor feature is supported), `scopes`,
-//! `fields` (`[]`), `callbacks` (declared `validate` callbacks, [`MAX_CALLBACKS`] at most; see `lint_callbacks`) and
+//! `fields` (`[]`), `callbacks` (declared `validate` and `options` callbacks, [`MAX_CALLBACKS`] at most; see
+//! `lint_callbacks`) and
 //! `configless` (a boolean), plus an optional `package_id` that must equal the artifact manifest's `name`. `release_id`
 //! and `artifact_digest` are refused (packed form). Any other key is refused.
 //!
@@ -557,6 +558,26 @@ impl LintedDescriptor<'_> {
             .and_then(|c| c.get("name").and_then(Value::as_str))
     }
 
+    /// (S2.9 G3) The name of the `options` callback that resolves dynamic choices for `field_id` in `scope`, if any:
+    /// the scope declares an `options` callback and `field_id` names a top-level property of the scope's schema. Until
+    /// `fields` exist (`FieldDescriptor.options_resolver`), a field ID is a top-level property name, as the validate
+    /// query names a candidate's fields; a field the scope does not declare has no choices.
+    #[must_use]
+    pub fn options_callback(&self, scope: &str, field_id: &str) -> Option<&str> {
+        self.scope_schema(scope)?
+            .get("properties")
+            .and_then(|p| p.get(field_id))?;
+        self.descriptor
+            .get("callbacks")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|c| {
+                c.get("kind").and_then(Value::as_str) == Some("options")
+                    && c.get("scope").and_then(Value::as_str) == Some(scope)
+            })
+            .and_then(|c| c.get("name").and_then(Value::as_str))
+    }
+
     /// The admitted exact-arithmetic constraint of the field at `pointer`, an RFC 6901 JSON Pointer into the `scope`
     /// schema's instance (as `FieldDescriptor.pointer`; an array element is named by its index). `Some` for an
     /// `integer` field and an `x-nv-stx-exact-number` string field; `None` when the scope or pointer names no field,
@@ -756,7 +777,8 @@ const CALLBACK_KEYS: [&str; 6] = [
 
 /// `callbacks` (SEAM-17 §3.16.2 `CallbackDecl`, packed form; nv-stx3's SEAM-17 ruling of 14 November 2026): at most
 /// [`MAX_CALLBACKS`] objects of exactly [`CALLBACK_KEYS`]. `name` is `[a-z][a-z0-9_]{0,63}`, unique; `kind` is
-/// `validate` (`options` waits for `fields`, its only consumer being `FieldDescriptor.options_resolver`); `scope` is a
+/// `validate` or (S2.9 G3) `options`, the latter resolving the top-level fields of its scope until `fields` bring
+/// `FieldDescriptor.options_resolver` ([`LintedDescriptor::options_callback`]); `scope` is a
 /// scope the descriptor declares, spelled as `scopes[].scope`; both digests are `sha256:` + 64 lowercase hex;
 /// `dependencies` is `[]` (field IDs come with `fields`). A configless descriptor declares none.
 fn lint_callbacks(
@@ -794,9 +816,14 @@ fn lint_callbacks(
             return invalid(format!("{at}.name: a duplicate"));
         }
         names.push(name);
-        // SEAM-17 INV-MGT-39: only the validate kind is admitted until fields exist; any other value is refused here
-        if o.get("kind").and_then(Value::as_str) != Some("validate") {
-            return invalid(format!("{at}.kind: only \"validate\" is accepted"));
+        // SEAM-17 INV-MGT-39: the validate and (S2.9 G3) options kinds are admitted; any other value is refused here
+        if !matches!(
+            o.get("kind").and_then(Value::as_str),
+            Some("validate" | "options")
+        ) {
+            return invalid(format!(
+                "{at}.kind: only \"validate\" or \"options\" is accepted"
+            ));
         }
         if !o
             .get("scope")
@@ -1000,6 +1027,27 @@ mod tests {
         assert_eq!(l.validate_callback("bucket_binding"), None);
     }
 
+    /// (S2.9 G3) ALLOW: a declared options callback is admitted and resolves the scope's declared top-level fields;
+    /// DENY: a field the scope does not declare, another scope, a validate callback and no callback resolve none.
+    #[test]
+    fn a_declared_options_callback_resolves_the_scopes_fields_only() {
+        let mut opts = validate_cb("mode_choices");
+        opts["kind"] = json!("options");
+        let d = with_callbacks(json!([validate_cb("check_mode"), opts]));
+        let l = linted_descriptor(100, &d, "dev0-noop").unwrap();
+        assert_eq!(
+            l.options_callback("bucket_binding", "mode"),
+            Some("mode_choices")
+        );
+        assert_eq!(l.options_callback("bucket_binding", "level"), None);
+        assert_eq!(l.options_callback("bucket_binding", ""), None);
+        assert_eq!(l.options_callback("system", "mode"), None);
+        assert_eq!(l.validate_callback("bucket_binding"), Some("check_mode"));
+        let validate_only = with_callbacks(json!([validate_cb("check_mode")]));
+        let l = linted_descriptor(100, &validate_only, "dev0-noop").unwrap();
+        assert_eq!(l.options_callback("bucket_binding", "mode"), None);
+    }
+
     /// DENY: every malformed declaration is refused at admission, each by its member.
     #[test]
     fn malformed_callbacks_are_refused() {
@@ -1008,8 +1056,8 @@ mod tests {
             f(&mut c);
             with_callbacks(json!([c]))
         };
-        refused(&with(&|c| c["kind"] = json!("options")), "kind");
         refused(&with(&|c| c["kind"] = json!("mutate")), "kind");
+        refused(&with(&|c| c["kind"] = json!("Options")), "kind");
         refused(&with(&|c| c["scope"] = json!("system")), "scope");
         refused(&with(&|c| c["scope"] = json!("BucketBinding")), "scope");
         refused(&with(&|c| c["name"] = json!("Check")), "name");
