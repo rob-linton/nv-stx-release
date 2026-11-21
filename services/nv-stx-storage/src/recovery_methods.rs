@@ -54,6 +54,9 @@
 //!
 //! Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
 
+/// S4.18 T6-1: `bak.destination.put` (test builds only).
+#[cfg(test)]
+pub(crate) mod failpoints;
 pub(crate) mod fetch;
 pub(crate) mod port;
 pub(crate) mod seal;
@@ -669,6 +672,9 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 .ok_or(err::ERR_CONCEALED_NOT_FOUND)?,
             KeyScope::Rec { record_id, part } => {
                 let b = held.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                // (T6-1, cfg(test)) `bak.destination.put`, as on an attempt-scoped put below
+                #[cfg(test)]
+                failpoints::destination_put(b.attempt.as_bytes())?;
                 return self.put_rec(&b, &input, record_id, part);
             }
             // SEAM-24 INV-BAK-07: (T2-1e-2) an env/ part is in its attempt's prefix: another attempt's is concealed
@@ -676,9 +682,16 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 let b = held
                     .filter(|b| b.seq == seq && b.checkpoint == checkpoint)
                     .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                // (T6-1, cfg(test)) `bak.destination.put`, as on an attempt-scoped put below
+                #[cfg(test)]
+                failpoints::destination_put(b.attempt.as_bytes())?;
                 return self.put_env(&b, &input);
             }
         };
+        // SEAM-24 INV-BAK-01: (T6-1, cfg(test)) a destination that fails or stalls the put, after the binding check and
+        // before anything is written (CT-BAK-06)
+        #[cfg(test)]
+        failpoints::destination_put(binding.attempt.as_bytes())?;
         Ok(self.writer.put(&binding, &input)?.encode_to_vec())
     }
 

@@ -31,7 +31,7 @@
 )]
 
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -39,11 +39,13 @@ use std::time::Instant;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_backup::container::{self, ObjectKind};
 use nv_stx_backup::inventory::{self, Entry};
+use nv_stx_backup::proposal::CheckpointTicket;
 use nv_stx_backup::verify::{
     RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
     inventory_part_key, manifest_key, seal_key, verify_repository_object, verify_seal,
     verify_sealed_manifest,
 };
+use nv_stx_cp_005_backup::failpoints::{self as fp, Action, Failpoint};
 use nv_stx_cp_005_backup::provider::{ProviderConfig, serve_one};
 use nv_stx_cp_019_tikv_metadata::backup_ticket::{
     OpenFacts, OpenedTicket, TicketOpen, TicketRequest,
@@ -52,6 +54,7 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{CheckpointAsk, Policy
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
 use nv_stx_encoded_store::store::EncodedStore;
 use nv_stx_errors::ErrorCode;
+use nv_stx_extension_api::provider_channel::host::{ChannelError, DispatchReply, ReconcileRef};
 use nv_stx_metadata::authority::{
     CheckpointKey, MdError, MetadataScope, OutboxPosition, Record, RecordKey, ScopePurpose,
 };
@@ -60,7 +63,7 @@ use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, ScopeKind, ScopeRef};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::NamespaceEpoch;
-use nv_stx_types::id::{BackupPolicyId, CommitId};
+use nv_stx_types::id::{BackupAttemptId, BackupPolicyId, CheckpointId, CommitId, MvccLeaseId};
 
 use super::runs::{BackupRuns, CheckpointStarter};
 use super::*;
@@ -914,4 +917,415 @@ fn s418_t21e2b_e2e_a_sealed_object_is_backed_up_as_ciphertext_with_its_envelopes
     verify_repository_object(&mut report, &env_key, &env_obj, &scope, &anchor, &Crypto);
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert_eq!(report.verified, report.objects);
+}
+
+// ---- S4.18 T6-1a (WP-D3-18 task 6): CT-BAK-06, CP-005 killed at three points -------------------------------------
+//
+// Each test runs CP-005's REAL provider with the builder's `bak.builder.*` fault points (the `failpoints` feature of the
+// dev edge) on a session to storage's REAL host methods over the real-writer port, as M3. A `Stop` hook shuts the
+// provider's connection from inside the builder (a kill: nothing more is sent, nothing abandoned); a second provider
+// instance on the same socket, after the session's own redial, is the resumed CP-005. Every test arms its own attempt
+// (the points are process-global and keyed by attempt), so a parallel builder test never sees one fire.
+
+/// The resume label (D-1, the SEAM-24 owner's ruling, 21 November 2026): `BuildCheckpoint` carries no builder fence and
+/// CP-005 opens at fence 0 (`providers/cp-005-backup/src/builder.rs` `build`), so a resume runs at the ticket's fence.
+const RESUME: &str = "same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)";
+
+/// The fault-point rigs run one at a time (each holds a real session and a provider thread).
+static RIGS: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    RIGS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Disarms the attempt's builder points when the test ends, pass or fail.
+struct Disarm([u8; 16]);
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        fp::disarm(self.0);
+    }
+}
+
+/// CP-005's real `serve_one` on one accepted connection of `l`, its connection kept in `conn` (the kill shuts it).
+fn serve_killable(
+    l: UnixListener,
+    uid: u32,
+    conn: Arc<Mutex<Option<UnixStream>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        *conn.lock().unwrap() = Some(c.try_clone().unwrap());
+        serve_one(
+            &mut c,
+            &ProviderConfig {
+                release_digest: RELEASE.0,
+                host_uid: uid,
+                agent_uid: uid.wrapping_add(1),
+            },
+        );
+    })
+}
+
+/// One session, one provider instance at a time, and the kernel's ticket `t` opened on the policy.
+struct Rig {
+    methods: Arc<Methods>,
+    host: Option<RecoveryHost>,
+    provider: Option<std::thread::JoinHandle<()>>,
+    conn: Arc<Mutex<Option<UnixStream>>>,
+    dir: PathBuf,
+    sock: PathBuf,
+    uid: u32,
+    leaf: Vec<u8>,
+    t: CheckpointTicket,
+    ops: std::sync::atomic::AtomicU64,
+}
+
+impl Rig {
+    fn new(tag: &str, attempt: [u8; 16]) -> Self {
+        let s = *home_ctx().scope();
+        let runs = BackupRuns::default();
+        let (leaf, _, sealer, _) = rm::leaf();
+        let real = Real::in_memory(&format!("t61-{tag}"));
+        let t = CheckpointTicket {
+            attempt: BackupAttemptId::from_bytes(attempt).unwrap(),
+            ..rm::ticket(s)
+        };
+        real.reopen(&t);
+        runs.opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+        let methods = Arc::new(StorageRecoveryMethods::new(
+            runs.attempts(),
+            real,
+            RELEASE,
+            Some(Arc::new(sealer)),
+        ));
+        let dir = tmp(&format!("t61{tag}"));
+        let uid = own_uid(&dir);
+        let sock = dir.join("nvpv.sock");
+        let conn = Arc::new(Mutex::new(None));
+        let provider = serve_killable(UnixListener::bind(&sock).unwrap(), uid, Arc::clone(&conn));
+        let cfg = RecoveryProviderConfig {
+            socket: sock.clone(),
+            release_digest: RELEASE.0,
+            provider_uid: uid,
+        };
+        let host = RecoveryHost::start_serving(
+            Some(&cfg),
+            Some(Arc::clone(&methods) as Arc<dyn RecoveryMethods>),
+        )
+        .expect("a session thread");
+        let rig = Self {
+            methods,
+            host: Some(host),
+            provider: Some(provider),
+            conn,
+            dir,
+            sock,
+            uid,
+            leaf,
+            t,
+            ops: std::sync::atomic::AtomicU64::new(0),
+        };
+        rig.until(|s| s == SessionState::Open, "the session never opened");
+        rig
+    }
+
+    fn host(&self) -> &RecoveryHost {
+        self.host.as_ref().unwrap()
+    }
+
+    fn w(&self) -> &Real<Refuse> {
+        &self.methods.writer
+    }
+
+    fn until(&self, want: impl Fn(SessionState) -> bool, what: &str) {
+        let until = Instant::now() + WITHIN;
+        while !want(self.host().state()) {
+            assert!(Instant::now() < until, "{what}: {:?}", self.host().state());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The kernel's `BuildCheckpoint` on the session, as the create's start sends it.
+    fn build(&self) -> Result<DispatchReply, ChannelError> {
+        let n = self.ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = nv_stx_backup::wire::BuildCheckpointRequest {
+            policy: rm::POLICY.to_vec(),
+            policy_generation: 1,
+            force_full: false,
+            operation_id: vec![0x0B; 16],
+        };
+        let ids = DispatchIds::new(
+            ReconcileRef::Operation {
+                operation_id: 0x7610 + u128::from(n),
+            },
+            [0; 32],
+        )
+        .unwrap();
+        self.host()
+            .build_checkpoint(&prost::Message::encode_to_vec(&body), ids, WITHIN)
+    }
+
+    /// The kill: the provider's connection shut from inside its builder.
+    fn kill(&self) -> fp::Hook {
+        let conn = Arc::clone(&self.conn);
+        Arc::new(move || {
+            if let Some(c) = conn.lock().unwrap().as_ref() {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            }
+        })
+    }
+
+    /// A new provider instance on the same socket; the session's own redial reaches it.
+    fn restart(&mut self) {
+        self.provider.take().unwrap().join().unwrap();
+        self.until(
+            |s| s != SessionState::Open,
+            "the session never saw the kill",
+        );
+        let _ = std::fs::remove_file(&self.sock);
+        let l = UnixListener::bind(&self.sock).unwrap();
+        self.provider = Some(serve_killable(l, self.uid, Arc::clone(&self.conn)));
+        self.until(|s| s == SessionState::Open, "the session never reopened");
+    }
+
+    fn accepts(&self) -> usize {
+        self.w()
+            .fake()
+            .writes()
+            .iter()
+            .filter(|w| *w == "accept")
+            .count()
+    }
+
+    fn nothing_accepted(&self, what: &str) {
+        let writes = self.w().fake().writes();
+        assert!(!writes.iter().any(|w| w == "accept"), "{what}: {writes:?}");
+        assert_eq!(self.w().fake().accepted(), None, "{what}");
+        let state = self.w().backup_state().expect("the BackupState row");
+        assert!(state.accepted.is_none(), "{what}: accepted moved");
+    }
+
+    /// The seal the kernel stored reads back as the acceptance of checkpoint `ck` at seq 1, signed by the storage
+    /// leaf.
+    fn sealed(&self, ck: CheckpointId) {
+        let w = self.w();
+        let binding = w.binding.lock().unwrap().clone().expect("a put");
+        let seal = w
+            .read_stored(&binding, rm::SEAL)
+            .unwrap()
+            .expect("the seal");
+        let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+        assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
+        let acc =
+            <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
+        assert_eq!(
+            (acc.checkpoint_id.as_slice(), acc.seq),
+            (ck.as_bytes().as_slice(), 1)
+        );
+        assert!(rm::verifies(
+            &self.leaf,
+            &nv_stx_backup::manifest::seal_signing_input(&acc),
+            &acc.signature
+        ));
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        drop(self.host.take());
+        if let Some(p) = self.provider.take() {
+            let _ = p.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn answered(r: &Result<DispatchReply, ChannelError>) -> bool {
+    matches!(r, Ok(x) if x.status.is_empty())
+}
+
+/// Rows 1a and 1b: killed at `point`, then resumed by a new instance at the same fence.
+fn killed_then_resumed(point: Failpoint, tag: &str, attempt: [u8; 16]) {
+    let _s = serial();
+    let mut rig = Rig::new(tag, attempt);
+    let _g = Disarm(attempt);
+    fp::arm(attempt, point, Action::Stop(rig.kill()), 1);
+
+    // DENY: the build dies at the point; nothing is accepted and nothing abandoned (a killed CP-005 leaves `accepted`
+    // as it was, SEAM-24 INV-BAK-02); the ticket stays open for the resume
+    let r = rig.build();
+    assert!(!answered(&r), "{r:?}");
+    assert_eq!(fp::remaining(attempt, point), 0, "the point fired");
+    rig.nothing_accepted(point.name());
+    let writes = rig.w().fake().writes();
+    assert!(
+        !writes.iter().any(|w| w.starts_with("abandon")),
+        "{writes:?}"
+    );
+    let state = rig.w().backup_state().unwrap();
+    assert!(state.open.is_some(), "the ticket stays open");
+    let first: Vec<String> = rig
+        .w()
+        .answers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(
+        first.iter().any(|k| k == rm::MF),
+        point == Failpoint::AfterManifest,
+        "{first:?}"
+    );
+
+    // ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): a new CP-005 instance re-runs the
+    // kernel's build on the same open ticket; every object the killed instance put is replayed byte for byte, and the
+    // kernel accepts exactly once
+    rig.restart();
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(r.status, "", "{RESUME}");
+    assert_eq!(rig.accepts(), 1, "{RESUME}");
+    assert!(rig.w().fake().accepted().is_some(), "{RESUME}");
+    let answers = rig.w().answers.lock().unwrap().clone();
+    let resumed = &answers[first.len()..];
+    for k in &first {
+        assert!(
+            resumed.iter().any(|(a, replayed)| a == k && *replayed),
+            "{k} replayed: {resumed:?}"
+        );
+    }
+    rig.sealed(rig.t.checkpoint_id);
+    let w = rig.w();
+    let binding = w.binding.lock().unwrap().clone().unwrap();
+    let sent = w
+        .sent
+        .lock()
+        .unwrap()
+        .get(rm::MF)
+        .cloned()
+        .expect("the manifest");
+    assert_eq!(w.read_stored(&binding, rm::MF).unwrap(), Some(sent));
+}
+
+/// CT-BAK-06 row 1a (SEAM-24 INV-BAK-02): CP-005 killed after the data puts (`bak.builder.after_data`). DENY: nothing is
+/// accepted or abandoned. ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): a new instance
+/// resumes to one acceptance, the parts replayed, the seal verifying and the manifest reading back as sent.
+#[test]
+fn ct_bak_06_1a_killed_after_data_accepts_nothing_and_a_new_instance_resumes_to_one_acceptance() {
+    killed_then_resumed(Failpoint::AfterData, "1a", [0x1A; 16]);
+}
+
+/// CT-BAK-06 row 1b (SEAM-24 INV-BAK-02): killed after the signed manifest is put (`bak.builder.after_manifest`). DENY:
+/// nothing is accepted or abandoned. ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): the
+/// parts and the manifest replay (the attempt's `SignManifest` answers the same trailer) and the kernel accepts once.
+#[test]
+fn ct_bak_06_1b_killed_after_the_manifest_accepts_nothing_and_a_new_instance_resumes_to_one_acceptance()
+ {
+    killed_then_resumed(Failpoint::AfterManifest, "1b", [0x1B; 16]);
+}
+
+/// CT-BAK-06 row 1c (SEAM-24 INV-BAK-01, INV-BAK-04): killed after the proposal is sent (`bak.builder.after_propose`).
+/// ALLOW: the kernel's one acceptance stands (sealed, `accepted` at the sequence). DENY: the resumed instance gets no
+/// second acceptance: the A-commit closed the ticket, so its open is concealed.
+#[test]
+fn ct_bak_06_1c_killed_after_the_proposal_the_acceptance_stands_once_and_a_resume_finds_it_closed()
+{
+    let _s = serial();
+    let attempt = [0x1C; 16];
+    let mut rig = Rig::new("1c", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(
+        attempt,
+        Failpoint::AfterPropose,
+        Action::Stop(rig.kill()),
+        1,
+    );
+    let r = rig.build();
+    assert!(!answered(&r), "the killed instance answered nothing: {r:?}");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterPropose), 0);
+    // ALLOW: accepted once, by the kernel, before the kill
+    assert_eq!(rig.accepts(), 1);
+    let state = rig.w().backup_state().unwrap();
+    assert_eq!(state.accepted.map(|a| a.seq), Some(1));
+    assert!(state.open.is_none(), "the A-commit closed the ticket");
+    rig.sealed(rig.t.checkpoint_id);
+    // DENY: the resume opens nothing and accepts nothing more
+    rig.restart();
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(r.status, "ERR_CONCEALED_NOT_FOUND");
+    assert_eq!(rig.accepts(), 1, "no second acceptance");
+}
+
+/// CT-BAK-06 row 1d (SEAM-24 INV-BAK-05): killed after the data, and the snapshot lease is fenced before the resume.
+/// DENY: the resumed build's snapshot read is `BAK_SNAPSHOT_FENCED` (answered `ERR_SNAPSHOT_EXPIRED`, the registered
+/// code) and nothing is accepted: an expired lease is never continued. ALLOW: the kernel's new attempt on a new lease
+/// (a new checkpoint at the same sequence) is built and accepted once.
+#[test]
+fn ct_bak_06_1d_a_fenced_lease_is_never_continued_and_a_new_attempt_on_a_new_lease_is_accepted() {
+    let _s = serial();
+    let attempt = [0x1D; 16];
+    let mut rig = Rig::new("1d", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(attempt, Failpoint::AfterData, Action::Stop(rig.kill()), 1);
+    assert!(!answered(&rig.build()));
+    rig.nothing_accepted("killed");
+    rig.w().fake().fence_lease(rig.t.snapshot_lease);
+    rig.restart();
+    // DENY
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(
+        nv_stx_backup::proposal::BakCode::SnapshotFenced.name(),
+        "BAK_SNAPSHOT_FENCED"
+    );
+    assert_eq!(r.status, "ERR_SNAPSHOT_EXPIRED");
+    rig.nothing_accepted("fenced lease");
+    // ALLOW: a new attempt, checkpoint and lease
+    let t2 = CheckpointTicket {
+        attempt: BackupAttemptId::from_bytes([0x2D; 16]).unwrap(),
+        checkpoint_id: CheckpointId::from_bytes([0xC6; 16]).unwrap(),
+        snapshot_lease: MvccLeaseId::from_bytes([0x2E; 16]).unwrap(),
+        ..rig.t.clone()
+    };
+    rig.w().reopen(&t2);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "");
+    assert_eq!(rig.accepts(), 1);
+    rig.sealed(t2.checkpoint_id);
+}
+
+/// CT-BAK-06 row 1e (SEAM-24 INV-BAK-02): the builder fence moves mid-attempt. DENY: the proposal of the stale fence is
+/// refused (`ERR_REVISION_CONFLICT`) and nothing is accepted; a ticket at fence 1 is not opened by CP-005's fence-0
+/// open. ALLOW: none on main (D-1): `BuildCheckpoint` carries no builder fence and CP-005 opens at fence 0, so a builder
+/// at fence 1 has no path (it needs the CP-019 builder-lease take, owed).
+#[test]
+fn ct_bak_06_1e_a_stale_builder_fence_is_refused_and_accepts_nothing() {
+    let _s = serial();
+    let attempt = [0x1E; 16];
+    let rig = Rig::new("1e", attempt);
+    let _g = Disarm(attempt);
+    let m = Arc::clone(&rig.methods);
+    fp::arm(
+        attempt,
+        Failpoint::AfterData,
+        Action::Continue(Arc::new(move || m.writer.fake().set_fence(1))),
+        1,
+    );
+    let r = rig.build().expect("dispatched");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterData), 0);
+    assert_eq!(r.status, "ERR_REVISION_CONFLICT");
+    rig.nothing_accepted("stale fence");
+    // the kernel's next ticket at fence 1: CP-005's open names fence 0 and adopts nothing
+    let t1 = CheckpointTicket {
+        attempt: BackupAttemptId::from_bytes([0x3E; 16]).unwrap(),
+        checkpoint_id: CheckpointId::from_bytes([0xC7; 16]).unwrap(),
+        builder_fence: 1,
+        ..rig.t.clone()
+    };
+    rig.w().reopen(&t1);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "ERR_REVISION_CONFLICT");
+    rig.nothing_accepted("fence-0 open of a fence-1 ticket");
+    // D-1 (residual, no ALLOW on main): a builder at fence 1 needs the CP-019 builder-lease take (owed)
 }
