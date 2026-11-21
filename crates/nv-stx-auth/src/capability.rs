@@ -56,7 +56,7 @@ const MAC_DOMAIN: &[u8] = b"NXCAP1";
 const DEVICE_LABEL: &[u8] = b"nvstx-cap-device-v1";
 const TAG_LEN: usize = 32;
 
-/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-5 and 13-15; the others are value forms
+/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-6 and 13-15; the others are value forms
 /// or arrive with their ops mapping, and are refused as tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -71,6 +71,12 @@ pub enum CapKind {
     MetadataRead = 4,
     /// 5.
     ObjectDelete = 5,
+    /// 6 (S4.32 slice S2, SEAM-14 §3.15 table row; the SEAM-14 owner nv-stx7's acceptance of 21 November 2026, token
+    /// form owed in the docs PR), the coordinator storage kernel → one peer storage target: stage the records of one
+    /// commit into the target's own allocation (SEAM-08 C4 `StageProtected`). Its ops are exactly `STAGE`; it binds a
+    /// [`ReplicaWriteBinding`] (struct `0x1405`), never an object version. Only [`verify_replica_write`] accepts it;
+    /// [`verify`], [`verify_bucket_admin`] and [`verify_writer_lock`] refuse it.
+    ReplicaWrite = 6,
     /// 13, lb kernel → storage worker: create or delete one bucket (`CreateBucket` / `DeleteBucket`). Its body binds a
     /// [`BucketAdminBinding`] (struct `0x1403`) instead of the SEAM-02 `CapabilityBinding`, because a bucket has no
     /// key or generation; only [`verify_bucket_admin`] accepts it, and [`verify`] refuses it.
@@ -96,6 +102,7 @@ impl CapKind {
             3 => Self::ObjectPublish,
             4 => Self::MetadataRead,
             5 => Self::ObjectDelete,
+            6 => Self::ReplicaWrite,
             13 => Self::BucketAdmin,
             14 => Self::ObjectMetadata,
             15 => Self::WriterLock,
@@ -112,6 +119,8 @@ impl CapKind {
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
             // (S4.6) DELETE, alone or with RETENTION_BYPASS for a version DELETE's GOVERNANCE bypass (check_ops)
             Self::ObjectDelete => CapOps::DELETE.0 | CapOps::RETENTION_BYPASS.0,
+            // S4.32 S2: a peer stage is exactly STAGE (no publication: publication is the coordinator's CP-019 transaction)
+            Self::ReplicaWrite => CapOps::STAGE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
             // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
             // (S4.6 Object Lock slice 2) or RETENTION, alone or with RETENTION_BYPASS
@@ -532,8 +541,11 @@ pub fn mint(req: &MintRequest<'_>, key: &SessionCapKey) -> Result<Vec<u8>, AuthE
         return Err(invalid());
     }
     // a BucketAdmin token binds a bucket, never an object version (mint_bucket_admin); a WriterLock token binds a
-    // lock identity (mint_writer_lock)
-    if matches!(req.kind, CapKind::BucketAdmin | CapKind::WriterLock) {
+    // lock identity (mint_writer_lock); a ReplicaWrite token binds a peer stage (mint_replica_write)
+    if matches!(
+        req.kind,
+        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite
+    ) {
         return Err(invalid());
     }
     let header = encode_header(
@@ -1005,8 +1017,12 @@ fn run(
     let mut r = Reader::new(token);
     let header = decode_header(&mut r)?;
     // a BucketAdmin token binds no object: only verify_bucket_admin accepts it; a WriterLock token neither: only
-    // verify_writer_lock accepts it (SEAM-14 owner's condition, 9 November 2026)
-    if matches!(header.kind, CapKind::BucketAdmin | CapKind::WriterLock) {
+    // verify_writer_lock accepts it (SEAM-14 owner's condition, 9 November 2026); a ReplicaWrite token neither: only
+    // verify_replica_write accepts it (S4.32 S2)
+    if matches!(
+        header.kind,
+        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite
+    ) {
         return Err(invalid().into());
     }
     let header_end = token.len() - r.remaining();
@@ -1878,6 +1894,10 @@ pub fn verify_writer_lock(
     }
     Ok(VerifiedWriterLock { header, body })
 }
+
+// Kind 6, ReplicaWrite (S4.32 slice S2): the peer-stage token, in its own module.
+mod replica_write;
+pub use replica_write::*;
 
 /// SEAM-14 0.25 (D36 D9-3b): the head's `StagePass` (unit tests, because the seed is private). The tokens are the
 /// independent reference's (`tools/fixture-ref/capability_token_ref.py`, CT-AUZ-62's vectors in nv-stx-kernel), so no
