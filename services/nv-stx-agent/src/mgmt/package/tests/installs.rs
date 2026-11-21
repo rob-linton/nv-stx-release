@@ -137,8 +137,28 @@ struct FakeHelper {
 
 type Answerer = fn(&HelperRequest) -> (Outcome, Option<&'static str>);
 
+/// An [`Answerer`] that also says whether a refusal is transient (the helper's exit-70 refusals: an I/O error, a
+/// journal tail still being written), as the real helper marks it in its result (`HelperResult::transient`).
+type MarkedAnswerer = fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool);
+
 impl FakeHelper {
+    /// Every refusal `answer` gives is settled (not transient), as most of the helper's are.
     fn start(d: &Path, answer: Answerer) -> Self {
+        Self::spawn(d, move |r: &HelperRequest| {
+            let (outcome, code) = answer(r);
+            (outcome, code, false)
+        })
+    }
+
+    /// Refusals carry `answer`'s transient mark.
+    fn start_marked(d: &Path, answer: MarkedAnswerer) -> Self {
+        Self::spawn(d, answer)
+    }
+
+    fn spawn(
+        d: &Path,
+        answer: impl Fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool) + Send + 'static,
+    ) -> Self {
         let (queue, results) = (d.join("hq"), d.join("hr"));
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -153,12 +173,13 @@ impl FakeHelper {
                     let req = HelperRequest::parse(&fs::read(e.path()).unwrap()).unwrap();
                     assert_eq!(name, req.file_name());
                     fs::remove_file(e.path()).unwrap();
-                    let (outcome, code) = answer(&req);
+                    let (outcome, code, transient) = answer(&req);
                     let res = HelperResult {
                         request_id: req.request_id,
                         outcome,
                         code: code.map(str::to_owned),
                         detail: "fake helper".to_owned(),
+                        transient,
                     };
                     let tmp = results.join(format!(".{name}"));
                     fs::write(&tmp, res.to_json()).unwrap();
@@ -946,13 +967,15 @@ fn s22_5db1_after_active_a_start_is_queued_with_the_active_records_seq() {
 static STARTS_ANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Executes everything but the first `UnitControl`, which it refuses as the card's helper did (fsp01, 10 November
-/// 2026: no `/usr/local/lib/systemd/system`).
-fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+/// 2026: no `/usr/local/lib/systemd/system`): an I/O error on the unit directory, which the helper marks transient
+/// (`queue::errno`, exit 70). A settled refusal fails the installation instead
+/// ([`a_settled_start_refusal_fails_the_installation`]).
+fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>, bool) {
     match req.action {
         HelperAction::UnitControl { .. } if STARTS_ANSWERED.fetch_add(1, Ordering::SeqCst) == 0 => {
-            (Outcome::Refused, Some("DEP_HELPER_REFUSED"))
+            (Outcome::Refused, Some("DEP_HELPER_REFUSED"), true)
         }
-        _ => (Outcome::Executed, None),
+        _ => (Outcome::Executed, None, false),
     }
 }
 
@@ -989,11 +1012,11 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
         crate::mgmt::installations::starter(p),
     );
     let (_, admin) = tokens(&h);
-    let helper = FakeHelper::start(&d.0, refuses_the_first_start);
+    let helper = FakeHelper::start_marked(&d.0, refuses_the_first_start);
     let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
     assert_eq!(s, 202, "{r}");
     let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
-    // the refused start does not fail the installation: it is active
+    // the transiently refused start does not fail the installation: it is active
     assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
     assert_eq!(
         helper.verbs_after(4),
@@ -1072,6 +1095,164 @@ fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
     stop.store(true, Ordering::SeqCst);
     let _ = std::os::unix::net::UnixStream::connect(d.0.join("run/providers/cp-023/nvpv.sock"));
     assert!(served.join().unwrap() >= 1);
+    drop(helper);
+}
+
+/// Refuses every `UnitControl` as the card's helper did (fsp01, 21 November 2026): `DEP_HELPER_REFUSED`, settled
+/// (no `transient` mark), "service account nvstx-cp023:nvstx-cp023 is not usable: service_user_missing".
+fn refuses_start_settled(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl { .. } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// The `0x8032` records once there are at least `n` (or after 10 s, whatever they are then): the start, and a
+/// failure it settles, follow the create's operation.
+fn installs_after(h: &Arc<ClaimHost>, n: usize) -> Vec<InstallationRecord> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while installs(h).len() < n && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    installs(h)
+}
+
+/// `GET …/{id}` and the list's item for `id`, as JSON.
+fn view_and_item(
+    h: &Arc<ClaimHost>,
+    token: &str,
+    id: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let (s, _, v) = updates::view(h, token, id);
+    assert_eq!(s, 200, "{v}");
+    let (s, _, l) = ask(h, request("GET", INSTALLATIONS_PATH, Some(token), "", b""));
+    assert_eq!(s, 200, "{l}");
+    let item = json(&l)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["installation_id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{l}"));
+    (json(&v), item)
+}
+
+/// DENY (fsp01, 21 November 2026: cp-023's `active, current` installation whose provider could never run). The
+/// helper executes `InstallRelease` and `ActivateGeneration` but settles the provider's `UnitControl Start` as
+/// refused (`DEP_HELPER_REFUSED`, not transient). The installation must not read `active`: one batch journals
+/// `failed{1}` with the helper's code after `active{1}` (same installation, generation and artifact) and its
+/// `ext.installation.failed`; the view and the list read `failed` with that `dep_code`. The provider set does not
+/// re-issue the Start (the failed record decides the instance), and the generation stays 1 (its link is on disk).
+#[test]
+fn a_settled_start_refusal_fails_the_installation() {
+    let d = tmp("install-start-settled");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_start_settled);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // the activation itself succeeded; the start's refusal is the installation's state
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let recs = installs_after(&h, 3);
+    let got: Vec<_> = recs
+        .iter()
+        .map(|r| (r.state, r.generation, r.dep_code.as_deref(), r.artifact))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (InstallationState::Activating, 1, None, provider().0),
+            (InstallationState::Active, 1, None, provider().0),
+            (
+                InstallationState::Failed,
+                1,
+                Some("DEP_HELPER_REFUSED"),
+                provider().0
+            ),
+        ]
+    );
+    assert!(recs.iter().all(|r| r.installation_id.to_text() == id));
+    assert_eq!(
+        install_audits(&h),
+        [
+            (kinds::EXT_INSTALLATION_ACTIVATING, String::new()),
+            (kinds::EXT_INSTALLATION_ACTIVATED, String::new()),
+            (
+                kinds::EXT_INSTALLATION_FAILED,
+                "DEP_HELPER_REFUSED".to_owned()
+            ),
+        ]
+    );
+    let (view, item) = view_and_item(&h, &admin, &id);
+    for v in [&view, &item] {
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["dep_code"], "DEP_HELPER_REFUSED", "{v}");
+    }
+    // nothing more is asked: the failed record ends the start
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs().len(), 3);
+    // the generation stays 1: a create expecting 0 is a conflict
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(detail(&r), "DEP_GENERATION_CONFLICT", "{r}");
+    drop(helper);
+}
+
+/// ALLOW, the same flow with the helper executing the Start: the installation stays `active{1}` and current, with no
+/// `dep_code` and no failed record or audit after the start.
+#[test]
+fn an_executed_start_leaves_the_installation_active() {
+    let d = tmp("install-start-executed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    // as long as the DENY's failure takes to land, and longer
+    std::thread::sleep(Duration::from_millis(300));
+    let got: Vec<_> = installs(&h)
+        .iter()
+        .map(|r| (r.state, r.generation, r.dep_code.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (InstallationState::Activating, 1, None),
+            (InstallationState::Active, 1, None),
+        ]
+    );
+    assert_eq!(
+        install_audits(&h),
+        [
+            (kinds::EXT_INSTALLATION_ACTIVATING, String::new()),
+            (kinds::EXT_INSTALLATION_ACTIVATED, String::new()),
+        ]
+    );
+    let (view, item) = view_and_item(&h, &admin, &id);
+    for v in [&view, &item] {
+        assert_eq!(v["state"], "active", "{v}");
+        assert_eq!(v["current"], true, "{v}");
+        assert_eq!(v.get("dep_code"), None, "{v}");
+    }
     drop(helper);
 }
 

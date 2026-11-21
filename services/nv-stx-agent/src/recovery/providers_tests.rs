@@ -216,6 +216,7 @@ impl FakeHelper {
                         outcome: Outcome::Executed,
                         code: None,
                         detail: "fake helper".to_owned(),
+                        transient: false,
                     };
                     let tmp = results.join(format!(".{name}"));
                     fs::write(&tmp, res.to_json()).unwrap();

@@ -99,8 +99,10 @@
 //!   authority and a node verb only at node authority; `--ca-file` (a node's `MK`) is refused here. With no profile,
 //!   `--authority console --endpoint … --pin …` works on flags alone; without a pin there is no console connection.
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
-//!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
-//!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
+//!   [`crate::remote::load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or
+//!   `--pin` retargets, so the profile's token is not sent unless `--token-file` names one. A token is never on argv and
+//!   never printed. `--token-ssm <name>` (S2.19 slice 2, [`crate::secrets`]) reads the token through the profile's
+//!   `ssm_helper` instead, on the operator host only; it is refused with `--token-file` and at `login` and `logout`.
 //! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
 //!   task 2; S2.19 slice 2 the sources): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
@@ -141,8 +143,8 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId, 
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_bearer, output,
-    parse_endpoint, problem_exit, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, output, parse_endpoint,
+    problem_exit, transport_exit,
 };
 
 /// The console registry (SEAM-23 §3.13).
@@ -418,6 +420,9 @@ pub(crate) struct ConsoleRemote {
     pub(crate) anchor: [u8; 32],
     /// The console session's access token, in a 0600 file.
     pub(crate) token_file: Option<PathBuf>,
+    /// `--token-ssm <name>` (S2.19 slice 2): the session's access token through the profile's `ssm_helper`, instead of
+    /// a token file (`token_file` is then `None`).
+    pub(crate) token_ssm: Option<crate::secrets::SsmRef>,
     /// The command.
     pub(crate) command: ConsoleCommand,
     /// `--output`.
@@ -435,7 +440,7 @@ pub(crate) struct ConsoleFallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
-    /// The profile's `ssm_helper` (S2.19 slice 2): `login --password-ssm` is refused without it.
+    /// The profile's `ssm_helper` (S2.19 slice 2): `login --password-ssm` and `--token-ssm` are refused without it.
     pub(crate) ssm_helper: Option<PathBuf>,
 }
 
@@ -472,6 +477,8 @@ pub(crate) fn parse_argv_with(
     fb: &ConsoleFallback,
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
+    // S2.19 slice 2: the session token's SSM source, instead of `--token-file`
+    let mut token_ssm = None;
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
     // `authorizations approve`'s request nonce digest (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026)
@@ -585,6 +592,7 @@ pub(crate) fn parse_argv_with(
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
+            "--token-ssm" => &mut token_ssm,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
             "--request-nonce-sha256" => &mut nonce_flag,
@@ -1085,6 +1093,29 @@ pub(crate) fn parse_argv_with(
                 .to_owned(),
         );
     }
+    // S2.19 slice 2: the session token from a 0600 file or the operator host's SSM helper, exactly one; `login` writes
+    // the token file and `logout` removes it, so neither takes the SSM source
+    let token_ssm = match crate::secrets::source(
+        "--token-file",
+        token_file,
+        "--token-ssm",
+        token_ssm,
+        fb.ssm_helper.as_deref(),
+    )? {
+        Some(crate::secrets::SecretSource::Ssm(r)) => {
+            if matches!(
+                command,
+                ConsoleCommand::Login { .. } | ConsoleCommand::Logout
+            ) {
+                return Err(
+                    "--token-ssm does not apply to `login` or `logout`: they write and remove the token file"
+                        .to_owned(),
+                );
+            }
+            Some(r)
+        }
+        _ => None,
+    };
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
         .ok_or("--endpoint is required")?;
@@ -1105,9 +1136,15 @@ pub(crate) fn parse_argv_with(
         host,
         port,
         anchor,
-        token_file: token_file
-            .map(PathBuf::from)
-            .or_else(|| fb.token_file.clone()),
+        // S7-R2: an explicit --token-ssm overrides the profile's token file as --token-file does
+        token_file: if token_ssm.is_some() {
+            None
+        } else {
+            token_file
+                .map(PathBuf::from)
+                .or_else(|| fb.token_file.clone())
+        },
+        token_ssm,
         command,
         output,
     })
@@ -1339,12 +1376,8 @@ pub(crate) fn run(
         ConsoleCommand::Logout => return login::run_logout(&ConsoleWire(c), owned, out, err),
         _ => {}
     }
-    let token = match c
-        .token_file
-        .as_deref()
-        .map(|p| load_bearer(p, owned))
-        .transpose()
-    {
+    // S2.19 slice 2: `--token-ssm`'s token, else the token file's
+    let token = match crate::remote::bearer(c.token_ssm.as_ref(), c.token_file.as_deref(), owned) {
         Ok(t) => t,
         Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -1659,4 +1692,4 @@ pub(crate) const SUB_USAGES: [&str; 18] = [
 ];
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
