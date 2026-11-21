@@ -11,7 +11,8 @@
 //!   and so is an evaluate dispatch that itself carries `path_params` or `query` (fields 6 and 7 are never evaluate
 //!   inputs). That refusal is the evaluate's own: the product dispatches it authorizes keep their fields 6 and 7.
 //! - **Order** (each step reads nothing after a refusal): the namespace is known to the verified catalog under exactly
-//!   `[tenant, namespace]` (as #2308's grant checks it; else `CONCEALED`, nothing read); the deadline, judged on
+//!   `[tenant, namespace]` (as #2308's grant checks it), or (S3.6 slice 1b) the store's NamespaceOwnership row names
+//!   that tenant ([`namespace_owned_by_row`]; else `CONCEALED`, no authorization row read); the deadline, judged on
 //!   storage's qualified time when there is one and capped at [`MAX_EVALUATE`] either way; this instance's admission and
 //!   the kernel's [`mint_namespace_authz_read_grant`](nv_stx_kernel::authority::mint_namespace_authz_read_grant) (a
 //!   refusal is `UNAVAILABLE`); CP-019's one-snapshot read
@@ -241,9 +242,10 @@ fn decide<D: SessionResolveDeps>(
         );
         Answer::Concealed
     };
-    // SEAM-14 INV-AUZ-15: the namespace must be the tenant's in the verified catalog, matched on the whole pair; an
-    // unknown namespace and another tenant's are one answer, before anything is read
-    if !deps.namespace_known(&scope) {
+    // SEAM-14 INV-AUZ-15: the namespace must be the tenant's in the verified catalog, matched on the whole pair, or (S3.6
+    // slice 1b) on the store's NamespaceOwnership row naming that tenant; an unknown namespace and another tenant's are
+    // one answer, before any authorization row is read
+    if !deps.namespace_known(&scope) && !deps.namespace_owned(&scope, rq.principal) {
         return none(concealed(Reason::UnknownNamespace));
     }
     // only a reading of quality Qualified decides a time-limited binding (XO ruling TT-A1)
@@ -279,6 +281,43 @@ fn decide<D: SessionResolveDeps>(
         }
     };
     decide_on(rq, &facts, now.as_ref())
+}
+
+/// (S3.6 slice 1b, nv-stx5's condition) The namespace-authority lookup's second source, after the verified catalog's
+/// stand-in: a kernel-minted `NamespaceAuthzReadGrant` for `subject` over `scope` (its life one evaluate's at most),
+/// then CP-019's read of `scope`'s own NamespaceOwnership row. `true` only when that row is `Active` and names
+/// `scope`'s tenant; an absent row, one naming another tenant, a refused grant or a store failure is `false` (the
+/// caller conceals), never an allow.
+pub(crate) fn namespace_owned_by_row<D: SessionResolveDeps>(
+    deps: &D,
+    scope: &NamespaceScope,
+    subject: nv_stx_types::id::PrincipalId,
+) -> bool {
+    let Ok(live) = deps.live() else {
+        return false;
+    };
+    let deadline = nv_stx_errors::Deadline::after(std::time::Instant::now(), MAX_EVALUATE);
+    let Ok(grant) = nv_stx_kernel::authority::mint_namespace_authz_read_grant(
+        &live,
+        deps.local(),
+        *scope,
+        subject,
+        deadline,
+    ) else {
+        tracing::warn!("SCC evaluate: no grant for the namespace ownership read; concealed");
+        return false;
+    };
+    let md_scope = MetadataScope::for_namespace_authz_read(grant);
+    // SEAM-03 INV-MD-61 OD-MD-36: after the stand-in, the NamespaceOwnership row; its stored tenant must be the scope's
+    match deps.block_on(
+        nv_stx_cp_019_tikv_metadata::namespace_admin::namespace_owner(deps.authority(), &md_scope),
+    ) {
+        Ok(owner) => owner == Some(scope.tenant),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC evaluate: the namespace ownership row was not read; concealed");
+            false
+        }
+    }
 }
 
 /// The decision on what was read (module docs, "Decision"); pure. (S4.14) With an `Allow`, the names of the built-in

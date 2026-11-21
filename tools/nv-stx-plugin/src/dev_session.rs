@@ -1,5 +1,5 @@
 //! `nv-stx-plugin dev --session <ds_…> --target <nd_…> --deploy <package.nvx> (--bucket <ns_…>/<bk_…>
-//! [--deadline-ms <ms>] <cluster flags> | --instance <name>) [--wait <s>] [--idempotency-key <key>] [--nv-stxctl <path>]
+//! [--deadline-ms <ms>] [--config <file.json>] <cluster flags> | --instance <name>) [--wait <s>] [--idempotency-key <key>] [--nv-stxctl <path>]
 //! [console flags]` (WP-D1-06 task 3, S2.6; MKT §11 L543): attach to an existing PDK development session, install a
 //! plugin or provider package on one of its cards through the session's `D/deployments` (SEAM-17 §3.18.5), the
 //! console's ordinary `S/deployment-jobs` install job, and bind a plugin to the caller's bucket so that it runs.
@@ -28,7 +28,9 @@
 //!    anything else (still running at the limit, the row not read) is outcome unknown with the re-read command
 //!    (SEAM-20 INV-ERR-14).
 //! 6. A plugin's bucket binding ([`binding::bind`]), after the install's verdict: the binding of the installation just
-//!    made, with its release digest and the manifest's subscriptions, is created on `--bucket` (which must already
+//!    made, with its release digest, the manifest's subscriptions and the binding's settings from `--config` (a JSON
+//!    object file, read and checked here as the local `dev` forms read theirs; none without it), is created on
+//!    `--bucket` (which must already
 //!    exist: this command never creates a bucket), enabled, and read back until its effective state is `active` or
 //!    `--wait` has passed since the enable. These are cluster-authority management routes (owner only: the caller must
 //!    own an Active bucket in that namespace, else the concealed 404), so they go through `nv-stxctl --authority
@@ -71,6 +73,9 @@ pub(crate) struct SessionArgs {
     pub(crate) bucket: Option<binding::Bucket>,
     /// The `deadline_ms` of the binding's `sync` and `streaming` subscriptions (`--deadline-ms`, 1-30000).
     pub(crate) deadline_ms: Option<u32>,
+    /// `--config`: a JSON file with the binding's settings, as the local `dev` forms take it ([`crate::dev`]'s
+    /// `canonical_settings`), sent as the create's `settings`. Without it the create carries none.
+    pub(crate) config: Option<PathBuf>,
     /// The cluster flags as `nv-stxctl`'s own global options (`--profile <p>`, `--endpoint <url>`, …).
     pub(crate) cluster: Vec<String>,
     pub(crate) wait_s: u32,
@@ -94,13 +99,14 @@ fn valid_instance(s: &str) -> bool {
 
 /// Parses `dev --session …`.
 pub(crate) fn parse(args: &[String]) -> Result<SessionArgs, String> {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 10] = [
         "--session",
         "--target",
         "--deploy",
         "--instance",
         "--bucket",
         "--deadline-ms",
+        "--config",
         "--wait",
         "--idempotency-key",
         "--nv-stxctl",
@@ -158,7 +164,7 @@ pub(crate) fn parse(args: &[String]) -> Result<SessionArgs, String> {
     }
     // XO ruling (S2.6): a plugin names its bucket explicitly and is refused without it; this command never creates one.
     // A provider (--instance) is bound to no bucket, so the binding options are refused with it.
-    let binding_opts: Vec<&str> = ["--bucket", "--deadline-ms"]
+    let binding_opts: Vec<&str> = ["--bucket", "--deadline-ms", "--config"]
         .into_iter()
         .filter(|k| vals.contains_key(k))
         .chain(
@@ -233,6 +239,7 @@ pub(crate) fn parse(args: &[String]) -> Result<SessionArgs, String> {
         instance,
         bucket,
         deadline_ms,
+        config: vals.get("--config").map(PathBuf::from),
         cluster,
         wait_s,
         key,
@@ -407,6 +414,7 @@ pub(crate) fn run(a: &SessionArgs) -> Result<Value, Failure> {
         )?),
         _ => None,
     };
+    let settings = binding_settings(a)?;
     // 2. attach, never create
     attach(a)?;
     // 3. the console cache
@@ -440,6 +448,9 @@ pub(crate) fn run(a: &SessionArgs) -> Result<Value, Failure> {
     if let Some(ms) = a.deadline_ms {
         replay.push_str(&format!(" --deadline-ms {ms}"));
     }
+    if let Some(c) = &a.config {
+        replay.push_str(&format!(" --config {}", c.display()));
+    }
     let what = format!("{kind} install");
     let (dj, row) = core_cmd::session_job(&SessionJob {
         tools: &a.tools,
@@ -461,7 +472,15 @@ pub(crate) fn run(a: &SessionArgs) -> Result<Value, Failure> {
     summary["target"] = Value::String(a.target.clone());
     // 6. a plugin's bucket binding, after the install's verdict
     if let Some(subs) = &subscriptions {
-        let bound = bind_installation(a, &summary, &artifact, subs, &key, &replay)?;
+        let bound = bind_installation(
+            a,
+            &summary,
+            &artifact,
+            subs,
+            settings.as_ref(),
+            &key,
+            &replay,
+        )?;
         if let (Value::Object(m), Some(s)) = (bound, summary.as_object_mut()) {
             s.extend(m);
         }
@@ -476,6 +495,7 @@ fn bind_installation(
     summary: &Value,
     artifact: &str,
     subscriptions: &[Value],
+    settings: Option<&Value>,
     key: &str,
     replay: &str,
 ) -> Result<Value, Failure> {
@@ -486,7 +506,32 @@ fn bind_installation(
             format!("the install's verdict names no installation, so nothing was bound: {summary}"),
         ));
     };
-    binding::bind(a, installation, artifact, subscriptions, key, replay)
+    binding::bind(
+        a,
+        installation,
+        artifact,
+        &binding::Create {
+            subscriptions,
+            settings,
+        },
+        key,
+        replay,
+    )
+}
+
+/// The binding's settings from `--config` (a plugin's only), read and checked before anything leaves this host: the
+/// local `dev` forms' rules ([`crate::dev::canonical_settings`]: strict I-JSON, one object, the 32 KiB bound). The
+/// values against the release's descriptor are the card's check at the create.
+fn binding_settings(a: &SessionArgs) -> Result<Option<Value>, Failure> {
+    let Some(path) = &a.config else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|e| Failure::io(path, &e))?;
+    let jcs = crate::dev::canonical_settings(&bytes)
+        .map_err(|why| Failure::invalid(format!("--config {}: {why}", path.display())))?;
+    serde_json::from_slice(&jcs)
+        .map(Some)
+        .map_err(|e| Failure::internal(format!("--config {}: {e}", path.display())))
 }
 
 #[cfg(test)]
