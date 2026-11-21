@@ -222,21 +222,10 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.9 G3's binding config \
          options query, landed after slice 1)",
     ),
-    // /dev/v1: 13
+    // /dev/v1: 2
     // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
     dev("dev.sessions.cards.test_clock.get", "a later slice"),
     dev("dev.sessions.cards.test_clock.set", "a later slice"),
-    dev("dev.sessions.checkpoints.create", "slice 7"),
-    dev("dev.sessions.checkpoints.list", "slice 7"),
-    dev("dev.sessions.checkpoints.get", "slice 7"),
-    dev("dev.sessions.checkpoints.restore", "slice 7"),
-    dev("dev.sessions.checkpoints.export", "slice 7"),
-    dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.requests.explanation.get", "slice 7"),
-    dev("dev.sessions.jobs.explanation.get", "slice 7"),
-    dev("dev.sessions.traces.query", "slice 7"),
-    dev("dev.sessions.logs.query", "slice 7"),
-    dev("dev.sessions.events.query", "slice 7"),
     // the agent's local paths: 1
     allow(
         Source::Local,
