@@ -302,7 +302,8 @@ impl KernelAcceptance<'_> {
 /// (S4.18 T2-1e-2b) A RecordDirectory row's `key_ref` as the kernel's [`NeededKey`]: SEAM-15's strict `KeyRef v1`
 /// parser (`nv-stx-kms-proto`, decode only); `None` for bytes it refuses.
 pub(crate) fn needed_key(raw: &[u8]) -> Option<NeededKey> {
-    // SEAM-15 INV-KEY-25: (P1) the strict parser; a refused key_ref is a gap in the kernel, never skipped
+    // SEAM-15 INV-KEY-25: the strict parser (linked per SEAM-15 §3.1 dependency rules (L139: lb/storage link
+    // nv-stx-kms-client and nv-stx-kms-proto)); a refused key_ref is a gap in the kernel, never skipped
     let r = nv_stx_kms_proto::keyref::KeyRef::from_bytes(raw).ok()?;
     let d = r.domain();
     Some(NeededKey {

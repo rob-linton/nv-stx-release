@@ -34,13 +34,15 @@
 //!   `rec/` total is the loopback bucket's durable quota at E8 (`ADM_QUOTA_EXCEEDED`). Orphan parts of an aborted or
 //!   expired attempt are kept until the §3.10.4 collector exists (V5', MINOR-LOG).
 //!
-//! S4.18 T2-1e-2a (the SEAM-04/SEAM-24 owner's rulings and nv-stx7's SEAM-15 P1-P6, 17 November 2026): an encrypted
+//! S4.18 T2-1e-2a (the SEAM-04/SEAM-24 owner's rulings and nv-stx7's SEAM-15 P2-P6, 17 November 2026): an encrypted
 //! or keyed row is served too, its ciphertext verbatim (never decrypted, no KMS or `KeyProvider` call: P4). Its header
 //! must be sealed exactly (each key TLV once, the row's encryption code), its KEY_CONTEXT and WRAPPED_DEK must parse
-//! strictly (P1), its scope must be the ticket's and the row's (P3), and a non-empty `key_ref` must agree with them
-//! (P6); else `IO_INTEGRITY_FAILURE`. The answer carries the record's envelope (its WRAPPED_DEK value) and its
-//! [`KeyDependency`] beside the image; the `env/` gate ([`check_env_part`]) admits a kind-13 part only when its body is
-//! exactly envelopes served to this attempt, each in one part; A13 holds the proposal's keys and envelopes to them.
+//! strictly with `nv-stx-kms-proto`'s parsers (the edge: SEAM-15 §3.1 dependency rules (L139: lb/storage link
+//! nv-stx-kms-client and nv-stx-kms-proto)), its scope must be the ticket's and the row's (P3), and a non-empty
+//! `key_ref` must agree with them (P6); else `IO_INTEGRITY_FAILURE`. The answer carries the record's envelope (its
+//! WRAPPED_DEK value) and its [`KeyDependency`] beside the image; the `env/` gate ([`check_env_part`]) admits a
+//! kind-13 part only when its body is exactly envelopes served to this attempt, each in one part; A13 holds the
+//! proposal's keys and envelopes to them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -450,7 +452,8 @@ fn once(h: &RecordHeaderV1, typ: u16) -> Option<&[u8]> {
 }
 
 /// (T2-1e-2) The key version and envelope of sealed header `h` of row `e` in `ns`, from its KEY_CONTEXT and
-/// WRAPPED_DEK (nv-stx7's P1-P3, P6): no lease, no KMS call.
+/// WRAPPED_DEK (nv-stx7's P2, P3, P6; the strict parsers' edge per SEAM-15 §3.1 dependency rules (L139: lb/storage
+/// link nv-stx-kms-client and nv-stx-kms-proto)): no lease, no KMS call.
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a value the strict SEAM-15 parsers refuse, or a `key_ref` that disagrees.
@@ -464,8 +467,10 @@ fn keyed_of(
     let (Some(kc), Some(wd)) = (once(h, TLV_KEY_CONTEXT), once(h, TLV_WRAPPED_DEK)) else {
         return Err(bad);
     };
-    // SEAM-15 INV-KEY-25: (P1) envelope_version 1, reserved 0, a known wrap_alg at its fixed length, no unknown
-    // sub-TLV; a refused value fails the record (and so the checkpoint), never a dropped or partial dependency
+    // SEAM-15 INV-KEY-25: the strict nv-stx-kms-proto parsers (linked per SEAM-15 §3.1 dependency rules (L139:
+    // lb/storage link nv-stx-kms-client and nv-stx-kms-proto)): envelope_version 1, reserved 0, a known wrap_alg at
+    // its fixed length, no unknown sub-TLV; a refused value fails the record (and so the checkpoint), never a dropped
+    // or partial dependency
     let (Ok(kc), Ok(wd)) = (KeyContext::from_bytes(kc), WrappedDek::from_bytes(wd)) else {
         tracing::warn!(record = ?rid, "recovery: a sealed header's key context or envelope does not parse; refused");
         return Err(bad);

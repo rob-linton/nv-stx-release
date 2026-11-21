@@ -5,13 +5,15 @@
 //! - nv-stx6 C8: ALLOW multi-chunk reassembly to the `record_image_v1` with `sha == image_sha256`; the C4 resend
 //!   identity. DENY another attempt's ref, a tampered ref, another `T`, another scope's row (C1), striped and Retired
 //!   rows (nothing read), an out-of-order offset, each cap, an oversize request and a lease fenced at the read.
-//! - S4.18 T2-1e-2a (nv-stx7's SEAM-15 P1-P6, the SEAM-04/SEAM-24 owner's rulings): ALLOW a sealed record served as
-//!   its ciphertext image, its envelope and key from its own header, an agreeing or empty `key_ref`; its `env/` part;
-//!   the proposal holding exactly its key and envelope is Accepted. DENY a disagreeing `key_ref`, a malformed
-//!   WRAPPED_DEK or KEY_CONTEXT (an unknown sub-TLV included), WRAPPED_DEK missing or twice, a row saying none over a
-//!   sealed header (`IO_INTEGRITY_FAILURE`); another attempt's `env/` part (concealed) and a body other than the served
-//!   envelopes; a proposal missing, adding or forging a key or short of envelopes (`BAK_PROPOSAL_GAP`). No envelope or
-//!   key bytes reach a log line, and the backup path holds no key provider (P4).
+//! - S4.18 T2-1e-2a (nv-stx7's SEAM-15 P2-P6, the SEAM-04/SEAM-24 owner's rulings; the strict nv-stx-kms-proto
+//!   parsers per SEAM-15 §3.1 dependency rules (L139: lb/storage link nv-stx-kms-client and nv-stx-kms-proto)):
+//!   ALLOW a sealed record served as its ciphertext image, its envelope and key from its own header, an agreeing or
+//!   empty `key_ref`; its `env/` part; the proposal holding exactly its key and envelope is Accepted. DENY a
+//!   disagreeing `key_ref`, a malformed WRAPPED_DEK or KEY_CONTEXT (an unknown sub-TLV included), WRAPPED_DEK missing
+//!   or twice, a row saying none over a sealed header (`IO_INTEGRITY_FAILURE`); another attempt's `env/` part
+//!   (concealed) and a body other than the served envelopes; a proposal missing, adding or forging a key or short of
+//!   envelopes (`BAK_PROPOSAL_GAP`). No envelope or key bytes reach a log line, and the backup path holds no key
+//!   provider (P4).
 //! - nv-stx6 C12 and nv-stx7 S7: ALLOW a served part, its idempotent repeat (read back identical); DENY an unserved
 //!   record, a wrong index, a body mismatch, another attempt's ticket, a writer-named key not the derived form,
 //!   existing different bytes (never overwritten) and development off.
@@ -790,7 +792,7 @@ fn s6_a_rec_outcome_is_written_idempotent_identical_or_refused_with_its_conditio
     assert_eq!(RecOutcome::Refused("V3'").to_string(), "refused(V3')");
 }
 
-// ---- S4.18 T2-1e-2a: sealed records (nv-stx7's SEAM-15 P1-P6) -----------------------------------------------------
+// ---- S4.18 T2-1e-2a: sealed records (nv-stx7's SEAM-15 P2-P6; strict parsers per SEAM-15 §3.1) --------------------
 
 use nv_stx_backup::envelope::{EnvelopeCommitment, EnvelopeEntry, encode_part};
 use nv_stx_backup::proposal::{KeyDependency, key_dependencies_digest};
@@ -989,9 +991,9 @@ fn entry_of(rid: [u8; 16]) -> EnvelopeEntry {
     }
 }
 
-/// P1-P3, P6 ALLOW: a sealed record is served as its ciphertext image (no WRAPPED_DEK in it, the AEAD bytes as
-/// stored), with its envelope (the WRAPPED_DEK value) and its key version from its own header in every answer, under
-/// an empty `key_ref` and under one that agrees.
+/// Strict parse, P2, P3, P6 ALLOW: a sealed record is served as its ciphertext image (no WRAPPED_DEK in it, the AEAD
+/// bytes as stored), with its envelope (the WRAPPED_DEK value) and its key version from its own header in every
+/// answer, under an empty `key_ref` and under one that agrees.
 #[test]
 fn e2_allow_a_sealed_record_is_served_verbatim_with_its_envelope_and_key() {
     let h = sealed_header(RID, key_context(0xBE), wrapped_dek(3));
@@ -1030,8 +1032,8 @@ fn e2_allow_a_sealed_record_is_served_verbatim_with_its_envelope_and_key() {
     }
 }
 
-/// P6 and P1 DENY, each `IO_INTEGRITY_FAILURE` after the read and nothing served: a `key_ref` naming another version,
-/// another scope or garbage; a WRAPPED_DEK with an unknown sub-TLV, a refused wrap algorithm or truncated; a
+/// P6 and strict-parse DENY, each `IO_INTEGRITY_FAILURE` after the read and nothing served: a `key_ref` naming another
+/// version, another scope or garbage; a WRAPPED_DEK with an unknown sub-TLV, a refused wrap algorithm or truncated; a
 /// KEY_CONTEXT of envelope version 2; WRAPPED_DEK missing or twice; a row saying none over a sealed header.
 #[test]
 fn e2_deny_a_sealed_header_that_is_not_exactly_one_key_versions_is_integrity() {
