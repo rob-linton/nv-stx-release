@@ -2228,12 +2228,16 @@ pub(crate) fn drain_queue_with(
             outcome: Outcome::Executed,
             code: None,
             detail: detail.clone(),
+            transient: false,
         },
+        // the exit status's split (70 transient, 78 refused) reaches the agent too: a settled refusal of a provider
+        // Start fails its installation, a transient one is asked again (fsp01 21 November 2026)
         Err(r) => HelperResult {
             request_id: req.request_id,
             outcome: Outcome::Refused,
             code: Some(r.code.to_owned()),
             detail: r.detail.clone(),
+            transient: r.transient,
         },
     };
     queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &result.to_json())?;

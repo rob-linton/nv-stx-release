@@ -33,7 +33,7 @@ mod folder_tests;
 mod bucket_tests;
 // S2.19 plan slice 5: `s3 principal|lock|object …`, likewise a child of this module
 #[path = "admin_b_tests.rs"]
-mod admin_b_tests;
+pub(crate) mod admin_b_tests;
 
 /// AWS's documented example credential (the SigV4 test suite's), never a real one.
 const AKID: &str = "AKIDEXAMPLE";
@@ -78,7 +78,7 @@ fn tmp(tag: &str) -> PathBuf {
     d
 }
 
-fn creds() -> Credentials {
+pub(crate) fn creds() -> Credentials {
     Credentials {
         access_key_id: AKID.to_owned(),
         secret: Secret::new(SECRET),
@@ -91,7 +91,7 @@ fn grant(op: GrantOp, port: u16, ca: PathBuf, credentials: PathBuf) -> Grant {
         port,
         sni: NAME.to_owned(),
         ca,
-        credentials,
+        credentials: credentials.into(),
         bucket: "photos".to_owned(),
         op,
         json: false,
@@ -110,13 +110,13 @@ fn revoke_op() -> GrantOp {
     }
 }
 
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.split("\r\n")
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
 }
 
 /// `dir/creds` holding the example credential, at `mode`.
-fn write_creds(dir: &Path, mode: u32) -> PathBuf {
+pub(crate) fn write_creds(dir: &Path, mode: u32) -> PathBuf {
     let p = dir.join("creds");
     std::fs::write(
         &p,
@@ -466,7 +466,7 @@ impl ResolvesServerCert for Fixed {
 }
 
 /// A server for `s3.grant.test`: its config and its CA (the `MK` certificate) written to `<dir>/ca.pem`.
-fn server(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
+pub(crate) fn server(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
     let store = Arc::new(FileKeyStore::create(dir.join("keys")).unwrap());
     let id = activate(store.as_ref()).unwrap();
     let node = nv_stx_types::id::NodeId::from_bytes(id.node_id).unwrap();
