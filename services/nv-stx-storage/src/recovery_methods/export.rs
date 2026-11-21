@@ -10,8 +10,9 @@
 //!   to the package's [`ExportObject`]: bucket name, key, version `null`, size, SHA-256 (the kernel checks the inline
 //!   payload against the version's `payload_sha256`), content type, user metadata, and the decoded payload in frames.
 //!   No record byte, RecordId, envelope or key reference is in the answer (SEAM-24 INV-BAK-20, CT-BAK-29). The cursor is
-//!   the kernel's: a page number whose start key the kernel holds; CP-005 never sees a metadata key. The export's own
-//!   destination bucket is not exported (its objects are backup repositories and packages, not namespace data).
+//!   the kernel's: a page number whose start key the kernel holds; CP-005 never sees a metadata key. In the export's
+//!   own destination bucket, backup repositories and export packages (a key with a `nvstx-bak` or `nvstx-exp`
+//!   segment, which no destination prefix may contain) are not exported; the bucket's other objects are.
 //! - **`PutExportObject`**: a package object (`export`, `manifest` or `obj/<n:016x>.xo`, never another path) written
 //!   write-once under the export root (`<bucket>/<prefix>/nvstx-exp/v1/<export_id>/`) by the kernel's own publication,
 //!   with the kernel's SHA-256 of the bytes checked against the request's; the kernel records each put's digest and
@@ -299,6 +300,16 @@ pub(crate) fn package_object(o: &ExportedObject) -> Result<ExportObject, ErrorCo
     })
 }
 
+/// Whether a destination-bucket key is a backup repository's or an export package's: it has a segment that
+/// `destination::RESERVED_SEGMENTS` reserves (`nvstx-bak`, `nvstx-exp`), which no destination prefix may contain.
+pub(crate) fn is_repository_or_package_key(key: &[u8]) -> bool {
+    key.split(|c| *c == b'/').any(|s| {
+        nv_stx_backup::destination::RESERVED_SEGMENTS
+            .iter()
+            .any(|r| r.as_bytes() == s)
+    })
+}
+
 fn page_of(cursor: &[u8]) -> Result<usize, ErrorCode> {
     if cursor.is_empty() {
         return Ok(0);
@@ -367,8 +378,11 @@ impl<P: ExportPort> ExportMethods<P> {
             .page(&b, export, start.as_deref(), limit, PAGE_BYTES)?;
         let mut objects = Vec::with_capacity(rows.objects.len());
         for o in &rows.objects {
-            // the export's own destination bucket holds repositories and packages, not namespace data
-            if o.bucket_name.as_slice() == b.bucket().as_bytes() {
+            // in the destination bucket, only backup repositories and export packages are skipped: the bucket may
+            // also hold namespace data beside a `<prefix>/` destination
+            if o.bucket_name.as_slice() == b.bucket().as_bytes()
+                && is_repository_or_package_key(&o.key)
+            {
                 continue;
             }
             objects.push(package_object(o)?);

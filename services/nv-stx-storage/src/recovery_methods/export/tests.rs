@@ -621,3 +621,20 @@ fn s418_t51_the_export_manifest_is_signed_once_over_its_own_domain() {
     assert!(m.port.closed.lock().unwrap().is_empty());
     let _ = b.header;
 }
+
+/// Review MED (S4.18 T5-1): in the destination bucket only repository and package keys are skipped; namespace objects
+/// beside a `<prefix>/` destination are exported.
+#[test]
+fn s418_t51_only_repository_and_package_keys_of_the_destination_bucket_are_skipped() {
+    use super::is_repository_or_package_key as skip;
+    // DENY (skipped): every repository and package key, with or without a prefix
+    assert!(skip(b"nvstx-bak/v1/rp_1/manifest"));
+    assert!(skip(b"backups/nvstx-bak/v1/rp_1/rec/0001"));
+    assert!(skip(b"backups/nvstx-exp/v1/xp_1/obj/0000000000000000.xo"));
+    assert!(skip(b"nvstx-exp/v1/xp_1/export"));
+    // ALLOW (exported): the bucket's namespace data, including look-alike names that are not a whole segment
+    assert!(!skip(b"photos/2026/a.jpg"));
+    assert!(!skip(b"backups-old/report.csv"));
+    assert!(!skip(b"nvstx-bak-notes.txt"));
+    assert!(!skip(b"x/nvstx-expired/y"));
+}
