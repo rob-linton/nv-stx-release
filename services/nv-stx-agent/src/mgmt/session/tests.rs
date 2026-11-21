@@ -1177,9 +1177,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/backups",
         // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
-        "POST /v1/namespaces/{namespace_id}/backups",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
