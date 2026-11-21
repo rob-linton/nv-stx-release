@@ -4701,8 +4701,12 @@ impl MetadataAuthority for TikvAuthority {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
         // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope, except (S4.3 PR-C C1, R-S43C1) the read-only
         // retirement census, whose snapshot reads `snapshot_key`, `snapshot_range` and the census ranges narrow to its
-        // own families
-        if scope.purpose() != nv_stx_metadata::authority::ScopePurpose::RetireCensus {
+        // own families, and (S4.32 S6r, nv-stx-6e's P2) the read-only protection census, narrowed to RecordDirectory 0x22
+        if !matches!(
+            scope.purpose(),
+            nv_stx_metadata::authority::ScopePurpose::RetireCensus
+                | nv_stx_metadata::authority::ScopePurpose::ProtectionCensus
+        ) {
             refuse_grant_scope(scope)?;
         }
         crate::read_snapshot::open(self, scope, at).await
