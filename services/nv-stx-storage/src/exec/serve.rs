@@ -112,6 +112,8 @@ mod scrub;
 // (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
 #[cfg(feature = "dev-gate")]
 mod repository_read;
+// (S4.18 T2-1c-2) CP-005's recovery host methods over this server's publication and metadata authority
+mod recovery;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
 #[cfg(feature = "dev-gate")]

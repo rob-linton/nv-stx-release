@@ -322,6 +322,10 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+    /// S4.18 T2-0 ([`RECOVERY_PROVIDER_KEY`]): CP-005's `nvpv/1` socket and what its `HELLO` must prove. Every build
+    /// accepts it; absent, no backup session is opened and nothing is dialled.
+    #[serde(default)]
+    recovery_provider: Option<RecoveryProviderValues>,
     /// S4.13 slice 2 ([`SHIM_RELEASE_KEY`]; the SEAM-19 owner's ruling R34 (1), 16 November 2026): `[accelerators]
     /// shim_release`, the artifact digest of the installed `nvidia-shim` native-dependency release CP-015 activates
     /// with. Only a build with CP-015 accepts it (every other build: unknown key, exit 78); absent, CP-015's report is
@@ -329,6 +333,70 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-015")]
     #[serde(default)]
     accelerators: Option<AcceleratorsValues>,
+}
+
+/// The key path of CP-005's session table (S4.18 T2-0).
+pub(crate) const RECOVERY_PROVIDER_KEY: &str = "recovery_provider";
+
+/// `[recovery_provider]` (S4.18 T2-0; SEAM-24 §3.6): the CP-005 provider nv-stx-storage hosts over `nvpv/1`
+/// `nv-stx.recovery.v1`, on its socket unit's listener (SEAM-12 0x0062 `providers/cp-005/nvpv.sock`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryProviderValues {
+    /// CP-005's `nvpv` socket; absolute, with no `.` or `..`.
+    socket: String,
+    /// CP-005's admitted release digest: 64 lower-case hex digits, not all zero.
+    release_digest: String,
+    /// The account CP-005 runs as, proved by the credentials of its `HELLO`.
+    provider_uid: u32,
+}
+
+/// The validated `[recovery_provider]` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryProviderConfig {
+    /// CP-005's `nvpv` socket.
+    pub(crate) socket: PathBuf,
+    /// The release digest CP-005's `HELLO` must carry (SEAM-16 INV-EXT-42).
+    pub(crate) release_digest: [u8; 32],
+    /// The uid CP-005's `HELLO` credentials must name.
+    pub(crate) provider_uid: u32,
+}
+
+/// The longest socket path a `sockaddr_un` holds, its terminating NUL excluded.
+const SUN_PATH_MAX: usize = 107;
+
+/// The validated `[recovery_provider]` table, `None` when absent.
+fn recovery_provider(
+    v: Option<&RecoveryProviderValues>,
+) -> Result<Option<RecoveryProviderConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let socket = normalized_absolute(&v.socket, RECOVERY_PROVIDER_KEY)?;
+    if socket.as_os_str().len() > SUN_PATH_MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "socket is longer than a unix socket path may be",
+        ));
+    }
+    let release_digest = hex_digest(RECOVERY_PROVIDER_KEY, &v.release_digest)?;
+    // SEAM-16 INV-EXT-42: an all-zero digest names no admitted release, so no HELLO could be checked against it
+    if release_digest == [0u8; 32] {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "release_digest must not be all zero",
+        ));
+    }
+    // (uid_t)-1 is the invalid uid, never an account
+    if v.provider_uid == u32::MAX {
+        return Err(field(
+            RECOVERY_PROVIDER_KEY,
+            "provider_uid must name an account, not the invalid uid 4294967295",
+        ));
+    }
+    Ok(Some(RecoveryProviderConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
 }
 
 /// S4.13 slice 2: `[accelerators]`; the table exists only to name the release, so `shim_release` is required in it.
@@ -1233,7 +1301,6 @@ fn dev_gate(
 }
 
 /// A release digest: exactly 64 lower-case hex digits.
-#[cfg(feature = "dev-gate")]
 fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
     const RULE: &str = "release_digest must be 64 lower-case hex digits";
     let hex = s.as_bytes();
@@ -2386,6 +2453,8 @@ pub(crate) struct StorageConfig {
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
+    /// S4.18 T2-0: CP-005's session ([`RECOVERY_PROVIDER_KEY`]); `None`: no session, nothing dialled.
+    pub(crate) recovery_provider: Option<RecoveryProviderConfig>,
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
@@ -3105,6 +3174,7 @@ fn parse_inner(
             ms => ms,
         },
         catalog,
+        recovery_provider: recovery_provider(v.recovery_provider.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         #[cfg(feature = "data-path")]

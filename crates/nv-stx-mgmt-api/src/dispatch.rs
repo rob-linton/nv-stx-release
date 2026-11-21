@@ -418,6 +418,9 @@ impl PrincipalContext {
             K::ServiceIdentity => PrincipalKind::ServiceIdentity,
             K::NodeMaintenance => PrincipalKind::NodeMaintenance,
             K::ExtensionJob => PrincipalKind::ExtensionJob,
+            // SEAM-02 INV-DM-42: (S4.18 T2-1c) the backup writer has no wire code: `Unspecified`, which `to_domain`
+            // refuses, so a dispatch can never present it
+            K::BackupWriter => PrincipalKind::Unspecified,
         };
         Self {
             principal_id: p.principal.as_bytes().to_vec(),

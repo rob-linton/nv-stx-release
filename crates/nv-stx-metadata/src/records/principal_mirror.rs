@@ -178,7 +178,8 @@ fn kind_code(k: PrincipalKind) -> PrincipalKindCode {
         PrincipalKind::NodeMaintenance => PrincipalKindCode::NodeMaintenance,
         // an extension job (WP-D2-05 slice 1) is never mirrored: it holds no credential. Code 0 fails the body's own
         // check, so such a row is refused at encode and never stored (INV-MD-38)
-        PrincipalKind::ExtensionJob => PrincipalKindCode::Unspecified,
+        // nor is a backup writer (S4.18 T2-1c): an in-memory system principal with no credential and no wire code
+        PrincipalKind::ExtensionJob | PrincipalKind::BackupWriter => PrincipalKindCode::Unspecified,
     }
 }
 

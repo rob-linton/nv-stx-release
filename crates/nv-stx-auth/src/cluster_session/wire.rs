@@ -244,6 +244,8 @@ const fn kind_code(k: PrincipalKind) -> u32 {
         PrincipalKind::ServiceIdentity => 4,
         PrincipalKind::NodeMaintenance => 5,
         PrincipalKind::ExtensionJob => 6,
+        // SEAM-02 INV-DM-42: (S4.18 T2-1c) the backup writer has no code; 0 is "absent", which every reader refuses
+        PrincipalKind::BackupWriter => 0,
     }
 }
 

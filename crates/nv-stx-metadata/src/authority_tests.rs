@@ -2789,6 +2789,7 @@ fn upsert_key_dependency_writes_the_row_and_accepted_coverage_together() {
             ns_id,
             &dk,
             &dep,
+            None,
             seq(accepted),
         ))
         .unwrap();

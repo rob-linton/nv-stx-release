@@ -769,6 +769,39 @@ fn s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision() {
     assert_eq!(quota_rows(&md), 0);
 }
 
+/// S4.18 T2-1c-1 (SEAM-05 ruling, condition 7), DENY + ALLOW: a backup writer's repository object takes a PUT's
+/// bucket-limits decision ([`derived`]) and is counted at E8 like any output: with `Max(100)` and 60 committed, a 50-byte
+/// object is refused `ADM_QUOTA_EXCEEDED` with nothing written; a 40-byte one publishes and is counted.
+#[test]
+fn a_repository_object_is_counted_and_refused_over_the_limit() {
+    use crate::pipeline::publication::tests::publication_backup_tests::{
+        ScriptBackup, backup_case, seed_backup_rows,
+    };
+    let (md, ctx, b) = limited(100);
+    put(&md, &ctx, &Case::new(0x11, 0x61, &[60]), RES);
+    seed_backup_rows(&md, &ctx);
+    let script = ScriptBackup::default();
+    let mut over = Case::new(0x12, 0x62, &[50]);
+    over.verdict = crate::pipeline::put::PermitVerdict::for_test_kernel(over.commit, 50);
+    over.put.conditional = PutCondition::IfNoneMatchAny;
+    over.put.key = key(b"snap/0000000000000002/p0000.sp");
+    let rows = md.0.lock().unwrap().rows.clone();
+    let mut r = over.req(&ctx);
+    r.quota = block_on(derived(&md, &ctx, b)).unwrap();
+    r.backup = Some(&script);
+    let e = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+    assert_eq!(md.0.lock().unwrap().rows, rows, "nothing written");
+
+    let mut fits = backup_case(0x13, 0x63);
+    fits.put.key = key(b"snap/0000000000000002/p0001.sp");
+    let mut r = fits.req(&ctx);
+    r.quota = block_on(derived(&md, &ctx, b)).unwrap();
+    r.backup = Some(&script);
+    block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((70, 0)));
+}
+
 // ---- S4.19 PR-A: metered unlimited counting (XO rulings of 18 November 2026; SEAM-21 owner nv-stx8's conditions) ----
 
 // the node's metering switch, as storage passes it

@@ -1,0 +1,54 @@
+//! (S4.18 T2-1c-2) The exec server's `nv-stx.recovery.v1` host methods (`crate::recovery_methods`): the repository
+//! writer over this server's own publication handles (the PUT arm's publisher, sealer, reclaimer, metering and index
+//! feed) and its metadata authority, with one set of open attempts per process.
+
+use std::sync::Arc;
+
+use nv_stx_types::artifact::ArtifactDigest;
+
+use super::{ExecHost, ExecSource};
+use crate::exec::repository_write::{OpenAttempts, RepositoryWriter};
+use crate::recovery_host::RecoveryMethods;
+use crate::recovery_methods::seal::BackupSealer;
+use crate::recovery_methods::{BlockingWriter, StorageRecoveryMethods};
+
+impl<S: ExecSource> ExecHost<S> {
+    /// The host methods CP-005's session serves: `development` is storage's own development switch (a
+    /// `DevelopmentLoopback` destination only then), `release` the admitted CP-005 release (A1), `sealer` the svc
+    /// leaf's seal signer (`None`: every proposal is refused, never sealed unsigned).
+    pub(crate) fn recovery_methods(
+        &self,
+        development: bool,
+        release: [u8; 32],
+        sealer: Option<BackupSealer>,
+    ) -> Arc<dyn RecoveryMethods> {
+        let writer = Arc::new(RepositoryWriter {
+            meta: self.meta.clone(),
+            reads: Arc::clone(&self.reads),
+            data: Arc::clone(&self.data),
+            service: self.service,
+            keys: self.keys.clone(),
+            limits: self.limits,
+            sealer: Arc::clone(&self.sealer),
+            index: self.index.clone(),
+            reclaim: Arc::clone(&self.reclaim),
+            stamp: self.stamp,
+            bench: self.bench.clone(),
+            metering: self.metering,
+            development,
+            admitted: Arc::clone(&self.admitted),
+            cluster: self.cluster,
+            node: *self.service.issuer.node.as_bytes(),
+            boot_epoch: self.s1_boot.unwrap_or(0),
+        });
+        Arc::new(StorageRecoveryMethods::new(
+            Arc::new(OpenAttempts::default()),
+            BlockingWriter {
+                rt: self.rt.clone(),
+                writer,
+            },
+            ArtifactDigest(release),
+            sealer.map(Arc::new),
+        ))
+    }
+}

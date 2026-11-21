@@ -1,7 +1,9 @@
 //! The per-node resource-ownership registry and `OwnershipGuard` (SEAM-26 §3.5, §3.8, §3.9; WP-D0-04 task 8).
 //!
 //! The smallest slice, for the generic core with zero adapters:
-//! - the generic kinds only (`WritableDisk`, `StorageController`, `ClockServo`, SEAM-26's generic-host table);
+//! - the generic kinds (`WritableDisk`, `StorageController`, `ClockServo`, SEAM-26's generic-host table), and the two
+//!   RDMA kinds CP-015's device-context and queue checks name (`NetworkFunction`, `QueueAllocation`, §3.8; S4.13 task
+//!   5), each mapped to its §3.2 registry code by [`PlatformResourceKind::wire_kind`];
 //! - [`Registry`], a pure state machine over [`ResourceOwnershipRecord`]s: assignment (a second owner of an assigned
 //!   resource is a conflict, §3.9 row 1), delegation by the owner only (nv-stx never self-delegates), and a record
 //!   generation that moves on every change; and the §3.5/§3.7 transitions: revocation (`Active` → `Revoking`, then
@@ -13,7 +15,10 @@
 //!   `revalidate` refuses a proof whose record moved since (`Stale`). No nv-stx actor may `Configure` a clock servo
 //!   (§3.8 "Clock");
 //! - [`m0_baseline`], the M0 platform-baseline record: the host's clock servo belongs to the platform OS (an owner
-//!   without an adapter is legal, §3.4), so nv-stx only observes it.
+//!   without an adapter is legal, §3.4), so nv-stx only observes it; and [`development_rdma_baseline`], the §3.28
+//!   development mapping of the node's RDMA functions (platform-owned, `Use` delegated to nv-stx, no `Allocate`);
+//! - [`OwnershipProof::owner_ref`]: a check's result as the §3.2 `ResourceOwnerRef` other seams embed (SEAM-09
+//!   `RdmaDeviceReport.ownership`).
 //!
 //! Residuals (owed, not here): the types move to `nv-stx-types` (OD-NVP-19 (b)); the journal codec of `0x80A0`
 //! records and the helper's `OwnershipClaim` revalidation against them arrive with the helper's `ProvisionPool` and
@@ -23,7 +28,11 @@
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
-/// The resource kinds of the generic core (SEAM-26 §3.3; the BlueField-only kinds have no subject here).
+use nv_stx_types::id::NodeId;
+use nv_stx_types::platform::{self as wire, DelegationId, ResourceOwnerRef, Selector};
+
+/// The resource kinds of the generic core and the RDMA kinds CP-015 checks (SEAM-26 §3.3; the other BlueField-only
+/// kinds have no subject here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlatformResourceKind {
     /// A data disk a storage pool may claim.
@@ -32,6 +41,11 @@ pub enum PlatformResourceKind {
     StorageController,
     /// The host's time servo (chrony, ntpsec, linuxptp).
     ClockServo,
+    /// One PF or VF (`fn/<bdf>`): CP-015's device-context open checks `Use` on it (§3.8).
+    NetworkFunction,
+    /// The RDMA queue budget on one function (`q/fn/<bdf>/rdma`): CP-015's queue and QP creation checks
+    /// `Allocate{n}` on it (§3.8).
+    QueueAllocation,
 }
 
 impl PlatformResourceKind {
@@ -41,6 +55,19 @@ impl PlatformResourceKind {
             Self::WritableDisk => "writable-disk",
             Self::StorageController => "storage-controller",
             Self::ClockServo => "clock-servo",
+            Self::NetworkFunction => "network-function",
+            Self::QueueAllocation => "queue-allocation",
+        }
+    }
+
+    /// The kind in SEAM-26 §3.2's registry (`nv_stx_types::platform`, its 2-byte code): the one mapping.
+    pub const fn wire_kind(self) -> wire::PlatformResourceKind {
+        match self {
+            Self::WritableDisk => wire::PlatformResourceKind::WritableDisk,
+            Self::StorageController => wire::PlatformResourceKind::StorageController,
+            Self::ClockServo => wire::PlatformResourceKind::ClockServo,
+            Self::NetworkFunction => wire::PlatformResourceKind::NetworkFunction,
+            Self::QueueAllocation => wire::PlatformResourceKind::QueueAllocation,
         }
     }
 }
@@ -92,12 +119,32 @@ pub enum OwnershipState {
     Retired,
 }
 
-/// The rights a delegation grants (the generic subset of §3.5; `Allocate` and `Operate` have no generic subject).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// The rights a delegation grants (§3.5 without `Operate`, which has no generic subject). `Observe` < `Use` < `Own`
+/// is a lattice; `Allocate { quota }` is its own branch: it covers observing and allocating at most `quota` units, and
+/// never `Use`, while `Use` never covers an allocation. `Own` covers every action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegatedRights {
     Observe,
     Use,
+    /// Allocate at most `quota` units (queues) at once.
+    Allocate {
+        quota: u32,
+    },
     Own,
+}
+
+impl DelegatedRights {
+    /// Whether these rights cover `action` (§3.8).
+    pub const fn covers(self, action: ResourceAction) -> bool {
+        match (self, action) {
+            (Self::Own, _) => true,
+            (_, ResourceAction::Observe) => true,
+            (Self::Use, ResourceAction::Use) => true,
+            // SEAM-26 INV-NVP-02: an allocation is covered only by an Allocate quota that holds it (or by Own)
+            (Self::Allocate { quota }, ResourceAction::Allocate { count }) => count <= quota,
+            _ => false,
+        }
+    }
 }
 
 /// One delegation of a record's owner to another owner (§3.5); only `active` ones count. The §3.5 delegation states
@@ -106,6 +153,10 @@ pub enum DelegatedRights {
 /// its release ([`Registry::release_delegation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delegation {
+    /// Assigned by the registry; never reused (§3.2: the registry's ids only grow, so none repeats within a record).
+    pub id: DelegationId,
+    /// Starts at 1; +1 when a re-grant to the same delegate changes the rights (§3.5).
+    pub version: u32,
     pub delegate: OwnerId,
     pub rights: DelegatedRights,
     pub active: bool,
@@ -136,24 +187,17 @@ pub struct ResourceOwnershipRecord {
     pub qualification_eligible: bool,
 }
 
-/// What an actor wants to do (§3.8; the generic subset).
+/// What an actor wants to do (§3.8; without `Lifecycle` and `Recover`, which have no subject here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceAction {
     Observe,
     Use,
+    /// Allocate `count` units (queues, QPs); 0 is never an allocation and is refused.
+    Allocate {
+        count: u32,
+    },
     Configure,
     Provision,
-}
-
-impl ResourceAction {
-    /// The least delegated right that covers the action.
-    const fn needs(self) -> DelegatedRights {
-        match self {
-            Self::Observe => DelegatedRights::Observe,
-            Self::Use => DelegatedRights::Use,
-            Self::Configure | Self::Provision => DelegatedRights::Own,
-        }
-    }
 }
 
 /// Who acts (§3.8 `ActorRef`; role and installation arrive with adapters).
@@ -169,10 +213,42 @@ pub struct OwnershipProof {
     pub actor: OwnerId,
     pub kind: PlatformResourceKind,
     pub resource: ResourceId,
+    /// The record's owner at the check.
+    pub owner: OwnerId,
     /// The record's generation at the check.
     pub generation: u64,
+    /// The delegation and its version the check passed on; `None` when the actor is the owner.
+    pub delegation: Option<(DelegationId, u32)>,
     /// The registry's generation at the check (copied into results and audit, never compared).
     pub registry_generation: u64,
+}
+
+impl OwnershipProof {
+    /// The proof as SEAM-26 §3.2's `ResourceOwnerRef` on `node` (what SEAM-09 `RdmaDeviceReport.ownership` and
+    /// SEAM-19's `OwnershipClaim` carry).
+    ///
+    /// # Errors
+    /// [`NvpError::InvalidResource`] when the resource is not a §3.2 selector of its kind (the generic records name
+    /// disks by kernel name, which no `ResourceOwnerRef` carries) or the owner has no §3.2 ordinal (`1..=0xFFFE`).
+    pub fn owner_ref(&self, node: NodeId) -> Result<ResourceOwnerRef, NvpError> {
+        let kind = self.kind.wire_kind();
+        let selector =
+            Selector::parse(self.resource.as_str()).map_err(|_| NvpError::InvalidResource)?;
+        if !kind.admits(&selector) {
+            return Err(NvpError::InvalidResource);
+        }
+        let owner = u16::try_from(self.owner.0)
+            .ok()
+            .and_then(|o| wire::OwnerId::new(o).ok())
+            .ok_or(NvpError::InvalidResource)?;
+        Ok(ResourceOwnerRef {
+            kind,
+            resource: wire::ResourceId { node, selector },
+            owner,
+            generation: self.generation,
+            delegation: self.delegation,
+        })
+    }
 }
 
 /// Why the registry or the guard refused (SEAM-26 §3.9 causes; the registered `NVP_*` codes are owed).
@@ -208,13 +284,19 @@ pub struct RegistrySnapshot {
 pub struct Registry {
     records: BTreeMap<(PlatformResourceKind, ResourceId), ResourceOwnershipRecord>,
     generation: u64,
+    /// The last delegation id handed out (or loaded); the next grant takes the one after it.
+    last_delegation: u32,
 }
 
 impl Registry {
-    /// A registry loaded with `records` (for example [`m0_baseline`]); a later duplicate replaces an earlier one.
+    /// A registry loaded with `records` (for example [`m0_baseline`]); a later duplicate replaces an earlier one. New
+    /// delegation ids continue after the highest loaded one.
     pub fn with_records(records: impl IntoIterator<Item = ResourceOwnershipRecord>) -> Self {
         let mut r = Self::default();
         for rec in records {
+            for d in &rec.delegations {
+                r.last_delegation = r.last_delegation.max(d.id.0);
+            }
             r.records.insert((rec.kind, rec.resource.clone()), rec);
             r.generation = r.generation.saturating_add(1);
         }
@@ -326,12 +408,14 @@ impl Registry {
         self.records.get(&key).ok_or(NvpError::NotDelegated)
     }
 
-    /// The owner `granted_by` delegates `rights` on `(kind, resource)` to `delegate` (replacing any delegation to the
-    /// same delegate).
+    /// The owner `granted_by` delegates `rights` on `(kind, resource)` to `delegate`. A re-grant to the same delegate
+    /// replaces its active delegation under the same id, its version +1 when the rights change; a first grant takes a
+    /// new id at version 1.
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] with no assigned record; [`NvpError::Conflict`] when `granted_by` is not the owner
-    /// (nv-stx never self-delegates) or delegates to itself, or while `delegate`'s earlier delegation is `Revoking`.
+    /// (nv-stx never self-delegates) or delegates to itself, while `delegate`'s earlier delegation is `Revoking`, or
+    /// when the delegation ids are exhausted.
     pub fn delegate(
         &mut self,
         kind: PlatformResourceKind,
@@ -340,6 +424,7 @@ impl Registry {
         delegate: OwnerId,
         rights: DelegatedRights,
     ) -> Result<(), NvpError> {
+        let next_id = self.last_delegation.checked_add(1);
         let r = self
             .records
             .get_mut(&(kind, resource.clone()))
@@ -355,12 +440,22 @@ impl Registry {
         {
             return Err(NvpError::Conflict);
         }
-        r.delegations.retain(|d| d.delegate != delegate);
-        r.delegations.push(Delegation {
-            delegate,
-            rights,
-            active: true,
-        });
+        if let Some(d) = r.delegations.iter_mut().find(|d| d.delegate == delegate) {
+            if d.rights != rights {
+                d.version = d.version.checked_add(1).ok_or(NvpError::Conflict)?;
+                d.rights = rights;
+            }
+        } else {
+            let id = next_id.ok_or(NvpError::Conflict)?;
+            r.delegations.push(Delegation {
+                id: DelegationId(id),
+                version: 1,
+                delegate,
+                rights,
+                active: true,
+            });
+            self.last_delegation = id;
+        }
         r.generation = r.generation.saturating_add(1);
         self.generation = self.generation.saturating_add(1);
         Ok(())
@@ -594,7 +689,8 @@ impl Registry {
 /// The guard every nv-stx action on a platform resource passes (SEAM-26 §3.8, INV-NVP-02).
 pub trait OwnershipGuard: Send + Sync {
     /// Ok only if the record is `Assigned` and the actor is the owner, or holds an active delegation whose rights
-    /// cover `action` at the current generation. No nv-stx actor may `Configure` a clock servo.
+    /// cover `action` at the current generation ([`DelegatedRights::covers`]). No nv-stx actor may `Configure` a clock
+    /// servo, and an `Allocate` of 0 units is no action.
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] otherwise.
@@ -664,23 +760,32 @@ impl OwnershipGuard for RegistryGuard {
         {
             return Err(NvpError::NotDelegated);
         }
+        if action == (ResourceAction::Allocate { count: 0 }) {
+            return Err(NvpError::NotDelegated);
+        }
         self.read(|reg| {
             let r = reg
                 .get(kind, resource)
                 .filter(|r| r.state == OwnershipState::Assigned)
                 .ok_or(NvpError::NotDelegated)?;
-            let allowed = r.owner == actor.owner
-                || r.delegations
+            let delegation = if r.owner == actor.owner {
+                None
+            } else {
+                // SEAM-26 INV-NVP-02: an active delegation to the actor whose rights cover the action, or nothing
+                let d = r
+                    .delegations
                     .iter()
-                    .any(|d| d.active && d.delegate == actor.owner && d.rights >= action.needs());
-            if !allowed {
-                return Err(NvpError::NotDelegated);
-            }
+                    .find(|d| d.active && d.delegate == actor.owner && d.rights.covers(action))
+                    .ok_or(NvpError::NotDelegated)?;
+                Some((d.id, d.version))
+            };
             Ok(OwnershipProof {
                 actor: actor.owner,
                 kind,
                 resource: resource.clone(),
+                owner: r.owner,
                 generation: r.generation,
+                delegation,
                 registry_generation: reg.generation(),
             })
         })
@@ -712,6 +817,8 @@ pub fn m0_baseline() -> Vec<ResourceOwnershipRecord> {
                 state: OwnershipState::Assigned,
                 owner: OwnerId::PLATFORM_OS,
                 delegations: vec![Delegation {
+                    id: DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: DelegatedRights::Observe,
                     active: true,
@@ -722,6 +829,64 @@ pub fn m0_baseline() -> Vec<ResourceOwnershipRecord> {
             }]
         })
         .unwrap_or_default()
+}
+
+/// The development RDMA records (SEAM-26 §3.28, fsp01's mapping), for the PCI functions `bdfs` (canonical lower-case
+/// `dddd:bb:dd.f`) the caller inventoried: per function, `fn/<bdf>` (`NetworkFunction`) owned by the platform OS with
+/// one active `Use` delegation to nv-stx (CP-015's device-context open), and `q/fn/<bdf>/rdma` (`QueueAllocation`)
+/// owned by the platform OS with one active `Observe` delegation to nv-stx and no `Allocate`: §3.28 grants `Allocate` only after the
+/// read-only check that no XLIO/VMA daemon or DTS pod holds queues on these devices. Every record is generation 1 and
+/// never qualification evidence. A `bdf` that is not a §3.2 selector body is skipped (the caller logs it); a repeated
+/// one yields its records once.
+pub fn development_rdma_baseline<'a>(
+    bdfs: impl IntoIterator<Item = &'a str>,
+) -> Vec<ResourceOwnershipRecord> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for bdf in bdfs {
+        let function = format!("fn/{bdf}");
+        let queues = format!("q/fn/{bdf}/rdma");
+        let (Ok(_), Ok(_)) = (Selector::parse(&function), Selector::parse(&queues)) else {
+            continue;
+        };
+        let (Ok(function), Ok(queues)) = (ResourceId::new(&function), ResourceId::new(&queues))
+        else {
+            continue;
+        };
+        if !seen.insert(function.clone()) {
+            continue;
+        }
+        let to_nvstx = |rights| {
+            vec![Delegation {
+                id: DelegationId(1),
+                version: 1,
+                delegate: OwnerId::NVSTX,
+                rights,
+                active: true,
+            }]
+        };
+        let record = |kind, resource, delegations| ResourceOwnershipRecord {
+            kind,
+            resource,
+            generation: 1,
+            state: OwnershipState::Assigned,
+            owner: OwnerId::PLATFORM_OS,
+            delegations,
+            // §3.28: same-card loopback RDMA is never remote-RDMA or production qualification evidence
+            qualification_eligible: false,
+        };
+        out.push(record(
+            PlatformResourceKind::NetworkFunction,
+            function,
+            to_nvstx(DelegatedRights::Use),
+        ));
+        out.push(record(
+            PlatformResourceKind::QueueAllocation,
+            queues,
+            to_nvstx(DelegatedRights::Observe),
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -931,6 +1096,28 @@ mod tests {
             "storage-controller"
         );
         assert_eq!(PlatformResourceKind::ClockServo.name(), "clock-servo");
+        assert_eq!(
+            PlatformResourceKind::NetworkFunction.name(),
+            "network-function"
+        );
+        assert_eq!(
+            PlatformResourceKind::QueueAllocation.name(),
+            "queue-allocation"
+        );
+    }
+
+    /// The one kind mapping: each kind names its §3.2 registry code (an independent table, the seam's codes).
+    #[test]
+    fn s413_each_kind_maps_to_its_registry_code() {
+        for (kind, code) in [
+            (PlatformResourceKind::NetworkFunction, 0x0020),
+            (PlatformResourceKind::QueueAllocation, 0x0022),
+            (PlatformResourceKind::WritableDisk, 0x0030),
+            (PlatformResourceKind::StorageController, 0x0031),
+            (PlatformResourceKind::ClockServo, 0x0040),
+        ] {
+            assert_eq!(kind.wire_kind().code(), code, "{}", kind.name());
+        }
     }
 
     /// The snapshot: records sorted by (kind name, resource) as byte strings, not by the enum's order, with the
@@ -968,6 +1155,340 @@ mod tests {
         assert_eq!(s.registry_generation, g.registry_generation());
         assert_eq!(s.registry_generation, 4);
         assert_eq!(s, g.read(Registry::snapshot));
+    }
+
+    const FN: &str = "fn/0000:03:00.0";
+    const Q: &str = "q/fn/0000:03:00.0/rdma";
+
+    /// A registry with one platform-owned function and its queue budget, nothing delegated yet.
+    fn rdma() -> RegistryGuard {
+        let g = RegistryGuard::new(Registry::with_records(m0_baseline()));
+        g.update(|r| {
+            r.assign(
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                OwnerId::PLATFORM_OS,
+            )
+            .unwrap();
+            r.assign(
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                OwnerId::PLATFORM_OS,
+            )
+            .unwrap();
+        });
+        g
+    }
+
+    fn grant(g: &RegistryGuard, kind: PlatformResourceKind, res: &str, rights: DelegatedRights) {
+        g.update(|r| r.delegate(kind, &id(res), OwnerId::PLATFORM_OS, OwnerId::NVSTX, rights))
+            .unwrap();
+    }
+
+    fn alloc(count: u32) -> ResourceAction {
+        ResourceAction::Allocate { count }
+    }
+
+    /// ALLOW (S4.13 task 5, §3.8): an `Allocate{4}` delegation covers allocations of 1 to 4 units and observing; the
+    /// owner allocates without a delegation; `Own` covers an allocation.
+    #[test]
+    fn s413_allow_an_allocation_within_the_quota() {
+        let g = rdma();
+        grant(
+            &g,
+            PlatformResourceKind::QueueAllocation,
+            Q,
+            DelegatedRights::Allocate { quota: 4 },
+        );
+        for n in [1, 4] {
+            let p = g
+                .check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(n))
+                .unwrap();
+            assert_eq!(p.owner, OwnerId::PLATFORM_OS);
+            assert!(p.delegation.is_some());
+        }
+        assert!(
+            g.check(
+                &NV,
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                ResourceAction::Observe
+            )
+            .is_ok()
+        );
+        let os = ActorRef {
+            owner: OwnerId::PLATFORM_OS,
+        };
+        let p = g
+            .check(
+                &os,
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                alloc(64),
+            )
+            .unwrap();
+        assert_eq!(p.delegation, None, "the owner acts on no delegation");
+        assert!(DelegatedRights::Own.covers(alloc(u32::MAX)));
+    }
+
+    /// DENY (S4.13 task 5, INV-NVP-02): over the quota, an allocation of 0, an allocation with no delegation, with only
+    /// `Use` delegated, or after the `Allocate` delegation is revoked, is refused; an `Allocate` delegation never
+    /// covers `Use`.
+    #[test]
+    fn s413_deny_an_allocation_without_a_covering_quota() {
+        let g = rdma();
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(1)),
+            Err(NvpError::NotDelegated),
+            "no delegation"
+        );
+        grant(
+            &g,
+            PlatformResourceKind::QueueAllocation,
+            Q,
+            DelegatedRights::Use,
+        );
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(1)),
+            Err(NvpError::NotDelegated),
+            "Use never covers an allocation"
+        );
+        grant(
+            &g,
+            PlatformResourceKind::QueueAllocation,
+            Q,
+            DelegatedRights::Allocate { quota: 4 },
+        );
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(5)),
+            Err(NvpError::NotDelegated),
+            "over the quota"
+        );
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(0)),
+            Err(NvpError::NotDelegated),
+            "0 is no allocation"
+        );
+        assert_eq!(
+            g.check(
+                &NV,
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                ResourceAction::Use
+            ),
+            Err(NvpError::NotDelegated),
+            "Allocate never covers Use"
+        );
+        grant(
+            &g,
+            PlatformResourceKind::NetworkFunction,
+            FN,
+            DelegatedRights::Allocate { quota: 8 },
+        );
+        assert_eq!(
+            g.check(
+                &NV,
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                ResourceAction::Use
+            ),
+            Err(NvpError::NotDelegated),
+            "Allocate on the function never opens it"
+        );
+        g.update(|r| {
+            r.revoke(
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                OwnerId::PLATFORM_OS,
+                OwnerId::NVSTX,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(1)),
+            Err(NvpError::NotDelegated),
+            "revoked"
+        );
+    }
+
+    /// Delegation ids come from the registry, continue after the loaded ones and are never reused: a re-grant keeps
+    /// the id and moves the version only when the rights change; a grant after a fenced release takes a new id.
+    #[test]
+    fn s413_delegation_ids_are_never_reused() {
+        let g = rdma();
+        grant(
+            &g,
+            PlatformResourceKind::NetworkFunction,
+            FN,
+            DelegatedRights::Observe,
+        );
+        let d = |g: &RegistryGuard| {
+            g.read(|r| {
+                r.get(PlatformResourceKind::NetworkFunction, &id(FN))
+                    .unwrap()
+                    .delegations[0]
+            })
+        };
+        // the baseline's clock delegation is id 1
+        assert_eq!((d(&g).id, d(&g).version), (DelegationId(2), 1));
+        grant(
+            &g,
+            PlatformResourceKind::NetworkFunction,
+            FN,
+            DelegatedRights::Observe,
+        );
+        assert_eq!((d(&g).id, d(&g).version), (DelegationId(2), 1));
+        grant(
+            &g,
+            PlatformResourceKind::NetworkFunction,
+            FN,
+            DelegatedRights::Use,
+        );
+        assert_eq!((d(&g).id, d(&g).version), (DelegationId(2), 2));
+        let p = g
+            .check(
+                &NV,
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                ResourceAction::Use,
+            )
+            .unwrap();
+        assert_eq!(p.delegation, Some((DelegationId(2), 2)));
+        g.update(|r| {
+            r.revoke(
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                OwnerId::PLATFORM_OS,
+                OwnerId::NVSTX,
+            )?;
+            r.release_delegation(
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                OwnerId::NVSTX,
+                true,
+            )
+        })
+        .unwrap();
+        grant(
+            &g,
+            PlatformResourceKind::NetworkFunction,
+            FN,
+            DelegatedRights::Use,
+        );
+        assert_eq!((d(&g).id, d(&g).version), (DelegationId(3), 1));
+    }
+
+    /// A check's proof becomes the §3.2 `ResourceOwnerRef` (owner, generation, delegation and version, the selector on
+    /// the node); a resource that is no selector of its kind (a kernel disk name) has none.
+    #[test]
+    fn s413_a_proof_is_a_resource_owner_ref() {
+        let node = NodeId::from_bytes([7; 16]).unwrap();
+        let g = RegistryGuard::new(Registry::with_records(development_rdma_baseline([
+            "0000:03:00.0",
+        ])));
+        let p = g
+            .check(
+                &NV,
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                ResourceAction::Use,
+            )
+            .unwrap();
+        let r = p.owner_ref(node).unwrap();
+        assert_eq!(r.kind, wire::PlatformResourceKind::NetworkFunction);
+        assert_eq!(r.resource.node, node);
+        assert_eq!(r.resource.selector.as_str(), FN);
+        assert_eq!(r.owner, wire::OwnerId::PLATFORM_OS);
+        assert_eq!(
+            (r.generation, r.delegation),
+            (1, Some((DelegationId(1), 1)))
+        );
+        g.update(|r| {
+            r.assign(
+                PlatformResourceKind::WritableDisk,
+                &id("nvme1n1"),
+                OwnerId::NVSTX,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let p = g
+            .check(
+                &NV,
+                PlatformResourceKind::WritableDisk,
+                &id("nvme1n1"),
+                ResourceAction::Use,
+            )
+            .unwrap();
+        assert_eq!(p.owner_ref(node), Err(NvpError::InvalidResource));
+    }
+
+    /// The development RDMA baseline (§3.28): per function, `fn/<bdf>` platform-owned with `Use` to nv-stx and
+    /// `q/fn/<bdf>/rdma` platform-owned with `Observe` to nv-stx (nv-stx observes, never allocates); a name that is not a
+    /// canonical BDF yields nothing, a repeated one its records once.
+    #[test]
+    fn s413_the_development_rdma_baseline() {
+        let recs = development_rdma_baseline([
+            "0000:03:00.0",
+            "0000:03:00.1",
+            "0000:03:00.0",
+            "0000:03:00.F",
+            "mlx5_0",
+        ]);
+        let got: Vec<_> = recs.iter().map(|r| (r.kind, r.resource.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (PlatformResourceKind::NetworkFunction, "fn/0000:03:00.0"),
+                (
+                    PlatformResourceKind::QueueAllocation,
+                    "q/fn/0000:03:00.0/rdma"
+                ),
+                (PlatformResourceKind::NetworkFunction, "fn/0000:03:00.1"),
+                (
+                    PlatformResourceKind::QueueAllocation,
+                    "q/fn/0000:03:00.1/rdma"
+                ),
+            ]
+        );
+        assert!(recs.iter().all(|r| r.owner == OwnerId::PLATFORM_OS
+            && r.generation == 1
+            && r.state == OwnershipState::Assigned
+            && !r.qualification_eligible));
+        let g = RegistryGuard::new(Registry::with_records(recs));
+        assert!(
+            g.check(
+                &NV,
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                ResourceAction::Use
+            )
+            .is_ok()
+        );
+        assert!(
+            g.check(
+                &NV,
+                PlatformResourceKind::QueueAllocation,
+                &id(Q),
+                ResourceAction::Observe
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            g.check(&NV, PlatformResourceKind::QueueAllocation, &id(Q), alloc(1)),
+            Err(NvpError::NotDelegated),
+            "no Allocate until the read-only XLIO/VMA/DTS check"
+        );
+        assert_eq!(
+            g.check(
+                &NV,
+                PlatformResourceKind::NetworkFunction,
+                &id(FN),
+                ResourceAction::Configure
+            ),
+            Err(NvpError::NotDelegated)
+        );
+        assert!(development_rdma_baseline([]).is_empty());
     }
 
     #[test]

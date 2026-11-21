@@ -232,6 +232,15 @@ pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
 /// `bak.destination.granted` (owner SEAM-24).
 pub const BAK_DESTINATION_GRANTED: u32 = 0x0009_0002;
 
+/// `bak.checkpoint.accepted` (owner SEAM-24).
+pub const BAK_CHECKPOINT_ACCEPTED: u32 = 0x0009_0003;
+
+/// `bak.checkpoint.rejected` (owner SEAM-24).
+pub const BAK_CHECKPOINT_REJECTED: u32 = 0x0009_0004;
+
+/// `bak.checkpoint.abandoned` (owner SEAM-24).
+pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -1066,6 +1075,33 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakDestinationGranted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_ACCEPTED,
+        name: "bak.checkpoint.accepted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointAccepted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_REJECTED,
+        name: "bak.checkpoint.rejected",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointRejected",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_CHECKPOINT_ABANDONED,
+        name: "bak.checkpoint.abandoned",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakCheckpointAbandoned",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

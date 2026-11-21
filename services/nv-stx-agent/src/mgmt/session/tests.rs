@@ -2074,8 +2074,9 @@ fn the_ownership_view_words_and_order_are_pinned() {
         ]
     );
     assert_eq!(states, STATE_WORDS);
-    let rights = [R::Observe, R::Use, R::Own].map(super::delegated_rights_word);
-    assert_eq!(rights, ["observe", "use", "own"]);
+    let rights =
+        [R::Observe, R::Use, R::Allocate { quota: 7 }, R::Own].map(super::delegated_rights_word);
+    assert_eq!(rights, ["observe", "use", "allocate", "own"]);
     assert_eq!(rights, RIGHTS_WORDS);
 
     let rec = |kind, res: &str, state, owner, delegations| ResourceOwnershipRecord {
@@ -2105,6 +2106,8 @@ fn the_ownership_view_words_and_order_are_pinned() {
                 S::Assigned,
                 OwnerId(9),
                 vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Use,
                     active: false,
@@ -2173,6 +2176,8 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Assigned,
                 owner: OwnerId(9),
                 delegations: vec![Delegation {
+                    id: nv_stx_types::platform::DelegationId(1),
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Observe,
                     active: true,

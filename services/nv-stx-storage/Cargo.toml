@@ -264,6 +264,11 @@ nv-stx-provider-abi = { workspace = true }
 # and usage route over storage's provider operations; dev edge only, as on nv-stx-agent's: check-layers counts no dev
 # edge, and no storage artifact links a provider it does not select
 nv-stx-cp-023-admin = { workspace = true }
+# S4.18 T2-0: the recovery host session's tests (src/recovery_host/tests.rs) run CP-005's own nvpv/1 serve function as the
+# provider and the SDK's provider loop with its `Requester` for provider-initiated REQUESTs. Dev edges only, as the
+# agent's to CP-023/CP-020/CP-006: no storage artifact links a provider, and no crate enters Cargo.lock
+nv-stx-cp-005-backup = { workspace = true }
+nv-stx-provider-sdk = { workspace = true }
 
 # S4.12 slice 2 (test tooling, never packaged): a provider library of the test family `nv-stx.test.xor.v1`, built by
 # `cargo test` beside the unit tests, which load it through storage's `[ec_provider]` path and expect the family refusal

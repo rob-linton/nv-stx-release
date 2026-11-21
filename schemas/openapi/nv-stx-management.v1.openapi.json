@@ -2059,7 +2059,7 @@
                     "properties": {
                       "active": { "type": "boolean" },
                       "delegate_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
-                      "rights": { "enum": ["observe", "use", "own"], "type": "string" }
+                      "rights": { "enum": ["observe", "use", "allocate", "own"], "type": "string" }
                     },
                     "required": ["delegate_id", "rights", "active"],
                     "type": "object"
@@ -3471,7 +3471,7 @@
       },
       "RegisterConsoleAccepted": {
         "additionalProperties": false,
-        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05) or the request nonce",
         "properties": {
           "binding_generation": {
             "description": "The reservation g, a decimal string",
@@ -3496,6 +3496,11 @@
           "fingerprint": {
             "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare",
             "pattern": "^nvfp1:",
+            "type": "string"
+          },
+          "request_nonce_sha256": {
+            "description": "The SHA-256 of the attempt's request nonce, lowercase hex: the approve's expected_request_nonce_sha256 (SEAM-23 §3.4.3). A digest, never the nonce",
+            "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           },
           "state": {
@@ -3530,7 +3535,8 @@
           "console_id",
           "console_identity",
           "console_role",
-          "fingerprint"
+          "fingerprint",
+          "request_nonce_sha256"
         ],
         "type": "object"
       },

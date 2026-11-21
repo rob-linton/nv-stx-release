@@ -2105,6 +2105,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-format",
  "nv-stx-types",
+ "prost 0.14.4",
 ]
 
 [[package]]
@@ -2316,6 +2317,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2584,6 +2586,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-alloc-count",
  "nv-stx-auth",
+ "nv-stx-backup",
  "nv-stx-errors",
  "nv-stx-journal",
  "nv-stx-kernel-buffers",
@@ -3079,6 +3082,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-005-backup",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
@@ -3107,6 +3111,7 @@ dependencies = [
  "nv-stx-net",
  "nv-stx-object-io",
  "nv-stx-provider-abi",
+ "nv-stx-provider-sdk",
  "nv-stx-rpc",
  "nv-stx-runtime",
  "nv-stx-telemetry",

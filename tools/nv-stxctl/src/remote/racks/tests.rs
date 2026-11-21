@@ -1138,6 +1138,442 @@ unavailable\",\"status\":503,\"code\":\"dependency_unavailable\",\"detail_code\"
     }
 }
 
+const PR: &str = "pr_0000000000000000000000000z";
+const RB: &str = "rb_00000000000000000000000001";
+
+/// S2.19 slice 11, ALLOW: the three namespace writes parse to their commands (the caller's key or none) and each builds
+/// exactly its request: `PATCH …/security-profile` with `If-Match: "r<n>"` (its body is the file's, read at run), `POST
+/// …/role-bindings` with `{"principal_id", "role"}`, `POST …/role-binding-revocations` with `{"role_binding_id"}`; each
+/// request resolves to its registry row (the independent oracle: the route table, not this crate's paths). DENY,
+/// nothing built: a missing or malformed namespace, principal or binding ID (path-shaped ones included), a role outside
+/// the built-in namespace roles, a revision that is not a decimal of at least 1 (`r2`, `0`, `02`), a missing --file or
+/// --if-match, and each verb's options on another verb.
+#[test]
+fn s219_slice11_the_namespace_writes_parse_and_build_their_requests() {
+    use nv_stx_mgmt_api::route::{self, Method};
+    let parse = |w: &[&str]| parse_argv(&node_argv(w)).map(|r| r.command);
+    let key = "ik_0123456789ABCDEFGHJKMNPQRS";
+    let set = parse(&[
+        "namespace",
+        "security-profile",
+        "set",
+        "--namespace",
+        NS,
+        "--file",
+        "/p.json",
+        "--if-match",
+        "3",
+        "--idempotency-key",
+        key,
+    ])
+    .unwrap();
+    assert_eq!(
+        set,
+        Command::NsSecurityProfileSet {
+            namespace: NS.to_owned(),
+            file: PathBuf::from("/p.json"),
+            if_match: 3,
+            key: Some(key.to_owned()),
+        }
+    );
+    let grant = parse(&[
+        "namespace",
+        "role-bindings",
+        "grant",
+        "--namespace",
+        NS,
+        "--principal",
+        PR,
+        "--role",
+        "namespace.admin",
+    ])
+    .unwrap();
+    assert_eq!(
+        grant,
+        Command::NsRoleBindingGrant {
+            namespace: NS.to_owned(),
+            principal: PR.to_owned(),
+            role: "namespace.admin",
+            key: None,
+        }
+    );
+    let revoke = parse(&[
+        "namespace",
+        "role-bindings",
+        "revoke",
+        "--namespace",
+        NS,
+        RB,
+    ])
+    .unwrap();
+    assert_eq!(
+        revoke,
+        Command::NsRoleBindingRevoke {
+            namespace: NS.to_owned(),
+            binding: RB.to_owned(),
+            key: None,
+        }
+    );
+    let base = format!("/v1/namespaces/{NS}");
+    let (m, p, im, b, r) = crate::remote::installation_request(&set).unwrap();
+    assert_eq!(
+        (m, p.clone(), im.as_deref(), b),
+        (
+            Method::Patch,
+            format!("{base}/security-profile"),
+            Some("\"r3\""),
+            None
+        )
+    );
+    assert_eq!(
+        r,
+        format!("namespace security-profile set --namespace {NS} --file /p.json --if-match 3")
+    );
+    let op = |m: Method, p: &str| {
+        route::resolve(m.as_str(), p)
+            .map(|(row, _)| row.operation.0)
+            .unwrap_or("unresolved")
+    };
+    assert_eq!(op(m, &p), "namespaces.security_profile.update");
+    let (m, p, im, b, _) = crate::remote::installation_request(&grant).unwrap();
+    assert_eq!(
+        (m, p.clone(), im),
+        (Method::Post, format!("{base}/role-bindings"), None)
+    );
+    assert_eq!(op(m, &p), "namespaces.role_bindings.create");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"principal_id": PR, "role": "namespace.admin"})
+    );
+    let (m, p, im, b, _) = crate::remote::installation_request(&revoke).unwrap();
+    assert_eq!(
+        (m, p.clone(), im),
+        (
+            Method::Post,
+            format!("{base}/role-binding-revocations"),
+            None
+        )
+    );
+    assert_eq!(op(m, &p), "namespaces.role_bindings.revoke");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"role_binding_id": RB})
+    );
+    // DENY: nothing parses
+    let grant_w = |ns: &str, pr: &str, role: &str| {
+        parse(&[
+            "namespace",
+            "role-bindings",
+            "grant",
+            "--namespace",
+            ns,
+            "--principal",
+            pr,
+            "--role",
+            role,
+        ])
+    };
+    for (why, r) in [
+        ("namespace", grant_w("ns_nope", PR, "namespace.admin")),
+        (
+            "path-shaped namespace",
+            grant_w(&format!("{NS}/x"), PR, "namespace.admin"),
+        ),
+        ("principal", grant_w(NS, "pr_nope", "namespace.admin")),
+        ("principal kind", grant_w(NS, RB, "namespace.admin")),
+        ("role", grant_w(NS, PR, "namespace.owner")),
+        ("system role", grant_w(NS, PR, "system.admin")),
+    ] {
+        assert!(r.is_err(), "{why}: {r:?}");
+    }
+    let set_w = |g: &str| {
+        parse(&[
+            "namespace",
+            "security-profile",
+            "set",
+            "--namespace",
+            NS,
+            "--file",
+            "/p.json",
+            "--if-match",
+            g,
+        ])
+    };
+    for g in ["r2", "0", "02", "-1", "2x"] {
+        assert!(set_w(g).is_err(), "--if-match {g}");
+    }
+    for bad in [
+        &[
+            "namespace",
+            "security-profile",
+            "set",
+            "--namespace",
+            NS,
+            "--if-match",
+            "2",
+        ][..],
+        &[
+            "namespace",
+            "security-profile",
+            "set",
+            "--namespace",
+            NS,
+            "--file",
+            "/p.json",
+        ],
+        &[
+            "namespace",
+            "security-profile",
+            "set",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "2",
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "grant",
+            "--namespace",
+            NS,
+            "--principal",
+            PR,
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "grant",
+            "--namespace",
+            NS,
+            "--role",
+            "namespace.admin",
+        ],
+        &["namespace", "role-bindings", "revoke", "--namespace", NS],
+        &[
+            "namespace",
+            "role-bindings",
+            "revoke",
+            "--namespace",
+            NS,
+            "rb_nope",
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "revoke",
+            "--namespace",
+            NS,
+            &format!("{RB}/x"),
+        ],
+        &["namespace", "role-bindings", "revoke", RB],
+        &[
+            "namespace",
+            "role-bindings",
+            "revoke",
+            "--namespace",
+            NS,
+            RB,
+            "--role",
+            "namespace.admin",
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "revoke",
+            "--namespace",
+            NS,
+            RB,
+            "--if-match",
+            "2",
+        ],
+        &["racks", "snapshot", "--namespace", NS, "--principal", PR],
+        &["metrics", "--namespace", NS, "--idempotency-key", key],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// S2.19 slice 11 (SEAM-17 INV-MGT-03), decided before any connection. ALLOW: the three namespace writes at
+/// `--authority cluster`. DENY: each at node authority (the route is agent.mgmt.cluster's; the node listener would
+/// answer 421), and a verb outside slice 11's under `namespace` at cluster authority.
+#[test]
+fn s219_slice11_the_namespace_writes_are_served_only_at_cluster_authority() {
+    let verbs: [&[&str]; 3] = [
+        &[
+            "namespace",
+            "security-profile",
+            "set",
+            "--namespace",
+            NS,
+            "--file",
+            "/p.json",
+            "--if-match",
+            "2",
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "grant",
+            "--namespace",
+            NS,
+            "--principal",
+            PR,
+            "--role",
+            "namespace.key-admin",
+        ],
+        &[
+            "namespace",
+            "role-bindings",
+            "revoke",
+            "--namespace",
+            NS,
+            RB,
+        ],
+    ];
+    for w in verbs {
+        let mut v = node_argv(&["--authority", "cluster"]);
+        v.extend_from_slice(w);
+        assert!(
+            matches!(profile::parse(&v, &no_env), Ok(Invocation::Remote(_))),
+            "{w:?}: {:?}",
+            profile::parse(&v, &no_env).err()
+        );
+        let e = profile::parse(&node_argv(w), &no_env).err().unwrap();
+        assert!(e.contains("is a cluster-authority route"), "{w:?}: {e}");
+    }
+    let mut v = node_argv(&["--authority", "cluster"]);
+    // (`namespace show` is a cluster verb since S4.19; `health show` stays node-only)
+    v.extend_from_slice(&["health", "show"]);
+    assert!(profile::parse(&v, &no_env).is_err());
+}
+
+/// S2.19 slice 11, end to end over the pinned TLS fixture at cluster authority. ALLOW: the grant sends one `POST` of
+/// the namespace's role-bindings path with the bearer in the Authorization header only, a JSON body of its length and
+/// an Idempotency-Key, and a 201 exits 0; the profile set sends one `PATCH` with `If-Match: "r3"` and the file's length.
+/// DENY: the server's refusals exit by their kinds and say so: 401 (no or an unverified cluster session) exits 3, 403
+/// (`AUZ_DENIED`: another tenant's namespace, or not the tenant root) exits 4; a profile file over the row's bound
+/// exits 2 before any connection; and nothing is sent without a token.
+#[test]
+fn s219_slice11_the_namespace_writes_run_over_tls_and_refusals_exit_by_kind() {
+    const UNAUTH: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"T\",\"status\":401,\
+\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_TOKEN_INVALID\",\"detail\":\"d\",\
+\"request_id\":\"rq_00000000000000000000000001\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    const DENIED: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"T\",\"status\":403,\
+\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"d\",\
+\"request_id\":\"rq_00000000000000000000000001\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    const VIEW: &str =
+        r#"{"role_binding_id":"rb_00000000000000000000000001","state":"active","revision":"1"}"#;
+    let grant = [
+        "namespace",
+        "role-bindings",
+        "grant",
+        "--namespace",
+        NS,
+        "--principal",
+        PR,
+        "--role",
+        "namespace.admin",
+    ];
+    let (code, out, err, head) = run_racks(&grant, "json", json_response(201, VIEW));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim_end(), VIEW);
+    let line = head.lines().next().unwrap();
+    assert_eq!(
+        line,
+        format!("POST /v1/namespaces/{NS}/role-bindings HTTP/1.1")
+    );
+    assert!(!line.contains(TOKEN), "a credential in the URL: {line}");
+    assert!(
+        head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("Idempotency-Key: "), "{head}");
+    let body =
+        serde_json::to_vec(&serde_json::json!({"principal_id": PR, "role": "namespace.admin"}))
+            .unwrap();
+    assert!(
+        head.contains(&format!("Content-Length: {}\r\n", body.len())),
+        "{head}"
+    );
+    for (status, problem, exit) in [(401, UNAUTH, 3), (403, DENIED, 4)] {
+        let (code, out, err, _) = run_racks(&grant, "table", json_response(status, problem));
+        assert_eq!(code, exit, "{status}: {err}");
+        assert!(
+            out.contains(problem) || err.contains(&format!("HTTP {status}")),
+            "{status}: {out} {err}"
+        );
+    }
+    // the profile set: the file's bytes and the revision's ETag
+    let d = tmp("ns-profile");
+    let f = d.join("p.json");
+    let doc = br#"{"encryption_default":{"kind":"none"}}"#;
+    std::fs::write(&f, doc).unwrap();
+    let set = [
+        "namespace",
+        "security-profile",
+        "set",
+        "--namespace",
+        NS,
+        "--file",
+        f.to_str().unwrap(),
+        "--if-match",
+        "3",
+    ];
+    let (code, _, err, head) = run_racks(&set, "json", json_response(200, "{}"));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        head.starts_with(&format!(
+            "PATCH /v1/namespaces/{NS}/security-profile HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert!(head.contains("If-Match: \"r3\"\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Content-Length: {}\r\n", doc.len())),
+        "{head}"
+    );
+    // DENY: a file over the route's bound, refused before any connection (nothing listens on port 1)
+    std::fs::write(&f, vec![b' '; crate::remote::NS_PROFILE_MAX_BYTES + 1]).unwrap();
+    let tok = token_file(&d);
+    let (_, ca) = card(&d);
+    let mut argv = vec![
+        "--authority",
+        "cluster",
+        "--endpoint",
+        "https://127.0.0.1:1",
+        "--ca-file",
+        ca.to_str().unwrap(),
+        "--token-file",
+        tok.to_str().unwrap(),
+    ];
+    argv.extend_from_slice(&set);
+    let Ok(Invocation::Remote(r)) = profile::parse(&argv, &no_env) else {
+        panic!("{argv:?} did not parse");
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with(&r, &|_| true, &mut out, &mut err);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, crate::remote::EXIT_USAGE, "{err}");
+    assert!(err.contains("takes at most 4096"), "{err}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The route's own bound is the one `namespace security-profile set` holds a file to (the registry row, an independent
+/// source).
+#[test]
+fn s219_slice11_the_profile_bound_is_the_rows() {
+    let row = nv_stx_mgmt_api::route::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == "namespaces.security_profile.update")
+        .unwrap();
+    assert_eq!(
+        row.body,
+        nv_stx_mgmt_api::route::BodyKind::Json {
+            max_bytes: u32::try_from(crate::remote::NS_PROFILE_MAX_BYTES).unwrap()
+        }
+    );
+}
+
 /// The agent's own reading of a cluster row's `If-Match` (`services/nv-stx-agent/src/mgmt/cluster_dispatch.rs`
 /// `revision_of`, SEAM-17 §3.3): the entity tag `"r<revision>"` through SEAM-02's `Revision::parse`, and nothing else
 /// (any other value is 412 before anything is dispatched).
