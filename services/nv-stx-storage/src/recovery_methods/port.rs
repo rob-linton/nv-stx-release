@@ -339,6 +339,12 @@ where
     fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
         self.rt.block_on(self.writer.read_stored(b, key))
     }
+    fn destination(
+        &self,
+        b: &AttemptBinding,
+    ) -> Result<nv_stx_metadata::records::destination::Destination, ErrorCode> {
+        self.rt.block_on(self.writer.destination(b))
+    }
     fn accept(
         &self,
         b: &AttemptBinding,

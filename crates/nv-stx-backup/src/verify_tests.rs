@@ -537,3 +537,96 @@ fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
     assert_eq!(verify_seal(&mut r, &key9, &tampered, &a, &AwsLc), None);
     assert_eq!(r.verified, 0);
 }
+
+/// A signed descriptor (`NXBK` kind 1, checkpoint_seq 0) as the storage kernel writes it: header scope `h_ns`, body
+/// naming namespace `b_ns` and repository `b_repo`, signed by `signer`.
+fn signed_descriptor(h_ns: u8, b_ns: u8, b_repo: u8, signer: &EcdsaKeyPair) -> Vec<u8> {
+    let mut h = header(ObjectKind::Repository, FLAG_SIGNED_TRAILER);
+    h.checkpoint_seq = 0;
+    h.namespace = NamespaceId::from_bytes([h_ns; 16]).unwrap();
+    let body = prost::Message::encode_to_vec(&crate::wire::RepositoryDescriptor {
+        tenant: vec![0x11; 16],
+        namespace: vec![b_ns; 16],
+        repository: vec![b_repo; 16],
+        destination: vec![0xD0; 16],
+        destination_profile_sha256: vec![0xD1; 32],
+        writer_spki_sha256: AwsLc.sha256(&spki(signer)).to_vec(),
+        format_major: 1,
+    });
+    let input = container::signing_input(&h, &body, &|b| AwsLc.sha256(b)).unwrap();
+    let sig = signer
+        .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
+        .unwrap();
+    bytes(&Container {
+        header: h,
+        body,
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(&spki(signer)),
+            signature: sig.as_ref().to_vec(),
+        }),
+    })
+}
+
+/// S4.18 SEAM-24 INV-BAK-07 ALLOW: a signed descriptor binding the job's scope verifies, signed, and counts as the
+/// descriptor; DENY: a descriptor of another namespace (header) or whose signed body names another namespace or
+/// repository is `ForeignScope`, a body that is no canonical descriptor is refused, and another signer is not the anchor.
+#[test]
+fn s418_a_signed_descriptor_binds_its_scope_and_a_foreign_one_is_refused() {
+    let op = key();
+    let a = anchor(&op);
+    let mut objects = repository(&op);
+    objects[0].1 = signed_descriptor(0x22, 0x22, 0x33, &op);
+    let r = run(&objects, &a);
+    assert!(r.passed() && r.descriptor_present, "{r:?}");
+    assert_eq!((r.objects, r.verified, r.signed), (6, 6, 3));
+    let (_, c) = verify_container(&objects[0].1, &a, &AwsLc).unwrap();
+    let d = descriptor_body(&c.header, &c.body).unwrap();
+    assert_eq!((d.format_major, d.repository), (1, vec![0x33; 16]));
+
+    let mut garbage = header(ObjectKind::Repository, FLAG_SIGNED_TRAILER);
+    garbage.checkpoint_seq = 0;
+    let gbody = vec![0xFF; 4];
+    let input = container::signing_input(&garbage, &gbody, &|b| AwsLc.sha256(b)).unwrap();
+    let sig = op
+        .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
+        .unwrap();
+    let garbage = bytes(&Container {
+        header: garbage,
+        body: gbody,
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(&spki(&op)),
+            signature: sig.as_ref().to_vec(),
+        }),
+    });
+    let other = key();
+    for (b, want) in [
+        (
+            signed_descriptor(0x99, 0x99, 0x33, &op),
+            ObjectRefused::ForeignScope,
+        ),
+        (
+            signed_descriptor(0x22, 0x99, 0x33, &op),
+            ObjectRefused::ForeignScope,
+        ),
+        (
+            signed_descriptor(0x22, 0x22, 0x44, &op),
+            ObjectRefused::ForeignScope,
+        ),
+        (
+            garbage,
+            ObjectRefused::Object(Refused::Container(ContainerError::BodyMismatch)),
+        ),
+        (
+            signed_descriptor(0x22, 0x22, 0x33, &other),
+            ObjectRefused::Object(Refused::NotTheAnchor),
+        ),
+    ] {
+        let mut objects = repository(&op);
+        objects[0].1 = b;
+        let r = run(&objects, &a);
+        assert!(!r.passed() && !r.descriptor_present);
+        assert_eq!(r.refused, vec![(DESCRIPTOR_KEY.to_owned(), want)]);
+    }
+}

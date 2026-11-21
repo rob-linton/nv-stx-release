@@ -142,6 +142,35 @@ impl BackupSealer {
         }
     }
 
+    /// The SHA-256 of the leaf's DER SubjectPublicKeyInfo (the trailer's signer digest).
+    pub(crate) fn spki_sha256(&self) -> [u8; 32] {
+        self.spki_sha256
+    }
+
+    /// (S4.18) The `NXBK` trailer of the repository descriptor of header `h` and `body`: the leaf's signature over the
+    /// container's generic signing input (`"nv-stx/bak/nxbk-trailer/v1\0"` ‖ header ‖ body), never one of the
+    /// manifest's or the seal's domain-tagged inputs.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the header is refused or the key store does not sign (never an unsigned descriptor).
+    pub(crate) fn sign_descriptor(
+        &self,
+        h: &nv_stx_backup::container::ContainerHeader,
+        body: &[u8],
+    ) -> Result<SignedTrailer, ErrorCode> {
+        if h.kind != nv_stx_backup::container::ObjectKind::Repository {
+            return Err(err::ERR_INTERNAL);
+        }
+        let input = nv_stx_backup::container::signing_input(h, body, &super::sha256)
+            .map_err(|_| err::ERR_INTERNAL)?;
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        let signature = self.store.sign(self.name, &input).map_err(|_| {
+            tracing::error!("recovery: the svc leaf key did not sign a repository descriptor");
+            err::ERR_INTERNAL
+        })?;
+        Ok(self.trailer(signature))
+    }
+
     /// (S4.18 T2-1d-3a, `SignManifest`) The manifest trailer over `"nv-stx backup-manifest v1"` ‖ `commitment` (nv-stx6's
     /// conditions 1 and 5: the kernel's own commitment, never caller bytes; the answer carries the signature, its
     /// algorithm, the signer digest and the chain, never the key).

@@ -14,7 +14,9 @@
 //! Flow: create → 202 `open` (the ticket recorded for the session; the build held by the test's starter) → GET `open`
 //! → the build released on the session → CP-005's builder: OpenCheckpoint, ReadSnapshot, the snapshot, inventory and
 //! manifest puts, ProposeCheckpoint → Accepted, sealed → GET `accepted` with the A-commit's digest and TSO → the seal
-//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it.
+//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it →
+//! (S4.18) the repository descriptor `repository` stored at activation, and the verify of the accepted seq (seal,
+//! sealed manifest, descriptor) under storage's leaf as the anchor passes with all three signed.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -28,6 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use nv_stx_backup::verify::{
+    DESCRIPTOR_KEY, RepositoryReport, RepositoryScope, TrustAnchor, manifest_key,
+    verify_repository_object, verify_seal, verify_sealed_manifest,
+};
 use nv_stx_cp_005_backup::provider::{ProviderConfig, serve_one};
 use nv_stx_cp_019_tikv_metadata::backup_ticket::{
     OpenFacts, OpenedTicket, TicketOpen, TicketRequest,
@@ -250,7 +256,7 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
     // storage's real host methods over the real-writer port, the attempts shared with the create handler's runs
     let s = *home_ctx().scope();
     let runs = Arc::new(BackupRuns::default());
-    let (_, _, sealer, _) = rm::leaf();
+    let (leaf, _, sealer, _) = rm::leaf();
     let methods = Arc::new(StorageRecoveryMethods::new(
         runs.attempts(),
         Real::in_memory("t21d3b-m3"),
@@ -383,6 +389,51 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
             .iter()
             .any(|(k, replayed)| k == rm::MF && !replayed)
     );
+
+    // 7. (S4.18) the repository's activation: the kernel stored the descriptor with the first acceptance; the verify
+    // of the accepted seq (the seal, the manifest it seals, the descriptor), with storage's leaf as the operator's
+    // anchor, reads all three objects ok, each signed
+    let descriptor = w
+        .read_stored(&binding, rm::DESCRIPTOR)
+        .unwrap()
+        .expect("the descriptor");
+    rm::verified_descriptor(&leaf, &descriptor, &binding);
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(&leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: s.tenant,
+        namespace: s.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let sealed =
+        verify_seal(&mut report, rm::SEAL, &seal, &anchor, &rm::Crypto).expect("the seal verifies");
+    assert_eq!(sealed.checkpoint, ck);
+    let mf_key = manifest_key(1, &sealed.checkpoint);
+    let mf = w
+        .read_stored(&binding, &mf_key)
+        .unwrap()
+        .expect("the manifest");
+    verify_sealed_manifest(
+        &mut report,
+        &mf_key,
+        &mf,
+        &scope,
+        &sealed,
+        &anchor,
+        &rm::Crypto,
+    );
+    verify_repository_object(
+        &mut report,
+        DESCRIPTOR_KEY,
+        &descriptor,
+        &scope,
+        &anchor,
+        &rm::Crypto,
+    );
+    assert!(report.passed(), "{report:?}");
+    assert_eq!((report.objects, report.verified, report.signed), (3, 3, 3));
 
     drop(host);
     provider.join().unwrap();
