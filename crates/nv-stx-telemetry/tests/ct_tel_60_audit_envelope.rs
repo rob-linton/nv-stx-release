@@ -837,6 +837,18 @@ impl Flat {
                     f.u(&format!("{p}attempt"), u64::from(x.attempt));
                     f.s(&format!("{p}code"), &x.code);
                 }
+                Some(Details::BakCheckpointOpened(x)) => {
+                    let p = f.m("details.bak_checkpoint_opened");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.u(&format!("{p}barrier_ts"), x.barrier_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {

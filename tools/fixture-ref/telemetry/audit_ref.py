@@ -761,6 +761,15 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(m.get("attempt", 0) >= 1, "details.attempt")
         need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
+    elif name == "bak_checkpoint_opened":
+        # S4.18 T2-1d-3b: identifiers and numbers only; the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(m.get("barrier_ts", 0) >= 1, "details.barrier_ts")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
         # fingerprint, never the key; no limit values
@@ -1326,6 +1335,8 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # its nvrpc/1 method
 K_BAK_CK_ACCEPTED, K_BAK_CK_REJECTED, K_BAK_CK_ABANDONED = 0x00090003, 0x00090004, 0x00090005
 PROPOSE_CHECKPOINT, ABANDON_CHECKPOINT = 0x0217, 0x0218
+# S4.18 T2-1d-3b: POST /v1/namespaces/{namespace_id}/backups' T1 record in the ticket open's transaction, action 118
+K_BAK_CK_OPENED, BACKUPS_CREATE = 0x00090006, 118
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2324,6 +2335,20 @@ def goldens():
                   action=action, outcome=outcome, request_id=b"", trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T2-1d-3b: the namespace owner's POST /v1/namespaces/{namespace_id}/backups opens the policy's ticket (seq 3):
+    # one T1 record in the open's own transaction, outbox partition 0; actor the dispatch's principal, target the
+    # checkpoint, action 118, origin http-cluster
+    ev = base(89, K_BAK_CK_OPENED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "backup_checkpoint", "resource_id": checkpoint_id},
+              action=BACKUPS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"bak_checkpoint_opened": {
+        "common": common("namespaces.backups.create", origin=2), "checkpoint_id": checkpoint_id,
+        "policy_id": policy_id, "seq": 3, "kind": 1, "barrier_ts": 0x0663_2B1C_0004_0002,
+        "key_fingerprint": bytes.fromhex("a1b2c3d401020306")}}
+    g["kind-bak-checkpoint-opened"] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)
