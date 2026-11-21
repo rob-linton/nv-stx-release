@@ -11,7 +11,7 @@
 //! fixtures are owed with the seam text; until then these structs are the only definition of the bytes. Fields a
 //! slice cannot fill yet stay at their zero or empty value; `receipt_set_ref`, whose bytes no seam defines yet, is
 //! refused when non-empty, as R6 refuses `required_receipts`. `writer_fence` is empty or a
-//! [`super::writer_lock::WriterFencePin`] form (S5.12 step 2a).
+//! [`super::writer_lock::WriterFencePin`] form (S5.12 steps 2a and 2b).
 
 use super::publication::{
     Body, Checksum, ChecksumScope, MAX_CHECKSUM_LEN, MAX_CONTENT_TYPE_LEN, MAX_ETAG_LEN,
@@ -148,8 +148,9 @@ pub struct MultipartUpload {
     /// The pinned `BucketEncryptionProfileId` (explicit none is a profile, never absence).
     #[prost(bytes = "vec", tag = "11")]
     pub encryption_profile: Vec<u8>,
-    /// SEAM-06 `WriterFenceRef`: a `writer_lock::WriterFencePin` form pinned at Create (S5.12 step 2a); empty for an
-    /// upload created before that step (not pinned: its Complete keeps only `Guard::NoWriterLock`).
+    /// SEAM-06 `WriterFenceRef`: a `writer_lock::WriterFencePin` form pinned at Create (S5.12 step 2a; the lock
+    /// holder's own Create pins the held form, step 2b); empty for an upload created before step 2a (not pinned: its
+    /// Complete keeps only `Guard::NoWriterLock`).
     #[prost(bytes = "vec", tag = "12")]
     pub writer_fence: Vec<u8>,
     #[prost(bytes = "vec", tag = "13")]
@@ -267,7 +268,7 @@ impl Body for MultipartUpload {
             "encryption_profile is not a 16-byte non-zero id",
         )?;
         // SEAM-06 INV-LK-05: S5.12 step 2a, writer_fence is empty (not pinned: an upload created before the pin) or a
-        // WriterFencePin form; an unknown or reserved form is refused, never read as not pinned
+        // WriterFencePin form (absent, released or, step 2b, held); an unknown form is refused, never read as not pinned
         crate::records::writer_lock::WriterFencePin::from_bytes(&self.writer_fence)?;
         at_most(
             &self.content_type,

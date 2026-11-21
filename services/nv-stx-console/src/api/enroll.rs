@@ -8,9 +8,12 @@
 //! - `GET /v1/system/device-authorizations?user_code=…`, `GET …/{dz}` (console session): the administrator's view, never
 //!   the `device_code`.
 //! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which `console.admin` holds, T3):
-//!   `expected_fingerprint` must match, in any case, compared as bytes in constant time (three mismatches expire it);
-//!   `delegated_actions` are 1..=8 §3.5.3 group names (else 400 `ERR_MALFORMED_MESSAGE`, as the device PATCH) and
-//!   ⊆ `requested_actions`.
+//!   `expected_fingerprint` must match, in any case, compared as bytes in constant time, and the required
+//!   `expected_request_nonce_sha256` (64 lowercase hex characters, else 400 `ERR_MALFORMED_MESSAGE` with nothing
+//!   counted) must be the SHA-256 of the card's stored `request_nonce`, also compared in constant time (nv-stx3's ruling,
+//!   21 November 2026). Both compares always run; either failing is the same counted `CON_FINGERPRINT_MISMATCH` with its
+//!   `con.enrollment.mismatch` record (three mismatches expire it); `delegated_actions` are 1..=8 §3.5.3 group names
+//!   (else 400 `ERR_MALFORMED_MESSAGE`, as the device PATCH) and ⊆ `requested_actions`.
 //! - `POST …/{dz}/deny` (the same console session; WP-D0-09 slice 3, PR 3a): `{reason}`, `Pending` → `Denied`
 //!   (terminal); a denied authorization's redeem is 403 `CON_AUTHORIZATION_DENIED`.
 //! - `POST …/{dz}/redeem` (no session): the `device_code` (constant-time digest compare; an unknown `dz` or a wrong
@@ -379,8 +382,20 @@ struct CreateResponse {
 #[serde(deny_unknown_fields)]
 struct ApproveRequest {
     expected_fingerprint: String,
+    /// The SHA-256 of the card's 32-byte `request_nonce`, 64 lowercase hex characters, as the card's register answer
+    /// shows it (SEAM-23 §3.4.3; nv-stx3's ruling of 21 November 2026). Required: absent or malformed is 400.
+    expected_request_nonce_sha256: String,
     delegated_actions: Vec<String>,
     reason: String,
+}
+
+/// The approve's `expected_request_nonce_sha256`: exactly 64 lowercase hex characters, as its 32 bytes; `None` for
+/// any other text (an uppercase digit, a sign, another length), which the approve refuses as malformed.
+fn nonce_digest(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    unhex(text).and_then(|b| <[u8; 32]>::try_from(b).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1207,6 +1222,16 @@ pub(crate) async fn approve(
     if req.reason.len() > 256 || !req.delegated_actions.iter().all(|a| valid_action(a)) {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
+    // nv-stx3's ruling (21 November 2026): a digest that is not 64 lowercase hex characters is malformed, refused
+    // before the transaction: nothing counted, nothing written
+    let Some(expected_nonce) = nonce_digest(&req.expected_request_nonce_sha256) else {
+        tracing::warn!(
+            f.device_authorization_id = %dz,
+            f.refusal = "request_nonce_digest_malformed",
+            "console: approve refused an expected_request_nonce_sha256 that is not 64 lowercase hex characters"
+        );
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
     // nv-stx3's ruling "A + P1" (10 November 2026): a delegated name that is not a SEAM-23 §3.5.3 group name is refused
     // as the device PATCH refuses it ([`approval`], `ERR_MALFORMED_MESSAGE`), before the transaction: no state, no record
     let Some(delegated) = approval(&req.delegated_actions) else {
@@ -1293,13 +1318,23 @@ pub(crate) async fn approve(
             let presented =
                 NodeFingerprint::parse_display(&a.fingerprint).map_err(|_| err::ERR_INTERNAL)?;
             let admin = admin_fingerprint(&req.expected_fingerprint);
-            let matches = admin.as_ref().is_some_and(|f| {
+            let fingerprint_matches = admin.as_ref().is_some_and(|f| {
                 verify_slices_are_equal(f.as_bytes(), presented.as_bytes()).is_ok()
             });
+            // §3.4.3 (nv-stx3's ruling, 21 November 2026): the SHA-256 of the card's stored request nonce against the
+            // administrator's digest, also in constant time. Both compares run, and `&` (no short circuit) folds them,
+            // so the answer never says which one failed
+            let stored_nonce = unhex(&a.request_nonce_hex)
+                .and_then(|n| <[u8; 32]>::try_from(n).ok())
+                .ok_or(err::ERR_INTERNAL)?;
+            let nonce_matches =
+                verify_slices_are_equal(&sha256(&[&stored_nonce]), &expected_nonce).is_ok();
+            let matches = fingerprint_matches & nonce_matches;
             if !matches {
-                // §3.4.6: the third mismatch expires it; each mismatch is counted durably, with its
-                // con.enrollment.mismatch record (fingerprints only: the administrator's, empty when the text is not
-                // one, and the card's), and the third also with the expiry's record
+                // §3.4.6: the third mismatch expires it; each mismatch (the fingerprint's, the request nonce
+                // digest's or both, alike) is counted durably, with its con.enrollment.mismatch record (fingerprints
+                // only: the administrator's, empty when the text is not one, and the card's), and the third also with
+                // the expiry's record
                 let failed = a.failed_approvals.saturating_add(1);
                 let next = DeviceAuthorization {
                     failed_approvals: failed,

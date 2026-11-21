@@ -321,6 +321,99 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
 }
 
 #[test]
+fn the_committed_ex_d0_15_generic_half_counts_the_s0g_r2_probe_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-15")["halves"][0];
+    assert_eq!(h["result"], "Partial");
+    let counted = h["counted"].as_array().unwrap();
+    assert_eq!(counted.len(), 1);
+    assert_eq!(
+        counted[0]["path"],
+        "evidence/runs/dev0-wp-d0-03-probe-generic-x86_64-2/run-record.json"
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
+fn the_committed_ex_d0_10_card_half_counts_only_ct_pf_11_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-10")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted = h["counted"].as_array().unwrap();
+    assert_eq!(counted.len(), 6);
+    assert!(counted.iter().all(|c| {
+        c["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("evidence/runs/m0-pf-xfs-")
+    }));
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
+fn the_committed_ex_d0_10_generic_half_counts_the_three_s1_19_kills_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-10")["halves"][0];
+    assert_eq!(h["result"], "Partial");
+    let counted: Vec<&str> = h["counted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            "evidence/runs/d0b-b5-10-generic-x86_64-1/run-record.json",
+            "evidence/runs/d0b-b5-18-generic-x86_64-1/run-record.json",
+            "evidence/runs/d0b-b5-23-generic-x86_64-1/run-record.json"
+        ]
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
+fn the_committed_ex_d0_03_card_half_counts_the_claim_and_login_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-03")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted: Vec<&str> = h["counted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            "evidence/runs/ex07-20261107-02-claim/run-record.json",
+            "evidence/runs/ex07r2-20261107-01-upgrade/run-record.json",
+            "evidence/runs/ex07r2-20261107-02-login/run-record.json"
+        ]
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
+fn the_committed_ex_d0_15_card_half_counts_dcr_14s_probe_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-15")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted = h["counted"].as_array().unwrap();
+    assert_eq!(counted.len(), 1);
+    assert_eq!(
+        counted[0]["path"],
+        "evidence/runs/dev0-wp-d0-03-probe-card-fsp01-3/run-record.json"
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
 fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
@@ -362,14 +455,25 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
     let h = &row(&rep, "EX-D0-07")["halves"][1];
-    // DCR-01c r2 step 09 (fsp01-bf3 lab BFB image ships a toolchain): the card half is NOT MET, never rounded up
-    assert_eq!(h["result"], "Fail");
-    assert_eq!(row(&rep, "EX-D0-07")["result"], "Fail");
+    // DCR-01c r2 step 09 failed on the lab BFB image (a toolchain); s517run attempt 2 reran the no-compiler clause on
+    // the reflashed toolchain-free image (XO ruling A, 21 Nov 2026) and supersedes it in the map. Never rounded up:
+    // one clause is still owed, so the half and the row read Partial, and attempt 1 stays listed as a NO DATA run.
+    assert_eq!(h["result"], "Partial");
+    assert_eq!(row(&rep, "EX-D0-07")["result"], "Partial");
+    assert_eq!(h["failed"].as_array().unwrap().len(), 0);
+    let sup = row(&rep, "EX-D0-07")["superseded"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(sup.iter().any(|s| {
+        s["path"] == "evidence/runs/dev0-dcr01c2-09-nocompiler/run-record.json"
+            && s["by"] == "evidence/runs/s517run-fsp01-20261121-a2/run-record.json"
+    }));
+    assert_eq!(h["no_data"].as_array().unwrap().len(), 1);
     assert_eq!(
-        h["failed"][0]["path"],
-        "evidence/runs/dev0-dcr01c2-09-nocompiler/run-record.json"
+        h["no_data"][0]["path"],
+        "evidence/runs/s517run-fsp01-20261121-a1/run-record.json"
     );
-    assert_eq!(h["failed"].as_array().unwrap().len(), 1);
     let owed: Vec<&str> = h["clauses"]
         .as_array()
         .unwrap()
@@ -379,10 +483,19 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
         .collect();
     assert_eq!(
         owed,
-        [
-            "digest, layout, target, ABI and quota checks active in both modes",
-            "no compiler or build hook on the card"
-        ]
+        ["digest, layout, target, ABI and quota checks active in both modes"]
+    );
+    // the no-compiler clause rests on attempt 2 alone, never on the NO DATA attempt 1
+    let nocomp = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["clause"] == "no compiler or build hook on the card")
+        .unwrap();
+    assert_eq!(nocomp["covered"], true);
+    assert_eq!(
+        nocomp["by"],
+        json!(["evidence/runs/s517run-fsp01-20261121-a2/run-record.json"])
     );
     // the stale-epoch clause rests on the r2b pass, never on the superseded r2 complete
     let stale = h["clauses"]

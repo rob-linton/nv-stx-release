@@ -28,6 +28,10 @@
 //!   real ALLOW, for the same reason.
 //! - S2.15 (EX-D1-04): `console dev sessions` through `nv-stxctl` and through `nv-stx-pdk-mcp` give the same outcome
 //!   and the same error kind, the console's own (`cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console`).
+//! - S2.19 plan slice 14: `console me show`, `console me login-credentials set`, `console audit lookup`, `console
+//!   metrics`, `console authorizations show`, `console profile list` and `console packages uploads delete`, each ALLOW
+//!   and DENY against the real console, the read-only and `must_change` refusals included
+//!   (`slice14_console_routes_through_nv_stxctl_on_the_real_console`).
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -420,6 +424,8 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "ZZZZ-ZZZZ",
         "--fingerprint",
         &fp,
+        "--request-nonce-sha256",
+        &"0".repeat(64),
     ]);
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
@@ -1215,62 +1221,121 @@ fn b64(b: &[u8]) -> String {
     out
 }
 
+/// The console's device-authorization collection.
+const AUTHS: &str = "/v1/system/device-authorizations";
+
+/// A card that has sent its create (SEAM-23 §3.4.2) to the real console: its `MK` (a key store of its own), its node,
+/// request nonce and fingerprint, and the console's 201 (dz, user code, `device_code`).
+struct CreatedCard {
+    keys: nv_stx_identity::keystore::FileKeyStore,
+    node: nv_stx_types::id::NodeId,
+    nonce: [u8; 32],
+    fingerprint: String,
+    dz: String,
+    user_code: String,
+    device_code: String,
+}
+
+/// An anonymous `POST` of `body` to `console`: status and body.
+fn post_anon(console: &RealConsole, path: &str, body: &str) -> (u16, String) {
+    console.ask(&format!(
+        "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        console.port,
+        body.len()
+    ))
+}
+
+impl CreatedCard {
+    /// Card `b` (node 16 bytes of `b`, nonce 32 bytes of `b`, keys under `card-keys-<b>`) sends its create.
+    fn create(console: &RealConsole, b: u8) -> Self {
+        use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
+        use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+        use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
+        use nv_stx_types::id::NodeId;
+
+        let keys = FileKeyStore::create(console.dir.join(format!("card-keys-{b:02x}"))).unwrap();
+        let spki = keys.generate(MK_KEY_NAME).unwrap();
+        let node = NodeId::from_bytes([b; 16]).unwrap();
+        let nonce = [b; 32];
+        let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
+            .unwrap()
+            .display();
+        let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
+        let create = serde_json::json!({
+            "schema": "nv-stx.device-authorization-request.v1",
+            "request_id": "rq-card-1",
+            "node_id": node.to_text(),
+            "key_epoch": 1,
+            "csr_der_b64": b64(&csr),
+            "request_nonce_b64": b64(&nonce),
+            "binding_floor": 0,
+            "fingerprint": fingerprint,
+            "expected_console_identity": NAME,
+            "requested_actions": ["observe"],
+        })
+        .to_string();
+        let (st, body) = post_anon(console, AUTHS, &create);
+        assert_eq!(st, 201, "the card's create: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let field = |k: &str| created[k].as_str().unwrap().to_owned();
+        Self {
+            keys,
+            node,
+            nonce,
+            fingerprint,
+            dz: field("device_authorization_id"),
+            user_code: field("user_code"),
+            device_code: field("device_code"),
+        }
+    }
+
+    /// The SHA-256 of the card's request nonce, lowercase hex: what the card's register answer shows the operator.
+    fn nonce_sha256(&self) -> String {
+        to_hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.nonce).as_ref())
+    }
+
+    /// The card's MK-signed redeem at `poll_seq`: status and body.
+    fn redeem(&self, console: &RealConsole, poll_seq: u64) -> (u16, String) {
+        use nv_stx_identity::cert::redeem_digest;
+        use nv_stx_identity::keystore::ServiceKeyStore;
+        use nv_stx_identity::node::MK_KEY_NAME;
+        use nv_stx_types::id::DeviceAuthorizationId;
+
+        let dz_id = DeviceAuthorizationId::parse_text(&self.dz).unwrap();
+        let sig = self
+            .keys
+            .sign(
+                MK_KEY_NAME,
+                &redeem_digest(dz_id.as_bytes(), &self.nonce, poll_seq),
+            )
+            .unwrap();
+        let redeem = serde_json::json!({
+            "device_code": self.device_code,
+            "poll_seq": poll_seq,
+            "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
+        })
+        .to_string();
+        post_anon(console, &format!("{AUTHS}/{}/redeem", self.dz), &redeem)
+    }
+}
+
 /// Registers a card with `console` through its real ceremony (SEAM-23 §3.4): the card's create (its `MK` in a key
 /// store of its own, a CSR over the request digest), `nv-stxctl console authorizations approve` by the administrator,
 /// and the card's MK-signed redeem. Returns the card's node ID.
 fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> String {
-    use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr, redeem_digest};
-    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
-    use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
-    use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
-
-    let keys = FileKeyStore::create(console.dir.join("card-keys")).unwrap();
-    let spki = keys.generate(MK_KEY_NAME).unwrap();
-    let node = NodeId::from_bytes([0x31; 16]).unwrap();
-    let nonce = [7u8; 32];
-    let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
-        .unwrap()
-        .display();
-    let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
-    let create = serde_json::json!({
-        "schema": "nv-stx.device-authorization-request.v1",
-        "request_id": "rq-card-1",
-        "node_id": node.to_text(),
-        "key_epoch": 1,
-        "csr_der_b64": b64(&csr),
-        "request_nonce_b64": b64(&nonce),
-        "binding_floor": 0,
-        "fingerprint": fingerprint,
-        "expected_console_identity": NAME,
-        "requested_actions": ["observe"],
-    })
-    .to_string();
-    let post = |path: &str, body: &str| {
-        console.ask(&format!(
-            "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
-             content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            console.port,
-            body.len()
-        ))
-    };
-    let auths = "/v1/system/device-authorizations";
-    let (st, body) = post(auths, &create);
-    assert_eq!(st, 201, "the card's create: {body}");
-    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let dz = created["device_authorization_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let user_code = created["user_code"].as_str().unwrap().to_owned();
-    let device_code = created["device_code"].as_str().unwrap().to_owned();
-    // the administrator approves it with the CLI, by the user code and the fingerprint the card shows
+    let card = CreatedCard::create(console, 0x31);
+    // the administrator approves it with the CLI, by the user code, the fingerprint and the request nonce digest the
+    // card shows
     let o = auth(&[
         "console",
         "authorizations",
         "approve",
-        &user_code,
+        &card.user_code,
         "--fingerprint",
-        &fingerprint,
+        &card.fingerprint,
+        "--request-nonce-sha256",
+        &card.nonce_sha256(),
     ]);
     assert_eq!(
         o.status.code(),
@@ -1278,19 +1343,157 @@ fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> Str
         "approve: {}",
         String::from_utf8_lossy(&o.stderr)
     );
-    let dz_id = DeviceAuthorizationId::parse_text(&dz).unwrap();
-    let sig = keys
-        .sign(MK_KEY_NAME, &redeem_digest(dz_id.as_bytes(), &nonce, 1))
-        .unwrap();
-    let redeem = serde_json::json!({
-        "device_code": device_code,
-        "poll_seq": 1,
-        "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
-    })
-    .to_string();
-    let (st, body) = post(&format!("{auths}/{dz}/redeem"), &redeem);
+    let (st, body) = card.redeem(console, 1);
     assert_eq!(st, 200, "the card's redeem: {body}");
-    node.to_text()
+    card.node.to_text()
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026): `nv-stxctl console authorizations approve` against
+/// the REAL console checks the card's request nonce digest as well as its fingerprint.
+///
+/// - DENY (CLI): without `--request-nonce-sha256` the CLI exits 2 and sends nothing: the console still lists the
+///   authorization pending.
+/// - DENY (wrong digest): the right fingerprint with another nonce's digest is the console's `CON_FINGERPRINT_MISMATCH`
+///   (exit 4, the same answer a wrong fingerprint gets), nothing approved, and the card's redeem stays
+///   `CON_AUTHORIZATION_PENDING`.
+/// - DENY (malformed, on the wire): an approve without the member, or with an uppercase digest, is the console's 400
+///   `ERR_MALFORMED_MESSAGE` and is not counted: after two counted mismatches and three malformed bodies the right
+///   approval still succeeds (a third counted mismatch would have expired it).
+/// - ALLOW: the right digest approves (exit 0) and the card's redeem succeeds end to end.
+/// - DENY (expiry): on a second card, the third wrong digest expires the authorization: the CLI then finds no pending
+///   authorization (5) and the card's redeem is 410 `CON_AUTHORIZATION_EXPIRED`.
+#[test]
+fn apn_approve_needs_the_cards_request_nonce_digest_on_the_real_console() {
+    let console = RealConsole::start_in("apn");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = token.trim_end().to_owned();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    // the oracle: the console's own view of the card's authorization, over this test's client
+    let state_of = |dz: &str| {
+        let (st, body) = console.ask(&format!(
+            "GET {AUTHS}/{dz} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             connection: close\r\n\r\n",
+            console.port
+        ));
+        assert_eq!(st, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let approve = |card: &CreatedCard, digest: Option<&str>| {
+        let mut v = vec![
+            "console",
+            "authorizations",
+            "approve",
+            card.user_code.as_str(),
+            "--fingerprint",
+            card.fingerprint.as_str(),
+            "--actions",
+            "observe",
+        ];
+        if let Some(d) = digest {
+            v.extend(["--request-nonce-sha256", d]);
+        }
+        auth(&v)
+    };
+    let other_digest =
+        to_hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &[0u8; 32]).as_ref());
+
+    let card = CreatedCard::create(&console, 0x41);
+    // DENY (CLI): no digest, nothing sent
+    let o = approve(&card, None);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--request-nonce-sha256"), "{stderr}");
+    assert!(o.stdout.is_empty());
+    assert_eq!(state_of(&card.dz), "pending");
+    // DENY (wrong digest): counted, nothing approved, the redeem stays pending
+    for _ in 0..2 {
+        let o = approve(&card, Some(&other_digest));
+        let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(
+            o.status.code(),
+            Some(4),
+            "{stdout}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(stdout.contains("CON_FINGERPRINT_MISMATCH"), "{stdout}");
+        assert_eq!(state_of(&card.dz), "pending");
+    }
+    let (st, body) = card.redeem(&console, 1);
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("CON_AUTHORIZATION_PENDING"), "{body}");
+    // DENY (malformed on the wire): 400, not counted
+    let approve_path = format!("{AUTHS}/{}/approve", card.dz);
+    let right = card.nonce_sha256();
+    for member in [
+        None,
+        Some(right.to_ascii_uppercase()),
+        Some(right[..63].to_owned()),
+    ] {
+        let mut body = serde_json::json!({
+            "expected_fingerprint": card.fingerprint,
+            "delegated_actions": ["observe"],
+            "reason": "e2e",
+        });
+        if let Some(m) = &member {
+            body["expected_request_nonce_sha256"] = serde_json::json!(m);
+        }
+        let body = body.to_string();
+        let (st, answer) = console.ask(&format!(
+            "POST {approve_path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ));
+        assert_eq!(st, 400, "{member:?}: {answer}");
+        assert!(answer.contains("ERR_MALFORMED_MESSAGE"), "{answer}");
+        assert_eq!(state_of(&card.dz), "pending");
+    }
+    // ALLOW: the right digest approves, and the redeem succeeds end to end
+    let o = approve(&card, Some(&right));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "approve: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(state_of(&card.dz), "approved");
+    let (st, body) = card.redeem(&console, 2);
+    assert_eq!(st, 200, "the card's redeem: {body}");
+
+    // DENY (expiry): the third wrong digest expires a second card's authorization
+    let second = CreatedCard::create(&console, 0x42);
+    for _ in 0..3 {
+        let o = approve(&second, Some(&other_digest));
+        assert_eq!(o.status.code(), Some(4));
+    }
+    assert_eq!(state_of(&second.dz), "expired");
+    let o = approve(&second, Some(&second.nonce_sha256()));
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("nothing approved"), "{stderr}");
+    let (st, body) = second.redeem(&console, 1);
+    assert_eq!(st, 410, "{body}");
+    assert!(body.contains("CON_AUTHORIZATION_EXPIRED"), "{body}");
 }
 
 /// S2.1 task 5, end to end: `console devices desired-state get|put` against the REAL console's §3.15.2 routes, for a
@@ -1755,4 +1958,319 @@ fn cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console() {
     ] {
         assert!(names.contains(&t), "{t}: {names:?}");
     }
+}
+
+/// A read-only administrator's first password (`administrators create`), and the one its own change sets.
+const RO_PW1: &str = "a read-only first passphrase";
+const RO_PW2: &str = "the reader's second passphrase";
+const RO_LOGIN: &str = "ro-reader";
+
+/// S2.19 plan slice 14: the console routes the D6 (b) hand list lacked, each through the shipping `nv-stxctl` against
+/// the REAL console, the console's own answer to the same request over this test's pinned client the oracle.
+///
+/// - `console me show` (`GET /v1/me`): ALLOW for the admin and, after its change, the read-only administrator (its
+///   own login and role); DENY without a token (401, 3), and for a `must_change` session (403, 4).
+/// - `console authorizations show <dz>` (`GET …/device-authorizations/{dz}`, `console:devices.approve`): ALLOW for a
+///   card's pending authorization (never its `device_code`); DENY an unknown one (concealed 404, 5) and a read-only
+///   administrator (403, 4).
+/// - `console metrics` (`GET /v1/system/metrics`, `console.admin` only): ALLOW the exposition byte for byte, counting
+///   the card's redeem poll; DENY a read-only administrator (403, 4).
+/// - `console profile list` and `console packages uploads delete <pu>`: ALLOW for the admin (the reserved upload is
+///   `aborted` afterwards); DENY an unknown upload (5) and a read-only administrator (4).
+/// - `console me login-credentials set` (`POST /v1/me/login-credentials`, the authn route): DENY a wrong current password
+///   (`AUZ_LOGIN_FAILED`, 3) and no token (3); ALLOW the reader's own change from its `must_change` session: 0, the old
+///   session is ended (3), the old password no longer logs in (3) and the new one does (0). Neither password is ever on
+///   stdout or stderr.
+/// - `console audit lookup <rq>` (`GET /v1/system/audit?request_id=…`, `console:audit.read`): DENY a `must_change`
+///   session (4) and no token (3); ALLOW for the read-only administrator and the admin, on the request ID of a refused
+///   read (`found: false`: a refusal writes no C1 record).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn slice14_console_routes_through_nv_stxctl_on_the_real_console() {
+    let console = RealConsole::start_in("slice14");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    // a 0600 file under the console's directory, created that way (never readable by others even for a moment)
+    let secret = |name: &str, text: &str| -> PathBuf {
+        let p = console.dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let admin_tf = secret("admin.token", &format!("{}\n", console.admin_token()));
+    let admin_token = std::fs::read_to_string(&admin_tf)
+        .unwrap()
+        .trim_end()
+        .to_owned();
+    // the reader's token file, written by `login`: in a directory it creates 0700 itself, whatever the umask
+    let ro_tf = console.dir.join("ro-state").join("ro.token");
+    let run = |tf: Option<&Path>, verb: &[&str]| -> Output {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        if let Some(t) = tf {
+            a.extend(["--token-file", t.to_str().unwrap()]);
+        }
+        a.extend(["--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let admin = |verb: &[&str]| run(Some(admin_tf.as_path()), verb);
+    let ro = |verb: &[&str]| run(Some(ro_tf.as_path()), verb);
+    // the oracle: one GET of `path` with `token` over this test's own pinned client
+    let oracle = |path: &str, token: &str| -> String {
+        let (st, body) = console.ask(&format!(
+            "GET {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n",
+            console.port
+        ));
+        assert_eq!(st, 200, "oracle {path}: {body}");
+        body
+    };
+    let exit = |o: &Output, want: i32, what: &str| -> (String, String) {
+        let stdout = String::from_utf8(o.stdout.clone()).unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(want), "{what}: {stderr} {stdout}");
+        // no password of this test ever reaches the CLI's output
+        for pw in [PW, RO_PW1, RO_PW2] {
+            assert!(
+                !stdout.contains(pw) && !stderr.contains(pw),
+                "{what} printed a password"
+            );
+        }
+        (stdout, stderr)
+    };
+
+    // `console me show`, ALLOW: the admin's own view, byte for byte the console's
+    let (out, _) = exit(&admin(&["console", "me", "show"]), 0, "admin me show");
+    assert_eq!(out, oracle("/v1/me", &admin_token));
+    let me: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(me["login"], ADMIN, "{me}");
+    assert_eq!(me["roles"], serde_json::json!(["console.admin"]), "{me}");
+    // DENY: no token is the console's 401, exit 3
+    let (_, err) = exit(
+        &run(None, &["console", "me", "show"]),
+        3,
+        "me show, no token",
+    );
+    assert!(err.contains("HTTP 401"), "{err}");
+
+    // `console authorizations show`, ALLOW: a card's pending authorization by its ID, never its device_code
+    let card = CreatedCard::create(&console, 0x41);
+    let (out, _) = exit(
+        &admin(&["console", "authorizations", "show", &card.dz]),
+        0,
+        "authorizations show",
+    );
+    assert_eq!(out, oracle(&format!("{AUTHS}/{}", card.dz), &admin_token));
+    assert!(out.contains(&card.dz), "{out}");
+    assert!(
+        !out.contains(&card.device_code),
+        "the device_code is never shown"
+    );
+    // DENY: an authorization the console never created is its concealed 404, exit 5
+    let (_, err) = exit(
+        &admin(&[
+            "console",
+            "authorizations",
+            "show",
+            "dz_00000000000000000000000001",
+        ]),
+        5,
+        "authorizations show, unknown",
+    );
+    assert!(err.contains("HTTP 404"), "{err}");
+
+    // `console metrics`, ALLOW: the card's redeem poll while it is pending is counted, and the exposition is the
+    // console's own, byte for byte
+    let (st, body) = card.redeem(&console, 1);
+    assert_ne!(st, 200, "a pending authorization redeems nothing: {body}");
+    let (out, _) = exit(&admin(&["console", "metrics"]), 0, "admin metrics");
+    assert_eq!(out, oracle("/v1/system/metrics", &admin_token));
+    let polls: u64 = out
+        .lines()
+        .filter(|l| l.starts_with("nvstx_console_enrollment_polls_total{"))
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert!(polls >= 1, "the redeem poll is counted: {out}");
+
+    // `console profile list`, ALLOW: the console's own list
+    let (out, _) = exit(&admin(&["console", "profile", "list"]), 0, "profile list");
+    assert_eq!(out, oracle("/v1/system/profile-deployments", &admin_token));
+
+    // `console packages uploads delete`, ALLOW: an open upload the admin reserved is aborted
+    let reservation = serde_json::json!({
+        "artifact_kind": "plugin",
+        "release": {"package_id": "e2e-abort", "release_id": "r1", "version": "1.0.0"},
+        "expected_digest": format!("sha256:{}", "ab".repeat(32)),
+        "total_size": 4096,
+    })
+    .to_string();
+    let (st, body) = console.ask(&format!(
+        "POST /v1/system/plugin-packages/uploads HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {admin_token}\r\n\
+         idempotency-key: e2e-slice14-abort-0001\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{reservation}",
+        console.port,
+        reservation.len()
+    ));
+    assert_eq!(st, 201, "the reservation: {body}");
+    let pu = serde_json::from_str::<serde_json::Value>(&body).unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (out, _) = exit(
+        &admin(&["console", "packages", "uploads", "delete", &pu]),
+        0,
+        "uploads delete",
+    );
+    let aborted: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(aborted["state"], "aborted", "{aborted}");
+    let after: serde_json::Value = serde_json::from_str(&oracle(
+        &format!("/v1/system/plugin-packages/uploads/{pu}"),
+        &admin_token,
+    ))
+    .unwrap();
+    assert_eq!(after["state"], "aborted", "{after}");
+    // DENY: an upload the console never reserved is its concealed 404, exit 5
+    let (_, err) = exit(
+        &admin(&[
+            "console",
+            "packages",
+            "uploads",
+            "delete",
+            "pu_00000000000000000000000001",
+        ]),
+        5,
+        "uploads delete, unknown",
+    );
+    assert!(err.contains("HTTP 404"), "{err}");
+
+    // a read-only administrator, created with the CLI; its first session is under must_change
+    let ro_pw1 = secret("ro.pw1", &format!("{RO_PW1}\n"));
+    let ro_pw2 = secret("ro.pw2", &format!("{RO_PW2}\n"));
+    let wrong = secret("ro.wrong", "not the reader's current passphrase\n");
+    let (p1, p2, pw_wrong) = (
+        ro_pw1.to_str().unwrap(),
+        ro_pw2.to_str().unwrap(),
+        wrong.to_str().unwrap(),
+    );
+    exit(
+        &admin(&[
+            "console",
+            "administrators",
+            "create",
+            RO_LOGIN,
+            "--role",
+            "console.read-only",
+            "--password-file",
+            p1,
+        ]),
+        0,
+        "administrators create",
+    );
+    let login = |pw_file: &str| ro(&["login", "--username", RO_LOGIN, "--password-file", pw_file]);
+    exit(&login(p1), 0, "reader's first login");
+
+    // DENY under must_change: `me show` and `audit lookup` are refused (403, 4); only the change and logout pass
+    let rq_unused = "rq_0123456789abcdefghjkmnpqrs";
+    let (_, err) = exit(&ro(&["console", "me", "show"]), 4, "must_change me show");
+    assert!(err.contains("HTTP 403"), "{err}");
+    let (_, err) = exit(
+        &ro(&["console", "audit", "lookup", rq_unused]),
+        4,
+        "must_change audit lookup",
+    );
+    assert!(err.contains("HTTP 403"), "{err}");
+
+    // `console me login-credentials set`, DENY: a wrong current password is the sign-in's AUZ_LOGIN_FAILED (3)
+    fn set<'a>(cur: &'a str, new: &'a str) -> [&'a str; 8] {
+        [
+            "console",
+            "me",
+            "login-credentials",
+            "set",
+            "--current-password-file",
+            cur,
+            "--new-password-file",
+            new,
+        ]
+    }
+    let (out, err) = exit(&ro(&set(pw_wrong, p2)), 3, "change, wrong current");
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(out.contains("AUZ_LOGIN_FAILED"), "{out}");
+    // DENY: no token is the console's 401 (3)
+    let right_set = set(p1, p2);
+    let (_, err) = exit(&run(None, &right_set), 3, "change, no token");
+    assert!(err.contains("HTTP 401"), "{err}");
+    // ALLOW: the reader's own change from its must_change session (204, exit 0, nothing on stdout)
+    let (out, err) = exit(&ro(&right_set), 0, "change");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("log in again"), "{err}");
+    // the console ended the old session, the old password no longer logs in, the new one does
+    let (_, err) = exit(&ro(&["console", "me", "show"]), 3, "the ended session");
+    assert!(err.contains("HTTP 401"), "{err}");
+    exit(&login(p1), 3, "the old password");
+    exit(&login(p2), 0, "the new password");
+    let ro_token = std::fs::read_to_string(&ro_tf)
+        .unwrap()
+        .trim_end()
+        .to_owned();
+
+    // `console me show`, ALLOW for the reader: its own login and role
+    let (out, _) = exit(&ro(&["console", "me", "show"]), 0, "reader me show");
+    assert_eq!(out, oracle("/v1/me", &ro_token));
+    let me: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(me["login"], RO_LOGIN, "{me}");
+    assert_eq!(
+        me["roles"],
+        serde_json::json!(["console.read-only"]),
+        "{me}"
+    );
+
+    // DENY for the reader (403, 4): metrics (console.admin only), authorizations show (console:devices.approve),
+    // profile list (console:jobs.run) and uploads delete (console:packages.import)
+    let (out, err) = exit(&ro(&["console", "metrics"]), 4, "reader metrics");
+    assert!(err.contains("HTTP 403"), "{err}");
+    assert!(!out.contains("nvstx_console"), "{out}");
+    let refused_rq = serde_json::from_str::<serde_json::Value>(&out).unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for verb in [
+        vec!["console", "authorizations", "show", card.dz.as_str()],
+        vec!["console", "profile", "list"],
+        vec!["console", "packages", "uploads", "delete", pu.as_str()],
+    ] {
+        let (_, err) = exit(&ro(&verb), 4, &format!("reader {verb:?}"));
+        assert!(err.contains("HTTP 403"), "{verb:?}: {err}");
+    }
+
+    // `console audit lookup`, ALLOW for the reader and the admin: the refused metrics read's request ID has no record
+    let target = format!("/v1/system/audit?request_id={refused_rq}");
+    let (out, _) = exit(
+        &ro(&["console", "audit", "lookup", &refused_rq]),
+        0,
+        "reader audit lookup",
+    );
+    assert_eq!(out, oracle(&target, &ro_token));
+    let lookup: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(lookup["request_id"], refused_rq.as_str(), "{lookup}");
+    assert_eq!(lookup["found"], false, "{lookup}");
+    assert_eq!(lookup["records"], serde_json::json!([]), "{lookup}");
+    let (out, _) = exit(
+        &admin(&["console", "audit", "lookup", &refused_rq]),
+        0,
+        "admin audit lookup",
+    );
+    assert_eq!(out, oracle(&target, &admin_token));
+    // DENY: no token is the console's 401 (3)
+    let (_, err) = exit(
+        &run(None, &["console", "audit", "lookup", &refused_rq]),
+        3,
+        "audit lookup, no token",
+    );
+    assert!(err.contains("HTTP 401"), "{err}");
 }

@@ -13,7 +13,7 @@ use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
 use nv_stx_metadata::records::quota::{COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN};
 use nv_stx_metadata::records::tenant_record::TENANT_ACTIVE;
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
-use nv_stx_types::id::PrincipalId;
+use nv_stx_types::id::{CommitId, PrincipalId};
 
 /// The namespace the reads below target (tenant 1, as `bucket_admin::tests::scope` builds it).
 const NS: u8 = 2;
@@ -67,11 +67,7 @@ fn with_counter(mem: &Mem, b: u8, committed: i64, reserved: u64) {
 /// (S4.19 PR-A) Writes shard `shard` of bucket `b`'s `logical_total_bytes` counter in namespace `ns`.
 fn with_shard(mem: &Mem, ns: u8, b: u8, shard: u16, committed: i64, reserved: u64, coverage: u32) {
     let s = scope(ns, OWNER, None);
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    };
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard);
     let shard = UsageCounterShard {
         scope_kind: nv_stx_metadata::records::quota::SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
@@ -139,13 +135,9 @@ fn s419c_uncounted_buckets_make_the_usage_partial_with_a_lower_bound() {
     with_counter(&mem, 0x30, 100, 5);
     // a counter row no CP-019 writer would store
     let s = scope(NS, OWNER, None);
-    let bad = UsageCounterShardKey {
-        bucket: bucket(0x32),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard: 0,
-    }
-    .encode(&s)
-    .unwrap();
+    let bad = UsageCounterShardKey::bucket(bucket(0x32), DimensionCode::LOGICAL_TOTAL_BYTES.0, 0)
+        .encode(&s)
+        .unwrap();
     mem.insert_value(bad, vec![1, 2, 3]);
     let u = usage_of(&mem, actor()).unwrap();
     assert_eq!(u.buckets, 3);
@@ -273,6 +265,72 @@ fn s419_t5_usage_sums_the_shards_and_the_deltas_in_one_snapshot() {
     assert_eq!((u.buckets, u.uncounted_buckets), (1, 1));
     assert_eq!(u.committed, 0);
     assert!(!u.complete());
+}
+
+/// M32 (SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta), condition (5)). ALLOW: a counted bucket
+/// (coverage SINCE_CREATE) whose usage is a folded shard 0 (100), a growth row (+30) and metered decrements as NEGATIVE
+/// rows (-60, -20) reports the signed sum 50, counted and complete. DENY: once the COMPLETE sum is below zero (another
+/// negative row, -51) the bucket reads uncounted (`counted: false`, the coverage partial), adding nothing to the sums
+/// and never a negative or an exact 0; the other bucket stays counted.
+#[test]
+fn m32_negative_delta_rows_sum_signed_and_a_complete_sum_below_zero_reads_uncounted() {
+    use crate::bucket_admin::tests::plant_delta;
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"signed", 0x16, true);
+    with_shard(&mem, NS, 0x30, 0, 100, 0, COVERAGE_SINCE_CREATE);
+    plant_delta(&mem, NS, 0x30, 0x61, 30);
+    plant_delta(&mem, NS, 0x30, 0x62, -60);
+    plant_delta(&mem, NS, 0x30, 0x63, -20);
+    with_bucket_in(&mem, NS, 0x31, b"other", 0x16, true);
+    plant_delta(&mem, NS, 0x31, 0x64, 7);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (2, 0));
+    assert_eq!((u.committed, u.reserved), (57, 0));
+    assert!(u.complete());
+    plant_delta(&mem, NS, 0x30, 0x65, -51);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (2, 1));
+    assert_eq!(u.committed, 7, "the negative bucket adds nothing");
+    assert!(!u.complete());
+    assert_eq!((u.owners[0].committed, u.owners[0].counted), (7, false));
+}
+
+/// M32 review M1 (SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)): a bucket with more unfolded
+/// rows than one read takes reports the shards alone, uncounted. The 4,096 rows read (+1 each, the low keys) are
+/// left out because the unread rows (the high keys: -4,096 and -1, metered decrements) make a partial signed sum
+/// neither a lower nor an upper bound. Shards 10,000; true Σ 9,999; the old partial figure would be 14,096.
+#[test]
+fn m32_an_incomplete_delta_read_reports_the_shards_alone_never_the_partial_signed_sum() {
+    use crate::bucket_admin::tests::plant_delta_at;
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"backlog", 0x16, true);
+    with_shard(&mem, NS, 0x30, 0, 10_000, 0, COVERAGE_SINCE_CREATE);
+    let id = |hi: u8, lo: u8| {
+        CommitId::from_bytes([
+            hi, lo, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+            0xAA,
+        ])
+        .unwrap()
+    };
+    for i in 0u16..4_096 {
+        let [hi, lo] = i.to_be_bytes();
+        plant_delta_at(&mem, NS, 0x30, id(0x10 + hi, lo), 1);
+    }
+    plant_delta_at(&mem, NS, 0x30, id(0xF0, 1), -4_096);
+    plant_delta_at(&mem, NS, 0x30, id(0xF0, 2), -1);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 1));
+    assert_eq!(
+        u.committed, 10_000,
+        "the shards alone, not 14,096 (shards + the partial rows)"
+    );
+    assert!(!u.complete());
+    assert_eq!(
+        (u.owners[0].committed, u.owners[0].counted),
+        (10_000, false)
+    );
 }
 
 /// S4.19 PR-A (nv-stx8 condition (d)): a bucket whose shards sum below zero is corruption: refused for that bucket

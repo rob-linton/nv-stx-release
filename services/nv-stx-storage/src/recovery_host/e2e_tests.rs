@@ -1,0 +1,1331 @@
+//! S4.18 T2-1d-3b M3: the agent-free `POST N/backups` end to end, in process. Storage's create handler
+//! (`scc_metadata::backups::open`) opens the ticket and hands it to the product's [`BackupRuns`]; the recovery session
+//! ([`RecoveryHost`], a real unix socket) carries the kernel's `BuildCheckpoint` to CP-005's REAL provider code
+//! (`provider::serve_one`, whose checkpoint builder answers it), and the builder's nested host methods run on storage's
+//! REAL [`StorageRecoveryMethods`] over the real-writer port of `exec::repository_write::tests::e2e` ([`Real`]: every
+//! repository object through the real publication into the in-memory `MetadataAuthority`, the readback the real
+//! `read_current`). The session's attempts are the ones the create handler recorded into (the start's wiring).
+//!
+//! Scripted, as in that e2e: CP-019's ticket transaction and acceptance (`port.rs` is TiKV-only; its in-memory peers
+//! are `recovery_methods::tests::Fake`, which runs the kernel's real `accept_checkpoint`), so the ticket the create
+//! answers is that port's ticket and its `Open` Checkpoint row is written here as CP-019's open writes it. The GET reads
+//! the Checkpoint row from the same in-memory store the A-commit's rows land in.
+//!
+//! Flow: create → 202 `open` (the ticket recorded for the session; the build held by the test's starter) → GET `open`
+//! → the build released on the session → CP-005's builder: OpenCheckpoint, ReadSnapshot, the snapshot, inventory and
+//! manifest puts, ProposeCheckpoint → Accepted, sealed → GET `accepted` with the A-commit's digest and TSO → the seal
+//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it.
+//!
+//! S4.18 T2-1e-1b, the same flow over REAL CP-014 pools (`Pooled`): objects written through the PUT path onto six
+//! temp pools, their RecordDirectory rows (grouped, family `0xE7`) named by the snapshot, each record's image fetched
+//! (`FetchRecords`, the product's `read_whole` on the pools) and put as its `rec/` parts by CP-005's real builder; the
+//! kernel's A13 holds the inventory and data to what it served. Checked against independent reads: each record read
+//! from the pools again and imaged with SEAM-04 `record_image_v1` (its payload the PUT's body), the inventory part and
+//! every `rec/` part read back from the repository, and the verify route's checks (`verify_seal`,
+//! `verify_sealed_manifest`, `verify_repository_object`) over the seal, manifest, inventory and `rec/` objects.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use nv_stx_backup::container::{self, ObjectKind};
+use nv_stx_backup::inventory::{self, Entry};
+use nv_stx_backup::proposal::CheckpointTicket;
+use nv_stx_backup::verify::{
+    RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
+    inventory_part_key, manifest_key, seal_key, verify_repository_object, verify_seal,
+    verify_sealed_manifest,
+};
+use nv_stx_cp_005_backup::failpoints::{self as fp, Action, Failpoint};
+use nv_stx_cp_005_backup::provider::{ProviderConfig, serve_one};
+use nv_stx_cp_019_tikv_metadata::backup_ticket::{
+    OpenFacts, OpenedTicket, TicketOpen, TicketRequest,
+};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{CheckpointAsk, PolicyAsk};
+use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
+use nv_stx_encoded_store::store::EncodedStore;
+use nv_stx_errors::ErrorCode;
+use nv_stx_extension_api::provider_channel::host::{ChannelError, DispatchReply, ReconcileRef};
+use nv_stx_metadata::authority::{
+    CheckpointKey, MdError, MetadataScope, OutboxPosition, Record, RecordKey, ScopePurpose,
+};
+use nv_stx_metadata::records::backup_state::{BarrierBody, Checkpoint, CheckpointState, KIND_FULL};
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, ScopeKind, ScopeRef};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::generation::NamespaceEpoch;
+use nv_stx_types::id::{BackupAttemptId, BackupPolicyId, CheckpointId, CommitId, MvccLeaseId};
+
+use super::runs::{BackupRuns, CheckpointStarter};
+use super::*;
+use crate::exec::audit_sealer::run_tests::ctx as home_ctx;
+use crate::exec::repository_write::tests::e2e::{Pooled, Real, Refuse};
+use crate::recovery_methods::tests as rm;
+use crate::recovery_methods::{CheckpointPort as _, StorageRecoveryMethods};
+use crate::scc_metadata::backups::{self, BackupOps, OpenEvent};
+
+type Methods<S = Refuse> = StorageRecoveryMethods<Real<S>>;
+
+const NOW_MS: i128 = 1_800_000_000_000;
+const RID: [u8; 16] = [0x52; 16];
+const WITHIN: Duration = Duration::from_secs(20);
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rhe-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn own_uid(d: &Path) -> u32 {
+    std::fs::metadata(d).unwrap().uid()
+}
+
+fn clock() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+    Ok(nv_stx_kernel_clock::KernelClockReading {
+        realtime_ns: NOW_MS * 1_000_000,
+        state: 0,
+        status: 0,
+        max_error_us: 0,
+        est_error_us: 0,
+    })
+}
+
+/// The scope the in-memory store keys the ticket's rows under (the home context's namespace).
+fn md_scope() -> MetadataScope {
+    MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap()
+}
+
+/// Scripted CP-019 over the session's own in-memory store: the open answers `rm::ticket`'s ticket and writes its
+/// `Open` Checkpoint row, the read is the stored row.
+struct Ops<S = Refuse> {
+    methods: Arc<Methods<S>>,
+}
+
+impl<S: EncodedStore> BackupOps for Ops<S> {
+    fn admitted(&self) -> bool {
+        true
+    }
+    fn boot_epoch(&self) -> Option<u32> {
+        Some(2)
+    }
+    fn node(&self) -> [u8; 16] {
+        [0x4e; 16]
+    }
+    fn owned_policy(&self, ask: &PolicyAsk) -> Result<Option<u64>, ErrorCode> {
+        // the scripted ticket's policy at its generation
+        Ok((ask.policy == rm::policy()).then_some(1))
+    }
+    fn open_ticket(
+        &self,
+        scope: NamespaceScope,
+        _: CommitId,
+        _: nv_stx_errors::Deadline,
+        req: TicketRequest<'_>,
+        audit: &OpenEvent,
+    ) -> Result<(TicketOpen, NamespaceEpoch), MdError> {
+        assert_eq!(req.policy, rm::policy());
+        let t = rm::ticket(scope);
+        let facts = OpenFacts {
+            checkpoint: t.checkpoint_id,
+            seq: t.seq,
+            barrier_ts: t.barrier.barrier_ts,
+        };
+        let (_, audit_event_id) = audit.draft(&facts, 4)?;
+        let row = Checkpoint {
+            checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
+            attempt: t.attempt.as_bytes().to_vec(),
+            policy_id: t.policy.as_bytes().to_vec(),
+            seq: t.seq,
+            kind: KIND_FULL,
+            base_seq: t.base_seq,
+            barrier: Some(BarrierBody {
+                barrier_ts: t.barrier.barrier_ts,
+                partitions: u32::from(t.barrier.partitions),
+                last_order: t.barrier.last_order.clone(),
+            }),
+            state: CheckpointState::Open as i32,
+            ..Checkpoint::default()
+        };
+        let mut body = Vec::new();
+        row.encode_body(&mut body).unwrap();
+        let key = CheckpointKey {
+            checkpoint: t.checkpoint_id,
+        }
+        .encode(&md_scope())
+        .unwrap();
+        self.methods
+            .writer
+            .md
+            .rows
+            .lock()
+            .unwrap()
+            .insert(key, (1, body));
+        Ok((
+            TicketOpen::Opened(OpenedTicket {
+                checkpoint: t.checkpoint_id,
+                attempt: t.attempt,
+                seq: t.seq,
+                barrier_ts: t.barrier.barrier_ts,
+                audit: OutboxPosition {
+                    partition: 0,
+                    commit_order: 1,
+                },
+                audit_event_id,
+                replayed: false,
+            }),
+            NamespaceEpoch::new(1).unwrap(),
+        ))
+    }
+    fn checkpoint(&self, ask: &CheckpointAsk) -> Result<Option<Checkpoint>, ErrorCode> {
+        let key = CheckpointKey {
+            checkpoint: ask.checkpoint,
+        }
+        .encode(&md_scope())
+        .unwrap();
+        let rows = self.methods.writer.md.rows.lock().unwrap();
+        Ok(rows.get(&key).map(|(_, body)| {
+            <Checkpoint as Record>::decode_body(body, <Checkpoint as Record>::SCHEMA_VERSION)
+                .unwrap()
+        }))
+    }
+}
+
+/// The product's [`BackupRuns`], with the build held until the test releases it (so the GET before it is
+/// deterministic); the ticket is recorded at once, as the product's.
+struct Held {
+    runs: Arc<BackupRuns>,
+    build: Mutex<Option<(Vec<u8>, DispatchIds)>>,
+}
+
+impl CheckpointStarter for Held {
+    fn opened(&self, policy: BackupPolicyId, scope: NamespaceScope, epoch: NamespaceEpoch) {
+        self.runs.opened(policy, scope, epoch);
+    }
+    fn start(&self, body: Vec<u8>, ids: DispatchIds) -> bool {
+        *self.build.lock().unwrap() = Some((body, ids));
+        true
+    }
+}
+
+fn request(op: &str, s: NamespaceScope, body: String) -> DispatchRequest {
+    DispatchRequest {
+        request_id: RID.to_vec(),
+        operation: op.into(),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: s.tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: s.namespace.as_bytes().to_vec(),
+            },
+        ],
+        body: body.into_bytes(),
+        deadline_unix_ms: u64::try_from(NOW_MS).unwrap() + 5_000,
+        principal: Some(dispatch::PrincipalContext {
+            principal_id: vec![0x5a; 16],
+            kind: dispatch::PrincipalKind::LocalUser as i32,
+            home_tenant_id: s.tenant.as_bytes().to_vec(),
+            credential_id: vec![0x6c; 16],
+            credential_generation: 3,
+            authority: Some(dispatch::AuthorityScope {
+                kind: dispatch::AuthorityKind::Cluster as i32,
+                id: vec![0x0c; 16],
+            }),
+        }),
+        idempotency: Some(dispatch::IdempotencyBinding {
+            key_fingerprint: vec![0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04],
+            binding_digest: vec![0xd1; 32],
+            actor_key_digest: vec![0xa7; 32],
+        }),
+        principal_state_generation: 7,
+        ..Default::default()
+    }
+}
+
+fn get_view<S: EncodedStore>(ops: &Ops<S>, s: NamespaceScope, ck: &str) -> serde_json::Value {
+    let mut r = request(
+        dispatch::OPERATION_BACKUP_GET,
+        s,
+        format!(r#"{{"checkpoint_id":"{ck}"}}"#),
+    );
+    r.idempotency = None;
+    let a = backups::get(ops, &RID, &r, clock());
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    serde_json::from_slice(&a.body).unwrap()
+}
+
+#[test]
+fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it_accepted() {
+    let (methods, _) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let w = &methods.writer;
+    let binding = w.binding.lock().unwrap().clone().expect("a put");
+
+    // 5. the seal the kernel stored after acceptance reads back as the acceptance of this checkpoint
+    let seal = w
+        .read_stored(&binding, rm::SEAL)
+        .unwrap()
+        .expect("the seal");
+    // (T2-1d-3a) the seal is an NXBK kind-8 container whose body is the acceptance
+    let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+    assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
+    let acc =
+        <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
+    assert_eq!(
+        (acc.checkpoint_id.as_slice(), acc.seq),
+        (rm::CK.as_slice(), 1)
+    );
+
+    // 6. the manifest reads back exactly as CP-005's builder sent it
+    let sent = w
+        .sent
+        .lock()
+        .unwrap()
+        .get(rm::MF)
+        .cloned()
+        .expect("a manifest put");
+    assert_eq!(w.read_stored(&binding, rm::MF).unwrap(), Some(sent));
+    assert!(
+        w.answers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, replayed)| k == rm::MF && !replayed)
+    );
+}
+
+/// The M3 flow over `port` (steps 1-4 of the module docs): storage's real host methods over it, CP-005's real provider
+/// on a temp socket (`tag`), the owner's create (202 `open`), the GET before the build (`open`), the build released on
+/// the session, and the GET after it, which must be `accepted` with the A-commit's digest and TSO. The methods (the
+/// session is closed and the provider joined) and the storage leaf's DER (the verify's trust anchor).
+fn create_build_get<S: EncodedStore + Send + Sync + 'static>(
+    tag: &str,
+    port: Real<S>,
+) -> (Arc<Methods<S>>, Vec<u8>) {
+    // storage's real host methods over the real-writer port, the attempts shared with the create handler's runs
+    let s = *home_ctx().scope();
+    let runs = Arc::new(BackupRuns::default());
+    let (leaf_der, _, sealer, _) = rm::leaf();
+    let methods = Arc::new(StorageRecoveryMethods::new(
+        runs.attempts(),
+        port,
+        RELEASE,
+        Some(Arc::new(sealer)),
+    ));
+
+    // CP-005's real provider on a temp socket; storage's session to it, attached to the runs as the start does
+    let d = tmp(tag);
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let provider = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        serve_one(
+            &mut c,
+            &ProviderConfig {
+                release_digest: RELEASE.0,
+                host_uid: uid,
+                agent_uid: uid.wrapping_add(1),
+            },
+        );
+    });
+    let cfg = RecoveryProviderConfig {
+        socket: sock.clone(),
+        release_digest: RELEASE.0,
+        provider_uid: uid,
+    };
+    let host = RecoveryHost::start_serving(
+        Some(&cfg),
+        Some(Arc::clone(&methods) as Arc<dyn RecoveryMethods>),
+    )
+    .expect("a session thread");
+    let until = Instant::now() + WITHIN;
+    while host.state() != SessionState::Open {
+        assert!(Instant::now() < until, "the session never opened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runs.attach(&host);
+
+    // 1. the create: 202 open, the ticket recorded for the session, one build handed over
+    let ops = Ops {
+        methods: Arc::clone(&methods),
+    };
+    let held = Held {
+        runs: Arc::clone(&runs),
+        build: Mutex::new(None),
+    };
+    let create = request(
+        dispatch::OPERATION_BACKUP_OPEN,
+        s,
+        format!(r#"{{"policy_id":"{}"}}"#, rm::policy().to_text()),
+    );
+    let a = backups::open(
+        &ops,
+        Some(&held),
+        &RID,
+        &create,
+        clock(),
+        &mut crate::exec::entropy::OsEntropy::new(),
+        1_800_000_000_000_000_000,
+    );
+    assert_eq!(a.status, 202, "{}", String::from_utf8_lossy(&a.body));
+    let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
+    assert_eq!(v["checkpoint_id"], ck.to_text().as_str());
+    assert_eq!((&v["seq"], &v["state"]), (&"1".into(), &"open".into()));
+    assert_eq!(
+        runs.attempts().opened(&rm::policy()),
+        Some((s, NamespaceEpoch::new(1).unwrap()))
+    );
+
+    // 2. the GET before the build: open
+    assert_eq!(get_view(&ops, s, &ck.to_text())["state"], "open");
+
+    // 3. the build released on the session (the product's start path): CP-005's builder runs on storage's methods
+    let (body, ids) = held.build.lock().unwrap().take().expect("one build");
+    assert!(runs.start(body, ids), "the session took the build");
+    let until = Instant::now() + WITHIN;
+    let view = loop {
+        let v = get_view(&ops, s, &ck.to_text());
+        if v["state"] != "open" {
+            break v;
+        }
+        assert!(
+            Instant::now() < until,
+            "the build never closed the checkpoint"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // 4. the GET: accepted, with the A-commit's digest and TSO
+    assert_eq!(view["state"], "accepted", "{view}");
+    assert_eq!(view["manifest_digest"], "4d".repeat(32).as_str());
+    assert_eq!(
+        view["accepted_commit_ts"],
+        rm::COMMIT_TS.to_string().as_str()
+    );
+
+    drop(host);
+    provider.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (methods, leaf_der)
+}
+
+/// A deterministic pseudo-random body of `len` bytes (xorshift64 from `seed`), so no record repeats another.
+fn body_of(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// The verifier's crypto (CP-005's and nv-stxctl's is the same aws-lc-rs).
+struct Crypto;
+
+impl TrailerCrypto for Crypto {
+    fn sha256(&self, b: &[u8]) -> [u8; 32] {
+        crate::recovery_methods::sha256(b)
+    }
+    fn verify_es256(&self, point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(msg, sig)
+            .is_ok()
+    }
+}
+
+/// After [`create_build_get`] over `methods` (accepted): every published row's record, read from the pools again and
+/// imaged, is the inventory's entry (SHA-256 of the image, `stored_length`, explicit none, its domain) and its `rec/`
+/// parts read back and concatenate to the image, whose payload is the PUT's body (`bodies`, in row order); the seal,
+/// manifest, inventory and every `rec/` part verify under the storage leaf `leaf` as the verify route checks them.
+/// Answers the `rec/` part count of each record, in row order.
+fn backed_up_whole(
+    methods: &StorageRecoveryMethods<Pooled>,
+    leaf: &[u8],
+    rows: &[(Vec<u8>, RecordDirectoryEntry)],
+    bodies: &[&[u8]],
+) -> Vec<u32> {
+    let sha = crate::recovery_methods::sha256;
+    let w = &methods.writer;
+    let b = w.binding.lock().unwrap().clone().expect("a put");
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
+    let get = |key: &str| {
+        w.read_stored(&b, key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key} stored"))
+    };
+    // the inventory: one part, its entries the records', ascending by record ID
+    let inv_key = inventory_part_key(1, &ck, 0);
+    let inv = container::decode(&get(&inv_key), &sha).unwrap();
+    assert_eq!(inv.header.kind, ObjectKind::InventoryPart);
+    let entries = inventory::decode_part(&inv.body).expect("an inventory part");
+    assert_eq!(entries.len(), rows.len(), "every record in the inventory");
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let mut parts_of = Vec::new();
+    for ((_, row), body) in rows.iter().zip(bodies) {
+        // an independent read of the record from the pools, imaged by SEAM-04's record_image_v1
+        let (h, payload) = w.read_record(&b, row).unwrap();
+        assert_eq!(payload.as_slice(), *body, "the record is the PUT's body");
+        let image = nv_stx_format::record::record_image_v1(&h, &payload).unwrap();
+        let rid: [u8; 16] = row.record_id.as_slice().try_into().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.record_id == rid)
+            .expect("the record's entry");
+        assert_eq!(
+            *entry,
+            Entry {
+                record_id: rid,
+                stored_len: row.stored_length,
+                sha256: sha(&image),
+                representation: 0x0201,
+                security_domain: row.security_domain.as_slice().try_into().unwrap(),
+                op: inventory::OP_PRESENT,
+            }
+        );
+        // the rec/ parts, in order, concatenate to the image; the next part index is absent
+        let mut joined = Vec::new();
+        let mut n = 0u32;
+        while let Some(o) = w.read_stored(&b, &data_record_key(&rid, n)).unwrap() {
+            let c = container::decode(&o, &sha).unwrap();
+            assert_eq!(
+                (c.header.kind, c.header.checkpoint_seq),
+                (ObjectKind::DataRecord, 0)
+            );
+            joined.extend_from_slice(&c.body);
+            verify_repository_object(
+                &mut report,
+                &data_record_key(&rid, n),
+                &o,
+                &scope,
+                &anchor,
+                &Crypto,
+            );
+            n += 1;
+        }
+        assert_eq!(joined, image, "the rec/ parts are the record's image");
+        parts_of.push(n);
+    }
+    // the verify route's checks: the seal, the manifest it seals, and the inventory part
+    let sealed = verify_seal(
+        &mut report,
+        &seal_key(1),
+        &get(&seal_key(1)),
+        &anchor,
+        &Crypto,
+    )
+    .expect("the seal verifies");
+    let mf = manifest_key(1, &ck);
+    verify_sealed_manifest(
+        &mut report,
+        &mf,
+        &get(&mf),
+        &scope,
+        &sealed,
+        &anchor,
+        &Crypto,
+    );
+    verify_repository_object(
+        &mut report,
+        &inv_key,
+        &get(&inv_key),
+        &scope,
+        &anchor,
+        &Crypto,
+    );
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.verified, report.objects);
+    parts_of
+}
+
+/// S4.18 T2-1e-1b e2e: a pool-stored object (about 300 KiB, one record, written through the PUT path onto real CP-014
+/// pools) is backed up whole: the owner's create, then the GET shows the checkpoint accepted; the inventory has the
+/// one entry, whose SHA-256 is the record image's; the image went out in several `FetchRecords` chunks, one `rec/` part
+/// each, which read back and concatenate to the image; the checkpoint verifies.
+#[test]
+fn s418_t21e1b_e2e_a_300_kib_pool_stored_object_is_backed_up_whole_and_verifies() {
+    let body = body_of(300 * 1024, 0x9E37_79B9_7F4A_7C15);
+    let (port, rows) = Pooled::with_objects("t21e1b-300k", &[(b"big", &body)], 0xF0);
+    assert_eq!(rows.len(), 1, "one record");
+    assert!(
+        rows[0].1.stored_length > 128 * 1024,
+        "pool-stored, never inline"
+    );
+    let (methods, leaf) = create_build_get("e1b-300k", port);
+    let parts = backed_up_whole(&methods, &leaf, &rows, &[&body]);
+    assert!(parts[0] >= 2, "a multi-chunk image: {parts:?}");
+}
+
+/// S4.18 T2-1e-1b e2e (the XO's grouped case): a namespace whose RecordDirectory rows are grouped (physical family
+/// `0xE7`, as the product stores them; T2-1d's builder refused the frame by its physical family) backs up whole: two
+/// pool-stored objects, every record in the inventory and every image in its `rec/` parts.
+#[test]
+fn s418_t21e1b_e2e_grouped_record_rows_back_up_whole_every_record_in_the_inventory() {
+    let a = body_of(200 * 1024, 0x0123_4567_89AB_CDEF);
+    let b = body_of(150 * 1024, 0x0F1E_2D3C_4B5A_6978);
+    let (port, rows) = Pooled::with_objects("t21e1b-grouped", &[(b"a", &a), (b"b", &b)], 0xD0);
+    assert_eq!(rows.len(), 2, "one record per object");
+    for (k, _) in &rows {
+        let (h, _) = nv_stx_metadata::key::read_header(k).unwrap();
+        assert_eq!(
+            (h.family, h.record_family),
+            (
+                nv_stx_metadata::key::FAMILY_OBJECT_GROUP,
+                nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY
+            ),
+            "a grouped row"
+        );
+    }
+    let (methods, leaf) = create_build_get("e1b-grouped", port);
+    let parts = backed_up_whole(&methods, &leaf, &rows, &[&a, &b]);
+    assert!(parts.iter().all(|n| *n >= 2), "{parts:?}");
+}
+
+/// Whether `needle` occurs in `hay`.
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The value of `h`'s one TLV `typ`.
+fn tlv_of(h: &nv_stx_format::record::RecordHeaderV1, typ: u16) -> Vec<u8> {
+    let mut it = h.tlvs.iter().filter(|t| t.typ == typ);
+    let v = it.next().expect("the TLV").value.clone();
+    assert!(it.next().is_none(), "one {typ:#06x} TLV");
+    v
+}
+
+/// A namespace security row of the home namespace, as CP-019 stores one: `family`'s row at key tuple `tail`, the value
+/// header naming the scope's tenant and namespace over `body`.
+fn security_row(family: u8, schema_id: u16, tail: &[u8], body: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+    let s = *home_ctx().scope();
+    let mut k =
+        nv_stx_metadata::key::ScopeHeader::namespace(s.tenant.as_bytes(), s.namespace.as_bytes())
+            .unwrap()
+            .family(family);
+    k.extend_from_slice(tail);
+    let (kh, _) = nv_stx_metadata::families::validate_key(&k).unwrap();
+    let h = ValueHeader {
+        domain: nv_stx_metadata::key::DomainClass::Namespace,
+        family,
+        protection: ValueProtection::None,
+        schema_id,
+        schema_version: if family == 0xC0 {
+            <nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile as Record>::SCHEMA_VERSION
+        } else {
+            1
+        },
+        flags: 0,
+        owner_tenant: *s.tenant.as_bytes(),
+        owner_namespace: *s.namespace.as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = encode_value(&kh, &h, body).unwrap();
+    (k, v)
+}
+
+/// S4.18 T2-1e-2b e2e ALLOW: a namespace with a non-`none` NamespaceSecurityProfile `0xC0` version and a
+/// BucketEncryptionProfile `0xC1` row, holding an object written by a SEALED PUT (the CP-011 path: AES-256-GCM v1, its
+/// DEKs from the real `nv-stx-kms serve` bed, three records on a real CP-014 pool), is backed up as a Full that the
+/// kernel accepts. Checked against independent reads (each record read from the pool again):
+/// - each record's `rec/` image is SEAM-04 `record_image_v1` of the stored record: it keeps KEY_CONTEXT and
+///   AEAD_PARAMS, holds no WRAPPED_DEK byte and no plaintext window;
+/// - the kind-13 `env/` part's entry of each record is its stored WRAPPED_DEK, verbatim;
+/// - `record_from_image_v1(image, envelope)` gives back a header with the stored record's AAD and the payload;
+/// - the snapshot parts carry the `0xC0` and `0xC1` rows byte-identical to MD;
+/// - the signed manifest lists exactly one key version (one KMS key, three DEKs: one dependency per (key_id, version),
+///   SEAM-15 P6) whose provider, purpose and BEP are KEY_CONTEXT's and key and version WRAPPED_DEK's, and binds the
+///   envelope root of the three entries (nv-stx7's I3); the checkpoint verifies.
+///
+/// The `0x0B` row and guard 3's `backup_dependency_in` answer `Found` are CP-019's (scripted here, as in e-1), proven
+/// over its real accept by `backup_accept_tests::t21e2b_allow_two_key_versions_two_providers_two_rows_one_coverage_write`.
+/// No key provider reaches the recovery methods at all (`StorageRecoveryMethods::new` takes none), so the backup makes
+/// zero KMS calls by construction; the bed's KMS serves only the PUT's sealer.
+#[cfg(feature = "provider-cp-011")]
+#[test]
+fn s418_t21e2b_e2e_a_sealed_object_is_backed_up_as_ciphertext_with_its_envelopes_and_key_version() {
+    use nv_stx_backup::envelope;
+    use nv_stx_backup::verify::{envelope_part_key, snapshot_part_key};
+    use nv_stx_format::record::{
+        TLV_AEAD_PARAMS, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, record_aad_into, record_from_image_v1,
+        record_image_v1,
+    };
+    use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+    const RECORD: u64 = 64 << 10;
+    let body = body_of(3 * 64 * 1024 - 1000, 0x5EA1_ED00_1234_5678);
+    // a non-none NamespaceSecurityProfile 0xC0 version (an AES-256-GCM default), stored as CP-019 stores it
+    let c0 = {
+        use nv_stx_metadata::records::namespace_security_profile as nsp;
+        let pr = |id: &str| {
+            Some(nsp::ProfileRefBody {
+                id: id.to_string(),
+                version: 1,
+            })
+        };
+        let profile = nsp::NamespaceSecurityProfile {
+            profile_version: 1,
+            defaults: Some(nsp::NamespaceDefaults {
+                encryption: Some(nsp::EncryptionDefaultBody {
+                    kind: nsp::ENCRYPTION_KIND_SELECTED,
+                    provider: Some(nsp::ProviderRefBody {
+                        package: vec![0x40; 16],
+                        release: vec![0x41; 16],
+                        release_digest: vec![0xD7; 32],
+                    }),
+                    suite_code: 0x0202,
+                    suite_version: 1,
+                    settings: vec![0xA0],
+                    settings_digest: vec![0x5E; 32],
+                    key_authority: Some(nsp::KeyAuthorityRefBody {
+                        authority: vec![0x62; 16],
+                        custody: pr("kms-custody-dedicated-dpu"),
+                        transport: pr("hybrid-kms-tls"),
+                    }),
+                    security_domain_id: vec![0x0C; 16],
+                }),
+                compression: None,
+            }),
+            metadata_value_protection: None,
+        };
+        let mut body = Vec::new();
+        profile.encode_body(&mut body).unwrap();
+        let k = nv_stx_metadata::authority::NamespaceSecurityProfileKey { profile_version: 1 }
+            .encode(&md_scope())
+            .unwrap();
+        let row = security_row(
+            0xC0,
+            <nsp::NamespaceSecurityProfile as Record>::SCHEMA_ID,
+            &k[k.len() - 8..],
+            &body,
+        );
+        assert_eq!(row.0, k, "the 0xC0 key as CP-019 encodes it");
+        row
+    };
+    let c1 = security_row(0xC1, 0x0C10, &[0x0E; 16], &[0xC1; 12]);
+    let (port, rows) =
+        Pooled::with_sealed_objects(&[(b"sealed", &body)], RECORD, &[c0.clone(), c1.clone()]);
+    assert_eq!(rows.len(), 3, "three sealed records");
+    let (methods, leaf) = create_build_get("e2b-sealed", port);
+    let sha = crate::recovery_methods::sha256;
+    let w = &methods.writer;
+    let b = w.binding.lock().unwrap().clone().expect("a put");
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
+    let get = |key: &str| {
+        w.read_stored(&b, key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key} stored"))
+    };
+    // the env/ part: one kind-13 object of this checkpoint's sequence
+    let env_key = envelope_part_key(1, &ck, 0);
+    let env_obj = get(&env_key);
+    let env = container::decode(&env_obj, &sha).unwrap();
+    assert_eq!(
+        (env.header.kind, env.header.checkpoint_seq),
+        (ObjectKind::EnvelopePart, 1)
+    );
+    let entries = envelope::decode_part(&env.body).expect("an envelope part");
+    assert_eq!(entries.len(), 3, "one envelope per sealed record");
+    assert!(
+        w.read_stored(&b, &envelope_part_key(1, &ck, 1))
+            .unwrap()
+            .is_none()
+    );
+    let inv = container::decode(&get(&inventory_part_key(1, &ck, 0)), &sha).unwrap();
+    let inv = inventory::decode_part(&inv.body).unwrap();
+    let mut key = None;
+    for (_, row) in &rows {
+        // an independent read of the record from the pool
+        let (h, payload) = w.read_record(&b, row).unwrap();
+        let rid: [u8; 16] = row.record_id.as_slice().try_into().unwrap();
+        let (kc, aead, wd) = (
+            tlv_of(&h, TLV_KEY_CONTEXT),
+            tlv_of(&h, TLV_AEAD_PARAMS),
+            tlv_of(&h, TLV_WRAPPED_DEK),
+        );
+        // the rec/ parts concatenate to record_image_v1 of the stored record
+        let mut image = Vec::new();
+        let mut n = 0u32;
+        while let Some(o) = w.read_stored(&b, &data_record_key(&rid, n)).unwrap() {
+            image.extend_from_slice(&container::decode(&o, &sha).unwrap().body);
+            n += 1;
+        }
+        assert_eq!(image, record_image_v1(&h, &payload).unwrap());
+        assert!(
+            holds(&image, &kc) && holds(&image, &aead),
+            "KEY_CONTEXT and AEAD kept"
+        );
+        assert!(!holds(&image, &wd), "no WRAPPED_DEK byte in the image");
+        for at in [0usize, 4096, 70_000, 150_000] {
+            assert!(
+                !holds(&image, &body[at..at + 64]),
+                "plaintext at {at} in the image"
+            );
+        }
+        // the env/ entry is the stored WRAPPED_DEK, verbatim
+        let e = entries
+            .iter()
+            .find(|e| e.record_id == rid)
+            .expect("its envelope");
+        assert_eq!(e.envelope, wd);
+        // rebuilt from image + envelope: the stored record's AAD and payload
+        let (rebuilt, pl) = record_from_image_v1(&image, Some(&e.envelope)).unwrap();
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        record_aad_into(&h, &mut want).unwrap();
+        record_aad_into(&rebuilt, &mut got).unwrap();
+        assert_eq!(got, want, "the original AAD");
+        assert_eq!(pl, payload.as_slice());
+        assert_eq!(tlv_of(&rebuilt, TLV_WRAPPED_DEK), wd);
+        // the inventory entry: the image's digest and the record's own encryption code
+        let entry = inv.iter().find(|x| x.record_id == rid).unwrap();
+        assert_eq!(
+            (entry.sha256, entry.representation),
+            (sha(&image), crate::cp011::SUITE.code)
+        );
+        let (kc, wd) = (
+            KeyContext::from_bytes(&kc).unwrap(),
+            WrappedDek::from_bytes(&wd).unwrap(),
+        );
+        let this = (
+            *kc.key_provider.as_bytes(),
+            kc.purpose.code(),
+            *kc.bep.as_bytes(),
+            *wd.key_id.as_bytes(),
+            wd.key_version.get(),
+            wd.wrap_alg.code(),
+            h.security_domain,
+        );
+        assert!(
+            key.is_none_or(|k| k == this),
+            "one KMS key version for the object"
+        );
+        key = Some(this);
+    }
+    // the snapshot parts carry the 0xC0 and 0xC1 rows byte-identical to MD
+    let header_len = nv_stx_metadata::key::ScopeHeader::namespace(
+        b.ticket.scope.tenant.as_bytes(),
+        b.ticket.scope.namespace.as_bytes(),
+    )
+    .unwrap()
+    .as_bytes()
+    .len();
+    let mut frames = Vec::new();
+    let mut i = 0u32;
+    while let Some(o) = w.read_stored(&b, &snapshot_part_key(1, &ck, i)).unwrap() {
+        frames.extend_from_slice(&container::decode(&o, &sha).unwrap().body);
+        i += 1;
+    }
+    let carried = nv_stx_backup::snapshot::rows(&frames).expect("whole frames");
+    for (k, v) in [&c0, &c1] {
+        assert!(
+            carried.iter().any(|(f, t, val)| *f == k[header_len]
+                && *t == &k[header_len + 1..]
+                && *val == v.as_slice()),
+            "the {:#04x} row is carried verbatim",
+            k[header_len]
+        );
+    }
+    // the signed manifest: exactly the one key version, and the envelope root of the three entries
+    let mf = container::decode(&get(rm::MF), &sha).unwrap();
+    let m = <nv_stx_backup::wire::Manifest as prost::Message>::decode(mf.body.as_slice()).unwrap();
+    let (provider, purpose, bep, key_id, version, wrap_alg, domain) = key.unwrap();
+    let [k] = m.key_dependencies.as_slice() else {
+        panic!(
+            "one dependency per (key_id, version): {:?}",
+            m.key_dependencies.len()
+        );
+    };
+    assert_eq!(
+        (
+            k.provider.as_slice(),
+            k.purpose,
+            k.bep.as_slice(),
+            k.key_id.as_slice(),
+            k.key_version,
+            k.wrap_alg,
+            k.security_domain.as_slice()
+        ),
+        (
+            &provider[..],
+            u32::from(purpose),
+            &bep[..],
+            &key_id[..],
+            version,
+            u32::from(wrap_alg),
+            &domain[..]
+        )
+    );
+    let mut sorted = entries.clone();
+    sorted.sort();
+    let envs = m.envelopes.expect("the envelope commitment");
+    assert_eq!(
+        (envs.merkle_root, envs.records, envs.parts.len()),
+        (envelope::merkle_root(&sorted, &sha).unwrap().to_vec(), 3, 1)
+    );
+    // the checkpoint verifies: the seal, the manifest it seals, and the env/ part
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(&leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: b.ticket.scope.tenant,
+        namespace: b.ticket.scope.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let sealed = verify_seal(
+        &mut report,
+        &seal_key(1),
+        &get(&seal_key(1)),
+        &anchor,
+        &Crypto,
+    )
+    .expect("the seal verifies");
+    let mfk = manifest_key(1, &ck);
+    verify_sealed_manifest(
+        &mut report,
+        &mfk,
+        &get(&mfk),
+        &scope,
+        &sealed,
+        &anchor,
+        &Crypto,
+    );
+    verify_repository_object(&mut report, &env_key, &env_obj, &scope, &anchor, &Crypto);
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.verified, report.objects);
+}
+
+// ---- S4.18 T6-1a (WP-D3-18 task 6): CT-BAK-06, CP-005 killed at three points -------------------------------------
+//
+// Each test runs CP-005's REAL provider with the builder's `bak.builder.*` fault points (the `failpoints` feature of the
+// dev edge) on a session to storage's REAL host methods over the real-writer port, as M3. A `Stop` hook shuts the
+// provider's connection from inside the builder (a kill: nothing more is sent, nothing abandoned); a second provider
+// instance on the same socket, after the session's own redial, is the resumed CP-005. Every test arms its own attempt
+// (the points are process-global and keyed by attempt), so a parallel builder test never sees one fire.
+
+/// The resume label (D-1, the SEAM-24 owner's ruling, 21 November 2026): `BuildCheckpoint` carries no builder fence and
+/// CP-005 opens at fence 0 (`providers/cp-005-backup/src/builder.rs` `build`), so a resume runs at the ticket's fence.
+const RESUME: &str = "same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)";
+
+/// The fault-point rigs run one at a time (each holds a real session and a provider thread).
+static RIGS: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    RIGS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Disarms the attempt's builder points when the test ends, pass or fail.
+struct Disarm([u8; 16]);
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        fp::disarm(self.0);
+    }
+}
+
+/// CP-005's real `serve_one` on one accepted connection of `l`, its connection kept in `conn` (the kill shuts it).
+fn serve_killable(
+    l: UnixListener,
+    uid: u32,
+    conn: Arc<Mutex<Option<UnixStream>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        *conn.lock().unwrap() = Some(c.try_clone().unwrap());
+        serve_one(
+            &mut c,
+            &ProviderConfig {
+                release_digest: RELEASE.0,
+                host_uid: uid,
+                agent_uid: uid.wrapping_add(1),
+            },
+        );
+    })
+}
+
+/// One session, one provider instance at a time, and the kernel's ticket `t` opened on the policy.
+struct Rig {
+    methods: Arc<Methods>,
+    host: Option<RecoveryHost>,
+    provider: Option<std::thread::JoinHandle<()>>,
+    conn: Arc<Mutex<Option<UnixStream>>>,
+    dir: PathBuf,
+    sock: PathBuf,
+    uid: u32,
+    leaf: Vec<u8>,
+    t: CheckpointTicket,
+    ops: std::sync::atomic::AtomicU64,
+}
+
+impl Rig {
+    fn new(tag: &str, attempt: [u8; 16]) -> Self {
+        let s = *home_ctx().scope();
+        let runs = BackupRuns::default();
+        let (leaf, _, sealer, _) = rm::leaf();
+        let real = Real::in_memory(&format!("t61-{tag}"));
+        let t = CheckpointTicket {
+            attempt: BackupAttemptId::from_bytes(attempt).unwrap(),
+            ..rm::ticket(s)
+        };
+        real.reopen(&t);
+        runs.opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+        let methods = Arc::new(StorageRecoveryMethods::new(
+            runs.attempts(),
+            real,
+            RELEASE,
+            Some(Arc::new(sealer)),
+        ));
+        let dir = tmp(&format!("t61{tag}"));
+        let uid = own_uid(&dir);
+        let sock = dir.join("nvpv.sock");
+        let conn = Arc::new(Mutex::new(None));
+        let provider = serve_killable(UnixListener::bind(&sock).unwrap(), uid, Arc::clone(&conn));
+        let cfg = RecoveryProviderConfig {
+            socket: sock.clone(),
+            release_digest: RELEASE.0,
+            provider_uid: uid,
+        };
+        let host = RecoveryHost::start_serving(
+            Some(&cfg),
+            Some(Arc::clone(&methods) as Arc<dyn RecoveryMethods>),
+        )
+        .expect("a session thread");
+        let rig = Self {
+            methods,
+            host: Some(host),
+            provider: Some(provider),
+            conn,
+            dir,
+            sock,
+            uid,
+            leaf,
+            t,
+            ops: std::sync::atomic::AtomicU64::new(0),
+        };
+        rig.until(|s| s == SessionState::Open, "the session never opened");
+        rig
+    }
+
+    fn host(&self) -> &RecoveryHost {
+        self.host.as_ref().unwrap()
+    }
+
+    fn w(&self) -> &Real<Refuse> {
+        &self.methods.writer
+    }
+
+    fn until(&self, want: impl Fn(SessionState) -> bool, what: &str) {
+        let until = Instant::now() + WITHIN;
+        while !want(self.host().state()) {
+            assert!(Instant::now() < until, "{what}: {:?}", self.host().state());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The kernel's `BuildCheckpoint` on the session, as the create's start sends it.
+    fn build(&self) -> Result<DispatchReply, ChannelError> {
+        let n = self.ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = nv_stx_backup::wire::BuildCheckpointRequest {
+            policy: rm::POLICY.to_vec(),
+            policy_generation: 1,
+            force_full: false,
+            operation_id: vec![0x0B; 16],
+        };
+        let ids = DispatchIds::new(
+            ReconcileRef::Operation {
+                operation_id: 0x7610 + u128::from(n),
+            },
+            [0; 32],
+        )
+        .unwrap();
+        self.host()
+            .build_checkpoint(&prost::Message::encode_to_vec(&body), ids, WITHIN)
+    }
+
+    /// The kill: the provider's connection shut from inside its builder.
+    fn kill(&self) -> fp::Hook {
+        let conn = Arc::clone(&self.conn);
+        Arc::new(move || {
+            if let Some(c) = conn.lock().unwrap().as_ref() {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            }
+        })
+    }
+
+    /// A new provider instance on the same socket; the session's own redial reaches it.
+    fn restart(&mut self) {
+        self.provider.take().unwrap().join().unwrap();
+        self.until(
+            |s| s != SessionState::Open,
+            "the session never saw the kill",
+        );
+        let _ = std::fs::remove_file(&self.sock);
+        let l = UnixListener::bind(&self.sock).unwrap();
+        self.provider = Some(serve_killable(l, self.uid, Arc::clone(&self.conn)));
+        self.until(|s| s == SessionState::Open, "the session never reopened");
+    }
+
+    fn accepts(&self) -> usize {
+        self.w()
+            .fake()
+            .writes()
+            .iter()
+            .filter(|w| *w == "accept")
+            .count()
+    }
+
+    fn nothing_accepted(&self, what: &str) {
+        let writes = self.w().fake().writes();
+        assert!(!writes.iter().any(|w| w == "accept"), "{what}: {writes:?}");
+        assert_eq!(self.w().fake().accepted(), None, "{what}");
+        let state = self.w().backup_state().expect("the BackupState row");
+        assert!(state.accepted.is_none(), "{what}: accepted moved");
+    }
+
+    /// The seal the kernel stored reads back as the acceptance of checkpoint `ck` at seq 1, signed by the storage
+    /// leaf.
+    fn sealed(&self, ck: CheckpointId) {
+        let w = self.w();
+        let binding = w.binding.lock().unwrap().clone().expect("a put");
+        let seal = w
+            .read_stored(&binding, rm::SEAL)
+            .unwrap()
+            .expect("the seal");
+        let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+        assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
+        let acc =
+            <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
+        assert_eq!(
+            (acc.checkpoint_id.as_slice(), acc.seq),
+            (ck.as_bytes().as_slice(), 1)
+        );
+        assert!(rm::verifies(
+            &self.leaf,
+            &nv_stx_backup::manifest::seal_signing_input(&acc),
+            &acc.signature
+        ));
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        drop(self.host.take());
+        if let Some(p) = self.provider.take() {
+            let _ = p.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn answered(r: &Result<DispatchReply, ChannelError>) -> bool {
+    matches!(r, Ok(x) if x.status.is_empty())
+}
+
+/// Rows 1a and 1b: killed at `point`, then resumed by a new instance at the same fence.
+fn killed_then_resumed(point: Failpoint, tag: &str, attempt: [u8; 16]) {
+    let _s = serial();
+    let mut rig = Rig::new(tag, attempt);
+    let _g = Disarm(attempt);
+    fp::arm(attempt, point, Action::Stop(rig.kill()), 1);
+
+    // DENY: the build dies at the point; nothing is accepted and nothing abandoned (a killed CP-005 leaves `accepted`
+    // as it was, SEAM-24 INV-BAK-02); the ticket stays open for the resume
+    let r = rig.build();
+    assert!(!answered(&r), "{r:?}");
+    assert_eq!(fp::remaining(attempt, point), 0, "the point fired");
+    rig.nothing_accepted(point.name());
+    let writes = rig.w().fake().writes();
+    assert!(
+        !writes.iter().any(|w| w.starts_with("abandon")),
+        "{writes:?}"
+    );
+    let state = rig.w().backup_state().unwrap();
+    assert!(state.open.is_some(), "the ticket stays open");
+    let first: Vec<String> = rig
+        .w()
+        .answers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(
+        first.iter().any(|k| k == rm::MF),
+        point == Failpoint::AfterManifest,
+        "{first:?}"
+    );
+
+    // ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): a new CP-005 instance re-runs the
+    // kernel's build on the same open ticket; every object the killed instance put is replayed byte for byte, and the
+    // kernel accepts exactly once
+    rig.restart();
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(r.status, "", "{RESUME}");
+    assert_eq!(rig.accepts(), 1, "{RESUME}");
+    assert!(rig.w().fake().accepted().is_some(), "{RESUME}");
+    let answers = rig.w().answers.lock().unwrap().clone();
+    let resumed = &answers[first.len()..];
+    for k in &first {
+        assert!(
+            resumed.iter().any(|(a, replayed)| a == k && *replayed),
+            "{k} replayed: {resumed:?}"
+        );
+    }
+    rig.sealed(rig.t.checkpoint_id);
+    let w = rig.w();
+    let binding = w.binding.lock().unwrap().clone().unwrap();
+    let sent = w
+        .sent
+        .lock()
+        .unwrap()
+        .get(rm::MF)
+        .cloned()
+        .expect("the manifest");
+    assert_eq!(w.read_stored(&binding, rm::MF).unwrap(), Some(sent));
+}
+
+/// CT-BAK-06 row 1a (SEAM-24 INV-BAK-02): CP-005 killed after the data puts (`bak.builder.after_data`). DENY: nothing is
+/// accepted or abandoned. ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): a new instance
+/// resumes to one acceptance, the parts replayed, the seal verifying and the manifest reading back as sent.
+#[test]
+fn ct_bak_06_1a_killed_after_data_accepts_nothing_and_a_new_instance_resumes_to_one_acceptance() {
+    killed_then_resumed(Failpoint::AfterData, "1a", [0x1A; 16]);
+}
+
+/// CT-BAK-06 row 1b (SEAM-24 INV-BAK-02): killed after the signed manifest is put (`bak.builder.after_manifest`). DENY:
+/// nothing is accepted or abandoned. ALLOW (same-fence resume; fence+1 needs the CP-019 builder-lease take (owed)): the
+/// parts and the manifest replay (the attempt's `SignManifest` answers the same trailer) and the kernel accepts once.
+#[test]
+fn ct_bak_06_1b_killed_after_the_manifest_accepts_nothing_and_a_new_instance_resumes_to_one_acceptance()
+ {
+    killed_then_resumed(Failpoint::AfterManifest, "1b", [0x1B; 16]);
+}
+
+/// CT-BAK-06 row 1c (SEAM-24 INV-BAK-01, INV-BAK-04): killed after the proposal is sent (`bak.builder.after_propose`).
+/// ALLOW: the kernel's one acceptance stands (sealed, `accepted` at the sequence). DENY: the resumed instance gets no
+/// second acceptance: the A-commit closed the ticket, so its open is concealed.
+#[test]
+fn ct_bak_06_1c_killed_after_the_proposal_the_acceptance_stands_once_and_a_resume_finds_it_closed()
+{
+    let _s = serial();
+    let attempt = [0x1C; 16];
+    let mut rig = Rig::new("1c", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(
+        attempt,
+        Failpoint::AfterPropose,
+        Action::Stop(rig.kill()),
+        1,
+    );
+    let r = rig.build();
+    assert!(!answered(&r), "the killed instance answered nothing: {r:?}");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterPropose), 0);
+    // ALLOW: accepted once, by the kernel, before the kill
+    assert_eq!(rig.accepts(), 1);
+    let state = rig.w().backup_state().unwrap();
+    assert_eq!(state.accepted.map(|a| a.seq), Some(1));
+    assert!(state.open.is_none(), "the A-commit closed the ticket");
+    rig.sealed(rig.t.checkpoint_id);
+    // DENY: the resume opens nothing and accepts nothing more
+    rig.restart();
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(r.status, "ERR_CONCEALED_NOT_FOUND");
+    assert_eq!(rig.accepts(), 1, "no second acceptance");
+}
+
+/// CT-BAK-06 row 1d (SEAM-24 INV-BAK-05): killed after the data, and the snapshot lease is fenced before the resume.
+/// DENY: the resumed build's snapshot read is `BAK_SNAPSHOT_FENCED` (answered `ERR_SNAPSHOT_EXPIRED`, the registered
+/// code) and nothing is accepted: an expired lease is never continued. ALLOW: the kernel's new attempt on a new lease
+/// (a new checkpoint at the same sequence) is built and accepted once.
+#[test]
+fn ct_bak_06_1d_a_fenced_lease_is_never_continued_and_a_new_attempt_on_a_new_lease_is_accepted() {
+    let _s = serial();
+    let attempt = [0x1D; 16];
+    let mut rig = Rig::new("1d", attempt);
+    let _g = Disarm(attempt);
+    fp::arm(attempt, Failpoint::AfterData, Action::Stop(rig.kill()), 1);
+    assert!(!answered(&rig.build()));
+    rig.nothing_accepted("killed");
+    rig.w().fake().fence_lease(rig.t.snapshot_lease);
+    rig.restart();
+    // DENY
+    let r = rig.build().expect("dispatched on the new session");
+    assert_eq!(
+        nv_stx_backup::proposal::BakCode::SnapshotFenced.name(),
+        "BAK_SNAPSHOT_FENCED"
+    );
+    assert_eq!(r.status, "ERR_SNAPSHOT_EXPIRED");
+    rig.nothing_accepted("fenced lease");
+    // ALLOW: a new attempt, checkpoint and lease
+    let t2 = CheckpointTicket {
+        attempt: BackupAttemptId::from_bytes([0x2D; 16]).unwrap(),
+        checkpoint_id: CheckpointId::from_bytes([0xC6; 16]).unwrap(),
+        snapshot_lease: MvccLeaseId::from_bytes([0x2E; 16]).unwrap(),
+        ..rig.t.clone()
+    };
+    rig.w().reopen(&t2);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "");
+    assert_eq!(rig.accepts(), 1);
+    rig.sealed(t2.checkpoint_id);
+}
+
+/// CT-BAK-06 row 1e (SEAM-24 INV-BAK-02): the builder fence moves mid-attempt. DENY: the proposal of the stale fence is
+/// refused (`ERR_REVISION_CONFLICT`) and nothing is accepted; a ticket at fence 1 is not opened by CP-005's fence-0
+/// open. ALLOW: none on main (D-1): `BuildCheckpoint` carries no builder fence and CP-005 opens at fence 0, so a builder
+/// at fence 1 has no path (it needs the CP-019 builder-lease take, owed).
+#[test]
+fn ct_bak_06_1e_a_stale_builder_fence_is_refused_and_accepts_nothing() {
+    let _s = serial();
+    let attempt = [0x1E; 16];
+    let rig = Rig::new("1e", attempt);
+    let _g = Disarm(attempt);
+    let m = Arc::clone(&rig.methods);
+    fp::arm(
+        attempt,
+        Failpoint::AfterData,
+        Action::Continue(Arc::new(move || m.writer.fake().set_fence(1))),
+        1,
+    );
+    let r = rig.build().expect("dispatched");
+    assert_eq!(fp::remaining(attempt, Failpoint::AfterData), 0);
+    assert_eq!(r.status, "ERR_REVISION_CONFLICT");
+    rig.nothing_accepted("stale fence");
+    // the kernel's next ticket at fence 1: CP-005's open names fence 0 and adopts nothing
+    let t1 = CheckpointTicket {
+        attempt: BackupAttemptId::from_bytes([0x3E; 16]).unwrap(),
+        checkpoint_id: CheckpointId::from_bytes([0xC7; 16]).unwrap(),
+        builder_fence: 1,
+        ..rig.t.clone()
+    };
+    rig.w().reopen(&t1);
+    let r = rig.build().expect("dispatched");
+    assert_eq!(r.status, "ERR_REVISION_CONFLICT");
+    rig.nothing_accepted("fence-0 open of a fence-1 ticket");
+    // D-1 (residual, no ALLOW on main): a builder at fence 1 needs the CP-019 builder-lease take (owed)
+}

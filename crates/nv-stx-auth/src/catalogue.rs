@@ -8,8 +8,8 @@
 //! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
 //! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
 //! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action (and, S4.14, the namespace key list
-//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]) and is never combined with
-//! `namespace.admin`
+//! [`ACTION_NAMESPACE_KEYS_LIST`] and key item [`ACTION_NAMESPACE_KEYS_GET`]; S4.3, the key-rewrap step
+//! [`ACTION_NAMESPACE_KEYS_REWRAP`]) and is never combined with `namespace.admin`
 //! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
 
 use nv_stx_types::id::RoleId;
@@ -22,6 +22,13 @@ pub const ACTION_PUT_BUCKET_LIMITS: &str = "nvstx:PutBucketLimits";
 /// The namespace security-profile update route's action: `mgmt:` + SEAM-17 `namespaces.security_profile.update`.
 pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
     "mgmt:namespaces.security_profile.update";
+
+/// (S4.3 slices (a)+(b); nv-stx7's SEAM-14 owner conditions) One key-rewrap step of a namespace's key,
+/// `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`: `mgmt:` + SEAM-17 `namespaces.keys.rewrap`. Scope
+/// namespace, not system-only, no reason or separation of duties, never a data action. Held by the built-in
+/// `namespace.key-admin` only (never `namespace.admin`, never a system role); the tenant's Active root passes CP-019's
+/// owner check without a binding.
+pub const ACTION_NAMESPACE_KEYS_REWRAP: &str = "mgmt:namespaces.keys.rewrap";
 
 /// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
 /// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
@@ -86,6 +93,73 @@ pub const ACTION_SYSTEM_TIME_POLICY_UPDATE: &str = "mgmt:system.time_policy.upda
 /// set does not hold it (S4.2-D).
 pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 
+/// (S3.6 task 1; SEAM-14 owner nv-stx7's conditions for get/list) One tenant installation read: `mgmt:` + SEAM-17
+/// `tenants.plugin_installations.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root
+/// holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]).
+pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_GET: &str = "mgmt:tenants.plugin_installations.get";
+/// (S3.6 task 1) The tenant installation list: `mgmt:` + SEAM-17 `tenants.plugin_installations.list`, as the get.
+pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST: &str = "mgmt:tenants.plugin_installations.list";
+/// (S4.19 task 1; SEAM-14 owner nv-stx7's yes, conditions 1-7) One tenant's own record: `mgmt:` + SEAM-17
+/// `tenants.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root holds it, implicitly
+/// ([`TENANT_ROOT_IMPLICIT_ACTIONS`]). (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026,
+/// conditions 1-6) On the System target exactly two built-in roles hold it, `system.super-admin` and
+/// `system.read-only`, through an Active System-scope binding ([`SYSTEM_TENANT_READ_ACTIONS`]); no other role does.
+pub const ACTION_TENANTS_GET: &str = "mgmt:tenants.get";
+/// (S4.19 task 1) The tenant list: `mgmt:` + SEAM-17 `tenants.list`, as the get (a tenant caller's list is its own
+/// home tenant only; (slice 5) a system caller's is every tenant).
+pub const ACTION_TENANTS_LIST: &str = "mgmt:tenants.list";
+/// (S4.19 T1 slice 5; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, closed action sets) The Tenant-scope actions a
+/// System role may hold on the System target ([`crate::rbac::system_permission`]): the tenant reads, and nothing else.
+/// Matched exactly; a new member is a SEAM-14 decision, never a code default. (S4.19 T1 slice 6; SEAM-14 §3.22,
+/// nv-stx7's yes of 18 November 2026, condition 5) Plus the namespace reads `mgmt:tenants.namespaces.list` and
+/// `mgmt:namespaces.get`.
+pub static SYSTEM_TENANT_READ_ACTIONS: &[&str] = &[
+    ACTION_TENANTS_GET,
+    ACTION_TENANTS_LIST,
+    ACTION_TENANT_NAMESPACES_LIST,
+    ACTION_NAMESPACES_GET,
+];
+/// (S4.19 task 1 slice 2; SEAM-14 owner nv-stx7's yes, conditions 1-10) One bucket of a namespace: `mgmt:` + SEAM-17
+/// `namespaces.buckets.get`. Scope Tenant (the decision is the namespace's tenant's root's), not system-only, held by
+/// no role: only that tenant's Active root holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role
+/// holds it either (it is not in [`SYSTEM_TENANT_READ_ACTIONS`]).
+pub const ACTION_NAMESPACE_BUCKETS_GET: &str = "mgmt:namespaces.buckets.get";
+/// (S4.19 task 1 slice 2) A namespace's bucket list: `mgmt:` + SEAM-17 `namespaces.buckets.list`, as the get.
+pub const ACTION_NAMESPACE_BUCKETS_LIST: &str = "mgmt:namespaces.buckets.list";
+/// (S4.19 task 1 slice 3; SEAM-14 owner nv-stx7's yes of 18 November 2026) One tenant-homed principal of a tenant:
+/// `mgmt:` + SEAM-17 `tenants.users.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root
+/// holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either (not in [`SYSTEM_TENANT_READ_ACTIONS`]).
+pub const ACTION_TENANT_USERS_GET: &str = "mgmt:tenants.users.get";
+/// (S4.19 task 1 slice 3) A tenant's user list: `mgmt:` + SEAM-17 `tenants.users.list`, as the get.
+pub const ACTION_TENANT_USERS_LIST: &str = "mgmt:tenants.users.list";
+/// (S4.19 task 1 slice 4; SEAM-14 owner nv-stx7's yes of 18 November 2026) A tenant's namespace list: `mgmt:` + SEAM-17
+/// `tenants.namespaces.list`. Scope Tenant, not system-only: on a tenant target only the tenant's Active root holds it,
+/// implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]). (S4.19 T1 slice 6; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026,
+/// condition 5) On the System target exactly `system.super-admin` and `system.read-only` hold it, through an Active
+/// System-scope binding ([`SYSTEM_TENANT_READ_ACTIONS`]); no other role does.
+pub const ACTION_TENANT_NAMESPACES_LIST: &str = "mgmt:tenants.namespaces.list";
+/// (S4.19 task 1 slice 4) One namespace of the caller's tenant: `mgmt:` + SEAM-17 `namespaces.get`, as the list
+/// ((slice 6) a system caller's is any namespace the catalog names, in its owner tenant).
+pub const ACTION_NAMESPACES_GET: &str = "mgmt:namespaces.get";
+
+/// (S3.6 task 1; nv-stx7's condition 2) The tenant root's closed implicit set, the tenant-scope twin of the system root's
+/// implicit `system.infrastructure-admin` set: the actions the tenant's Active root holds with no binding, and the only
+/// ones. Matched exactly ([`tenant_root_holds`]); no role holds them. The decision that the caller IS that root is
+/// CP-019's owner check (the TenantRecord's `root_principal`, at the session's generation), never this table's.
+/// (S4.19 task 1) Plus the tenant reads, (slice 2) the namespace bucket reads, (slice 3) the tenant user reads and
+/// (slice 4) the namespace reads.
+pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
+    ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
+    ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
+    ACTION_TENANTS_GET,
+    ACTION_TENANTS_LIST,
+    ACTION_NAMESPACE_BUCKETS_GET,
+    ACTION_NAMESPACE_BUCKETS_LIST,
+    ACTION_TENANT_USERS_GET,
+    ACTION_TENANT_USERS_LIST,
+    ACTION_TENANT_NAMESPACES_LIST,
+    ACTION_NAMESPACES_GET,
+];
 /// (S3.6 slice 2, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 20 November 2026) A tenant user's create with its first
 /// S3 key, `POST /v1/tenants/{tenant_id}/users`: `mgmt:` + SEAM-17's generated `tenants.users.create` (the route
 /// registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
@@ -94,6 +168,17 @@ pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 /// principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
 /// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
 pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
+
+/// (S3.6 slice 3; nv-stx7's SEAM-14 owner ruling Q2 of 20 November 2026) One more S3 key of an existing tenant user,
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`: `mgmt:` + SEAM-17's generated
+/// `tenants.users.s3_credentials.create` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_USERS_CREATE`]: tenant administrator, namespace.admin of the
+/// credential's namespace and own-credential grants deferred (SEAM-14:3047); super administrator targets it today. Held
+/// by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home principal (its
+/// tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
+    "mgmt:tenants.users.s3_credentials.create";
 
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
@@ -112,6 +197,12 @@ pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.
 /// decision inside CP-019's write transaction, under the sealed grant the kernel's write mint consumes.
 pub const ACTION_TENANTS_CREATE: &str = "mgmt:tenants.create";
 
+/// (S4.19 T3 user grant; nv-stx7's SEAM-14 owner ruling and nv-stx3's SEAM-17 route ruling of 18 November 2026) A
+/// tenant user's per-namespace grants, `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: `mgmt:` + SEAM-17
+/// `tenants.users.limits.update`. Scope Tenant, not system-only. Held by the built-in `tenant.admin` alone (the tenant's
+/// root holds it implicitly; `namespace.admin` never does). Never self (INV-AUZ-59). Tenant-scope bindings do not
+/// resolve on this base yet, so today the route decides root-only.
+pub const ACTION_TENANT_USERS_LIMITS_UPDATE: &str = "mgmt:tenants.users.limits.update";
 /// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b), decided as
 /// `mgmt:tenants.create` was) A namespace's creation in a tenant, `POST /v1/tenants/{tenant_id}/namespaces`: `mgmt:` +
 /// SEAM-17's generated `tenants.namespaces.create`. Scope System, system-only (a tenant-home principal, the tenant's
@@ -176,6 +267,16 @@ pub struct ActionRow {
 pub static ACTIONS: &[ActionRow] = &[
     ActionRow {
         id: ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // S4.3 slices (a)+(b): the key-rewrap step (SEAM-14 owner nv-stx7's condition 1: namespace scope, data_access false)
+    ActionRow {
+        id: ACTION_NAMESPACE_KEYS_REWRAP,
         scope_kind: ScopeKind::Namespace,
         system_only: false,
         requires_reason: false,
@@ -286,6 +387,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 3, nv-stx7's ruling Q2 of 20 November 2026) the user create's fields: the path names its tenant and user
+    ActionRow {
+        id: ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
     ActionRow {
         id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -296,9 +407,109 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.19 T3 user grant) the request names its target tenant and user
+    ActionRow {
+        id: ACTION_TENANT_USERS_LIMITS_UPDATE,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_BUCKETS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_BUCKETS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     ActionRow {
         id: ACTION_NAMESPACE_METRICS_GET,
         scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_USERS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_USERS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_NAMESPACES_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACES_GET,
+        scope_kind: ScopeKind::Tenant,
         system_only: false,
         requires_reason: false,
         min_assurance: 1,
@@ -347,11 +558,24 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`, row 1 of the SEAM-14 §3.9 built-in role table (an
 /// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
-/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
-/// `mgmt:system.role_bindings.create`, (S5.8 slice 3) `mgmt:system.ingress_groups.read` and `.write`,
-/// and (S3.6 slice 1a) `mgmt:tenants.create`, and (S3.6 slice 1b) `mgmt:tenants.namespaces.create`.
+/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`, (S4.2-C)
+/// `mgmt:system.role_bindings.create`, (S4.19 T1 slice 5) the tenant reads `mgmt:tenants.get` / `.list`, (slice 6)
+/// the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, (S5.8 slice 3)
+/// `mgmt:system.ingress_groups.read` and `.write`, and (S3.6 slice 1a) `mgmt:tenants.create`, and (S3.6 slice 1b) `mgmt:tenants.namespaces.create`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
+
+/// (S4.19 T3 user grant) The reserved RoleId of the built-in `tenant.admin`, row 7 of the SEAM-14 §3.9 built-in role
+/// table: fourteen zero bytes, then `01 07` (the ordinal convention of `0x0101`, `0x0103`, `0x010B`, `0x010D`). It holds
+/// catalogue actions only, never a wildcard: today `mgmt:tenants.users.limits.update`.
+pub const ROLE_TENANT_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x07];
+
+/// (S4.19 T1 slice 5; SEAM-14 owner nv-stx7's yes of 18 November 2026) The reserved RoleId of the built-in
+/// `system.read-only`, row 5 of the SEAM-14 §3.9 built-in role table: fourteen zero bytes, then `01 05` (the table-row
+/// convention of `0x0101` and `0x0103`). It holds catalogue reads only, never a wildcard and never a write: today the
+/// tenant reads `mgmt:tenants.get` / `.list` and (slice 6) the namespace reads `mgmt:tenants.namespaces.list` /
+/// `mgmt:namespaces.get`; its other §3.9 `*.get` / `*.list` rows join route by route.
+pub const ROLE_SYSTEM_READ_ONLY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x05];
 
 /// One `roles-builtin.v1.json` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +613,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
             ACTION_NAMESPACE_KEYS_LIST,
             ACTION_NAMESPACE_KEYS_GET,
+            ACTION_NAMESPACE_KEYS_REWRAP,
         ],
         never_combined_with: &["namespace.admin"],
     },
@@ -433,12 +658,21 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.super-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
-        // (S3.6 slice 1a) the tenant create; (S3.6 slice 1b) the namespace create in a tenant; (SEAM-06 §3.15.5) the time policy's read and change, the change to this role alone (nv-stx7's ruling)
+        // (S4.19 T1 slice 5) plus the SEAM-14 §3.22 tenant reads, every tenant; (slice 6) and the namespace reads;
+        // (slice 6) and the namespace reads; (S3.6 slice 1a) the tenant create; (S3.6 slice 1b) the namespace create in a tenant;
+        // (SEAM-06 §3.15.5) plus the time policy's read and change, the change to this role alone (nv-stx7's ruling)
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET,
             // (S3.6 slice 2) the tenant user's create; a tenant administrator's grant is deferred (SEAM-14 line 3043)
             ACTION_TENANTS_USERS_CREATE,
+            // (S3.6 slice 3) one more S3 key of a tenant user; the tenant administrator's, namespace.admin's and the
+            // user's own grants are deferred (SEAM-14:3047)
+            ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
@@ -449,12 +683,48 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         ],
         never_combined_with: &[],
     },
+    // (S4.19 T3 user grant) the tenant user limits change only, for now; the role's other §3.9 areas join route by
+    // route. Management only: no data action (§3.9: management roles imply no data rights)
+    BuiltinRole {
+        id: ROLE_TENANT_ADMIN,
+        name: "tenant.admin",
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        actions: &[ACTION_TENANT_USERS_LIMITS_UPDATE],
+        never_combined_with: &[],
+    },
+    // (S4.19 T1 slice 5; nv-stx7's yes of 18 November 2026) reads only: the tenant reads, for now; its other §3.9
+    // `*.get` / `*.list` rows join route by route, never a write, a secret reference or raw evidence; (slice 6) plus the
+    // namespace reads
+    BuiltinRole {
+        id: ROLE_SYSTEM_READ_ONLY,
+        name: "system.read-only",
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        actions: &[
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET,
+        ],
+        never_combined_with: &[],
+    },
 ];
 
 /// The catalogue row of `id`, if any.
 #[must_use]
 pub fn action(id: &str) -> Option<&'static ActionRow> {
     ACTIONS.iter().find(|a| a.id == id)
+}
+
+/// (S3.6 task 1) Whether the tenant's Active root holds `action` implicitly: exactly one of
+/// [`TENANT_ROOT_IMPLICIT_ACTIONS`], and a Tenant-scope, non-system-only catalogue row. Anything else, a prefix, a case
+/// variant or another tenant action included, is `false`.
+// SEAM-14 INV-AUZ-17: the tenant root's implicit set is closed and never holds a system action
+#[must_use]
+pub fn tenant_root_holds(action_id: &str) -> bool {
+    TENANT_ROOT_IMPLICIT_ACTIONS.contains(&action_id)
+        && action(action_id).is_some_and(|r| r.scope_kind == ScopeKind::Tenant && !r.system_only)
 }
 
 /// The built-in role `id`, if any.

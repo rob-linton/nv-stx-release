@@ -1,0 +1,293 @@
+// x-nv-stx-seam: SEAM-24
+// x-nv-stx-seam-version: 1.0
+//
+// nv-stx.recovery.v1 (SEAM-24 §3.6 wire mapping): the family bodies carried in nvpv/1 DISPATCH / DISPATCH_RESULT
+// (kernel -> CP-005) and REQUEST / RESPONSE (CP-005 -> kernel, the family's host_methods[]) between nv-stx-storage and
+// nv-stx-provider@cp-005, and the backup manifest body (§3.11, the NXBK kind-2 body). This file holds the S4.18 T2-1
+// subset (a Full checkpoint of an inline, unencrypted namespace). Method numbers: crates/nv-stx-backup recovery_family.
+// Rust mirror: nv_stx_backup::wire. Field numbers are append-only; no maps, so a message has one byte form.
+// IDs are SEAM-02 16-byte values (never all zero); digests are 32 bytes; integers are proto3 varints.
+syntax = "proto3";
+
+package nvstx.bak.recovery.v1;
+
+// §3.7.2 BarrierVector.
+message Barrier {
+  uint64 barrier_ts = 1;
+  uint32 partitions = 2;              // fits u16; last_order has exactly this many entries
+  repeated uint64 last_order = 3;
+}
+
+// §3.8 ObjectReceipt.
+message Receipt {
+  string key = 1;                     // under the repository root (§3.10.1)
+  uint64 size = 2;
+  bytes sha256 = 3;
+  optional string dest_version_id = 4;
+  string etag = 5;
+  optional uint64 retain_until_ms = 6;
+  uint32 lock_mode = 7;               // 0 none, 1 Compliance, 2 Governance
+  uint32 durability = 8;              // 1 DestinationCommitted, 2 QualifiedS3Durable
+  bytes qualification_id = 9;         // 16 bytes with durability 2, else empty
+  bytes binding_mac = 10;             // §3.9.3; issued by the kernel in T2-1 (ruling R4)
+}
+
+// §3.8 SegmentReceipt (none in a T2-1 Full).
+message Segment {
+  uint32 partition = 1;
+  uint64 from_exclusive = 2;
+  uint64 to_inclusive = 3;
+  uint32 events = 4;
+  Receipt object = 5;
+}
+
+// §3.8 ManifestReadback.
+message Readback {
+  string key = 1;
+  bytes sha256 = 2;
+  uint64 size = 3;
+  optional string dest_version_id = 4;
+  uint32 read_after_receipt_index = 5;
+  bytes binding_mac = 6;
+}
+
+// §3.8 InventoryCommitment.
+message Inventory {
+  bytes merkle_root = 1;
+  uint64 records = 2;
+  uint64 stored_bytes = 3;
+  uint64 added = 4;
+  uint64 removed = 5;
+  repeated Receipt parts = 6;
+}
+
+// §3.8 ReceiptCommitment.
+message Data {
+  bytes merkle_root = 1;
+  uint64 objects = 2;
+  uint64 bytes = 3;
+}
+
+// §3.8 ProtectionCommitment.
+message Protection {
+  uint64 generation_watermark = 1;
+  bytes state_digest = 2;
+  optional uint64 ledger_frontier = 3;
+}
+
+// §3.11 KeyDependency; a proposal lists them strictly ascending, one per (key_id, key_version). S4.18 T2-1e-2: fields
+// 5-7 complete the seven, all from the served record's header (KEY_CONTEXT, WRAPPED_DEK), never from a KMS call.
+message KeyDep {
+  bytes security_domain = 1;
+  uint32 purpose = 2;
+  bytes key_id = 3;
+  uint64 key_version = 4;
+  bytes bep = 5;                      // bucket encryption profile (16 bytes)
+  bytes provider = 6;                 // key authority (16 bytes)
+  uint32 wrap_alg = 7;                // SEAM-15 §3.7.3
+}
+
+// §3.11 KeyDependencies.envelopes (S4.18 T2-1e-2): the Merkle root over every envelope entry of the checkpoint, the
+// encrypted records and the env/ (kind 13 EnvelopePart) parts. A plaintext checkpoint: the empty root, 0, no part.
+message Envelopes {
+  bytes merkle_root = 1;
+  uint64 records = 2;
+  repeated Receipt parts = 3;
+}
+
+// §3.5.1 backup_encryption: the SEAM-02 §3.11 code, 0x0201 explicit none (key_version 0) or 0x0203
+// aes-256-gcm-seg-v1 (key_version set); 0 or any other code is refused (INV-BAK-09).
+message Encryption {
+  uint32 code = 1;
+  uint64 key_version = 2;
+}
+
+// §3.7.2 AcceptedRef.
+message Accepted {
+  uint64 seq = 1;
+  Barrier barrier = 2;
+  bytes manifest_digest = 3;
+}
+
+// OpenCheckpoint (0x0211) request.
+message OpenCheckpointRequest {
+  bytes policy = 1;
+  uint64 policy_generation = 2;
+  uint64 builder_fence = 3;
+}
+
+// CheckpointTicket, the OpenCheckpoint reply (§3.7.2).
+message Ticket {
+  bytes attempt = 1;
+  bytes checkpoint_id = 2;
+  bytes tenant = 3;
+  bytes namespace = 4;
+  bytes policy = 5;
+  uint64 policy_generation = 6;
+  bytes repository = 7;
+  uint64 seq = 8;
+  uint32 kind = 9;                    // 1 Full, 2 Incremental
+  uint64 base_seq = 10;
+  Barrier barrier = 11;
+  Accepted prev = 12;
+  bytes snapshot_lease = 13;
+  uint64 builder_fence = 14;
+  Encryption encryption = 15;
+  uint64 expires_at_tso_ms = 16;
+  uint64 profile_version = 17;        // at open; A3 compares the current one
+  uint64 provider_profile_generation = 18;
+  uint32 object_max = 19;             // S4.18 T2-1e-1b: OpenCheckpoint's answer only: min(960 KiB, B4); 0 not named
+}
+
+// ReadSnapshot (0x0214) request and page.
+message ReadSnapshotRequest {
+  bytes attempt = 1;
+  bytes cursor = 2;                   // empty: the start
+  uint32 limit = 3;
+}
+
+message SnapshotPage {
+  bytes frames = 1;                   // §3.10.3 SnapshotPart frames
+  bytes next_cursor = 2;
+  bool done = 3;
+  repeated SnapshotRecord records = 4; // S4.18 T2-1e: one per live 0x22 row the frames carry, in frame order
+}
+
+// S4.18 T2-1e: one record a page names; record_ref is opaque (tagged under the attempt's key) and goes back to
+// FetchRecords. The image length is in the FetchRecords answers, never here.
+message SnapshotRecord {
+  bytes record_id = 1;
+  uint64 stored_length = 2;
+  bytes record_ref = 3;
+}
+
+// FetchRecords (0x0216) request (S4.18 T2-1e): max_len bytes of the record image from offset (in order from 0).
+message FetchRecordsRequest {
+  bytes attempt = 1;
+  bytes record_ref = 2;
+  uint64 offset = 3;
+  uint32 max_len = 4;
+}
+
+// FetchRecords answer: image_len in every answer; image_sha256 in the last chunk's answer only (empty otherwise).
+message FetchRecordsAnswer {
+  bytes record_id = 1;
+  uint64 offset = 2;
+  bytes bytes = 3;
+  uint64 image_len = 4;
+  bytes image_sha256 = 5;
+  uint32 representation = 6;          // S4.18 T2-1e-1b: the inventory entry's SEAM-02 encryption code, every answer
+  bytes security_domain = 7;          // and its security domain (16 bytes), every answer
+  bytes envelope = 8;                 // S4.18 T2-1e-2: the stored WRAPPED_DEK value verbatim, every answer (empty: none)
+  KeyDep key = 9;                     // and the key version its sealed header names, every answer (absent: none)
+}
+
+// PutRepositoryObject request (S4.18 T2-1c): one object under the attempt's prefix; the reply is a Receipt.
+message PutRepositoryObjectRequest {
+  bytes attempt = 1;
+  string key = 2;
+  bytes bytes = 3;
+  bytes sha256 = 4;
+}
+
+// SignManifest (0x021A) request (S4.18 T2-1d-3a): the manifest body of the held attempt, to be signed by storage's
+// service leaf over "nv-stx backup-manifest v1" || commitment.
+message SignManifestRequest {
+  bytes attempt = 1;
+  bytes manifest_body = 2;
+}
+
+// SignManifest reply: the NXBK manifest trailer's fields (alg 1 = ES256, ASN.1 DER) and chain = [leaf DER, CA DER].
+message SignManifestAnswer {
+  uint32 alg = 1;
+  bytes signer_spki_sha256 = 2;
+  bytes signature = 3;
+  repeated bytes chain = 4;
+}
+
+// ProposeCheckpoint (0x0217) request (§3.8 CheckpointProposal).
+message Proposal {
+  bytes attempt = 1;
+  bytes checkpoint_id = 2;
+  bytes namespace = 3;
+  bytes policy = 4;
+  uint64 policy_generation = 5;
+  bytes repository = 6;
+  uint64 builder_fence = 7;
+  bytes provider_release = 8;
+  uint64 seq = 9;
+  uint32 kind = 10;
+  uint64 base_seq = 11;
+  bytes barrier_digest = 12;
+  optional bytes prev_manifest_digest = 13;
+  Receipt manifest = 14;
+  Readback manifest_readback = 15;
+  repeated Segment segments = 16;
+  repeated Receipt snapshot_parts = 17;
+  Inventory inventory = 18;
+  Data data = 19;
+  Protection protection = 20;
+  bytes key_dependencies_digest = 21;
+  repeated KeyDep key_dependencies = 22;
+  bytes extension_state_digest = 23;
+  Encryption encryption = 24;
+  Envelopes envelopes = 25;           // S4.18 T2-1e-2
+}
+
+// CheckpointAcceptance (§3.8), the ProposeCheckpoint reply and the seal body (§3.10.3 kind 8). The signature is over
+// "nv-stx backup-seal v1" || this message without fields 9 and 10; chain = [signing leaf DER, issuing CA DER].
+message Acceptance {
+  bytes checkpoint_id = 1;
+  uint64 seq = 2;
+  uint64 barrier_ts = 3;
+  bytes manifest_digest = 4;
+  uint64 accepted_commit_ts = 5;
+  bytes signer_node = 6;
+  uint32 signer_role = 7;
+  bytes signer_spki_sha256 = 8;
+  bytes signature = 9;
+  repeated bytes chain = 10;
+}
+
+// AbandonCheckpoint (0x0218) request.
+message AbandonCheckpointRequest {
+  bytes attempt = 1;
+  uint32 reason = 2;
+}
+
+// BuildCheckpoint (0x0201, kernel -> CP-005) request.
+message BuildCheckpointRequest {
+  bytes policy = 1;
+  uint64 policy_generation = 2;
+  bool force_full = 3;
+  bytes operation_id = 4;
+}
+
+// §3.11 backup manifest body, the T2-1 subset. manifest_digest = SHA-256 of these bytes; the manifest signature is over
+// "nv-stx backup-manifest v1" || manifest_digest.
+message Manifest {
+  bytes repository = 1;
+  bytes checkpoint_id = 2;
+  uint64 seq = 3;
+  uint32 kind = 4;
+  uint64 base_seq = 5;
+  optional bytes prev_manifest_digest = 6;
+  bytes tenant = 7;
+  bytes namespace = 8;
+  uint64 profile_version = 9;
+  uint64 provider_profile_generation = 10;
+  uint64 policy_generation = 11;
+  Barrier barrier = 12;
+  Protection protection = 13;
+  repeated Receipt snapshot_parts = 14;
+  Inventory inventory = 15;
+  Data data = 16;
+  repeated KeyDep key_dependencies = 17;
+  bytes key_dependencies_digest = 18;
+  Encryption encryption = 19;
+  bytes writer_release = 20;
+  repeated uint32 families = 21;      // the MD families the snapshot carries (§3.7.4)
+  bytes extension_state_digest = 22;
+  uint64 created_tso = 23;            // advisory, never a recovery ordering input
+  Envelopes envelopes = 24;           // S4.18 T2-1e-2: the signed manifest binds the envelope root
+}

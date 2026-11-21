@@ -548,6 +548,9 @@ fn fingerprint() -> String {
     format!("nvfp1:{}", ["0000"; 13].join("-"))
 }
 
+/// A request nonce digest as the card's register answer prints it (64 lowercase hex characters).
+const NONCE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 /// The authorization verbs over flags: a console, a token and a pin, and `run` over `verb`.
 struct Fixture {
     d: PathBuf,
@@ -639,6 +642,8 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
         "ABCD-EFGH",
         "--fingerprint",
         &fp,
+        "--request-nonce-sha256",
+        NONCE_SHA256,
         "--actions",
         "dev.capabilities.get,builds",
         "--reason",
@@ -670,6 +675,7 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
         serde_json::from_str::<serde_json::Value>(body).unwrap(),
         serde_json::json!({
             "expected_fingerprint": fp,
+            "expected_request_nonce_sha256": NONCE_SHA256,
             "delegated_actions": ["dev.capabilities.get", "builds"],
             "reason": "lab card",
         })
@@ -677,6 +683,8 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
 
     // ALLOW (default): no --actions delegates the seam's default set the card requested, in code order: never empty,
     // never `transfer`
+    // (the digest given in uppercase is sent lowercase, the form the console compares)
+    let upper = NONCE_SHA256.to_ascii_uppercase();
     let default_verb = [
         "console",
         "authorizations",
@@ -684,6 +692,8 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
         "ABCD-EFGH",
         "--fingerprint",
         &fp,
+        "--request-nonce-sha256",
+        &upper,
     ];
     let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING), (200, APPROVED)]);
     let (code, _, err) = f.call(&f.pin, &default_verb);
@@ -699,6 +709,7 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
         serde_json::from_str::<serde_json::Value>(body).unwrap(),
         serde_json::json!({
             "expected_fingerprint": fp,
+            "expected_request_nonce_sha256": NONCE_SHA256,
             "delegated_actions": ["observe", "packages", "dev"],
             "reason": "approved with nv-stxctl",
         })
@@ -760,6 +771,8 @@ fn authorization_options_are_checked_before_any_connection() {
             "ABCD-EFGH",
             "--fingerprint",
             "nvfp1:nope",
+            "--request-nonce-sha256",
+            NONCE_SHA256,
         ],
         vec![
             "console",
@@ -768,6 +781,8 @@ fn authorization_options_are_checked_before_any_connection() {
             "AB&state=x",
             "--fingerprint",
             &fp,
+            "--request-nonce-sha256",
+            NONCE_SHA256,
         ],
         vec![
             "console",
@@ -776,6 +791,8 @@ fn authorization_options_are_checked_before_any_connection() {
             "ABCD-EFGH",
             "--fingerprint",
             &fp,
+            "--request-nonce-sha256",
+            NONCE_SHA256,
             "--actions",
             "Bad,x",
         ],
@@ -786,6 +803,8 @@ fn authorization_options_are_checked_before_any_connection() {
             "ABCD-EFGH",
             "--fingerprint",
             &fp,
+            "--request-nonce-sha256",
+            NONCE_SHA256,
             "--user-code",
             "X",
         ],
@@ -797,6 +816,69 @@ fn authorization_options_are_checked_before_any_connection() {
         assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
         assert!(out.is_empty(), "{verb:?}");
         assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// SEAM-23 §3.4.3 (nv-stx3's ruling, 21 November 2026), DENY: `approve` without `--request-nonce-sha256`, with a value
+/// that is not 64 hex characters, or with the flag twice, exits 2 with nothing sent (not even the lookup); the flag on
+/// another verb is refused the same way. The paired ALLOW is
+/// [`approve_looks_up_the_user_code_then_approves_that_authorization`] (the digest sent, lowercased).
+#[test]
+fn apn_approve_without_a_well_formed_request_nonce_digest_sends_nothing() {
+    let f = Fixture::new("apn");
+    let fp = fingerprint();
+    let approve = |extra: &[&'static str]| -> Vec<String> {
+        let mut v: Vec<String> = [
+            "console",
+            "authorizations",
+            "approve",
+            "ABCD-EFGH",
+            "--fingerprint",
+            fp.as_str(),
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        v
+    };
+    let short = &NONCE_SHA256[..63];
+    let long = format!("{NONCE_SHA256}0");
+    let signed = format!("+{}", &NONCE_SHA256[1..]);
+    let not_hex = format!("g{}", &NONCE_SHA256[1..]);
+    let mut bad: Vec<Vec<String>> = vec![approve(&[]), approve(&["--actions", "observe"])];
+    for v in [short.to_owned(), long, signed, not_hex] {
+        let mut a = approve(&[]);
+        a.extend(["--request-nonce-sha256".to_owned(), v]);
+        bad.push(a);
+    }
+    bad.push(approve(&[
+        "--request-nonce-sha256",
+        NONCE_SHA256,
+        "--request-nonce-sha256",
+        NONCE_SHA256,
+    ]));
+    bad.push(
+        [
+            "console",
+            "authorizations",
+            "deny",
+            "ABCD-EFGH",
+            "--request-nonce-sha256",
+            NONCE_SHA256,
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect(),
+    );
+    for verb in &bad {
+        let v: Vec<&str> = verb.iter().map(String::as_str).collect();
+        let (code, out, err) = f.call(&f.pin, &v);
+        assert_eq!(code, EXIT_USAGE, "{v:?}: {err}");
+        assert!(err.contains("--request-nonce-sha256"), "{v:?}: {err}");
+        assert!(out.is_empty(), "{v:?}");
+        assert!(no_connection(&f.l), "{v:?} connected");
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
@@ -1344,9 +1426,11 @@ mod groups;
 mod import;
 mod import_dir;
 mod jobs;
+mod me;
 mod operations;
 mod profiles;
 mod sources;
+mod system;
 
 const EG: &str = "eg_00000000000000000000000001";
 const GRANTS: &str =

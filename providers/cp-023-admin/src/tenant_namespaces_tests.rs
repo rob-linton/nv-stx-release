@@ -1,9 +1,9 @@
-//! S3.6 slice 1b: CP-023's tenant namespace create. ALLOW: a system-home caller's create forwards exactly the inner
-//! create (the name only, on the path's tenant chain) and answers 201 with `{namespace_id, tenant_id, name}`. DENY,
-//! nothing forwarded: a tenant-home caller (its own tenant or another); another chain; a body naming a tenant (equal to
-//! the path's or not), a client-chosen ID, an unknown field, a name outside the SEAM-02 rule. DENY: a 201 without the
-//! System T2 audit reference, naming another tenant or no valid namespace, is outcome unknown, never a success;
-//! CP-019's refusals (an unknown tenant's concealed 404, a taken name's 409) pass through.
+//! S4.19 task 1 slice 4: CP-023's namespace list and get. ALLOW: the home tenant's caller is forwarded once, as the
+//! inner read, and CP-019's 200 is answered as it is. DENY: another tenant's caller on the list and on the get gets
+//! exactly, status and body, the answer a missing tenant or namespace gets (SEAM-03 owner nv-stx5's (a), before any
+//! read); a system principal gets the system deny `AUZ_DENIED`, never the concealed not-found (SEAM-14 owner
+//! nv-stx7's condition 5); a path parameter, a body, an If-Match or a chain of the other route's shape is malformed
+//! and a query is 422; a forward that is not answered is 503, never an empty 200. Nothing refused is forwarded.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,17 +13,13 @@
 
 use std::cell::RefCell;
 
-use nv_stx_metadata::records::namespace_create::NAMESPACE_OWNERSHIP_ACTIVE;
-use nv_stx_mgmt_api::dispatch::ScopeRef;
-
 use super::*;
+use nv_stx_mgmt_api::dispatch;
 
-const RID: [u8; 16] = [0x41; 16];
-const CLUSTER: [u8; 16] = [0x0c; 16];
 const TENANT: [u8; 16] = [0x61; 16];
-const OTHER_TENANT: [u8; 16] = [0x63; 16];
-const NAMESPACE: [u8; 16] = [0x52; 16];
-const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+const OTHER: [u8; 16] = [0x62; 16];
+const NS: [u8; 16] = [0x81; 16];
+const CLUSTER: [u8; 16] = [0x0c; 16];
 
 fn cluster() -> dispatch::AuthorityScope {
     dispatch::AuthorityScope {
@@ -32,332 +28,321 @@ fn cluster() -> dispatch::AuthorityScope {
     }
 }
 
-/// The canonical text of the tenant `bytes`.
-fn tenant_text(bytes: [u8; 16]) -> String {
-    TenantId::from_bytes(bytes).unwrap().to_string()
+fn sref(kind: ScopeKind, id: [u8; 16]) -> ScopeRef {
+    ScopeRef {
+        kind: kind as i32,
+        id: id.to_vec(),
+    }
 }
 
-/// The dispatch the agent sends on the path's tenant `TENANT` for a caller homed at `home` (empty: the system home).
-fn request(home: &[u8], body: &str) -> DispatchRequest {
+/// The read `op` by a caller homed in `home` (`None`: a system principal) on `tenant`'s chain (with the namespace for
+/// the get).
+fn request(op: &str, home: Option<[u8; 16]>, tenant: [u8; 16]) -> DispatchRequest {
+    let mut target_chain = vec![sref(ScopeKind::Tenant, tenant)];
+    if op == GET_OPERATION {
+        target_chain.push(sref(ScopeKind::Namespace, NS));
+    }
     DispatchRequest {
-        request_id: RID.to_vec(),
-        operation: OPERATION.into(),
-        target_chain: vec![ScopeRef {
-            kind: ScopeKind::Tenant as i32,
-            id: TENANT.to_vec(),
-        }],
-        body: body.as_bytes().to_vec(),
+        request_id: vec![0x41; 16],
+        operation: op.into(),
+        target_chain,
         deadline_unix_ms: 1_800_000_002_000,
         authority: Some(cluster()),
         principal: Some(dispatch::PrincipalContext {
             principal_id: vec![0x5a; 16],
             kind: dispatch::PrincipalKind::LocalUser as i32,
-            home_tenant_id: home.to_vec(),
+            home_tenant_id: home.map(|h| h.to_vec()).unwrap_or_default(),
             credential_id: vec![0x6c; 16],
-            credential_generation: 3,
+            credential_generation: 1,
             authority: Some(cluster()),
-        }),
-        idempotency: Some(dispatch::IdempotencyBinding {
-            key_fingerprint: FP.to_vec(),
-            binding_digest: vec![0xd1; 32],
-            actor_key_digest: vec![0xa7; 32],
         }),
         principal_state_generation: 7,
         ..DispatchRequest::default()
     }
 }
 
-/// The System stream's T2 audit reference at head seq 3.
-fn t2() -> Vec<u8> {
-    use nv_stx_telemetry::audit::proto::{
-        AuditRef, AuditStreamRef, HeadPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
-        audit_ref::Position,
-    };
-    prost::Message::encode_to_vec(&AuditRef {
-        stream: Some(AuditStreamRef {
-            scope: Some(TelemetryScope {
-                kind: Tel::System as i32,
-                ..TelemetryScope::default()
-            }),
-            stream_kind: StreamKind::T2 as i32,
-            partition: vec![0, 0],
-        }),
-        event_id: vec![0xae; 16],
-        position: Some(Position::Head(HeadPosition { seq: 3 })),
-    })
-}
-
-/// CP-019's answer body: the new namespace `namespace` owned by `tenant`.
-fn ownership(namespace: &[u8], tenant: &[u8]) -> Vec<u8> {
-    prost::Message::encode_to_vec(&NamespaceOwnership {
-        namespace_id: namespace.to_vec(),
-        tenant_id: tenant.to_vec(),
-        created_unix_ms: 1_800_000_000_000,
-        state: NAMESPACE_OWNERSHIP_ACTIVE,
-    })
-}
-
-/// A stand-in CP-019: records the inner requests and answers `answer`.
 struct Fwd {
-    seen: RefCell<Vec<DispatchRequest>>,
-    answer: DispatchResponse,
+    sent: RefCell<Vec<DispatchRequest>>,
+    answer: Option<DispatchResponse>,
 }
-impl Fwd {
-    fn new(status: u32, body: Vec<u8>, audit: Vec<u8>) -> Self {
-        Self {
-            seen: RefCell::new(Vec::new()),
-            answer: DispatchResponse {
-                status,
-                body,
-                etag_revision: Some(1),
-                audit_ref: audit,
-            },
-        }
-    }
-    /// CP-019's 201 for the namespace `NAMESPACE` of `TENANT`, with the T2 reference.
-    fn created() -> Self {
-        Self::new(201, ownership(&NAMESPACE, &TENANT), t2())
-    }
-}
+
 impl MetadataForward for Fwd {
     fn forward(&self, inner: &DispatchRequest) -> Forwarded {
-        self.seen.borrow_mut().push(inner.clone());
-        Forwarded::Answered(self.answer.clone())
-    }
-}
-
-fn detail_code(r: &DispatchResponse) -> String {
-    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    p["detail_code"].as_str().unwrap_or_default().to_owned()
-}
-
-#[test]
-fn s36b_allow_a_system_caller_forwards_the_name_only_and_answers_201() {
-    let f = Fwd::created();
-    let r = create(&request(&[], r#"{"name":"photos"}"#), &f);
-    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
-    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(
-        v,
-        serde_json::json!({
-            "namespace_id": NamespaceId::from_bytes(NAMESPACE).unwrap().to_string(),
-            "tenant_id": tenant_text(TENANT),
-            "name": "photos",
-        })
-    );
-    assert!(v["namespace_id"].as_str().unwrap().starts_with("ns_"));
-    assert!(v["tenant_id"].as_str().unwrap().starts_with("tn_"));
-    assert_eq!((r.etag_revision, r.audit_ref), (Some(1), t2()));
-    let seen = f.seen.borrow();
-    let [inner] = seen.as_slice() else {
-        panic!("one forward")
-    };
-    assert_eq!(inner.operation, INNER);
-    // the path's tenant, as the agent built the chain; fields 4, 9 and 14 copied
-    assert_eq!(inner.target_chain, request(&[], "").target_chain);
-    let outer = request(&[], "");
-    assert_eq!(
-        (
-            &inner.principal,
-            &inner.idempotency,
-            inner.principal_state_generation,
-            inner.deadline_unix_ms,
-            &inner.request_id
-        ),
-        (
-            &outer.principal,
-            &outer.idempotency,
-            outer.principal_state_generation,
-            outer.deadline_unix_ms,
-            &outer.request_id
-        )
-    );
-    assert_eq!((inner.if_match, inner.authority.is_none()), (None, true));
-    let b: NamespaceCreateRequest = prost::Message::decode(inner.body.as_slice()).unwrap();
-    assert_eq!(
-        b,
-        NamespaceCreateRequest {
-            name: "photos".into()
+        self.sent.borrow_mut().push(inner.clone());
+        match &self.answer {
+            Some(a) => Forwarded::Answered(a.clone()),
+            None => Forwarded::Unknown,
         }
-    );
-}
-
-#[test]
-fn s36b_deny_a_tenant_home_caller_forwards_nothing() {
-    // SEAM-14 INV-AUZ-17: a tenant-home principal, homed in the path's tenant or another, is refused by the pre-check
-    for home in [TENANT, OTHER_TENANT] {
-        let f = Fwd::created();
-        let r = create(&request(&home, r#"{"name":"photos"}"#), &f);
-        assert_eq!(detail_code(&r), "AUZ_DENIED");
-        assert_eq!(r.status, 403);
-        assert!(f.seen.borrow().is_empty());
     }
 }
 
-#[test]
-fn s36b_deny_a_body_naming_a_tenant_or_outside_the_shape_forwards_nothing() {
-    let same = tenant_text(TENANT);
-    let other = tenant_text(OTHER_TENANT);
-    let ns = NamespaceId::from_bytes(NAMESPACE).unwrap().to_string();
-    let bodies = [
-        // SEAM-14 INV-AUZ-15: the tenant comes from the path only, whether the body's equals it or not
-        format!(r#"{{"name":"photos","tenant_id":"{same}"}}"#),
-        format!(r#"{{"name":"photos","tenant_id":"{other}"}}"#),
-        format!(r#"{{"name":"photos","tenant":"{same}"}}"#),
-        format!(r#"{{"name":"photos","tenant":"{other}"}}"#),
-        // SEAM-02 INV-DM-03: no client-chosen namespace ID
-        format!(r#"{{"name":"photos","namespace_id":"{ns}"}}"#),
-        r#"{"name":"photos","extra":1}"#.to_owned(),
-        r#"{}"#.to_owned(),
-        r#"[]"#.to_owned(),
-        r#"not json"#.to_owned(),
-        r#"{"name":7}"#.to_owned(),
-    ];
-    for body in &bodies {
-        let f = Fwd::created();
-        let r = create(&request(&[], body), &f);
-        assert_eq!(detail_code(&r), "MGT_FIELD_INVALID", "{body}");
-        assert!(f.seen.borrow().is_empty(), "{body}");
+fn answering(answer: DispatchResponse) -> Fwd {
+    Fwd {
+        sent: RefCell::new(vec![]),
+        answer: Some(answer),
     }
 }
 
+fn ok(body: &str) -> Fwd {
+    answering(DispatchResponse {
+        status: 200,
+        body: body.as_bytes().to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    })
+}
+
+/// Storage's answer to the home root asking for a namespace its tenant does not own: the concealed not-found as
+/// storage renders it (`dispatch::problem_response`, the one renderer).
+fn missing() -> Fwd {
+    answering(dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, &[0x41; 16]).unwrap())
+}
+
+fn shown(r: &DispatchResponse) -> (u32, Vec<u8>, Option<u64>, Vec<u8>) {
+    (
+        r.status,
+        r.body.clone(),
+        r.etag_revision,
+        r.audit_ref.clone(),
+    )
+}
+
+/// ALLOW (tenancy): the home tenant's caller is forwarded once for the list and for the get (the inner operation, the
+/// chain, fields 4 and 14 as sent, no field 3, no path parameter), and CP-019's 200 passes through as it is.
 #[test]
-fn s36b_deny_a_bad_name_forwards_nothing() {
-    // SEAM-02 INV-DM-04: the TenantName rule, never folded
-    for body in [
-        r#"{"name":"Photos"}"#,
-        r#"{"name":""}"#,
-        r#"{"name":"-photos"}"#,
-        r#"{"name":"photos-"}"#,
-        r#"{"name":"pho_tos"}"#,
-        r#"{"name":"pho.tos"}"#,
-        r#"{"name":"xn--photos"}"#,
-        r#"{"name":"1234"}"#,
+fn s419_t1d_the_home_callers_namespace_read_is_forwarded_and_its_200_passes_through() {
+    for (op, inner) in [(LIST_OPERATION, INNER_LIST), (GET_OPERATION, INNER_GET)] {
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let req = request(op, Some(TENANT), TENANT);
+        let r = read(&req, &fwd);
+        assert_eq!((r.status, r.etag_revision), (200, None), "{op}");
+        assert_eq!(r.body, fwd.answer.as_ref().unwrap().body);
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, inner);
+        assert_eq!(sent[0].target_chain, req.target_chain);
+        assert_eq!(sent[0].principal, req.principal);
+        assert_eq!(sent[0].principal_state_generation, 7);
+        assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        assert!(sent[0].body.is_empty() && sent[0].path_params.is_empty());
+    }
+}
+
+/// DENY (tenancy; nv-stx7's conditions 1 and 5; nv-stx5's (a)): B's list and get on A's tenant answer exactly (status,
+/// body, ETag and audit reference) what the home caller gets for a namespace its tenant does not own; a system
+/// principal gets the system deny on both, never a 404. Nothing is forwarded.
+#[test]
+fn s419_t1d_another_tenants_caller_is_exactly_missing_and_a_system_caller_denied() {
+    let want = shown(&read(
+        &request(GET_OPERATION, Some(TENANT), TENANT),
+        &missing(),
+    ));
+    assert_eq!(want.0, 404);
+    let deny = shown(&refuse(auz::AUZ_DENIED, &[0x41; 16]));
+    assert_eq!(deny.0, 403);
+    for (req, expect) in [
+        (request(GET_OPERATION, Some(OTHER), TENANT), &want),
+        (request(LIST_OPERATION, Some(OTHER), TENANT), &want),
+        (request(GET_OPERATION, None, TENANT), &deny),
+        (request(LIST_OPERATION, None, TENANT), &deny),
     ] {
-        let f = Fwd::created();
-        let r = create(&request(&[], body), &f);
-        assert_eq!(detail_code(&r), "MGT_FIELD_INVALID", "{body}");
-        assert!(f.seen.borrow().is_empty(), "{body}");
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let r = read(&req, &fwd);
+        assert_eq!(&shown(&r), expect, "{}", req.operation);
+        assert_ne!(r.status, 200);
+        assert!(fwd.sent.borrow().is_empty(), "nothing forwarded");
     }
-    // PRESERVE: a 63-byte name at the rule's edge is forwarded
-    let edge = "a".repeat(63);
-    let f = Fwd::created();
-    let r = create(&request(&[], &format!(r#"{{"name":"{edge}"}}"#)), &f);
-    assert_eq!(f.seen.borrow().len(), 1);
-    assert_eq!(r.status, 201);
 }
 
+/// DENY: a path parameter, a body, an If-Match, a get with the list's chain, a list with the get's chain, a namespace
+/// entry of another kind and field 14 of 0 are malformed (400); any query is 422; an unanswered forward is 503, never
+/// an empty 200. Nothing refused is forwarded.
 #[test]
-fn s36b_deny_another_chain_or_missing_caller_fields_is_malformed_with_nothing_forwarded() {
-    let mut bad = Vec::new();
-    // the System chain (the tenant create's), a namespace chain, two scopes, none, a zero or short tenant
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain[0].kind = ScopeKind::System as i32;
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain[0].kind = ScopeKind::Namespace as i32;
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain.push(ScopeRef {
-        kind: ScopeKind::Namespace as i32,
-        id: NAMESPACE.to_vec(),
-    });
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain.clear();
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain[0].id = vec![0; 16];
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.target_chain[0].id = vec![0x61; 15];
-    bad.push(r);
-    // the agent's fields: no authority, no principal, no key, no state generation
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.authority = None;
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.principal = None;
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
-    r.idempotency = None;
-    bad.push(r);
-    let mut r = request(&[], r#"{"name":"photos"}"#);
+fn s419_t1d_a_namespace_read_of_another_shape_forwards_nothing() {
+    let get = || request(GET_OPERATION, Some(TENANT), TENANT);
+    let list = || request(LIST_OPERATION, Some(TENANT), TENANT);
+    let mut cases = Vec::new();
+    let mut r = get();
+    r.path_params = vec![dispatch::PathParam {
+        name: "namespace_id".into(),
+        value: "ns_x".into(),
+    }];
+    cases.push((r, 400));
+    let mut r = list();
+    r.body = b"{}".to_vec();
+    cases.push((r, 400));
+    let mut r = get();
+    r.if_match = Some(1);
+    cases.push((r, 400));
+    let mut r = get();
+    r.target_chain.truncate(1);
+    cases.push((r, 400));
+    let mut r = list();
+    r.target_chain.push(sref(ScopeKind::Namespace, NS));
+    cases.push((r, 400));
+    let mut r = get();
+    r.target_chain[1].kind = ScopeKind::Bucket as i32;
+    cases.push((r, 400));
+    let mut r = list();
     r.principal_state_generation = 0;
-    bad.push(r);
-    for (i, r) in bad.iter().enumerate() {
-        let f = Fwd::created();
-        assert_eq!(detail_code(&create(r, &f)), "ERR_MALFORMED_MESSAGE", "{i}");
-        assert!(f.seen.borrow().is_empty(), "{i}");
+    cases.push((r, 400));
+    let mut r = list();
+    r.query = vec![dispatch::PathParam {
+        name: "page_size".into(),
+        value: "1".into(),
+    }];
+    cases.push((r, 422));
+    for (i, (req, status)) in cases.iter().enumerate() {
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let r = read(req, &fwd);
+        assert_eq!(r.status, *status, "case {i}");
+        assert!(fwd.sent.borrow().is_empty(), "case {i}: nothing forwarded");
+    }
+    for op in [LIST_OPERATION, GET_OPERATION] {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: None,
+        };
+        let r = read(&request(op, Some(TENANT), TENANT), &fwd);
+        assert_eq!(r.status, 503, "{op}");
     }
 }
 
+/// The agent's and storage's names are CP-023's: the registry's operations and storage's inner operations.
 #[test]
-fn s36b_deny_a_201_without_the_system_t2_reference_or_off_the_tenant_is_outcome_unknown() {
-    for (body, audit) in [
-        // no T2 reference
-        (ownership(&NAMESPACE, &TENANT), Vec::new()),
-        // another tenant's namespace
-        (ownership(&NAMESPACE, &OTHER_TENANT), t2()),
-        // no valid namespace
-        (ownership(&[0; 16], &TENANT), t2()),
-        (ownership(&NAMESPACE[..15], &TENANT), t2()),
-        // no body at all
-        (Vec::new(), t2()),
+fn s419_t1d_the_operation_names_are_the_registrys() {
+    for (op, path) in [
+        (LIST_OPERATION, "/v1/tenants/{tenant_id}/namespaces"),
+        (GET_OPERATION, "/v1/namespaces/{namespace_id}"),
     ] {
-        let r = create(
-            &request(&[], r#"{"name":"photos"}"#),
-            &Fwd::new(201, body, audit),
-        );
-        assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+        let row = nv_stx_mgmt_api::route::ROUTES
+            .iter()
+            .find(|r| r.operation.0 == op)
+            .expect("a registry row");
+        assert_eq!(row.path_template, path);
     }
-    // a 201 with no revision is outcome unknown too
-    let mut f = Fwd::created();
-    f.answer.etag_revision = None;
-    let r = create(&request(&[], r#"{"name":"photos"}"#), &f);
-    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
-    // an unanswered forward is outcome unknown; one never sent is the dependency's 503
-    struct Lost(Forwarded);
-    impl MetadataForward for Lost {
-        fn forward(&self, _: &DispatchRequest) -> Forwarded {
-            match self.0 {
-                Forwarded::NotSent => Forwarded::NotSent,
-                _ => Forwarded::Unknown,
-            }
-        }
-    }
-    let r = create(
-        &request(&[], r#"{"name":"photos"}"#),
-        &Lost(Forwarded::Unknown),
-    );
-    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
-    let r = create(
-        &request(&[], r#"{"name":"photos"}"#),
-        &Lost(Forwarded::NotSent),
-    );
-    assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(INNER_LIST, "metadata.tenant_namespaces.list");
+    assert_eq!(INNER_GET, "metadata.namespaces.get");
 }
 
+/// (S4.19 T1 slice 6) The read `op` by a caller homed in `home` (`None`: a system principal) on the
+/// `[System(cluster)]` chain, naming `param` (the list's `tenant_id` or the get's `namespace_id`) as `value`.
+fn system_request(
+    op: &str,
+    home: Option<[u8; 16]>,
+    param: Option<(&str, &str)>,
+) -> DispatchRequest {
+    let mut r = request(op, home, TENANT);
+    r.target_chain = vec![sref(ScopeKind::System, CLUSTER)];
+    r.path_params = param
+        .map(|(name, value)| {
+            vec![dispatch::PathParam {
+                name: name.into(),
+                value: value.into(),
+            }]
+        })
+        .unwrap_or_default();
+    r
+}
+
+/// ALLOW (S4.19 T1 slice 6; SEAM-14 §3.22): a system caller's list (with `tenant_id`) and get (with `namespace_id`) on
+/// the `[System]` chain are forwarded once as the inner system reads (the chain, fields 4 and 14 and the path
+/// parameter as sent, no field 3), and CP-019's answers pass through as they are: the 200, the plain 404 of a missing
+/// namespace (never concealed), the list's `MD_BOUND_EXCEEDED` and the 503 of no catalog.
 #[test]
-fn s36b_cp019s_refusals_pass_through() {
-    // an unknown tenant is CP-019's concealed not-found; a name the tenant holds its 409; a denied caller its 403
-    for (code, name, status) in [
-        (err::ERR_CONCEALED_NOT_FOUND, None, 404),
+fn s419_t1f_a_system_callers_namespace_read_is_forwarded_as_the_system_read() {
+    for (op, inner, param) in [
         (
-            nv_stx_errors::md::MD_NAMESPACE_NAME_TAKEN,
-            Some("MD_NAMESPACE_NAME_TAKEN"),
-            409,
+            LIST_OPERATION,
+            INNER_SYSTEM_LIST,
+            (PARAM_TENANT_ID, "tn_any"),
         ),
-        (auz::AUZ_DENIED, Some("AUZ_DENIED"), 403),
+        (
+            GET_OPERATION,
+            INNER_SYSTEM_GET,
+            (PARAM_NAMESPACE_ID, "ns_any"),
+        ),
     ] {
-        let mut f = Fwd::new(409, Vec::new(), Vec::new());
-        f.answer = dispatch::problem_response(code, &RID).unwrap();
-        let want = f.answer.clone();
-        let r = create(&request(&[], r#"{"name":"photos"}"#), &f);
-        assert_eq!(r.status, status);
-        assert_eq!(r, want, "passed through as CP-019 answered");
-        if let Some(name) = name {
-            assert_eq!(detail_code(&r), name);
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let req = system_request(op, None, Some(param));
+        let r = read(&req, &fwd);
+        assert_eq!((r.status, r.etag_revision), (200, None), "{op}");
+        assert_eq!(r.body, fwd.answer.as_ref().unwrap().body);
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, inner);
+        assert_eq!(sent[0].target_chain, req.target_chain);
+        assert_eq!(sent[0].principal, req.principal);
+        assert_eq!(sent[0].path_params, req.path_params);
+        assert_eq!(sent[0].principal_state_generation, 7);
+        assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        for code in [
+            auz::AUZ_NOT_FOUND,
+            nv_stx_errors::md::MD_BOUND_EXCEEDED,
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        ] {
+            let refused = answering(dispatch::problem_response(code, &[0x41; 16]).unwrap());
+            let r = read(&req, &refused);
+            assert_eq!(
+                shown(&r),
+                shown(refused.answer.as_ref().unwrap()),
+                "{op} {code}"
+            );
         }
     }
+}
+
+/// DENY (S4.19 T1 slice 6): on the `[System]` chain a tenant principal (the tenant root included) is the system deny;
+/// a list without `tenant_id` or with `namespace_id`, a get without `namespace_id` or with `tenant_id`, two
+/// parameters, a body, an If-Match, field 14 of 0 and a chain naming another cluster than the session's authority are
+/// malformed; a query is 422. Nothing is forwarded. PRESERVE: the tenant path is unchanged (a system principal on a
+/// tenant chain is still the system deny, a tenant caller of another tenant the concealed 404: tested above).
+#[test]
+fn s419_t1f_a_system_namespace_read_of_another_caller_or_shape_forwards_nothing() {
+    let deny = shown(&refuse(auz::AUZ_DENIED, &[0x41; 16]));
+    let list_p = Some((PARAM_TENANT_ID, "tn_x"));
+    let get_p = Some((PARAM_NAMESPACE_ID, "ns_x"));
+    let mut cases: Vec<(DispatchRequest, u32)> = vec![
+        (system_request(LIST_OPERATION, Some(TENANT), list_p), 403),
+        (system_request(GET_OPERATION, Some(TENANT), get_p), 403),
+        (system_request(LIST_OPERATION, None, None), 400),
+        (system_request(GET_OPERATION, None, None), 400),
+        (system_request(LIST_OPERATION, None, get_p), 400),
+        (system_request(GET_OPERATION, None, list_p), 400),
+    ];
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.path_params.push(dispatch::PathParam {
+        name: PARAM_TENANT_ID.into(),
+        value: "tn_x".into(),
+    });
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.body = b"{}".to_vec();
+    cases.push((r, 400));
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.if_match = Some(1);
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.principal_state_generation = 0;
+    cases.push((r, 400));
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.target_chain[0].id = vec![0x0d; 16];
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.query = vec![dispatch::PathParam {
+        name: "page_size".into(),
+        value: "1".into(),
+    }];
+    cases.push((r, 422));
+    for (i, (req, status)) in cases.iter().enumerate() {
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let r = read(req, &fwd);
+        assert_eq!(r.status, *status, "case {i}");
+        if *status == 403 {
+            assert_eq!(shown(&r), deny, "case {i}");
+        }
+        assert!(fwd.sent.borrow().is_empty(), "case {i}: nothing forwarded");
+    }
+    assert_eq!(INNER_SYSTEM_LIST, "metadata.system_tenant_namespaces.list");
+    assert_eq!(INNER_SYSTEM_GET, "metadata.system_namespaces.get");
 }

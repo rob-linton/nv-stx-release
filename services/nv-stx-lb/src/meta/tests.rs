@@ -1797,3 +1797,154 @@ fn d503_a_lost_meta_call_is_retried_at_most_once_and_only_on_another_node() {
         assert_eq!([ns1, ns2].map(|n| n.load(Ordering::SeqCst)), [1, 0]);
     });
 }
+
+// ---- S4.21 5b-2b: OwnMeterProducer (method 15) on a real session ----------------------------------------------------
+
+/// An unscoped header (the infrastructure read's).
+#[cfg(feature = "provider-cp-021")]
+fn infra(request_last: u8) -> InfraHeader {
+    let mut id = [0x46; 16];
+    id[15] = request_last;
+    InfraHeader {
+        request_id: TypedId::from_bytes(id).expect("id"),
+        deadline: Deadline::after(std::time::Instant::now(), std::time::Duration::from_secs(5)),
+        trace: [0xAA; 32],
+        config_generation: NonZeroU64::new(7).expect("generation"),
+    }
+}
+
+/// The OK `ResponseEnvelope` answering method 15 with `a`, encoded by SEAM-03's encoder and nv-stx-rpc's prost mirror.
+#[cfg(feature = "provider-cp-021")]
+fn own_answer_envelope(a: &OwnMeterProducerAnswer) -> &'static [u8] {
+    use prost::Message as _;
+    let e = proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(proto::response_envelope::Body::OwnMeterProducerAnswer(
+            wire::encode_own_meter_producer_answer(a),
+        )),
+    };
+    Box::leak(e.encode_to_vec().into_boxed_slice())
+}
+
+/// The calls of one case: the client's `own_meter_producer`, then the asker's source (`MetaSource`) over the same
+/// client, on a session whose lb offers bit 14 and whose storage offers it when `storage_meter`; with what the
+/// acceptor saw.
+#[cfg(feature = "provider-cp-021")]
+#[allow(clippy::type_complexity)]
+fn own_producer_calls(
+    tag: &str,
+    storage_meter: bool,
+    answers: Vec<Answer>,
+) -> (
+    (
+        Result<OwnMeterProducerAnswer, MetaError>,
+        Result<OwnMeterProducerAnswer, crate::pipeline::metering::own::AskError>,
+    ),
+    Report,
+) {
+    use crate::pipeline::metering::own::{MetaSource, ProducerSource as _};
+    let (mut c, storage) = case(tag);
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut s = Script::meta(&storage, answers);
+    s.meter_checkpoint = storage_meter;
+    let (got, _, r) = with_streams(&c, storage, s, async |client| {
+        let m = MetaClient::new(client);
+        let direct = m.own_meter_producer(&infra(1)).await;
+        let source = MetaSource {
+            meta: m.clone(),
+            config_generation: NonZeroU64::new(7).expect("generation"),
+        };
+        (direct, source.ask().await)
+    });
+    (got, r)
+}
+
+/// ALLOW (S4.21 5b-2b): with bit 14 negotiated, method 15 goes out with no `EnvelopeScope` (the acceptor's own
+/// `validate_meta_envelope`, whose unscoped rule refuses a present scope, passes it), an empty body and bit 14 declared
+/// required; storage's answer decodes to the producer, through the client and through the asker's source alike.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn s421_own_meter_producer_goes_out_unscoped_on_bit_14_and_decodes() {
+    let a = OwnMeterProducerAnswer {
+        producer_id: nv_stx_types::id::ProducerId::from_bytes([0x5E; 16]).expect("id"),
+        producer_index: 3,
+        assignment_generation: NonZeroU64::new(2).expect("generation"),
+    };
+    let e = own_answer_envelope(&a);
+    let ((direct, asked), r) = own_producer_calls(
+        "m-own-ok",
+        true,
+        vec![Answer::Envelope(e), Answer::Envelope(e)],
+    );
+    assert_eq!(direct, Ok(a));
+    assert_eq!(asked, Ok(a));
+    assert_eq!(r.meta.len(), 2);
+    for seen in &r.meta {
+        use prost::Message as _;
+        assert_eq!(seen.method, 15);
+        assert_eq!(seen.refused, None, "the acceptor's validate_meta_envelope");
+        let env = proto::Envelope::decode(seen.envelope.as_slice()).expect("an Envelope");
+        assert!(env.scope.is_none(), "no EnvelopeScope");
+        assert!(
+            seen.required
+                .is_some_and(|q| q.contains(Feature::META_METER_CHECKPOINT)),
+            "bit 14 declared required"
+        );
+        assert_eq!(seen.config_generation, 7);
+    }
+}
+
+/// DENY (S4.21 5b-2b): storage did not offer bit 14, so method 15 is refused here and never sent; the asker's source
+/// reads it as "not available on this session" (asked again at the backoff cap).
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn s421_own_meter_producer_without_bit_14_is_never_sent() {
+    use crate::pipeline::metering::own::AskError;
+    let ((direct, asked), r) = own_producer_calls("m-own-nobit14", false, Vec::new());
+    assert_eq!(
+        direct,
+        Err(MetaError::Refused {
+            status: RpcStatus::RequiredFeatureUnknown,
+            rule: OWN_PRODUCER_UNNEGOTIATED,
+        })
+    );
+    assert!(matches!(asked, Err(AskError::Unavailable(_))), "{asked:?}");
+    assert!(r.meta.is_empty(), "nothing reached storage");
+}
+
+/// (S4.21 5b-2b) Storage's refusals reach the asker classified: `ERR_FEATURE_DISABLED` (a storage without the
+/// producer registry, the bed's) is "not available on this session", `BIL_EVIDENCE_REJECTED` (not assigned yet) is
+/// asked again, and the client hands back the peer's code unchanged.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn s421_own_meter_producer_refusals_are_classified() {
+    use crate::pipeline::metering::own::AskError;
+    let ((direct, asked), _) = own_producer_calls(
+        "m-own-disabled",
+        true,
+        vec![
+            Answer::Code(err::ERR_FEATURE_DISABLED),
+            Answer::Code(err::ERR_FEATURE_DISABLED),
+        ],
+    );
+    assert!(
+        matches!(&direct, Err(MetaError::Peer { error, .. }) if error.code == err::ERR_FEATURE_DISABLED),
+        "{direct:?}"
+    );
+    assert!(matches!(asked, Err(AskError::Unavailable(_))), "{asked:?}");
+    let ((direct, asked), _) = own_producer_calls(
+        "m-own-rejected",
+        true,
+        vec![
+            Answer::Code(nv_stx_errors::bil::BIL_EVIDENCE_REJECTED),
+            Answer::Code(nv_stx_errors::bil::BIL_EVIDENCE_REJECTED),
+        ],
+    );
+    assert!(
+        matches!(&direct, Err(MetaError::Peer { error, .. }) if error.code == nv_stx_errors::bil::BIL_EVIDENCE_REJECTED),
+        "{direct:?}"
+    );
+    assert_eq!(asked, Err(AskError::NotAssigned));
+}

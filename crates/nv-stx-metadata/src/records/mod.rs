@@ -51,6 +51,8 @@ pub mod destination_grant;
 pub mod destination;
 // A namespace's backup policy, BackupRecord 0xB0 kind 0x01 (SEAM-24 §3.5.1; S4.18 B4; pilot schema 0x033F).
 pub mod backup_policy;
+// BackupRecord 0xB0 kinds 0x03 BackupState and 0x04 Checkpoint (SEAM-24 §3.3; S4.18 T2-1b; pilot 0x0341/0x0342).
+pub mod backup_state;
 // S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
 pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
@@ -87,6 +89,12 @@ pub mod bucket_limits;
 pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// S4.19 (WP-D3-19 task 3): BudgetGrant infrastructure 0x0A and GrantInstance 0x62 (pilot schemas 0x1505, 0x1506).
+pub mod budget_grant;
+// S4.19 T3 follow-up (SEAM-21 §3.8.3): the `limits.changed` outbox event data (`limits-changed.v1.proto`).
+pub mod limits_changed;
+// S4.19 T3 user grant: the one SEAM-21 §3.3 `scope_kind` code table every limits and quota key, body and event reads.
+pub mod scope_kind;
 // S4.19 metering-on follow-up: UsageDelta 0x64, one metered growth of an unlimited bucket (pilot schema 0x1507).
 pub mod usage_delta;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).

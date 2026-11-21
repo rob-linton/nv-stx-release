@@ -874,3 +874,9 @@ fn s36u_the_created_credential_resolves_through_its_namespaces_endpoint_only() {
     assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
     assert_eq!(format!("{foreign:?}"), format!("{invented:?}"));
 }
+
+// (S3.6 slice 3) The add-credential route's unit half, a child of this one so it shares the fixture. `#[cfg(test)]` on
+// the declaration itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
+#[cfg(test)]
+#[path = "principal_admin_tenant_user_credential_tests.rs"]
+mod credential;

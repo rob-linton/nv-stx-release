@@ -88,7 +88,14 @@
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
-//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
+//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes); `trust get` (S2.19
+//!   slice 13) is the same read, the declarative one: the policy and its generation;
+//! - `trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]` (S2.19
+//!   slice 13, [`declarative::trust`]): reads first, compares the canonical policy (each key by its proven
+//!   fingerprint), and prints `changed:false` with nothing sent when they are equal; else `PUT /v1/system/trust` of the
+//!   file's exact bytes under `If-Match` = the generation read and the caller's or a generated key, echoed. A stale
+//!   generation exits 6. `--dry-run` sends nothing after the read (the node has no trust validate route): the RFC 6902
+//!   diff and `"validated_by":"none"`;
 //! - `operations list` and `operations show <op_id> [--wait[=<seconds>]]` (S1.6 S6-R17; WP-D1-14): `GET
 //!   /v1/operations` and `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text. With `--wait` (only on
 //!   `operations show`; 300 s by default, 1..=3600) the read repeats with backoff until the state is terminal
@@ -109,9 +116,11 @@
 //!   with a console, `POST /v1/system/console-bindings` (node administrators only; SEAM-17 §3.17.2, SEAM-23 §3.5.1).
 //!   The body is checked by the node's own validator ([`nv_stx_mgmt_api::console::RegisterConsoleRequest::validate`])
 //!   before any connection, so a refused member (an `http://` URL, a missing or malformed anchor hash, a bad group
-//!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint) goes to stdout;
-//!   the console administrator approves only the request whose fingerprint matches the one read from the card
-//!   (CT-ID-17). Without `--idempotency-key` a key is generated, and a failure ends with its replay command;
+//!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint and
+//!   `request_nonce_sha256`, the SHA-256 of the attempt's request nonce) goes to stdout as the card wrote it; the
+//!   console administrator approves only the request whose fingerprint and nonce digest match the ones read from the
+//!   card (CT-ID-17; SEAM-23 §3.4.3, nv-stx3's ruling of 21 November 2026). Without `--idempotency-key` a key is
+//!   generated, and a failure ends with its replay command;
 //! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
 //!   task 2, [`login`]): the password from the file, the operator host's SSM helper (S2.19 slice 2), or, only with
 //!   `--password-prompt` (S2.19 D2), typed at a prompt on stdin with echo off when stdin is a terminal; `POST
@@ -183,7 +192,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
-mod declarative;
+pub(crate) mod declarative;
 pub(crate) mod idem;
 pub(crate) mod import_dir;
 pub(crate) mod upload;
@@ -236,8 +245,8 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BucketId, ConsoleBindingId, InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId,
-    PrincipalId, TenantId,
+    BackupPolicyId, BindingId, BucketId, ConsoleBindingId, IngressGroupId, InstallationId,
+    NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId, RoleBindingId, TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -297,10 +306,50 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
+     tenant show --tenant <tenant_id>   (--authority cluster)\n          \
+     tenant list   (--authority cluster)\n          \
+     namespace show --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     namespace list --tenant <tenant_id>   (--authority cluster)\n          \
+     bucket show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     bucket list --namespace <namespace_id>   (--authority cluster; the tenant is the caller's own)\n          \
+     user show --tenant <tenant_id> --user <principal_id>   (--authority cluster)\n          \
+     user list --tenant <tenant_id>   (--authority cluster)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
+     namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
+     namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     bucket plugin-bindings create --namespace <namespace_id> --bucket-id <bucket_id> --file <binding.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 8192; no If-Match: a create has no revision; key generated when absent)\n          \
+     bucket plugin-bindings show --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id>   (--authority cluster; the binding's desired and effective state at its generation)\n          \
+     bucket plugin-bindings enable --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> [--idempotency-key <key>]   (--authority cluster; no body; key generated when absent)\n          \
+     bucket plugin-bindings disable --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> [--teardown drain|cancel] [--idempotency-key <key>]   (--authority cluster; body {\"teardown\":…}, drain by default; key generated when absent)\n          \
+     bucket plugin-bindings config show --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id>   (--authority cluster; values, revision and schema_digest)\n          \
+     bucket plugin-bindings config set --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> --file <config.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 32768; <revision> is config show's revision, sent as \"r<revision>\"; key generated when absent)\n          \
+     system membership show   (--authority cluster; the cluster's storage members and the record's ETag)\n          \
+     system membership declare <node_id> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match 0 before the first declare; key generated when absent)\n          \
+     system membership drain <node_id> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     system membership remove <node_id> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     system role-bindings grant --principal <principal_id> --role system.super-admin|system.infrastructure-admin [--not-after <rfc3339>] [--idempotency-key <key>]   (--authority cluster; --not-after as 2026-12-31T00:00:00.000Z; key generated when absent)\n          \
+     system ingress-groups show <ingress_group_id>   (--authority cluster)\n          \
+     system ingress-groups frontend-config <ingress_group_id> --frontend <token>   (--authority cluster; the frontend's rendered HAProxy configuration)\n          \
+     system ingress-groups apply <ingress_group_id> --file <group.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 creates only; key generated when absent)\n          \
+     tenant limits show --tenant <tenant_id>   (--authority cluster; the ETag and the body's etag are \"r<n>\": n is the revision `tenant limits set` takes)\n          \
+     tenant limits set --tenant <tenant_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, a super administrator; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     namespace limits show --namespace <namespace_id>   (--authority cluster; the ETag and the body's etag are \"r<n>\": n is the revision `namespace limits set` takes)\n          \
+     namespace limits set --namespace <namespace_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; --if-match n of show's etag \"r<n>\", configured_generation + 1, 1 before any document; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     user limits show --tenant <tenant_id> --user <principal_id>   (--authority cluster; no ETag: each namespace's grant_generation)\n          \
+     user limits set --tenant <tenant_id> --user <principal_id> --file <limits.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster, the tenant root; --if-match is every changing entry's grant_generation + 1, 1 for no grant yet; the file's exact bytes, at most 16384; key generated when absent)\n          \
+     system time-policy show   (--authority cluster; the cluster's trusted-time policy, its ETag \"r<generation>\")\n          \
+     system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 16384; --if-match 0 expects no policy, n the generation `time-policy show` answered; key generated when absent)\n          \
+     bucket integrity show --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster; its ETag \"r<bucket_policy_generation>\")\n          \
+     bucket integrity set --namespace <namespace_id> --bucket-id <bucket_id> --file <integrity.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; --if-match the revision `bucket integrity show` answered; key generated when absent)\n          \
+     namespace backup-policies create --namespace <namespace_id> --file <policy.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
+     namespace backup-policies show --namespace <namespace_id> <policy_id>   (--authority cluster)\n          \
+     namespace backup-policies verify --namespace <namespace_id> <policy_id> --seq <n> --trust-anchor <spki_base64>   (--authority cluster; non-mutating, no key; the anchor is the 124-character base64 DER SubjectPublicKeyInfo of a P-256 public key; exits 0 only when the answer says \"verified\": true, 14 (integrity failure) when it does not, and the usual HTTP and transport codes otherwise)\n          \
      trust show\n          \
+     trust get\n          \
+     trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]   (reads first, writes only a change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none: the node has no trust validate route)\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
@@ -320,7 +369,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
      upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
-     upgrades show <upgrade_id>\n          \
+     upgrades show <upgrade_id> [--wait] [--wait-timeout-s <s>]   (--wait polls every 2 s until completed, cancelled, reverted or failed, 1..=3600 s, default 600; a timeout exits 17)\n          \
+     upgrades list   (a reserved row (stage M1): the node answers 501, exit 9)\n          \
+     service-upgrades list   (a reserved row (stage D1): the node answers 501, exit 9)\n          \
+     service-upgrades show <upgrade_id>\n          \
+     service-upgrades cancel <upgrade_id> [--idempotency-key <key>]   (a reserved row (stage D1): the node answers 501, exit 9; key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>] [--groups <g>[,<g>]...] [--idempotency-key <key>]   (key generated when absent)\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
@@ -328,15 +381,23 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
      console devices desired-state get <node_id>   (--authority console; stderr names the ETag \"r<revision>\")\n          \
      console devices desired-state put <node_id> --if-match <rev> --file <json>   (--authority console; the file replaces the whole desired state; a stale revision is 412)\n          \
+     console devices desired-state apply <node_id> --file <json> [--dry-run] [--idempotency-key <key>]   (--authority console; reads first, writes only a change under If-Match = the revision read; --dry-run: the RFC 6902 diff, no write, validated_by none)\n          \
      console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
      console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
-     console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
+     console authorizations approve <user_code> --fingerprint nvfp1:... --request-nonce-sha256 <64 hex> [--actions <a,b>] [--reason <text>]   (--authority console; both from the card's console register answer)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      console trust show   (--authority console)\n          \
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
+     console authorizations show <authorization_id>   (--authority console; one device authorization by its dz_ ID)\n          \
+     console me show   (--authority console; the administrator the token belongs to)\n          \
+     console me login-credentials set --current-password-file <path> --new-password-file <path>   (--authority console; each a 0600 file you own; the console then ends every session of this administrator)\n          \
+     console audit lookup <request_id>   (--authority console; whether the console's audit holds a record of that request)\n          \
+     console metrics   (--authority console; console.admin only; the Prometheus text, byte for byte)\n          \
+     console profile list   (--authority console)\n          \
+     console packages uploads delete <upload_id>   (--authority console; aborts the caller's own open upload)\n          \
      login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node, console or cluster authority)\n          \
@@ -451,10 +512,104 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("tenant show", "tenants.get"),
+    ("tenant list", "tenants.list"),
+    ("namespace show", "namespaces.get"),
+    ("namespace list", "tenants.namespaces.list"),
+    ("bucket show", "namespaces.buckets.get"),
+    ("bucket list", "namespaces.buckets.list"),
+    ("user show", "tenants.users.get"),
+    ("user list", "tenants.users.list"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     ("metrics", "namespaces.observability.metrics.get"),
+    (
+        "namespace security-profile set",
+        "namespaces.security_profile.update",
+    ),
+    (
+        "namespace role-bindings grant",
+        "namespaces.role_bindings.create",
+    ),
+    (
+        "namespace role-bindings revoke",
+        "namespaces.role_bindings.revoke",
+    ),
+    (
+        "bucket plugin-bindings create",
+        "namespaces.buckets.plugin_bindings.create",
+    ),
+    (
+        "bucket plugin-bindings show",
+        "namespaces.buckets.plugin_bindings.get",
+    ),
+    (
+        "bucket plugin-bindings enable",
+        "namespaces.buckets.plugin_bindings.enable",
+    ),
+    (
+        "bucket plugin-bindings disable",
+        "namespaces.buckets.plugin_bindings.disable",
+    ),
+    (
+        "bucket plugin-bindings config show",
+        "namespaces.buckets.plugin_bindings.config.get",
+    ),
+    (
+        "bucket plugin-bindings config set",
+        "namespaces.buckets.plugin_bindings.config.update",
+    ),
+    // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups
+    ("system membership show", "system.membership.get"),
+    (
+        "system membership declare",
+        "system.membership.members.declare",
+    ),
+    ("system membership drain", "system.membership.members.drain"),
+    (
+        "system membership remove",
+        "system.membership.members.remove",
+    ),
+    ("system role-bindings grant", "system.role_bindings.create"),
+    ("system ingress-groups show", "system.ingress_groups.get"),
+    (
+        "system ingress-groups frontend-config",
+        "system.ingress_groups.frontend_config",
+    ),
+    (
+        "system ingress-groups apply",
+        "system.ingress_groups.update",
+    ),
+    ("tenant limits show", "tenants.limits.get"),
+    ("tenant limits set", "tenants.limits.update"),
+    ("namespace limits show", "namespaces.limits.get"),
+    ("namespace limits set", "namespaces.limits.update"),
+    ("user limits show", "tenants.users.limits.get"),
+    ("user limits set", "tenants.users.limits.update"),
+    ("system time-policy show", "system.time_policy.get"),
+    ("system time-policy set", "system.time_policy.update"),
+    ("bucket integrity show", "namespaces.buckets.integrity.get"),
+    (
+        "bucket integrity set",
+        "namespaces.buckets.integrity.update",
+    ),
+    (
+        "namespace backup-policies create",
+        "namespaces.backup_policies.create",
+    ),
+    (
+        "namespace backup-policies show",
+        "namespaces.backup_policies.get",
+    ),
+    (
+        "namespace backup-policies verify",
+        "namespaces.backup_policies.verify",
+    ),
     ("trust show", "system.trust.get"),
+    // S2.19 slice 13: the declarative read, and the apply that reads first and writes only a change
+    ("trust get", "system.trust.get"),
+    ("trust apply", "system.trust.get"),
+    ("trust apply", "system.trust.update"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
     ("operations show", "operations.get"),
@@ -511,6 +666,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("upgrades plan", "system.upgrades.create"),
     ("upgrades start", "system.upgrades.start"),
     ("upgrades show", "system.upgrades.get"),
+    ("upgrades list", "system.upgrades.list"),
+    ("service-upgrades list", "system.service_upgrades.list"),
+    ("service-upgrades show", "system.service_upgrades.get"),
+    ("service-upgrades cancel", "system.service_upgrades.cancel"),
     ("console bindings show", "system.console_bindings.get"),
     ("console register", "system.console_bindings.create"),
     ("login", "auth.sessions.create"),
@@ -523,6 +682,18 @@ pub(crate) const EXIT_USAGE: u8 = 2;
 pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
+/// Exit 14: integrity failure (`cli-exit-codes.v1.toml`); `namespace backup-policies verify`'s answer when the
+/// checkpoint did not verify.
+pub(crate) const EXIT_INTEGRITY: u8 = 14;
+
+/// `namespace backup-policies verify`'s 2xx answer passed only if it holds `"verified": true` (fail closed: false,
+/// absent, not a bool or not JSON is a failed verification).
+fn verify_passed(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("verified").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
 /// Connect, read and write deadline.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The response byte cap: a 1 MiB body (the support bundle's bound, G2-R5) plus its head.
@@ -652,8 +823,23 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `upgrades show <upgrade_id>` (S2.3 G9): `GET /v1/system/upgrades/{upgrade_id}`.
+    /// `upgrades show <upgrade_id> [--wait [--wait-timeout-s <s>]]` (S2.3 G9; --wait S2.19 slice 10b): `GET
+    /// /v1/system/upgrades/{upgrade_id}`; with --wait, [`wait_core_upgrade`].
     CoreUpgradeShow(String),
+    /// `upgrades list` (S2.19 slice 10): `GET /v1/system/upgrades`, a reserved row (stage M1) the node answers 501.
+    CoreUpgradeList,
+    /// `service-upgrades list` (S2.19 slice 10): `GET /v1/system/service-upgrades`, a reserved row (stage D1).
+    ServiceUpgradeList,
+    /// `service-upgrades show <upgrade_id>` (S2.19 slice 10): `GET /v1/system/service-upgrades/{upgrade_id}`.
+    ServiceUpgradeShow(String),
+    /// `service-upgrades cancel <upgrade_id> [--idempotency-key <key>]` (S2.19 slice 10): `POST
+    /// /v1/system/service-upgrades/{upgrade_id}/cancel`, no body; a reserved row (stage D1) the node answers 501.
+    ServiceUpgradeCancel {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `console register --url … --ca-sha256 … [--spki-sha256 …] [--groups …] [--idempotency-key <key>]` (WP-D1-16
@@ -757,6 +943,287 @@ pub(crate) enum Command {
     NsMetrics {
         /// The canonical `ns_…` text.
         namespace: String,
+    },
+    /// `namespace security-profile set --namespace <ns_…> --file <profile.json> --if-match <revision>
+    /// [--idempotency-key <key>]` (S2.19 slice 11): `PATCH /v1/namespaces/{namespace_id}/security-profile` of the file's
+    /// exact bytes under `If-Match: "r<revision>"`, at cluster authority only (CP-023 judges the body).
+    NsSecurityProfileSet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The profile document, sent as it is.
+        file: PathBuf,
+        /// The profile's revision the caller read, sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace role-bindings grant --namespace <ns_…> --principal <pr_…> --role namespace.admin|namespace.key-admin
+    /// [--idempotency-key <key>]` (S2.19 slice 11): `POST /v1/namespaces/{namespace_id}/role-bindings` with
+    /// `{"principal_id", "role"}`, at cluster authority only.
+    NsRoleBindingGrant {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `pr_…` text of the subject.
+        principal: String,
+        /// One of [`NS_ROLES`].
+        role: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace role-bindings revoke --namespace <ns_…> <rb_…> [--idempotency-key <key>]` (S2.19 slice 11): `POST
+    /// /v1/namespaces/{namespace_id}/role-binding-revocations` with `{"role_binding_id"}`, at cluster authority only.
+    NsRoleBindingRevoke {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `rb_…` text.
+        binding: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings create --namespace <ns_…> --bucket-id <bk_…> --file <binding.json>
+    /// [--idempotency-key <key>]` (S2.19 slice 15): `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings`
+    /// of the file's exact bytes (a `PluginBindingCreate`), keyed and with no `If-Match` (the row's revision rule is
+    /// `create`: the agent answers a sent tag 412), at cluster authority only (CP-023, then CP-019, judge the body).
+    PluginBindingCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The `PluginBindingCreate` document, sent as it is.
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings show --namespace <ns_…> --bucket-id <bk_…> <bd_…>` (S2.19 slice 15): `GET
+    /// …/plugin-bindings/{plugin_binding_id}`, the binding's desired and effective state (ETag `"r<generation>"`), at
+    /// cluster authority only.
+    PluginBindingShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+    },
+    /// `bucket plugin-bindings enable --namespace <ns_…> --bucket-id <bk_…> <bd_…> [--idempotency-key <key>]` (S2.19
+    /// slice 15): `POST …/plugin-bindings/{plugin_binding_id}/enable` with no body and no `If-Match`, keyed, at cluster
+    /// authority only.
+    PluginBindingEnable {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings disable --namespace <ns_…> --bucket-id <bk_…> <bd_…> [--teardown drain|cancel]
+    /// [--idempotency-key <key>]` (S2.19 slice 15): `POST …/plugin-bindings/{plugin_binding_id}/disable` with the
+    /// `PluginBindingDisable` body `{"teardown": <word>}` (drain when absent), no `If-Match`, keyed, at cluster authority
+    /// only.
+    PluginBindingDisable {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// `drain` or `cancel`, the schema's two words.
+        teardown: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings config show --namespace <ns_…> --bucket-id <bk_…> <bd_…>` (S2.19 slice 15): `GET
+    /// …/plugin-bindings/{plugin_binding_id}/config`, the binding's values, revision and schema digest, at cluster
+    /// authority only.
+    PluginBindingConfigShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+    },
+    /// `bucket plugin-bindings config set --namespace <ns_…> --bucket-id <bk_…> <bd_…> --file <config.json> --if-match
+    /// <revision> [--idempotency-key <key>]` (S2.19 slice 15): `PATCH …/plugin-bindings/{plugin_binding_id}/config` of
+    /// the file's exact bytes (a `PluginBindingConfigPatch`) under `If-Match: "r<revision>"`, keyed, at cluster
+    /// authority only.
+    PluginBindingConfigSet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// The patch document, sent as it is.
+        file: PathBuf,
+        /// The config's revision the caller read (`config show`'s `revision`), sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system membership show` (S2.19 slice 13): `GET /v1/system/membership`, at cluster authority only.
+    MembershipShow,
+    /// `system membership declare <nd_…> --if-match <revision> [--idempotency-key <key>]` (S2.19 slice 13): `PUT
+    /// /v1/system/membership/members/{node_id}` with the body `{}` under `If-Match: "r<revision>"` (`"r0"` names no
+    /// record: the first declare creates it), at cluster authority only.
+    MembershipDeclare {
+        /// The canonical `nd_…` text.
+        node: String,
+        /// The membership record's revision the caller read, 0 before the record exists.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system membership drain <nd_…> --if-match <revision> [--idempotency-key <key>]` (S2.19 slice 13): `POST
+    /// /v1/system/membership/members/{node_id}/drain` with the body `{}` under `If-Match: "r<revision>"`, at cluster
+    /// authority only.
+    MembershipDrain {
+        /// The canonical `nd_…` text.
+        node: String,
+        /// The membership record's revision the caller read, at least 1.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system membership remove <nd_…> --if-match <revision> [--idempotency-key <key>]` (S2.19 slice 13): `DELETE
+    /// /v1/system/membership/members/{node_id}` with no body under `If-Match: "r<revision>"`, at cluster authority only.
+    MembershipRemove {
+        /// The canonical `nd_…` text.
+        node: String,
+        /// The membership record's revision the caller read, at least 1.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system role-bindings grant --principal <pr_…> --role system.super-admin|system.infrastructure-admin
+    /// [--not-after <rfc3339>] [--idempotency-key <key>]` (S2.19 slice 13): `POST /v1/system/role-bindings` with
+    /// `{"principal_id", "role"[, "not_after"]}`, at cluster authority only.
+    SystemRoleBindingGrant {
+        /// The canonical `pr_…` text of the subject.
+        principal: String,
+        /// One of [`SYSTEM_ROLES`].
+        role: &'static str,
+        /// The binding's expiry, SEAM-17 §3.4's RFC 3339 UTC form with milliseconds, already validated.
+        not_after: Option<String>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system ingress-groups show <ig_…>` (S2.19 slice 13): `GET /v1/system/ingress-groups/{ingress_group_id}`, at
+    /// cluster authority only.
+    IngressGroupShow {
+        /// The canonical `ig_…` text.
+        group: String,
+    },
+    /// `system ingress-groups frontend-config <ig_…> --frontend <token>` (S2.19 slice 13): `GET
+    /// /v1/system/ingress-groups/{ingress_group_id}/frontend-config?frontend=<token>`, at cluster authority only.
+    IngressGroupFrontendConfig {
+        /// The canonical `ig_…` text.
+        group: String,
+        /// A SEAM-12 Token, already validated ([`frontend_token`]).
+        frontend: String,
+    },
+    /// `system ingress-groups apply <ig_…> --file <group.json> --if-match <revision> [--idempotency-key <key>]` (S2.19
+    /// slice 13): `PUT /v1/system/ingress-groups/{ingress_group_id}` of the file's exact bytes under `If-Match:
+    /// "r<revision>"` (`"r0"` creates the group only if it is absent), at cluster authority only (CP-019 judges the
+    /// body).
+    IngressGroupApply {
+        /// The canonical `ig_…` text.
+        group: String,
+        /// The group document, sent as it is.
+        file: PathBuf,
+        /// The group record's revision the caller read, 0 to create.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `tenant limits set --tenant <tn_…>`, `namespace limits set --namespace <ns_…>` and `user limits set --tenant
+    /// <tn_…> --user <pr_…>`, each with `--file <limits.json> --if-match <revision> [--idempotency-key <key>]` (S2.19
+    /// slice 14): `PATCH` of the scope's `/limits` path (`tenants.limits.update`, `namespaces.limits.update`,
+    /// `tenants.users.limits.update`) of the file's exact bytes under `If-Match: "r<revision>"`, at cluster authority
+    /// only (CP-023 judges the caller, CP-019 the body).
+    LimitsSet {
+        /// Whose limits.
+        scope: LimitsScope,
+        /// The `LimitsPatch` (tenant, namespace) or `UserLimitsPatch` (user) document, sent as it is.
+        file: PathBuf,
+        /// The revision, sent as its ETag `"r<revision>"`: the configured generation + 1 (tenant, namespace; the
+        /// show's ETag), or every changing entry's grant generation + 1 (user); 1 names no document or grant yet.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system time-policy show` (S2.19 slice 16): `GET /v1/system/time-policy`, at cluster authority only. The answer's
+    /// ETag is `"r<generation>"`, the generation `system time-policy set --if-match` takes.
+    TimePolicyShow,
+    /// `system time-policy set --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S2.19 slice 16):
+    /// `PATCH /v1/system/time-policy` of the file's exact bytes under `If-Match: "r<generation>"` (`"r0"` expects no
+    /// policy, which the agent accepts on this row only), at cluster authority only (CP-023 and storage judge the body).
+    TimePolicySet {
+        /// The whole policy without `generation`, sent as it is.
+        file: PathBuf,
+        /// The policy's generation the caller read, or 0 for "no policy yet"; sent as `"r<generation>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket integrity show --namespace <ns_…> --bucket-id <bk_…>` (S2.19 slice 16): `GET
+    /// /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity`, at cluster authority only. The answer's `revision`
+    /// (its ETag `"r<revision>"`) is the bucket's policy generation, what `bucket integrity set --if-match` takes.
+    BucketIntegrityShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+    },
+    /// `bucket integrity set --namespace <ns_…> --bucket-id <bk_…> --file <integrity.json> --if-match <revision>
+    /// [--idempotency-key <key>]` (S2.19 slice 16): `PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity`
+    /// of the file's exact bytes under `If-Match: "r<revision>"`, at cluster authority only.
+    BucketIntegritySet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The `{"require_whole_sha256": <bool>}` document, sent as it is.
+        file: PathBuf,
+        /// The bucket's revision the caller read, sent as its ETag `"r<revision>"`.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backup-policies create --namespace <ns_…> --file <policy.json> [--idempotency-key <key>]` (S2.19 slice
+    /// 16): `POST /v1/namespaces/{namespace_id}/backup-policies` of the file's exact bytes, no `If-Match` (the row has
+    /// no revision rule), at cluster authority only (CP-005 and storage judge the body).
+    BackupPolicyCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The `BackupPolicyCreate` document, sent as it is.
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `namespace backup-policies show --namespace <ns_…> <bp_…>` (S2.19 slice 16): `GET
+    /// /v1/namespaces/{namespace_id}/backup-policies/{policy_id}`, at cluster authority only.
+    BackupPolicyShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+    },
+    /// `namespace backup-policies verify --namespace <ns_…> <bp_…> --seq <n> --trust-anchor <spki_base64>` (S2.19
+    /// slice 16): `POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify` with `{"seq",
+    /// "trust_anchor"}`, at cluster authority only. Non-mutating: the row reads no `Idempotency-Key` and no `If-Match`,
+    /// so none is sent.
+    BackupPolicyVerify {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bp_…` text.
+        policy: String,
+        /// The checkpoint sequence, sent as its decimal string.
+        seq: u64,
+        /// The base64 DER SubjectPublicKeyInfo, checked against [`TRUST_ANCHOR_LEN`]'s form.
+        trust_anchor: String,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -868,8 +1335,24 @@ pub(crate) enum Command {
         namespace: String,
         bucket_id: String,
     },
-    /// `trust show` (S6-R21): `GET /v1/system/trust`.
+    /// S4.19 task 1 (WP-D3-19): the read-only inventories, `tenant|namespace|bucket|user show|list` (and S2.19 slice
+    /// 14's `tenant|namespace|user limits show`), cluster authority only, as `bucket versions`. One `GET` of the
+    /// registry row's path; the JSON body is printed.
+    Inventory(Inventory),
+    /// `trust show` (S6-R21) and `get` (S2.19 slice 13): `GET /v1/system/trust`.
     TrustShow,
+    /// `trust apply --file <policy.json> [--dry-run] [--idempotency-key <key>] [--timestamp <envelope.dsse.json>]`
+    /// (S2.19 slice 13, [`declarative::trust`]): read, compare, and `PUT /v1/system/trust` only a change, under the
+    /// generation read.
+    TrustApply {
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+        /// `--dry-run`: no write, the diff with `validated_by` `none`.
+        dry_run: bool,
+        /// `--timestamp <envelope.dsse.json>`: the trust timestamp envelope a changed `freshness` block needs.
+        timestamp: Option<PathBuf>,
+    },
     /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
     /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
     TrustUpdate {
@@ -1762,6 +2245,175 @@ fn with_query(path: &str, words: &[(&str, Option<&str>)]) -> String {
     }
 }
 
+/// One read-only inventory verb (S4.19 task 1, WP-D3-19), each ID a checked SEAM-02 text so no value can reshape the
+/// target. The namespace and bucket rows take no tenant: the agent fills the caller's home tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Inventory {
+    /// `tenant show --tenant <id>`: `GET /v1/tenants/{tenant_id}` (`tenants.get`).
+    TenantShow { tenant: String },
+    /// `tenant list`: `GET /v1/tenants` (`tenants.list`).
+    TenantList,
+    /// `namespace show --namespace <id>`: `GET /v1/namespaces/{namespace_id}` (`namespaces.get`).
+    NamespaceShow { namespace: String },
+    /// `namespace list --tenant <id>`: `GET /v1/tenants/{tenant_id}/namespaces` (`tenants.namespaces.list`).
+    NamespaceList { tenant: String },
+    /// `bucket show --namespace <id> --bucket-id <id>`: `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}`
+    /// (`namespaces.buckets.get`).
+    BucketShow {
+        namespace: String,
+        bucket_id: String,
+    },
+    /// `bucket list --namespace <id>`: `GET /v1/namespaces/{namespace_id}/buckets` (`namespaces.buckets.list`).
+    BucketList { namespace: String },
+    /// `user show --tenant <id> --user <id>`: `GET /v1/tenants/{tenant_id}/users/{user_id}` (`tenants.users.get`).
+    UserShow { tenant: String, user: String },
+    /// `user list --tenant <id>`: `GET /v1/tenants/{tenant_id}/users` (`tenants.users.list`).
+    UserList { tenant: String },
+    /// `tenant|namespace|user limits show` (S2.19 slice 14): `GET` of the scope's `/limits` path (`tenants.limits.get`,
+    /// `namespaces.limits.get`, `tenants.users.limits.get`).
+    Limits(LimitsScope),
+}
+
+/// Whose limits a `limits show|set` verb names (S2.19 slice 14), each ID a checked SEAM-02 text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitsScope {
+    /// `tenant limits … --tenant <id>`: `/v1/tenants/{tenant_id}/limits`.
+    Tenant { tenant: String },
+    /// `namespace limits … --namespace <id>`: `/v1/namespaces/{namespace_id}/limits`.
+    Namespace { namespace: String },
+    /// `user limits … --tenant <id> --user <id>`: `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+    User { tenant: String, user: String },
+}
+
+impl LimitsScope {
+    /// The registry rows' path (the `GET` and the `PATCH` share it).
+    pub(crate) fn path(&self) -> String {
+        match self {
+            Self::Tenant { tenant } => format!("/v1/tenants/{tenant}/limits"),
+            Self::Namespace { namespace } => format!("/v1/namespaces/{namespace}/limits"),
+            Self::User { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}/limits"),
+        }
+    }
+
+    /// The verb's noun and ID options as typed, for a replay line.
+    fn words(&self) -> String {
+        match self {
+            Self::Tenant { tenant } => format!("tenant limits set --tenant {tenant}"),
+            Self::Namespace { namespace } => {
+                format!("namespace limits set --namespace {namespace}")
+            }
+            Self::User { tenant, user } => {
+                format!("user limits set --tenant {tenant} --user {user}")
+            }
+        }
+    }
+}
+
+impl Inventory {
+    /// `<noun> <verb>` with the ID options given: an option the verb does not take, a missing one or an ID of the
+    /// wrong kind is a usage error.
+    fn parse(
+        noun: &str,
+        verb: &str,
+        tenant: Option<&str>,
+        namespace: Option<&str>,
+        bucket_id: Option<&str>,
+        user: Option<&str>,
+    ) -> Result<Self, String> {
+        // S2.19 slice 14: the `limits show|set` verbs name their scope with the same options
+        let takes: &[&str] = match (noun, verb) {
+            ("tenant", "show" | "limits show" | "limits set")
+            | ("namespace", "list")
+            | ("user", "list") => &["--tenant"],
+            ("tenant", "list") => &[],
+            ("namespace", "show" | "limits show" | "limits set") | ("bucket", "list") => {
+                &["--namespace"]
+            }
+            ("bucket", "show") => &["--namespace", "--bucket-id"],
+            ("user", "show" | "limits show" | "limits set") => &["--tenant", "--user"],
+            _ => return Err(format!("`{noun} {verb}` is not an inventory verb")),
+        };
+        let given = [
+            ("--tenant", tenant),
+            ("--namespace", namespace),
+            ("--bucket-id", bucket_id),
+            ("--user", user),
+        ];
+        if let Some((flag, _)) = given
+            .iter()
+            .find(|(f, v)| v.is_some() && !takes.contains(f))
+        {
+            return Err(format!("{flag} does not belong to `{noun} {verb}`"));
+        }
+        // each value goes into the request target: only checked text, never percent-encoded
+        let id = |flag: &str, v: Option<&str>| -> Result<String, String> {
+            let v = v.ok_or_else(|| format!("`{noun} {verb}` needs {}", takes.join(" and ")))?;
+            let (ok, kind) = match flag {
+                "--tenant" => (TenantId::parse_text(v).is_ok(), "a tenant ID (tn_…)"),
+                "--namespace" => (NamespaceId::parse_text(v).is_ok(), "a namespace ID (ns_…)"),
+                "--bucket-id" => (BucketId::parse_text(v).is_ok(), "a bucket ID (bk_…)"),
+                _ => (PrincipalId::parse_text(v).is_ok(), "a principal ID (pr_…)"),
+            };
+            ok.then(|| v.to_owned())
+                .ok_or_else(|| format!("{flag} {v} is not {kind}"))
+        };
+        Ok(match (noun, verb) {
+            ("tenant", "limits show" | "limits set") => Self::Limits(LimitsScope::Tenant {
+                tenant: id("--tenant", tenant)?,
+            }),
+            ("namespace", "limits show" | "limits set") => Self::Limits(LimitsScope::Namespace {
+                namespace: id("--namespace", namespace)?,
+            }),
+            ("user", "limits show" | "limits set") => Self::Limits(LimitsScope::User {
+                tenant: id("--tenant", tenant)?,
+                user: id("--user", user)?,
+            }),
+            ("tenant", "show") => Self::TenantShow {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("tenant", _) => Self::TenantList,
+            ("namespace", "show") => Self::NamespaceShow {
+                namespace: id("--namespace", namespace)?,
+            },
+            ("namespace", _) => Self::NamespaceList {
+                tenant: id("--tenant", tenant)?,
+            },
+            ("bucket", "show") => Self::BucketShow {
+                namespace: id("--namespace", namespace)?,
+                bucket_id: id("--bucket-id", bucket_id)?,
+            },
+            ("bucket", _) => Self::BucketList {
+                namespace: id("--namespace", namespace)?,
+            },
+            ("user", "show") => Self::UserShow {
+                tenant: id("--tenant", tenant)?,
+                user: id("--user", user)?,
+            },
+            _ => Self::UserList {
+                tenant: id("--tenant", tenant)?,
+            },
+        })
+    }
+
+    /// The `GET` target: the registry row's path template with the checked IDs.
+    fn target(&self) -> String {
+        match self {
+            Self::TenantShow { tenant } => format!("/v1/tenants/{tenant}"),
+            Self::TenantList => "/v1/tenants".to_owned(),
+            Self::NamespaceShow { namespace } => format!("/v1/namespaces/{namespace}"),
+            Self::NamespaceList { tenant } => format!("/v1/tenants/{tenant}/namespaces"),
+            Self::BucketShow {
+                namespace,
+                bucket_id,
+            } => format!("/v1/namespaces/{namespace}/buckets/{bucket_id}"),
+            Self::BucketList { namespace } => format!("/v1/namespaces/{namespace}/buckets"),
+            Self::UserShow { tenant, user } => format!("/v1/tenants/{tenant}/users/{user}"),
+            Self::UserList { tenant } => format!("/v1/tenants/{tenant}/users"),
+            Self::Limits(scope) => scope.path(),
+        }
+    }
+}
+
 /// The target of a single-`GET` command; `None` for the commands that build their own requests.
 pub(crate) fn get_target(c: &Command) -> Option<String> {
     match c {
@@ -1775,10 +2427,19 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CoreUpgradeShow(id) => {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
+        Command::CoreUpgradeList => Some(nv_stx_mgmt_api::upgrade::UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeList => Some(SERVICE_UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeShow(id) => Some(service_upgrade_target(id)),
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
+        // S2.19 slice 13: the IDs and the token were checked at parse, so none can reshape the target
+        Command::MembershipShow => Some(MEMBERSHIP_PATH.to_owned()),
+        Command::IngressGroupShow { group } => Some(format!("{INGRESS_GROUPS_PATH}/{group}")),
+        Command::IngressGroupFrontendConfig { group, frontend } => Some(format!(
+            "{INGRESS_GROUPS_PATH}/{group}/frontend-config?frontend={frontend}"
+        )),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -1851,6 +2512,30 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         } => Some(nv_stx_mgmt_api::version_counts::version_counts_target(
             namespace, bucket_id, tenant,
         )),
+        Command::Inventory(i) => Some(i.target()),
+        // S2.19 slice 15: each ID checked at parse, so the path is the row's template filled with canonical texts
+        Command::PluginBindingShow {
+            namespace,
+            bucket_id,
+            binding,
+        } => Some(plugin_binding_path(namespace, bucket_id, binding)),
+        Command::PluginBindingConfigShow {
+            namespace,
+            bucket_id,
+            binding,
+        } => Some(format!(
+            "{}/config",
+            plugin_binding_path(namespace, bucket_id, binding)
+        )),
+        // S2.19 slice 16: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bp_…`), never percent-encoded
+        Command::TimePolicyShow => Some(TIME_POLICY_PATH.to_owned()),
+        Command::BucketIntegrityShow {
+            namespace,
+            bucket_id,
+        } => Some(bucket_integrity_path(namespace, bucket_id)),
+        Command::BackupPolicyShow { namespace, policy } => {
+            Some(format!("{}/{policy}", backup_policies_path(namespace)))
+        }
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -1875,9 +2560,27 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::InstallationSetState { .. }
         | Command::InstallationRemove { .. }
         | Command::InstallationRevoke { .. }
+        | Command::NsSecurityProfileSet { .. }
+        | Command::NsRoleBindingGrant { .. }
+        | Command::NsRoleBindingRevoke { .. }
+        | Command::PluginBindingCreate { .. }
+        | Command::PluginBindingEnable { .. }
+        | Command::PluginBindingDisable { .. }
+        | Command::PluginBindingConfigSet { .. }
+        | Command::MembershipDeclare { .. }
+        | Command::MembershipDrain { .. }
+        | Command::MembershipRemove { .. }
+        | Command::SystemRoleBindingGrant { .. }
+        | Command::IngressGroupApply { .. }
+        | Command::LimitsSet { .. }
+        | Command::TimePolicySet { .. }
+        | Command::BucketIntegritySet { .. }
+        | Command::BackupPolicyCreate { .. }
+        | Command::BackupPolicyVerify { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
+        | Command::ServiceUpgradeCancel { .. }
         | Command::ConsoleRegister { .. }
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
@@ -1891,6 +2594,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::KeyLogin { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
+        | Command::TrustApply { .. }
         | Command::AccountCreate { .. }
         | Command::AccountDisable { .. }
         | Command::UnsealShareSubmit { .. }
@@ -2043,7 +2747,7 @@ pub(crate) struct Remote {
     pub(crate) output: Output,
     /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
     /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
-    /// limit for [`wait_service_upgrade`].
+    /// limit for [`wait_service_upgrade`], and `upgrades show --wait`'s for [`wait_core_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
 
@@ -2209,6 +2913,197 @@ fn installation_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not an installation ID (in_…)"))
 }
 
+/// An `--if-match` revision (S2.19 slices 9 and 11): at least 1, in SEAM-02's text form (decimal, no leading zero); sent
+/// as its ETag `"r<n>"`.
+fn revision_arg(g: &str) -> Result<u64, String> {
+    g.parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
+        .ok_or_else(|| format!("--if-match {g} is not a revision (a decimal, at least 1)"))
+}
+
+/// A cluster namespace verb's `--namespace` (S2.19 slice 11): required, the canonical `ns_…` text only.
+fn ns_arg(verb: &str, v: Option<&str>) -> Result<String, String> {
+    let n = v.ok_or_else(|| format!("namespace {verb} needs --namespace <namespace_id>"))?;
+    NamespaceId::parse_text(n)
+        .map(|_| n.to_owned())
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))
+}
+
+/// A `bucket plugin-bindings` verb's `--namespace` and `--bucket-id` (S2.19 slice 15): both required, each the
+/// canonical SEAM-02 text only (each goes into the request target as it is, never percent-encoded).
+fn pb_scope(
+    verb: &str,
+    namespace: Option<&str>,
+    bucket_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let (Some(n), Some(b)) = (namespace, bucket_id) else {
+        return Err(format!(
+            "bucket plugin-bindings {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+        ));
+    };
+    NamespaceId::parse_text(n)
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+    BucketId::parse_text(b).map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+    Ok((n.to_owned(), b.to_owned()))
+}
+
+/// A plugin binding ID argument (S2.19 slice 15): the canonical SEAM-02 `bd_…` text only ([`BindingId`]).
+fn plugin_binding_id(s: &str) -> Result<String, String> {
+    BindingId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a plugin binding ID (bd_…)"))
+}
+
+/// The `namespaces.buckets.plugin_bindings.get` path of checked IDs (S2.19 slice 15); the other binding rows extend it.
+fn plugin_binding_path(namespace: &str, bucket_id: &str, binding: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}")
+}
+
+/// The built-in namespace roles `namespace role-bindings grant` may name (SEAM-14 §3.9; CP-023's create body).
+pub(crate) const NS_ROLES: [&str; 2] = ["namespace.admin", "namespace.key-admin"];
+
+/// The cluster's storage membership (S2.19 slice 13; the `system.membership.*` rows' base path).
+const MEMBERSHIP_PATH: &str = "/v1/system/membership";
+/// The cluster's ingress groups (S2.19 slice 13; the `system.ingress_groups.*` rows' base path).
+const INGRESS_GROUPS_PATH: &str = "/v1/system/ingress-groups";
+/// The system role bindings (S2.19 slice 13; `system.role_bindings.create`).
+const SYSTEM_ROLE_BINDINGS_PATH: &str = "/v1/system/role-bindings";
+
+/// The built-in system roles `system role-bindings grant` may name (SEAM-14 §3.9 rows 1 and 3; the
+/// `SystemRoleBindingCreate` schema's `role` enum, which CP-023 reads).
+pub(crate) const SYSTEM_ROLES: [&str; 2] = ["system.super-admin", "system.infrastructure-admin"];
+
+/// An `--if-match` revision that may be 0 (S2.19 slice 13: a membership declare before the record exists, an ingress
+/// group apply that creates): `0`, or a [`revision_arg`]. Sent by [`etag_or_r0`].
+fn revision_or_zero_arg(g: &str) -> Result<u64, String> {
+    if g == "0" {
+        return Ok(0);
+    }
+    revision_arg(g)
+        .map_err(|_| format!("--if-match {g} is not a revision (0, or a decimal of at least 1)"))
+}
+
+/// The entity tag a [`revision_or_zero_arg`] is sent as: `"r0"` for 0 (the agent's create form on the declare and the
+/// ingress group rows), otherwise the revision's ETag `"r<n>"`.
+fn etag_or_r0(n: u64) -> String {
+    std::num::NonZeroU64::new(n).map_or_else(
+        || "\"r0\"".to_owned(),
+        |n| nv_stx_mgmt_api::meta::Revision::new(n).etag(),
+    )
+}
+
+/// An ingress group ID argument (S2.19 slice 13): the canonical SEAM-02 `ig_…` text only, so it can never reshape the
+/// path.
+fn ingress_group_id(s: &str) -> Result<String, String> {
+    IngressGroupId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an ingress group ID (ig_…)"))
+}
+
+/// `--frontend` (S2.19 slice 13): a SEAM-12 Token, 1-32 bytes of `[a-z0-9_-]` starting with a letter (the
+/// `frontend` query's pattern `^[a-z][a-z0-9_-]{0,31}$`), so it goes into the query as it is.
+fn frontend_token(t: &str) -> Result<String, String> {
+    let ok = (1..=32).contains(&t.len())
+        && t.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    ok.then(|| t.to_owned()).ok_or_else(|| {
+        format!(
+            "--frontend {t} is not a frontend token (1-32 of [a-z0-9_-], starting with a letter)"
+        )
+    })
+}
+
+/// `--not-after` (S2.19 slice 13): SEAM-17 §3.4's RFC 3339 UTC form with milliseconds, as CP-023 reads it
+/// (`Rfc3339Millis::parse`, then Unix nanoseconds in a u64: not before 1970, and not past what that holds).
+fn not_after_arg(t: &str) -> Result<String, String> {
+    nv_stx_mgmt_api::meta::Rfc3339Millis::parse(t)
+        .ok()
+        .and_then(|v| v.to_unix_millis())
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .map(|_| t.to_owned())
+        .ok_or_else(|| {
+            format!("--not-after {t} is not an RFC 3339 UTC time with milliseconds (2026-12-31T00:00:00.000Z)")
+        })
+}
+
+/// `system.time_policy.get` and `.update`'s path (S2.19 slice 16).
+pub(crate) const TIME_POLICY_PATH: &str = "/v1/system/time-policy";
+
+/// `namespaces.buckets.integrity.get` and `.update`'s path (S2.19 slice 16), for checked `ns_…` and `bk_…` texts.
+fn bucket_integrity_path(namespace: &str, bucket_id: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/integrity")
+}
+
+/// `namespaces.backup_policies.create`'s path (S2.19 slice 16), the prefix of the get and verify paths, for a checked
+/// `ns_…` text.
+fn backup_policies_path(namespace: &str) -> String {
+    format!("/v1/namespaces/{namespace}/backup-policies")
+}
+
+/// The time policy's `--if-match` (S2.19 slice 16): `0` (no policy yet: the agent's `is_system_write_row` takes `"r0"`
+/// on this row) or a generation in SEAM-02's text form; sent as `"r<n>"`.
+fn time_policy_generation(g: &str) -> Result<u64, String> {
+    if g == "0" {
+        return Ok(0);
+    }
+    revision_arg(g).map_err(|_| {
+        format!("--if-match {g} is not a time policy generation (0 for no policy, or a decimal, at least 1)")
+    })
+}
+
+/// `bucket integrity show|set`'s `--namespace` and `--bucket-id` (S2.19 slice 16): both required, each the canonical
+/// SEAM-02 text only.
+fn integrity_ids(
+    verb: &str,
+    namespace: Option<&str>,
+    bucket_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let (Some(n), Some(b)) = (namespace, bucket_id) else {
+        return Err(format!(
+            "bucket integrity {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+        ));
+    };
+    NamespaceId::parse_text(n)
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+    BucketId::parse_text(b).map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+    Ok((n.to_owned(), b.to_owned()))
+}
+
+/// A `bp_…` argument (S2.19 slice 16): the canonical SEAM-02 text only, so no value can reshape the path.
+fn backup_policy_id(s: &str) -> Result<String, String> {
+    BackupPolicyId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a backup policy ID (bp_…)"))
+}
+
+/// The length of `BackupPolicyVerify.trust_anchor`: the base64 of a P-256 SubjectPublicKeyInfo's 91 DER bytes.
+pub(crate) const TRUST_ANCHOR_LEN: usize = 124;
+
+/// `--trust-anchor` (S2.19 slice 16): `BackupPolicyVerify.trust_anchor`'s form, `^[A-Za-z0-9+/]{122}==$`; the server
+/// judges the key itself.
+fn trust_anchor_arg(a: &str) -> Result<String, String> {
+    let ok = a.len() == TRUST_ANCHOR_LEN
+        && a.ends_with("==")
+        && a.bytes()
+            .take(TRUST_ANCHOR_LEN - 2)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    ok.then(|| a.to_owned()).ok_or_else(|| {
+        "--trust-anchor is not a P-256 public key's base64 DER SubjectPublicKeyInfo (124 characters of \
+         [A-Za-z0-9+/], ending ==)"
+            .to_owned()
+    })
+}
+
+/// `--seq` (S2.19 slice 16): `BackupPolicyVerify.seq`, a u64 in decimal with no leading zero (`0` itself allowed).
+fn seq_arg(v: &str) -> Result<u64, String> {
+    v.parse::<u64>()
+        .ok()
+        .filter(|_| v.bytes().all(|b| b.is_ascii_digit()) && (v == "0" || !v.starts_with('0')))
+        .ok_or_else(|| format!("--seq {v} is not a checkpoint sequence (a decimal u64)"))
+}
+
 /// A removal's `--teardown` or a revoke's `--mode` (S2.19 slice 9): `drain` (the default when absent) or `cancel`,
 /// the node's own words ([`nv_stx_mgmt_api::installation::REVOKE_MODES`]); anything else is refused before sending.
 fn teardown_word(flag: &str, v: Option<&str>) -> Result<&'static str, String> {
@@ -2289,6 +3184,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut content_type = None;
     // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
     let mut bucket_id = None;
+    // S4.19 task 1: `user show`'s user, by principal ID
+    let mut user = None;
     // S4.2 h: `search`'s size range
     let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
@@ -2310,6 +3207,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut su_kind, mut wait_timeout_s) = (None, None);
     // S2.19 slice 9: `plugins installations set-state|remove|revoke`'s own options
     let (mut desired, mut teardown, mut reason, mut revoke_mode) = (None, None, None, None);
+    // S2.19 slice 11: `namespace role-bindings grant`'s subject and role
+    let (mut ns_principal, mut ns_role) = (None, None);
+    // S2.19 slice 13: `system role-bindings grant`'s expiry and `system ingress-groups frontend-config`'s frontend
+    let (mut not_after, mut frontend) = (None, None);
+    // S2.19 slice 16: `namespace backup-policies verify`'s checkpoint and trust anchor
+    let (mut verify_seq, mut trust_anchor) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -2402,6 +3305,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--bucket-id" => &mut bucket_id,
+            "--user" => &mut user,
             "--prefix" => &mut prefix,
             "--login" => &mut login,
             "--roles" => &mut roles,
@@ -2441,6 +3345,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--teardown" => &mut teardown,
             "--reason" => &mut reason,
             "--mode" => &mut revoke_mode,
+            "--principal" => &mut ns_principal,
+            "--role" => &mut ns_role,
+            "--not-after" => &mut not_after,
+            "--frontend" => &mut frontend,
+            "--seq" => &mut verify_seq,
+            "--trust-anchor" => &mut trust_anchor,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -2469,14 +3379,92 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if !set_state && desired.is_some() {
         return Err("--desired belongs to `plugins installations set-state` only".to_owned());
     }
-    if teardown.is_some() && !matches!(words.as_slice(), ["plugins", "installations", "remove", _])
+    // S2.19 slice 15: `bucket plugin-bindings disable` takes --teardown too (the PluginBindingDisable body's word)
+    let pb_disable = matches!(
+        words.as_slice(),
+        ["bucket", "plugin-bindings", "disable", _]
+    );
+    if teardown.is_some()
+        && !pb_disable
+        && !matches!(words.as_slice(), ["plugins", "installations", "remove", _])
     {
-        return Err("--teardown belongs to `plugins installations remove` only".to_owned());
+        return Err(
+            "--teardown belongs to `plugins installations remove` and `bucket plugin-bindings disable` only"
+                .to_owned(),
+        );
     }
     if (reason, revoke_mode) != (None, None)
         && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
     {
         return Err("--reason and --mode belong to `plugins installations revoke` only".to_owned());
+    }
+    // S2.19 slice 11: the cluster namespace verbs' own options belong to them only
+    let ns_profile_set = matches!(words.as_slice(), ["namespace", "security-profile", "set"]);
+    let ns_grant = matches!(words.as_slice(), ["namespace", "role-bindings", "grant"]);
+    let ns_keyed = ns_profile_set
+        || ns_grant
+        || matches!(
+            words.as_slice(),
+            ["namespace", "role-bindings", "revoke", _]
+        );
+    // S2.19 slice 13: the cluster system verbs' own options belong to them only
+    let sys_grant = matches!(words.as_slice(), ["system", "role-bindings", "grant"]);
+    let ig_apply = matches!(words.as_slice(), ["system", "ingress-groups", "apply", _]);
+    let membership_write = matches!(
+        words.as_slice(),
+        ["system", "membership", "declare" | "drain" | "remove", _]
+    );
+    let sys_keyed = sys_grant || ig_apply || membership_write;
+    if (ns_principal, ns_role) != (None, None) && !ns_grant && !sys_grant {
+        return Err(
+            "--principal and --role belong to `namespace role-bindings grant` and `system role-bindings grant` only"
+                .to_owned(),
+        );
+    }
+    if not_after.is_some() && !sys_grant {
+        return Err("--not-after belongs to `system role-bindings grant` only".to_owned());
+    }
+    if frontend.is_some()
+        && !matches!(
+            words.as_slice(),
+            ["system", "ingress-groups", "frontend-config", _]
+        )
+    {
+        return Err(
+            "--frontend belongs to `system ingress-groups frontend-config` only".to_owned(),
+        );
+    }
+    // S2.19 slice 15: the plugin binding writes; create and config set take --file, config set --if-match
+    let pb_create = matches!(words.as_slice(), ["bucket", "plugin-bindings", "create"]);
+    let pb_config_set = matches!(
+        words.as_slice(),
+        ["bucket", "plugin-bindings", "config", "set", _]
+    );
+    let pb_keyed = pb_create
+        || pb_config_set
+        || pb_disable
+        || matches!(words.as_slice(), ["bucket", "plugin-bindings", "enable", _]);
+    // S2.19 slice 14: `tenant|namespace|user limits set` take --file, --if-match and the key
+    let limits_set = matches!(
+        words.as_slice(),
+        ["tenant" | "namespace" | "user", "limits", "set"]
+    );
+    // S2.19 slice 16: the time policy, bucket integrity and backup policy writes; the two revisioned ones take
+    // --if-match, all three take --file and the key; verify alone takes --seq and --trust-anchor
+    let revisioned_set = matches!(
+        words.as_slice(),
+        ["system", "time-policy", "set"] | ["bucket", "integrity", "set"]
+    );
+    let s16_file =
+        revisioned_set || matches!(words.as_slice(), ["namespace", "backup-policies", "create"]);
+    let s16_verify = matches!(
+        words.as_slice(),
+        ["namespace", "backup-policies", "verify", _]
+    );
+    if (verify_seq, trust_anchor) != (None, None) && !s16_verify {
+        return Err(
+            "--seq and --trust-anchor belong to `namespace backup-policies verify` only".to_owned(),
+        );
     }
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
@@ -2515,14 +3503,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         words.as_slice(),
         ["system", "observability", "apply"] | ["config", "apply"]
     );
+    // S2.19 slice 13: the declarative `trust apply` takes --file, the key, --dry-run and --timestamp; never --if-match
+    // (it sends the generation it reads)
+    let trust_apply = matches!(words.as_slice(), ["trust", "apply"]);
     // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || registering
+        || trust_apply
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
                 | ["accounts", "disable", _]
-                | ["service-upgrades", "plan" | "start", _]
+                | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
                 | ["plugins", "staged", "delete", _]
                 | [
@@ -2531,22 +3523,47 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     "set-state" | "remove" | "revoke",
                     _
                 ]
-        );
+        )
+        || ns_keyed
+        || pb_keyed
+        || s16_file
+        || sys_keyed
+        || limits_set;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
         && !calling
-        && ((file.is_some() && !validate)
-            || (if_match.is_some() && !set_state)
+        && ((file.is_some()
+            && !validate
+            && !ns_profile_set
+            && !pb_create
+            && !pb_config_set
+            && !s16_file
+            && !ig_apply
+            && !limits_set
+            && !trust_apply)
+            || (if_match.is_some()
+                && !set_state
+                && !ns_profile_set
+                && !pb_config_set
+                && !revisioned_set
+                && !ig_apply
+                && !membership_write
+                && !limits_set)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update`, `system observability apply`, `config apply` and `plugins \
-             installations set-state` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
-             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
+            "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
+             installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
+             integrity set`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
+             `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
+             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
-             `plugins staged delete` and `plugins installations set-state|remove|revoke`"
+             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
+             `bucket plugin-bindings create|enable|disable|config set`, `system time-policy set`, \
+             `bucket integrity set`, `namespace backup-policies create`, \
+             `system membership declare|drain|remove`, `system role-bindings grant`, `system ingress-groups apply` and `tenant|namespace|user limits set`"
                 .to_owned(),
         );
     }
@@ -2568,11 +3585,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
-    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
-        return Err("--timestamp belongs to `trust update` only".to_owned());
+    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update" | "apply"]) {
+        return Err("--timestamp belongs to `trust update` and `trust apply` only".to_owned());
     }
-    if dry_run && !apply {
-        return Err("--dry-run belongs to `system observability apply` only".to_owned());
+    // only the verbs that honour it take --dry-run: `config apply` is in `apply` above but has no dry run, so a
+    // `config apply --dry-run` would write; it is refused here, before any connection
+    if dry_run && !matches!(words.as_slice(), ["system", "observability", "apply"]) && !trust_apply
+    {
+        return Err(
+            "--dry-run belongs to `system observability apply` and `trust apply` only (and, at their own \
+             authorities, `console devices desired-state apply` and `s3 bucket limits apply`); `config apply` has no \
+             dry run: `config validate --file` checks a document without writing"
+                .to_owned(),
+        );
     }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
@@ -2634,6 +3659,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             };
             Command::ConfigValidate {
                 file: PathBuf::from(file),
+            }
+        }
+        // S2.19 slice 13: declarative; the If-Match is the generation the run reads (--if-match was refused above)
+        (["trust", "apply"], None) => {
+            let (Some(file), _, key) = update else {
+                return Err("trust apply needs --file <policy.json>".to_owned());
+            };
+            Command::TrustApply {
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+                dry_run,
+                timestamp: timestamp.map(PathBuf::from),
             }
         }
         (["trust", "update"], None) => {
@@ -2830,6 +3867,38 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 bucket_id: b.to_owned(),
             }
         }
+        (
+            [
+                noun @ ("tenant" | "namespace" | "bucket" | "user"),
+                verb @ ("show" | "list"),
+            ],
+            None,
+        ) => Command::Inventory(Inventory::parse(
+            noun, verb, tenant, namespace, bucket_id, user,
+        )?),
+        // S2.19 slice 14: a scope's limits, read and changed (cluster authority only, profile.rs); the IDs are checked
+        // as the inventory verbs check theirs
+        ([noun @ ("tenant" | "namespace" | "user"), "limits", "show"], None) => Command::Inventory(
+            Inventory::parse(noun, "limits show", tenant, namespace, bucket_id, user)?,
+        ),
+        ([noun @ ("tenant" | "namespace" | "user"), "limits", "set"], None) => {
+            let Inventory::Limits(scope) =
+                Inventory::parse(noun, "limits set", tenant, namespace, bucket_id, user)?
+            else {
+                return Err(format!("`{noun} limits set` names no limits scope"));
+            };
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(format!(
+                    "{noun} limits set needs --file <limits.json> and --if-match <revision>"
+                ));
+            };
+            Command::LimitsSet {
+                scope,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
         (["system", "metrics"], None) => Command::SystemMetrics,
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
@@ -2840,7 +3909,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 namespace: n.to_owned(),
             }
         }
-        (["trust", "show"], None) => Command::TrustShow,
+        // S2.19 slice 13: `get` is the declarative read, the same request as `show`
+        (["trust", "show" | "get"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
@@ -2935,14 +4005,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .to_owned(),
                 );
             };
-            let if_match = g
-                .parse::<u64>()
-                .ok()
-                // a revision is at least 1, in SEAM-02's text form (no leading zero); sent as its ETag `"r<n>"`
-                .filter(|n| *n >= 1 && g.bytes().all(|b| b.is_ascii_digit()) && !g.starts_with('0'))
-                .ok_or_else(|| {
-                    format!("--if-match {g} is not a revision (a decimal, at least 1)")
-                })?;
+            let if_match = revision_arg(g)?;
             Command::InstallationSetState {
                 installation: installation_id(id)?,
                 desired,
@@ -2964,6 +4027,265 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 reason: reason.to_owned(),
                 mode: teardown_word("--mode", revoke_mode)?,
                 key: valid_key(key)?,
+            }
+        }
+        // S2.19 slice 11: the three cluster namespace writes (cluster authority only, profile.rs)
+        (["namespace", "security-profile", "set"], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "namespace security-profile set needs --file <profile.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            Command::NsSecurityProfileSet {
+                namespace: ns_arg("security-profile set", namespace)?,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "role-bindings", "grant"], None) => {
+            let (Some(p), Some(r)) = (ns_principal, ns_role) else {
+                return Err(
+                    "namespace role-bindings grant needs --principal <principal_id> and --role namespace.admin|namespace.key-admin"
+                        .to_owned(),
+                );
+            };
+            Command::NsRoleBindingGrant {
+                namespace: ns_arg("role-bindings grant", namespace)?,
+                principal: principal_id(p)?,
+                role: NS_ROLES.into_iter().find(|w| *w == r).ok_or_else(|| {
+                    format!("--role {r} is not namespace.admin or namespace.key-admin")
+                })?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "role-bindings", "revoke", id], None) => Command::NsRoleBindingRevoke {
+            namespace: ns_arg("role-bindings revoke", namespace)?,
+            binding: RoleBindingId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not a role binding ID (rb_…)"))?,
+            key: valid_key(key)?,
+        },
+        // S2.19 slice 15: a bucket's plugin bindings (cluster authority only, profile.rs)
+        (["bucket", "plugin-bindings", "create"], None) => {
+            let Some(file) = file else {
+                return Err("bucket plugin-bindings create needs --file <binding.json>".to_owned());
+            };
+            let (namespace, bucket_id) = pb_scope("create", namespace, bucket_id)?;
+            Command::PluginBindingCreate {
+                namespace,
+                bucket_id,
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+            }
+        }
+        (
+            [
+                "bucket",
+                "plugin-bindings",
+                verb @ ("show" | "enable" | "disable"),
+                id,
+            ],
+            None,
+        ) => {
+            let (namespace, bucket_id) = pb_scope(verb, namespace, bucket_id)?;
+            let binding = plugin_binding_id(id)?;
+            match *verb {
+                "show" => Command::PluginBindingShow {
+                    namespace,
+                    bucket_id,
+                    binding,
+                },
+                "enable" => Command::PluginBindingEnable {
+                    namespace,
+                    bucket_id,
+                    binding,
+                    key: valid_key(key)?,
+                },
+                _ => Command::PluginBindingDisable {
+                    namespace,
+                    bucket_id,
+                    binding,
+                    teardown: teardown_word("--teardown", teardown)?,
+                    key: valid_key(key)?,
+                },
+            }
+        }
+        (["bucket", "plugin-bindings", "config", "show", id], None) => {
+            let (namespace, bucket_id) = pb_scope("config show", namespace, bucket_id)?;
+            Command::PluginBindingConfigShow {
+                namespace,
+                bucket_id,
+                binding: plugin_binding_id(id)?,
+            }
+        }
+        (["bucket", "plugin-bindings", "config", "set", id], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "bucket plugin-bindings config set needs --file <config.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            let (namespace, bucket_id) = pb_scope("config set", namespace, bucket_id)?;
+            Command::PluginBindingConfigSet {
+                namespace,
+                bucket_id,
+                binding: plugin_binding_id(id)?,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups (cluster authority only,
+        // profile.rs)
+        (["system", "membership", "show"], None) => Command::MembershipShow,
+        (
+            [
+                "system",
+                "membership",
+                verb @ ("declare" | "drain" | "remove"),
+                id,
+            ],
+            None,
+        ) => {
+            let Some(g) = if_match else {
+                return Err(format!(
+                    "system membership {verb} needs --if-match <revision>"
+                ));
+            };
+            let node = node_id(id)?;
+            let key = valid_key(key)?;
+            match *verb {
+                // (R19 as amended) "r0" names no record: the first declare creates it
+                "declare" => Command::MembershipDeclare {
+                    node,
+                    if_match: revision_or_zero_arg(g)?,
+                    key,
+                },
+                // (R28) a drain or remove needs an existing record: its revisions start at 1
+                "drain" => Command::MembershipDrain {
+                    node,
+                    if_match: revision_arg(g)?,
+                    key,
+                },
+                _ => Command::MembershipRemove {
+                    node,
+                    if_match: revision_arg(g)?,
+                    key,
+                },
+            }
+        }
+        (["system", "role-bindings", "grant"], None) => {
+            let (Some(p), Some(r)) = (ns_principal, ns_role) else {
+                return Err(
+                    "system role-bindings grant needs --principal <principal_id> and --role system.super-admin|system.infrastructure-admin"
+                        .to_owned(),
+                );
+            };
+            Command::SystemRoleBindingGrant {
+                principal: principal_id(p)?,
+                role: SYSTEM_ROLES.into_iter().find(|w| *w == r).ok_or_else(|| {
+                    format!("--role {r} is not system.super-admin or system.infrastructure-admin")
+                })?,
+                not_after: not_after.map(not_after_arg).transpose()?,
+                key: valid_key(key)?,
+            }
+        }
+        (["system", "ingress-groups", "show", id], None) => Command::IngressGroupShow {
+            group: ingress_group_id(id)?,
+        },
+        (["system", "ingress-groups", "frontend-config", id], None) => {
+            let Some(f) = frontend else {
+                return Err(
+                    "system ingress-groups frontend-config needs --frontend <token>".to_owned(),
+                );
+            };
+            Command::IngressGroupFrontendConfig {
+                group: ingress_group_id(id)?,
+                frontend: frontend_token(f)?,
+            }
+        }
+        (["system", "ingress-groups", "apply", id], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "system ingress-groups apply needs --file <group.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            Command::IngressGroupApply {
+                group: ingress_group_id(id)?,
+                file: PathBuf::from(file),
+                if_match: revision_or_zero_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        // S2.19 slice 16: the time policy, bucket integrity and backup policy verbs (cluster authority only, profile.rs)
+        (["system", "time-policy", "show"], None) => Command::TimePolicyShow,
+        (["system", "time-policy", "set"], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "system time-policy set needs --file <policy.json> and --if-match <generation>"
+                        .to_owned(),
+                );
+            };
+            Command::TimePolicySet {
+                file: PathBuf::from(file),
+                if_match: time_policy_generation(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["bucket", "integrity", "show"], None) => {
+            let (namespace, bucket_id) = integrity_ids("show", namespace, bucket_id)?;
+            Command::BucketIntegrityShow {
+                namespace,
+                bucket_id,
+            }
+        }
+        (["bucket", "integrity", "set"], None) => {
+            let (namespace, bucket_id) = integrity_ids("set", namespace, bucket_id)?;
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "bucket integrity set needs --file <integrity.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            Command::BucketIntegritySet {
+                namespace,
+                bucket_id,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backup-policies", "create"], None) => {
+            let Some(file) = file else {
+                return Err(
+                    "namespace backup-policies create needs --file <policy.json>".to_owned(),
+                );
+            };
+            Command::BackupPolicyCreate {
+                namespace: ns_arg("backup-policies create", namespace)?,
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+            }
+        }
+        (["namespace", "backup-policies", "show", id], None) => Command::BackupPolicyShow {
+            namespace: ns_arg("backup-policies show", namespace)?,
+            policy: backup_policy_id(id)?,
+        },
+        (["namespace", "backup-policies", "verify", id], None) => {
+            let (Some(n), Some(a)) = (verify_seq, trust_anchor) else {
+                return Err(
+                    "namespace backup-policies verify needs --seq <n> and --trust-anchor <spki_base64>"
+                        .to_owned(),
+                );
+            };
+            Command::BackupPolicyVerify {
+                namespace: ns_arg("backup-policies verify", namespace)?,
+                policy: backup_policy_id(id)?,
+                seq: seq_arg(n)?,
+                trust_anchor: trust_anchor_arg(a)?,
             }
         }
         (["plugins", "install", artifact], None) => {
@@ -3064,6 +4386,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             key: valid_key(key)?,
         },
         (["upgrades", "show", id], None) => Command::CoreUpgradeShow(op_id(id)?),
+        // S2.19 slice 10: the core lifecycle's lists, the service upgrade's view and its cancel
+        (["upgrades", "list"], None) => Command::CoreUpgradeList,
+        (["service-upgrades", "list"], None) => Command::ServiceUpgradeList,
+        (["service-upgrades", "show", id], None) => Command::ServiceUpgradeShow(op_id(id)?),
+        (["service-upgrades", "cancel", id], None) => Command::ServiceUpgradeCancel {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // WP-D1-16 task 1: the body is checked by the node's own validator before any connection; a refusal names
         // the member, never its value (SEAM-17 §3.10.5)
@@ -3171,7 +4501,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
-                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `tenant show --tenant <id>`, `tenant list`, `namespace show --namespace <id>`, \
+                 `namespace list --tenant <id>`, `bucket show --namespace <id> --bucket-id <id>`, \
+                 `bucket list --namespace <id>`, `user show --tenant <id> --user <id>`, `user list --tenant <id>`, \
+                 `trust show`, `trust get`, `trust apply --file <policy.json> [--dry-run]`, \
+                 `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -3203,19 +4538,54 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::NsMetrics { .. }
+        Command::RacksSnapshot { .. }
+            | Command::RacksWatch { .. }
+            | Command::NsMetrics { .. }
+            | Command::NsSecurityProfileSet { .. }
+            | Command::NsRoleBindingGrant { .. }
+            | Command::NsRoleBindingRevoke { .. }
+            | Command::BucketIntegrityShow { .. }
+            | Command::BucketIntegritySet { .. }
+            | Command::BackupPolicyCreate { .. }
+            | Command::BackupPolicyShow { .. }
+            | Command::BackupPolicyVerify { .. }
     );
-    if (tenant.is_some() || (namespace.is_some() && !racks_verb))
+    // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
+    let pb_verb = matches!(
+        command,
+        Command::PluginBindingCreate { .. }
+            | Command::PluginBindingShow { .. }
+            | Command::PluginBindingEnable { .. }
+            | Command::PluginBindingDisable { .. }
+            | Command::PluginBindingConfigShow { .. }
+            | Command::PluginBindingConfigSet { .. }
+    );
+    if (tenant.is_some() || (namespace.is_some() && !racks_verb && !pb_verb))
         && !matches!(
             command,
-            Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::Search(_)
+                | Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::Inventory(_)
+                | Command::LimitsSet { .. }
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions`, the `tenant`, \
+             `namespace`, `bucket` and `user` show and list verbs and the `tenant`, `namespace` and `user` limits verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, \
+             `bucket integrity show|set`, the `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
+    }
+    // S2.19 slice 14: the limits verbs took their own ID options (Inventory::parse refused any other)
+    if user.is_some()
+        && !matches!(
+            command,
+            Command::Inventory(Inventory::UserShow { .. } | Inventory::Limits(_))
+                | Command::LimitsSet { .. }
+        )
+    {
+        return Err("--user belongs to `user show` and `user limits show|set` only".to_owned());
     }
     if (count_value.is_some() || duration.is_some())
         && !matches!(command, Command::RacksWatch { .. })
@@ -3237,12 +4607,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         );
     }
     if bucket_id.is_some()
+        && !pb_verb
         && !matches!(
             command,
-            Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::Inventory(Inventory::BucketShow { .. })
+                | Command::BucketIntegrityShow { .. }
+                | Command::BucketIntegritySet { .. }
         )
     {
-        return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
+        return Err(
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show`, `bucket integrity show|set` and the \
+             `bucket plugin-bindings` verbs only"
+                .to_owned(),
+        );
     }
     // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
     if password_ssm.is_some() {
@@ -3291,16 +4670,22 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if su_kind.is_some() {
         return Err("--kind belongs to `service-upgrades plan` only".to_owned());
     }
-    let su_start = matches!(command, Command::ServiceUpgradeStart { .. });
+    // S2.19 slice 10b: `upgrades show --wait` takes the service upgrade's wait form (--wait alone, --wait-timeout-s)
+    let su_start = matches!(
+        command,
+        Command::ServiceUpgradeStart { .. } | Command::CoreUpgradeShow(_)
+    );
     if wait_timeout_s.is_some() && !(su_start && wait_flag.is_some()) {
         return Err(
-            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` only"
+            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` and `upgrades show \
+             <upgrade_id> --wait` only"
                 .to_owned(),
         );
     }
     if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
         return Err(
-            "--wait belongs to `operations show <op_id>` and `service-upgrades start <upgrade_id>` only"
+            "--wait belongs to `operations show <op_id>`, `service-upgrades start <upgrade_id>` and `upgrades show \
+             <upgrade_id>` only"
                 .to_owned(),
         );
     }
@@ -3409,6 +4794,21 @@ pub(crate) fn load_bearer(path: &Path, owned: &OwnerCheck) -> Result<String, (u8
 /// # Errors
 /// A message naming the file, never its content.
 pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let mut file = open_secret_file(path, owned)?;
+    let mut text = String::new();
+    // a read error's text is the OS's, never the file's bytes; invalid UTF-8 is reported without them
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    Ok(text)
+}
+
+/// The secret file `path` opened by [`read_secret_file`]'s rules (a regular file, never a link, of mode 0600 or
+/// stricter, that `owned` accepts), nothing read yet: for a caller that reads it into a buffer of its own.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn open_secret_file(path: &Path, owned: &OwnerCheck) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
     let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -3417,7 +4817,7 @@ pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String
     }
     // std only, no per-architecture O_NOFOLLOW (as core.rs's lock): the opened file must be the very file the path
     // named, so a link swapped in after the check above is refused
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -3434,11 +4834,7 @@ pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String
     if !owned(&meta) {
         return Err(format!("{shown} is not owned by the caller"));
     }
-    let mut text = String::new();
-    // a read error's text is the OS's, never the file's bytes; invalid UTF-8 is reported without them
-    file.read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    Ok(text)
+    Ok(file)
 }
 
 /// A new account's password (S0.7 WP-M0-07 task 7) from `path`, under [`load_token`]'s file rules (a regular file of
@@ -4092,6 +5488,144 @@ fn wait_service_upgrade(
     }
 }
 
+/// `upgrades show <id> --wait` (S2.19 slice 10b): `GET /v1/system/upgrades/{id}` every 2 s (at most `pace.cap`), each
+/// on its own verified connection, until the state ends the wait or `limit` (counted from the first request) is
+/// reached. Every view is read with `nv-stx-mgmt-api`'s `UpgradeView` and held to its `check`, so the states and their
+/// rules are the route's own. One stderr line per state change; stdout is the last view, printed once.
+///
+/// A `GET` that got no answer, or a 5xx or 429 answer, is retried within the limit (the agent restarts during a core
+/// upgrade; one stderr line per distinct failure); any other refusal ends the wait by its problem.
+///
+/// Exits: `completed` 0; `cancelled` or `reverted_uncommitted` 13 (nothing of the upgrade is in effect); a failed or
+/// uncertain state (`failed_before_boundary`, `failed_after_boundary`, `activation_uncertain`, which need an operator)
+/// by its `failure` problem's kind and effect, never 0; still in progress at the limit 17 (SEAM-20 INV-ERR-26: the
+/// upgrade continues on the node); no view read at all by the limit 13; an answer that is not this upgrade's valid view
+/// 1.
+#[allow(clippy::too_many_arguments)]
+fn wait_core_upgrade(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    use nv_stx_mgmt_api::upgrade::{CoreUpgradeState as S, UpgradeView};
+    let target = format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH);
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let interval = SERVICE_UPGRADE_POLL.min(pace.cap);
+    let mut shown: Option<S> = None;
+    let mut last_view: Vec<u8> = Vec::new();
+    let mut retrying: Option<String> = None;
+    loop {
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let failed = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let view = serde_json::from_slice::<UpgradeView>(&body)
+                    .ok()
+                    .filter(|v| v.check().is_ok() && v.upgrade_id.to_string() == id);
+                let Some(view) = view else {
+                    print_body(r, &body, out);
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: core upgrade {id}: the answer is not this upgrade's valid upgrade view"
+                    );
+                    return EXIT_INTERNAL;
+                };
+                retrying = None;
+                if shown != Some(view.state) {
+                    let _ = writeln!(err, "core upgrade {id}: {}", view.state.as_str());
+                    shown = Some(view.state);
+                }
+                match view.state {
+                    S::Completed => {
+                        print_body(r, &body, out);
+                        return 0;
+                    }
+                    S::Cancelled | S::RevertedUncommitted => {
+                        print_body(r, &body, out);
+                        return exit_code(ErrorKind::Cancelled, Effect::None)
+                            .unwrap_or(EXIT_INTERNAL);
+                    }
+                    S::FailedBeforeBoundary | S::FailedAfterBoundary | S::ActivationUncertain => {
+                        print_body(r, &body, out);
+                        // `check` holds `failure` present exactly in these three states
+                        let Some(p) = view.failure else {
+                            return EXIT_INTERNAL;
+                        };
+                        let _ = writeln!(
+                            err,
+                            "core upgrade {id}: {}: {}: {}",
+                            view.state.as_str(),
+                            p.detail_code.as_deref().unwrap_or(p.code.as_str()),
+                            p.detail
+                        );
+                        return problem_exit_of(&p).max(EXIT_INTERNAL);
+                    }
+                    S::Planned
+                    | S::Started
+                    | S::Draining
+                    | S::Installing
+                    | S::Restarting
+                    | S::Committing => {}
+                }
+                last_view = body;
+                None
+            }
+            Ok((status, _)) if status >= 500 || status == 429 => Some(format!("HTTP {status}")),
+            Ok((status, body)) => {
+                print_body(r, &body, out);
+                let _ = writeln!(err, "HTTP {status}");
+                return problem_exit(&body);
+            }
+            Err(f) => Some(format!("{}:{}: {}", r.host, r.port, f.msg)),
+        };
+        if let Some(why) = failed
+            && retrying.as_deref() != Some(why.as_str())
+        {
+            let _ = writeln!(
+                err,
+                "core upgrade {id}: GET failed ({why}); retrying until the limit"
+            );
+            retrying = Some(why);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if last_view.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "core upgrade {id}: no view read within {} s",
+                    limit.as_secs()
+                );
+                return exit_code(ErrorKind::TransportFailure, Effect::None)
+                    .unwrap_or(EXIT_INTERNAL);
+            }
+            print_body(r, &last_view, out);
+            let state = shown.map_or("unknown", S::as_str);
+            let _ = writeln!(
+                err,
+                "core upgrade {id}: still {state} after {} s; the upgrade continues on the node (`upgrades show \
+                 {id}` reads it)",
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted upgrade is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last look lands on it
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(now)));
+    }
+}
+
 /// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
 /// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
 fn readiness_node(
@@ -4194,6 +5728,9 @@ pub(crate) fn run_paced(
     if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
         return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
     }
+    if let (Command::CoreUpgradeShow(id), Some(limit)) = (&r.command, r.wait) {
+        return wait_core_upgrade(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+    }
     let client = UploadClient {
         host_header: &host,
         bearer: token.as_deref(),
@@ -4228,6 +5765,24 @@ pub(crate) fn run_paced(
     // WP-D1-14: the line a failed `trust update` ends with, naming its key and the replay
     let mut replay = None;
     let (built, mutation) = match &command {
+        // S2.19 slice 13 (plan §2 rule 9): declarative in every output mode (a new verb: no earlier bytes to keep)
+        Command::TrustApply {
+            file,
+            key,
+            dry_run,
+            timestamp,
+        } => {
+            return declarative::trust::apply(
+                r,
+                pin,
+                &client,
+                &host,
+                token.as_deref(),
+                (file, key.as_deref(), *dry_run, timestamp.as_deref()),
+                out,
+                err,
+            );
+        }
         Command::TrustUpdate {
             file,
             if_match,
@@ -4527,7 +6082,14 @@ pub(crate) fn run_paced(
                 replay = Some(call::replay_line(c, k));
             }
             (
-                client.route_head(c.method, &c.path, c.if_match, key.as_deref(), len),
+                // SEAM-17 INV-MGT-11: the row's own entity-tag form (a cluster row's "r<n>")
+                client.route_head_tagged(
+                    c.method,
+                    &c.path,
+                    c.if_match_tag().as_deref(),
+                    key.as_deref(),
+                    len,
+                ),
                 c.method != nv_stx_mgmt_api::route::Method::Get,
             )
         }
@@ -4554,7 +6116,66 @@ pub(crate) fn run_paced(
         Command::StagedDelete { key, .. }
         | Command::InstallationSetState { key, .. }
         | Command::InstallationRemove { key, .. }
-        | Command::InstallationRevoke { key, .. } => {
+        | Command::InstallationRevoke { key, .. }
+        | Command::NsSecurityProfileSet { key, .. }
+        | Command::NsRoleBindingGrant { key, .. }
+        | Command::NsRoleBindingRevoke { key, .. }
+        | Command::PluginBindingCreate { key, .. }
+        | Command::PluginBindingEnable { key, .. }
+        | Command::PluginBindingDisable { key, .. }
+        | Command::PluginBindingConfigSet { key, .. }
+        | Command::MembershipDeclare { key, .. }
+        | Command::MembershipDrain { key, .. }
+        | Command::MembershipRemove { key, .. }
+        | Command::SystemRoleBindingGrant { key, .. }
+        | Command::IngressGroupApply { key, .. }
+        | Command::LimitsSet { key, .. }
+        | Command::TimePolicySet { key, .. }
+        | Command::BucketIntegritySet { key, .. }
+        | Command::BackupPolicyCreate { key, .. } => {
+            // S2.19 slices 11, 13, 14, 15 and 16: the profile, ingress group, limits, binding create or config, time
+            // policy, bucket integrity or backup policy file's exact bytes, read (and held to the row's bound) before
+            // anything is sent
+            let read = match &command {
+                Command::NsSecurityProfileSet { file, .. } => Some(read_profile(file)),
+                Command::PluginBindingCreate { file, .. } => Some(read_bounded(
+                    file,
+                    PB_CREATE_MAX_BYTES,
+                    "the plugin binding create route",
+                )),
+                Command::PluginBindingConfigSet { file, .. } => Some(read_bounded(
+                    file,
+                    PB_CONFIG_MAX_BYTES,
+                    "the plugin binding config route",
+                )),
+                Command::IngressGroupApply { file, .. } => Some(read_ingress_group(file)),
+                Command::LimitsSet { file, .. } => {
+                    Some(read_bounded(file, LIMITS_MAX_BYTES, "the limits route"))
+                }
+                Command::TimePolicySet { file, .. } => Some(read_bounded(
+                    file,
+                    TIME_POLICY_MAX_BYTES,
+                    "the time policy route",
+                )),
+                Command::BucketIntegritySet { file, .. } => Some(read_bounded(
+                    file,
+                    BUCKET_INTEGRITY_MAX_BYTES,
+                    "the bucket integrity route",
+                )),
+                Command::BackupPolicyCreate { file, .. } => Some(read_bounded(
+                    file,
+                    BACKUP_POLICY_MAX_BYTES,
+                    "the backup policy create route",
+                )),
+                _ => None,
+            };
+            let file_body = match read.transpose() {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
+            };
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
                 Err(e) => {
@@ -4568,11 +6189,25 @@ pub(crate) fn run_paced(
             replay = Some(format!(
                 "idempotency key: {key} (replay: nv-stxctl ... {verb} --idempotency-key {key})"
             ));
+            let body = file_body.or(body);
             let len = body.as_ref().map(Vec::len);
             payload = body.unwrap_or_default();
             (
                 client.route_head_tagged(method, &path, if_match.as_deref(), Some(&key), len),
                 true,
+            )
+        }
+        // S2.19 slice 16: the non-mutating verify, its typed body and no key or If-Match (the row reads neither)
+        Command::BackupPolicyVerify { .. } => {
+            let Some((method, path, _, body, _)) = installation_request(&command) else {
+                return EXIT_INTERNAL;
+            };
+            let len = body.as_ref().map(Vec::len);
+            payload = body.unwrap_or_default();
+            // non-mutating (the row's `non_mutating`): a lost answer did nothing
+            (
+                client.route_head_tagged(method, &path, None, None, len),
+                false,
             )
         }
         // S1.7 PR-2: the v1 InstallationCreate body, under the caller's key or one from the OS CSPRNG
@@ -4640,6 +6275,29 @@ pub(crate) fn run_paced(
                 "idempotency key: {key} (replay: nv-stxctl ... service-upgrades start {upgrade_id} --idempotency-key {key})"
             ));
             (client.service_upgrade_start(upgrade_id, &key), true)
+        }
+        // S2.19 slice 10: no body, under the caller's key or one from the OS CSPRNG
+        Command::ServiceUpgradeCancel { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades cancel {upgrade_id} --idempotency-key {key})"
+            ));
+            (
+                client.route_head(
+                    nv_stx_mgmt_api::route::Method::Post,
+                    &service_upgrade_cancel_path(upgrade_id),
+                    None,
+                    Some(&key),
+                    None,
+                ),
+                true,
+            )
         }
         // WP-D1-16 task 1: the checked RegisterConsoleRequest, under the caller's key or a generated one
         Command::ConsoleRegister { body, key } => {
@@ -4876,6 +6534,15 @@ pub(crate) fn run_paced(
                 None => print_body(r, &body, out),
             }
             if (200..300).contains(&status) {
+                // S2.19 C16 (XO ruling, MAJOR): a backup verification that did not verify never reads as success to
+                // a script. Only `"verified": true` exits 0; false, absent or not a bool is the integrity exit.
+                if matches!(command, Command::BackupPolicyVerify { .. }) && !verify_passed(&body) {
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: backup verification failed (the answer's `verified` is not true)"
+                    );
+                    return EXIT_INTEGRITY;
+                }
                 0
             } else {
                 let _ = writeln!(err, "HTTP {status}");
@@ -4910,6 +6577,67 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     written
+}
+
+/// The largest security profile document the route takes (its registry row's `BodyKind::Json { max_bytes }`; a test
+/// holds the two equal).
+pub(crate) const NS_PROFILE_MAX_BYTES: usize = 4096;
+
+/// The largest `PluginBindingCreate` document the binding create route takes (its registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds the two equal).
+pub(crate) const PB_CREATE_MAX_BYTES: usize = 8192;
+
+/// The largest `PluginBindingConfigPatch` document the binding config route takes (its registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds the two equal).
+pub(crate) const PB_CONFIG_MAX_BYTES: usize = 32768;
+
+/// `namespace security-profile set`'s file (S2.19 slice 11): its exact bytes, refused when unreadable or over
+/// [`NS_PROFILE_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
+fn read_profile(file: &Path) -> Result<Vec<u8>, String> {
+    read_bounded(file, NS_PROFILE_MAX_BYTES, "the security profile route")
+}
+
+/// The largest ingress group document `PUT /v1/system/ingress-groups/{ingress_group_id}` takes (its registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds the two equal).
+pub(crate) const INGRESS_GROUP_MAX_BYTES: usize = 16384;
+
+/// `system ingress-groups apply`'s file (S2.19 slice 13): its exact bytes, refused when unreadable or over
+/// [`INGRESS_GROUP_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
+fn read_ingress_group(file: &Path) -> Result<Vec<u8>, String> {
+    read_bounded(file, INGRESS_GROUP_MAX_BYTES, "the ingress group route")
+}
+
+/// The largest limits document the three `/limits` `PATCH` routes take (S2.19 slice 14; each registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds them equal).
+pub(crate) const LIMITS_MAX_BYTES: usize = 16384;
+/// The largest time policy document `PATCH /v1/system/time-policy` takes (S2.19 slice 16; its registry row's
+/// `max_bytes`, a test holds the two equal).
+pub(crate) const TIME_POLICY_MAX_BYTES: usize = 16384;
+/// The largest `BucketIntegrityUpdate` the bucket integrity `PUT` takes (S2.19 slice 16; held equal to its row).
+pub(crate) const BUCKET_INTEGRITY_MAX_BYTES: usize = 4096;
+/// The largest `BackupPolicyCreate` the backup policy create takes (S2.19 slice 16; held equal to its row).
+pub(crate) const BACKUP_POLICY_MAX_BYTES: usize = 4096;
+/// The largest `BackupPolicyVerify` the verify takes (S2.19 slice 16; held equal to its row): the typed body nv-stxctl
+/// builds is at most 172 bytes, a test holds it under this.
+pub(crate) const BACKUP_VERIFY_MAX_BYTES: usize = 512;
+
+/// A request body file (S2.19 slices 11, 13 and 16): its exact bytes, refused when unreadable or over `max` (the node would
+/// answer 413) so that nothing is sent. At most `max + 1` bytes are ever read, so an endless file costs no memory.
+fn read_bounded(file: &Path, max: usize, route: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let cannot = |e: io::Error| format!("cannot read {}: {e}", file.display());
+    let f = std::fs::File::open(file).map_err(cannot)?;
+    let mut b = Vec::new();
+    f.take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut b)
+        .map_err(cannot)?;
+    if b.len() > max {
+        return Err(format!(
+            "{} is over {max} bytes; {route} takes at most {max}",
+            file.display()
+        ));
+    }
+    Ok(b)
 }
 
 /// One S2.19 slice 9 verb's request (the key aside): its method, path, If-Match value (the revision's ETag `"r<n>"`,
@@ -4992,6 +6720,284 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
                 "plugins installations revoke {installation} --reason <retype the same reason> --mode {mode}"
             ),
         ),
+        // S2.19 slice 11: the IDs were checked at parse (canonical `ns_…`, `pr_…`, `rb_…`), the role is one of NS_ROLES
+        Command::NsSecurityProfileSet {
+            namespace,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            format!("/v1/namespaces/{namespace}/security-profile"),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_profile)
+            None,
+            format!(
+                "namespace security-profile set --namespace {namespace} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::NsRoleBindingGrant {
+            namespace,
+            principal,
+            role,
+            ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/role-bindings"),
+            None,
+            Some(
+                serde_json::to_vec(&serde_json::json!({"principal_id": principal, "role": role}))
+                    .ok()?,
+            ),
+            format!(
+                "namespace role-bindings grant --namespace {namespace} --principal {principal} --role {role}"
+            ),
+        ),
+        Command::NsRoleBindingRevoke {
+            namespace, binding, ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/role-binding-revocations"),
+            None,
+            Some(serde_json::to_vec(&serde_json::json!({"role_binding_id": binding})).ok()?),
+            format!("namespace role-bindings revoke --namespace {namespace} {binding}"),
+        ),
+        // S2.19 slice 15: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bd_…`), the teardown is one of the
+        // schema's two words. Only the config PATCH carries an If-Match (its row is `if_match_required`); the create's
+        // row is `create`, whose agent answers any tag 412 (`cluster_dispatch.rs` `outer_request_acting`)
+        Command::PluginBindingCreate {
+            namespace,
+            bucket_id,
+            file,
+            ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"),
+            None,
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "bucket plugin-bindings create --namespace {namespace} --bucket-id {bucket_id} --file {}",
+                file.display()
+            ),
+        ),
+        Command::PluginBindingEnable {
+            namespace,
+            bucket_id,
+            binding,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/enable",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            None,
+            // the row's body is `none`
+            None,
+            format!(
+                "bucket plugin-bindings enable --namespace {namespace} --bucket-id {bucket_id} {binding}"
+            ),
+        ),
+        Command::PluginBindingDisable {
+            namespace,
+            bucket_id,
+            binding,
+            teardown,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/disable",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            None,
+            Some(serde_json::to_vec(&serde_json::json!({"teardown": teardown})).ok()?),
+            format!(
+                "bucket plugin-bindings disable --namespace {namespace} --bucket-id {bucket_id} {binding} --teardown {teardown}"
+            ),
+        ),
+        Command::PluginBindingConfigSet {
+            namespace,
+            bucket_id,
+            binding,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            format!(
+                "{}/config",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            // SEAM-17 INV-MGT-11: the agent reads only the ETag form `"r<n>"` (`cluster_dispatch.rs` `revision_of`)
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "bucket plugin-bindings config set --namespace {namespace} --bucket-id {bucket_id} {binding} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        // S2.19 slice 13: the IDs were checked at parse (canonical `nd_…`, `pr_…`, `ig_…`), the role is one of
+        // SYSTEM_ROLES and the expiry SEAM-17 §3.4's form; SEAM-17 INV-MGT-11: the agent compares If-Match exactly
+        Command::MembershipDeclare { node, if_match, .. } => (
+            Method::Put,
+            format!("{MEMBERSHIP_PATH}/members/{node}"),
+            Some(etag_or_r0(*if_match)),
+            // the body is exactly the empty object
+            Some(b"{}".to_vec()),
+            format!("system membership declare {node} --if-match {if_match}"),
+        ),
+        Command::MembershipDrain { node, if_match, .. } => (
+            Method::Post,
+            format!("{MEMBERSHIP_PATH}/members/{node}/drain"),
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            Some(b"{}".to_vec()),
+            format!("system membership drain {node} --if-match {if_match}"),
+        ),
+        Command::MembershipRemove { node, if_match, .. } => (
+            Method::Delete,
+            format!("{MEMBERSHIP_PATH}/members/{node}"),
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            None,
+            format!("system membership remove {node} --if-match {if_match}"),
+        ),
+        Command::SystemRoleBindingGrant {
+            principal,
+            role,
+            not_after,
+            ..
+        } => {
+            let body = match not_after {
+                Some(t) => {
+                    serde_json::json!({"principal_id": principal, "role": role, "not_after": t})
+                }
+                None => serde_json::json!({"principal_id": principal, "role": role}),
+            };
+            let expiry = not_after
+                .as_ref()
+                .map_or_else(String::new, |t| format!(" --not-after {t}"));
+            (
+                Method::Post,
+                SYSTEM_ROLE_BINDINGS_PATH.to_owned(),
+                None,
+                Some(serde_json::to_vec(&body).ok()?),
+                format!("system role-bindings grant --principal {principal} --role {role}{expiry}"),
+            )
+        }
+        Command::IngressGroupApply {
+            group,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Put,
+            format!("{INGRESS_GROUPS_PATH}/{group}"),
+            Some(etag_or_r0(*if_match)),
+            // the file's bytes, which the caller reads (read_ingress_group)
+            None,
+            format!(
+                "system ingress-groups apply {group} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        // S2.19 slice 14: the IDs were checked at parse; the agent reads only `"r<n>"` (`cluster_dispatch.rs`
+        // `revision_of`), and CP-023 takes n as the configured or grant generation + 1
+        Command::LimitsSet {
+            scope,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            scope.path(),
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "{} --file {} --if-match {if_match}",
+                scope.words(),
+                file.display()
+            ),
+        ),
+        // S2.19 slice 16: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bp_…`); a file's bytes are the
+        // caller's (read_bounded), so the body here is `None`
+        Command::TimePolicySet { file, if_match, .. } => (
+            Method::Patch,
+            TIME_POLICY_PATH.to_owned(),
+            // the agent's revision_of takes "r<n>" (n at least 1), and on this row "r0" for no policy yet
+            Some(format!("\"r{if_match}\"")),
+            None,
+            format!(
+                "system time-policy set --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::BucketIntegritySet {
+            namespace,
+            bucket_id,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Put,
+            bucket_integrity_path(namespace, bucket_id),
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            None,
+            format!(
+                "bucket integrity set --namespace {namespace} --bucket-id {bucket_id} --file {} --if-match {if_match}",
+                file.display()
+            ),
+        ),
+        Command::BackupPolicyCreate {
+            namespace, file, ..
+        } => (
+            Method::Post,
+            backup_policies_path(namespace),
+            None,
+            None,
+            format!(
+                "namespace backup-policies create --namespace {namespace} --file {}",
+                file.display()
+            ),
+        ),
+        Command::BackupPolicyVerify {
+            namespace,
+            policy,
+            seq,
+            trust_anchor,
+        } => (
+            Method::Post,
+            format!("{}/{policy}/verify", backup_policies_path(namespace)),
+            None,
+            // held to the row's bound (it always fits: at most 172 bytes)
+            Some(
+                serde_json::to_vec(
+                    &serde_json::json!({"seq": seq.to_string(), "trust_anchor": trust_anchor}),
+                )
+                .ok()
+                .filter(|b| b.len() <= BACKUP_VERIFY_MAX_BYTES)?,
+            ),
+            format!(
+                "namespace backup-policies verify --namespace {namespace} {policy} --seq {seq} --trust-anchor <the same anchor>"
+            ),
+        ),
         _ => return None,
     })
 }
@@ -5019,6 +7025,12 @@ pub(crate) fn service_upgrade_plan_body(artifact: &str, kind: ArtifactKind) -> O
         "staged_artifact_digest": artifact,
     }))
     .ok()
+}
+
+/// `POST /v1/system/service-upgrades/{upgrade_id}/cancel`'s path (S2.19 slice 10; the ID already checked as `op_…`
+/// text).
+pub(crate) fn service_upgrade_cancel_path(upgrade_id: &str) -> String {
+    format!("{SERVICE_UPGRADES_PATH}/{upgrade_id}/cancel")
 }
 
 /// `GET /v1/system/service-upgrades/{upgrade_id}`'s target (the ID already checked as `op_…` text).

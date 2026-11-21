@@ -734,6 +734,9 @@ pub const RECOVERY_BUNDLES_PATH: &str = "/v1/recovery/bundles";
 /// The journal-rebuild route (S2.18), behind the recovery session: [`RecoveryJournalRebuild`] in,
 /// [`RecoveryJournalRebuildReport`] out.
 pub const RECOVERY_JOURNAL_REBUILD_PATH: &str = "/v1/recovery/journal/rebuild";
+/// The control-state route (S2.19 slice 12), behind the recovery session: a reserved row (stage D1) the node answers
+/// 501 `ERR_FEATURE_PLANNED`, with no body either way.
+pub const RECOVERY_CONTROL_STATE_PATH: &str = "/v1/recovery/control-state";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.

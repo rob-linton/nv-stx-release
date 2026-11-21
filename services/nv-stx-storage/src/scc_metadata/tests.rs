@@ -1804,6 +1804,227 @@ fn s27_a_malformed_installation_create_is_refused_before_any_grant() {
     }
 }
 
+/// S3.6 task 1: an installation read as CP-023 forwards it: `[tenant]`, field 4 and 14, no key, body or If-Match;
+/// the get's one path parameter when `id` is given.
+fn installation_read(op: &str, id: Option<&str>) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = op.into();
+    r.target_chain.truncate(1);
+    r.if_match = None;
+    r.idempotency = None;
+    r.body = Vec::new();
+    r.path_params = id
+        .map(|v| nv_stx_mgmt_api::dispatch::PathParam {
+            name: "installation_id".into(),
+            value: v.into(),
+        })
+        .into_iter()
+        .collect();
+    r
+}
+
+/// S3.6 task 1, ALLOW: both reads are on CP-023's allowlist (never the host's); a get naming a canonical installation
+/// ID and a bare list are admitted for the chain's tenant and the dispatch's principal at its generation.
+#[test]
+fn s36_installation_reads_are_admitted_for_cp_023() {
+    for op in [
+        tenant_installation::OP_INSTALLATION_GET,
+        tenant_installation::OP_INSTALLATION_LIST,
+    ] {
+        assert!(allowed(
+            &Origin::Provider {
+                code: HOST_METHOD_METADATA_DISPATCH,
+                provider: "cp-023".into(),
+                release_digest: [0xc2; 32],
+            },
+            op
+        ));
+        assert!(!allowed(&Origin::Host, op));
+    }
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let i = tenant_installation::read_input(
+        &installation_read(
+            tenant_installation::OP_INSTALLATION_GET,
+            Some(&install.to_text()),
+        ),
+        true,
+    )
+    .unwrap();
+    assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+    assert_eq!(i.install, Some(install));
+    assert_eq!(i.principal_state_generation, PSG);
+    let l = tenant_installation::read_input(
+        &installation_read(tenant_installation::OP_INSTALLATION_LIST, None),
+        false,
+    )
+    .unwrap();
+    assert_eq!(l.install, None);
+}
+
+/// S3.6 task 1, DENY (nv-stx6's tenancy condition): a malformed installation ID (not an ID, another kind's text, the
+/// right ID in upper case) is the concealed not-found, the code an unknown or another tenant's installation gets, and
+/// its rendered answer is byte for byte that one's; a list with a path parameter, a get without one, a body, a query,
+/// an If-Match, no field 4 and field 14 of 0 are malformed.
+#[test]
+fn s36_a_malformed_installation_id_is_the_concealed_not_found() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let get = |v: &str| {
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, Some(v)),
+            true,
+        )
+    };
+    for bad in [
+        "in_zzzz".to_owned(),
+        "not-an-id".to_owned(),
+        nv_stx_types::id::TenantId::from_bytes([0x42; 16])
+            .unwrap()
+            .to_text(),
+        install.to_text().to_uppercase(),
+    ] {
+        assert_eq!(
+            get(&bad).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{bad}"
+        );
+    }
+    let concealed = |code| {
+        let r = plugin_binding::refuse(code, &RID);
+        (r.status, r.body)
+    };
+    assert_eq!(
+        concealed(get("in_zzzz").unwrap_err()),
+        concealed(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let malformed = [
+        installation_read(
+            tenant_installation::OP_INSTALLATION_LIST,
+            Some(&install.to_text()),
+        ),
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.body = b"{}".to_vec();
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.query = vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "page_size".into(),
+                value: "1".into(),
+            }];
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.if_match = Some(1);
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal = None;
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal_state_generation = 0;
+            r
+        },
+    ];
+    for (i, r) in malformed.iter().enumerate() {
+        assert_eq!(
+            tenant_installation::read_input(r, false).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE,
+            "case {i}"
+        );
+    }
+    assert_eq!(
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, None),
+            true
+        )
+        .unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+}
+
+fn stored_installation() -> nv_stx_metadata::records::tenant_installation::TenantInstallation {
+    nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation: 3,
+        release_digest: vec![0xab; 32],
+        schema_digest: vec![0; 32],
+        // put.admit (1), object.committed (8): stored in code order
+        allowed_hooks: vec![1, 8],
+        desired_state: 1,
+        effective_state: 1,
+        revocation_floor: 12,
+    }
+}
+
+/// S3.6 task 1, ALLOW (nv-stx6's conditions (a)-(e)): the view carries the create's two fields, the digests in the
+/// create's `sha256:` form (a configless release's all-zero schema digest absent, a configured one present), the hook
+/// names in stored code order, the state names, the floor as a decimal string, `automatic_bucket_activation: false`,
+/// and nothing else.
+#[test]
+fn s36_the_installation_view_mirrors_the_create_and_never_activates_a_bucket() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let v = tenant_installation::view_of(&stored_installation()).unwrap();
+    let want = serde_json::json!({
+        "installation_id": install.to_text(),
+        "generation": "3",
+        "release_digest": format!("sha256:{}", "ab".repeat(32)),
+        "allowed_hooks": ["put.admit", "object.committed"],
+        "desired_state": "enabled",
+        "effective_state": "pending",
+        "revocation_floor": "12",
+        "automatic_bucket_activation": false,
+    });
+    assert_eq!(v, want);
+    assert_eq!(
+        v["automatic_bucket_activation"],
+        serde_json::Value::Bool(false)
+    );
+    let configured = nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        schema_digest: vec![0x5d; 32],
+        effective_state: 6,
+        desired_state: 2,
+        ..stored_installation()
+    };
+    let v = tenant_installation::view_of(&configured).unwrap();
+    assert_eq!(v["schema_digest"], format!("sha256:{}", "5d".repeat(32)));
+    assert_eq!(
+        (v["desired_state"].as_str(), v["effective_state"].as_str()),
+        (Some("disabled"), Some("disabled"))
+    );
+}
+
+/// S3.6 task 1, DENY (nv-stx6's conditions (a) and (c)): a hook code the catalogue does not name, and an effective
+/// state outside the cluster summary's three (a binding's `draining`, an unknown code), have no view: the read is
+/// `ERR_INTERNAL`, never a skipped hook or a mapped state.
+#[test]
+fn s36_an_unknown_hook_or_state_has_no_view() {
+    for bad in [
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            allowed_hooks: vec![1, 250],
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 3,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 99,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            desired_state: 0,
+            ..stored_installation()
+        },
+    ] {
+        assert!(tenant_installation::view_of(&bad).is_none(), "{bad:?}");
+    }
+}
+
 /// S2.7 task 3 slice 1: both create events, as the handlers build them, pass SEAM-18's own codec (encode, then
 /// decode with every field rule) under their registered kinds; the installation's hooks travel packed.
 #[test]
@@ -2477,6 +2698,75 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
     ));
 }
 
+/// S4.3 slices (a)+(b), nv-stx7's condition 9 (SEAM-02 `NamespaceAdminOp::KeyRewrap`): DENY a key-rewrap grant
+/// building the profile update's or the role-binding write's scope, and a profile-update grant building the rewrap
+/// scope (`MD_SCOPE_VIOLATION`); ALLOW the key-rewrap grant building its own `KeyRewrapAdmin` scope (purpose 48).
+#[test]
+fn s43_a_key_rewrap_grant_builds_only_the_rewrap_scope() {
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_types::context::NamespaceAdminOp;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    let mint = |op| {
+        grant_for_op(
+            op,
+            grant_scope(),
+            1_800_000_002_000,
+            clock(now, 0),
+            |s| Ok(admitted_live(s)),
+            &local,
+        )
+        .unwrap()
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let actor = nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    let rewrap = mint(NamespaceAdminOp::KeyRewrap);
+    assert_eq!(rewrap.op(), NamespaceAdminOp::KeyRewrap);
+    assert_eq!(
+        MetadataScope::for_namespace_profile(rewrap, commit, actor)
+            .unwrap_err()
+            .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_role_binding_admin(
+            mint(NamespaceAdminOp::KeyRewrap),
+            commit,
+            actor,
+            Some(actor)
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::SecurityProfileUpdate),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::RoleBindingWrite),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    // ALLOW: its own scope
+    let k = MetadataScope::for_key_rewrap_admin(mint(NamespaceAdminOp::KeyRewrap), commit, actor)
+        .unwrap();
+    assert_eq!(k.purpose(), ScopePurpose::KeyRewrapAdmin);
+    assert_eq!(k.purpose() as u8, 48);
+}
+
 /// A config PATCH body naming `digest` (64 hex) with `changes` (JSON text).
 fn config_patch_body(digest: &str, changes: &str) -> Vec<u8> {
     format!(r#"{{"schema_digest":"sha256:{digest}","changes":{changes}}}"#).into_bytes()
@@ -2639,11 +2929,106 @@ fn s27g_apply_refuses_another_schema_digest() {
         ..Default::default()
     };
     assert_eq!(
-        plugin_binding::apply_patch(None, &[0x5c; 32], &[], &row).err(),
+        plugin_binding::apply_patch(None, &[0x5c; 32], &[], &row, &no_runner()).err(),
         Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
     );
-    let next = plugin_binding::apply_patch(None, &[0; 32], &[], &row).unwrap();
+    let next = plugin_binding::apply_patch(None, &[0; 32], &[], &row, &no_runner()).unwrap();
     assert_eq!((next.settings, next.changed_count), (None, 0));
+}
+
+/// A configuration change's callback site with no runner.
+fn no_runner() -> descriptor::CallbackSite<'static> {
+    descriptor::CallbackSite {
+        runner: None,
+        release: [0xab; 32],
+        scope: nv_stx_types::NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+        },
+        bucket: [0x91; 16],
+        policy_generation: 7,
+    }
+}
+
+/// S2.9 G1 (integrate first; a build with no `[dev_gate]` release, as default and generic are): a PATCH of a binding
+/// whose pinned release is installed on this node merges and validates under that release's descriptor, and the GET
+/// body of the stored result shows the new values (ALLOW). DENY: with the release not installed here (no store, or
+/// another release's tree only), the same PATCH is `EXT_PROVIDER_MISSING`, and a refused value is still refused under
+/// the installed descriptor; a staged descriptor of another schema is never used for it.
+#[test]
+fn s29_g1_a_patch_uses_the_installed_release_and_the_get_shows_it() {
+    use crate::releases::tests::{Plugin, WORKER, me, scratch};
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_mgmt_api::pcfg::settings::Change;
+    let root = scratch("scc-g1");
+    let release = Plugin::new(WORKER).install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    let digest = installed_release(Some(&store), &release)
+        .unwrap()
+        .schema_digest();
+    let row = PluginBinding {
+        schema_digest: digest.to_vec(),
+        release_digest: release.to_vec(),
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        generation: 3,
+        ..Default::default()
+    };
+    let change = |path: &str, value: serde_json::Value| Change::Set {
+        path: path.into(),
+        value,
+    };
+    let patch = |store: Option<&dyn crate::releases::ReleaseStore>, changes: &[Change]| {
+        let d = plugin_binding::pinned_descriptor(None, store, &row);
+        plugin_binding::apply_patch(d.as_deref(), &digest, changes, &row, &no_runner())
+    };
+    // ALLOW: PATCH, then the GET body of what CP-019 stores
+    let next = patch(
+        Some(&store),
+        &[change("/max_id_len", serde_json::json!(16))],
+    )
+    .unwrap();
+    assert_eq!(next.changed_count, 1);
+    let values = descriptor::config_values(next.settings.as_deref()).unwrap();
+    assert_eq!(
+        values,
+        serde_json::json!({"max_id_len": 16, "mode": "observe"})
+    );
+    let body: serde_json::Value = serde_json::from_slice(
+        &plugin_binding::config_body(Some(values), row.generation + 1, &digest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["values"],
+        serde_json::json!({"max_id_len": 16, "mode": "observe"})
+    );
+    assert_eq!(body["revision"], serde_json::json!("4"));
+    // DENY: a value the installed descriptor refuses
+    assert_eq!(
+        patch(Some(&store), &[change("/mode", serde_json::json!("off"))]).err(),
+        Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    // DENY: the pinned release is not installed on this node
+    let empty_root = scratch("scc-g1-empty");
+    let empty = crate::releases::ReleaseTree::at(&empty_root, me());
+    for store in [None, Some(&empty as &dyn crate::releases::ReleaseStore)] {
+        assert_eq!(
+            patch(store, &[change("/mode", serde_json::json!("enforce"))]).err(),
+            Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+        );
+    }
+    // PRESERVE: a staged ([dev_gate]) descriptor of the pinned schema is still used, with no store; it is never used
+    // for a binding pinning another schema
+    let staged = std::sync::Arc::new(
+        descriptor::StagedDescriptor::admit(&crate::releases::tests::descriptor()).unwrap(),
+    );
+    assert!(plugin_binding::pinned_descriptor(Some(&staged), None, &row).is_some());
+    let other = PluginBinding {
+        schema_digest: vec![0xcd; 32],
+        ..row.clone()
+    };
+    assert!(plugin_binding::pinned_descriptor(Some(&staged), None, &other).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty_root);
 }
 
 /// S2.7 task 3 slice 4: the GET and PATCH body is `{"values","revision","schema_digest"}` (the revision a decimal

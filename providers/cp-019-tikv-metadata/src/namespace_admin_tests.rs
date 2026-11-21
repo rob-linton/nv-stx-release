@@ -558,6 +558,7 @@ fn s36b_a_failed_create_leaves_no_namespace_rows_behind() {
         audit_commit_order: 9,
         committed_unix_ms: 1_800_000_000_000,
         resource_id: vec![0x77; 16],
+        answer: Vec::new(),
     });
     let events = t2_events(&mem);
     let r = block_on(create_namespace(

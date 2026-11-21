@@ -3,7 +3,8 @@
 //! The traits live here because their arguments are topology types (OD-TOP-05 interim (a)). A provider (CP-013)
 //! implements [`PlacementPolicy`] and only proposes; `nv-stx-kernel` implements [`PlacementGuard`] and alone decides
 //! (INV-TOP-12). This subset carries only what the one-node development profile needs:
-//! - one protection policy, `local-dev` (§3.12 catalogue v1 row 1); every other policy is refused as unsupported;
+//! - one placed protection policy, `local-dev` (§3.12 catalogue v1 row 1); the planner and guard refuse every other
+//!   policy as unsupported (`replica3-server1` and `ec4p2-server2` parse, and [`crate::protection`] evaluates them);
 //! - the pool views travel in [`TopologySnapshot`] and the namespace's pool grants in [`NamespacePlacement`], because
 //!   the §3.20 `validate` signature has no other input that carries them;
 //! - [`ha_claim`] never claims more than `HaClaim::None` (§3.14): this subset evaluates no feasibility, quorum or
@@ -12,7 +13,7 @@
 use nv_stx_types::generation::{
     ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
 };
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{NodeId, ServerId};
 
 /// The pool high-water mark: new allocation stops once a pool's used bytes would pass this share of its usable bytes
 /// (§3.20, §3.28 `pool.high_water_pct`).
@@ -84,12 +85,20 @@ impl OpaqueNamespaceRef {
     }
 }
 
-/// A protection-policy ID of the §3.12 catalogue. This subset knows `local-dev` only.
+/// A protection-policy ID of the §3.12 catalogue. This subset knows `local-dev`, `replica3-server1` and `ec4p2-server2`.
+/// Only `local-dev` is placed by CP-013 and accepted by the kernel guard so far; the two server policies are evaluated
+/// by [`crate::protection`] (S4.32), and the planner and guard refuse them until their wiring lands.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProtectionPolicyId {
     /// `local-dev`: `Replicas{1..n}` on one node, domain `Node`, f 0, `SingleDomainDevelopment`; never HA.
     LocalDev,
+    /// `replica3-server1`: `Replicas{3}`, domain `Server`, f 1, 3 distinct servers, at most 1 slot per server,
+    /// `NodeOnly` (catalogue v1 row 2; the OD-TOP-21 (a) default of a multi-member cluster).
+    Replica3Server1,
+    /// `ec4p2-server2`: `Ec{4,2}`, domain `Server`, f 2, 6 distinct servers, at most 1 slot per server, `NodeOnly`
+    /// (catalogue v1 row 4). Parsed and evaluated; no layout selection picks it yet (S4.32 DESIGN §8 MED-1).
+    Ec4p2Server2,
 }
 
 impl ProtectionPolicyId {
@@ -97,6 +106,8 @@ impl ProtectionPolicyId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LocalDev => "local-dev",
+            Self::Replica3Server1 => "replica3-server1",
+            Self::Ec4p2Server2 => "ec4p2-server2",
         }
     }
 
@@ -104,6 +115,8 @@ impl ProtectionPolicyId {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "local-dev" => Some(Self::LocalDev),
+            "replica3-server1" => Some(Self::Replica3Server1),
+            "ec4p2-server2" => Some(Self::Ec4p2Server2),
             _ => None,
         }
     }
@@ -112,6 +125,8 @@ impl ProtectionPolicyId {
     pub const fn label(self) -> PolicyLabel {
         match self {
             Self::LocalDev => PolicyLabel::SingleDomainDevelopment,
+            // SEAM-11 INV-TOP-11: a node-only policy is labelled NodeOnly in every API and report
+            Self::Replica3Server1 | Self::Ec4p2Server2 => PolicyLabel::NodeOnly,
         }
     }
 }
@@ -238,6 +253,11 @@ pub struct NodeView {
     pub instance_ready: bool,
     /// Its current placement epoch.
     pub placement_epoch: NodePlacementEpoch,
+    /// The physical server it sits in (§3.4 `Node.server_id`), as the coordinator read it from the infrastructure
+    /// catalog or, on a bed, from the bed source's `servers[]` stand-in (OD-MD-29 style, bed-only); never from the
+    /// node's own claim (HELLO or self-report). `None` is `Unknown`: it counts as `SameDomain` with every other node,
+    /// so a Server-domain policy never counts the node as an independent slot. `local-dev` never reads it.
+    pub server: Option<ServerId>,
 }
 
 /// The topology a proposal is made from or validated against.

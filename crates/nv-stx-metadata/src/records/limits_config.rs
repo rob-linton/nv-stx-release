@@ -16,10 +16,10 @@ use crate::error::MdCodecError;
 pub const LIMITS_CONFIG_SCHEMA_ID: u16 = 0x1504;
 /// `schema_version` of the limits configuration body.
 pub const LIMITS_CONFIG_SCHEMA_VERSION: u16 = 1;
-/// SEAM-21 §3.3 `scope_kind` of a tenant.
-pub const LIMITS_SCOPE_TENANT: u8 = 0x02;
-/// SEAM-21 §3.3 `scope_kind` of a namespace.
-pub const LIMITS_SCOPE_NAMESPACE: u8 = 0x03;
+/// SEAM-21 §3.3 `scope_kind` of a tenant (the one code table, [`super::scope_kind`]).
+pub const LIMITS_SCOPE_TENANT: u8 = super::scope_kind::SCOPE_KIND_TENANT;
+/// SEAM-21 §3.3 `scope_kind` of a namespace (the one code table, [`super::scope_kind`]).
+pub const LIMITS_SCOPE_NAMESPACE: u8 = super::scope_kind::SCOPE_KIND_NAMESPACE;
 
 /// LimitsConfig body, administrative family `0x09`, keyed `(scope_kind, scope_id)`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]

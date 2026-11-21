@@ -264,11 +264,7 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     ceiling: Option<LimitValue>,
 ) -> Result<(), MdError> {
     let dimension = DimensionCode::LOGICAL_TOTAL_BYTES.0;
-    let key = |shard: u16| UsageCounterShardKey {
-        bucket,
-        dimension,
-        shard,
-    };
+    let key = |shard: u16| UsageCounterShardKey::bucket(bucket, dimension, shard);
     let rows = txn
         .scan(
             &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),
@@ -314,7 +310,8 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     for (k, _) in &folded {
         txn.delete::<UsageDelta>(k)?;
     }
-    // at most MAX_SHARDS i64 values and FOLD_PAGE positive i64 deltas: the i128 sum cannot overflow
+    // at most MAX_SHARDS i64 values and FOLD_PAGE signed i64 deltas ((M32) a metered decrement is a negative row,
+    // sealed and folded here exactly as a growth): the i128 sum cannot overflow
     let sum: i128 = read
         .iter()
         .filter_map(|(_, v)| v.as_ref().map(|v| i128::from(v.record.committed)))

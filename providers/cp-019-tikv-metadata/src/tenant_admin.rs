@@ -257,6 +257,8 @@ where
             audit_commit_order: at.seq,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: tenant.as_bytes().to_vec(),
+            // (S4.3 merge) no two-phase answer: a tenant create replays from its own resource
+            answer: Vec::new(),
         }),
         None,
     )?;

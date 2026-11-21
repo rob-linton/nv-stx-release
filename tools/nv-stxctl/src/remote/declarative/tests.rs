@@ -612,3 +612,418 @@ fn diff_replaces_across_types_and_from_null() {
         assert_eq!(apply_patch(&x, &diff(&x, &y)), Some(y));
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// `trust get` and `trust apply` (S2.19 slice 13)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The stored policy's generation in these tests.
+const TRUST_GEN: u64 = 5;
+/// The freshness block's times, whole seconds (the node's view shows them as RFC 3339 milliseconds).
+const ISSUED_S: u64 = 1_793_000_000;
+const EXPIRES_S: u64 = ISSUED_S + 86_400;
+/// The node's 412 for a stale `If-Match` (SEAM-20 §3.26 conflict row: exit 6).
+const TRUST_STALE: &str = "{\"type\":\"urn:nv-stx:problem:revision_conflict\",\"title\":\"Revision conflict\",\
+\"status\":412,\"code\":\"revision_conflict\",\"detail_code\":\"ERR_REVISION_CONFLICT\",\"detail\":\"Stale.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"refresh\"},\"effect\":\"none\"}";
+/// The node's 403 for a session without node.admin (exit 4).
+const TRUST_DENIED: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\
+\"status\":403,\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Not permitted.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// An Ed25519 public key of 32 bytes `b`.
+fn pk(b: u8) -> [u8; 32] {
+    [b; 32]
+}
+
+/// The lowercase hex SHA-256 of `pk(b)`, the fingerprint the node shows.
+fn fp(b: u8) -> String {
+    nv_stx_package::digest::hex(&nv_stx_package::sha256(&pk(b)))
+}
+
+/// A trust-policy.v1 document with one root `root-<b>` (key bytes `pk(b)`) and one publisher, pretty-printed (spacing
+/// and member order differ from the read; canonical comparison ignores both).
+fn policy(generation: u64, b: u8) -> Value {
+    let key = |id: &str, b: u8| {
+        json!({
+            "key_id": id,
+            "alg": "ed25519",
+            "public_key": nv_stx_package::dsse::b64_encode(&pk(b)),
+            "fingerprint": format!("sha256:{}", fp(b)),
+        })
+    };
+    json!({
+        "schema": "nv-stx.trust-policy.v1",
+        "policy_class": "pre-release",
+        "generation": generation,
+        "roots": [key(&format!("root-{b}"), b)],
+        "publishers": [{
+            "publisher_id": "nvidia",
+            "keys": [key("pub-1", 0x21)],
+            "allowed_kinds": ["core"],
+            "allowed_classes": ["core"],
+        }],
+        "builders": [],
+        "freshness": {
+            "sequence": 3,
+            "issued_at_s": ISSUED_S,
+            "expires_at_s": EXPIRES_S,
+            "revoked_digests": [],
+            "revoked_keys": [],
+            "min_security_version": {},
+        },
+        "freshness_max_age_s": 86_400,
+        "anti_rollback": {"nv-stx-core": 2},
+    })
+}
+
+fn policy_text(generation: u64, b: u8) -> String {
+    serde_json::to_string_pretty(&policy(generation, b)).unwrap()
+}
+
+/// The node's `GET /v1/system/trust` view of `policy(generation, b)`, built from the mgmt-api type the node serialises.
+fn trust_view(generation: u64, b: u8) -> String {
+    use nv_stx_mgmt_api::meta::{AuthorityScopeWire, Rfc3339Millis};
+    use nv_stx_mgmt_api::trust::{
+        FreshnessView, KeyView, PublisherView, TrustSourceWire, TrustView,
+    };
+    let key = |id: &str, b: u8| KeyView {
+        key_id: id.to_owned(),
+        alg: "ed25519".to_owned(),
+        fingerprint: fp(b),
+    };
+    let v = TrustView {
+        authority_scope: AuthorityScopeWire::Node,
+        source: TrustSourceWire::Journal,
+        revision: Some(generation.to_string()),
+        policy_class: Some("pre-release".to_owned()),
+        generation: Some(generation.to_string()),
+        roots: vec![key(&format!("root-{b}"), b)],
+        publishers: vec![PublisherView {
+            publisher_id: "nvidia".to_owned(),
+            keys: vec![key("pub-1", 0x21)],
+            allowed_kinds: vec!["core".to_owned()],
+            allowed_classes: vec!["core".to_owned()],
+        }],
+        builders: Vec::new(),
+        freshness: Some(FreshnessView {
+            sequence: 3,
+            issued_at: Rfc3339Millis::from_unix_millis(ISSUED_S * 1000).unwrap(),
+            expires_at: Rfc3339Millis::from_unix_millis(EXPIRES_S * 1000).unwrap(),
+            revoked_digests: Vec::new(),
+            revoked_keys: Vec::new(),
+            min_security_version: std::collections::BTreeMap::new(),
+        }),
+        freshness_max_age_s: Some(86_400),
+        anti_rollback: std::collections::BTreeMap::from([("nv-stx-core".to_owned(), 2)]),
+        unavailable_reason: None,
+        latest_record_seq: None,
+    };
+    serde_json::to_string(&v).unwrap()
+}
+
+fn trust_apply(bed: &Bed, more: &[&str]) -> Vec<String> {
+    let mut w: Vec<String> = ["trust", "apply", "--file", bed.file.as_str()]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    w.extend(more.iter().map(|s| (*s).to_owned()));
+    w
+}
+
+/// A generated key: `ik_` and 26 lowercase Crockford base32 digits, the first `0`-`7`: 128 bits from the OS CSPRNG
+/// (`remote::idem`, SEAM-20 §3.16).
+fn assert_generated_key(k: &str) {
+    let digits = k.strip_prefix("ik_").unwrap_or_else(|| panic!("{k}"));
+    assert_eq!(digits.len(), 26, "{k}");
+    assert!(
+        digits
+            .bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{k}"
+    );
+    assert!((b'0'..=b'7').contains(&digits.as_bytes()[0]), "{k}");
+}
+
+/// `trust get`: the read `trust show` sends, its body (the policy view with its generation) spliced as `result`.
+#[test]
+fn s219_plan13_trust_get_prints_the_policy_and_its_generation() {
+    let bed = Bed::new("trust-get", "{}");
+    let answer = trust_view(TRUST_GEN, 7);
+    let (code, out, err, reqs) = bed.run(vec![Some((200, answer.clone()))], &["trust", "get"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].starts_with(b"GET /v1/system/trust HTTP/1.1\r\n"));
+    let v = envelope(&out);
+    assert_eq!(v["schema"], "nv-stxctl.v1/trust.get");
+    assert_eq!(v["operation"], "system.trust.get");
+    assert_eq!(v["result"]["generation"], "5");
+    assert!(out.contains(&format!("\"result\":{answer}")), "{out}");
+}
+
+/// ALLOW, nothing to do: the file is the stored policy (pretty-printed, members reordered, with the public keys the
+/// view never shows). The run reads once and sends no write (the server had a second answer ready and saw no second
+/// request); `changed:false` with the generation read, and no key sent or echoed.
+#[test]
+fn s219_plan13_trust_apply_equal_sends_no_write() {
+    let bed = Bed::new("trust-equal", &policy_text(TRUST_GEN, 7));
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((200, trust_view(TRUST_GEN + 1, 7))),
+        ],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1, "only the read was sent");
+    assert!(reqs[0].starts_with(b"GET /v1/system/trust HTTP/1.1\r\n"));
+    let v = envelope(&out);
+    assert_eq!(v["schema"], "nv-stxctl.v1/trust.apply");
+    assert_eq!(v["result"], json!({"changed": false, "generation": "5"}));
+    assert!(v["idempotency_key"].is_null(), "{out}");
+    assert!(v["error"].is_null());
+}
+
+/// ALLOW, a change (a new root and the next generation): exactly one write, `PUT /v1/system/trust` of the file's exact
+/// bytes with `If-Match` = the generation read and a key from the OS CSPRNG that the envelope echoes; two runs make two
+/// different keys. A caller's `--idempotency-key` is sent instead and echoed.
+#[test]
+fn s219_plan13_trust_apply_change_writes_once_under_the_generation_read() {
+    let doc = policy_text(TRUST_GEN + 1, 8);
+    let bed = Bed::new("trust-change", &doc);
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let answer = trust_view(TRUST_GEN + 1, 8);
+        let (code, out, err, reqs) = bed.run(
+            vec![
+                Some((200, trust_view(TRUST_GEN, 7))),
+                Some((200, answer.clone())),
+                Some((200, answer.clone())),
+            ],
+            &words(&trust_apply(&bed, &[])),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(reqs.len(), 2, "the read and one write");
+        let (head, body) = split(&reqs[1]);
+        assert!(
+            head.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert_eq!(header(&head, "if-match"), Some("\"5\""), "{head}");
+        assert_eq!(body, doc.as_bytes(), "the file's exact bytes");
+        let key = header(&head, "idempotency-key").unwrap().to_owned();
+        assert_generated_key(&key);
+        let v = envelope(&out);
+        assert_eq!(v["idempotency_key"], key.as_str(), "echoed");
+        assert_eq!(v["result"]["changed"], true);
+        assert_eq!(v["result"]["if_match"], "5");
+        assert!(out.contains(&format!("\"response\":{answer}")), "{out}");
+        keys.push(key);
+    }
+    assert_ne!(keys[0], keys[1], "a fresh key per run");
+
+    let caller = "caller-trust-key-0000001";
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((200, trust_view(TRUST_GEN + 1, 8))),
+        ],
+        &words(&trust_apply(&bed, &["--idempotency-key", caller])),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(header(&split(&reqs[1]).0, "idempotency-key"), Some(caller));
+    assert_eq!(envelope(&out)["idempotency_key"], caller);
+}
+
+/// DENY, stale: another writer moved the policy after the read; the node's 412 exits 6 after the one write, and the
+/// error carries the problem and a replay under the same key.
+#[test]
+fn s219_plan13_trust_apply_stale_generation_exits_6() {
+    let bed = Bed::new("trust-stale", &policy_text(TRUST_GEN + 1, 8));
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((412, TRUST_STALE.to_owned())),
+            Some((200, trust_view(TRUST_GEN + 1, 8))),
+        ],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(reqs.len(), 2, "never retried");
+    let key = header(&split(&reqs[1]).0, "idempotency-key")
+        .unwrap()
+        .to_owned();
+    let e = &envelope(&out)["error"];
+    assert_eq!(e["kind"], "revision_conflict");
+    assert_eq!(e["http_status"], 412);
+    assert_eq!(e["idempotency_key"], key.as_str());
+}
+
+/// `--dry-run`: the read only, never a write (the node has no trust validate route, so nothing else is sent). The
+/// result is the RFC 6902 diff with `validated_by` `none`; applied to the stored policy as this test writes it (the
+/// document without its public keys) it gives the file's.
+#[test]
+fn s219_plan13_trust_apply_dry_run_sends_no_write_and_is_validated_by_none() {
+    let bed = Bed::new("trust-dry", &policy_text(TRUST_GEN + 1, 8));
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((200, trust_view(TRUST_GEN + 1, 8))),
+        ],
+        &words(&trust_apply(&bed, &["--dry-run"])),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1, "the read only");
+    let v = envelope(&out);
+    assert!(v["idempotency_key"].is_null(), "no write, no key: {out}");
+    let r = &v["result"];
+    assert_eq!(r["dry_run"], true);
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["generation"], "5");
+    assert_eq!(r["if_match"], "5");
+    assert_eq!(r["validated_by"], "none");
+    assert_eq!(r["validation"], super::VALIDATED_BY_NONE);
+    let ops = r["diff"].as_array().unwrap();
+    assert!(
+        ops.contains(&json!({"op": "replace", "path": "/generation", "value": 6})),
+        "{out}"
+    );
+    // the oracle: this test's own documents, public keys removed by hand
+    let strip = |mut d: Value| {
+        d["roots"][0].as_object_mut().unwrap().remove("public_key");
+        d["publishers"][0]["keys"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("public_key");
+        d
+    };
+    assert_eq!(
+        apply_patch(&strip(policy(TRUST_GEN, 7)), ops),
+        Some(strip(policy(TRUST_GEN + 1, 8)))
+    );
+    assert!(
+        !out.contains(&nv_stx_package::dsse::b64_encode(&pk(8))),
+        "no key bytes"
+    );
+}
+
+/// A key whose `public_key` is not the one its fingerprint names is never called equal: the node's own parser refuses
+/// the file, so it is written and the node judges it, even when everything the read shows matches.
+#[test]
+fn s219_plan13_trust_apply_never_calls_an_unproven_key_equal() {
+    let mut doc = policy(TRUST_GEN, 7);
+    doc["roots"][0]["public_key"] = Value::from(nv_stx_package::dsse::b64_encode(&pk(9)));
+    let bed = Bed::new("trust-unproven", &doc.to_string());
+    let (code, _, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((200, trust_view(TRUST_GEN, 7))),
+        ],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 2, "written, not skipped");
+}
+
+/// DENY, a 403: a read refused to a session without node.admin exits 4 with nothing written, and so does a write the
+/// node refuses after the read.
+#[test]
+fn s219_plan13_trust_apply_refused_exits_4() {
+    let bed = Bed::new("trust-403", &policy_text(TRUST_GEN + 1, 8));
+    let (code, _, err, reqs) = bed.run(
+        vec![
+            Some((403, TRUST_DENIED.to_owned())),
+            Some((200, trust_view(TRUST_GEN, 7))),
+        ],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 4, "{err}");
+    assert_eq!(reqs.len(), 1, "no write after a refused read");
+    let (code, out, err, reqs) = bed.run(
+        vec![
+            Some((200, trust_view(TRUST_GEN, 7))),
+            Some((403, TRUST_DENIED.to_owned())),
+        ],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 4, "{err}");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(envelope(&out)["error"]["kind"], "permission_denied");
+}
+
+/// No admissible policy (no generation): every `If-Match` would be stale and the first policy comes only from
+/// provisioning, so the run writes nothing and exits 6.
+#[test]
+fn s219_plan13_trust_apply_without_a_stored_policy_writes_nothing() {
+    let bed = Bed::new("trust-none", &policy_text(TRUST_GEN, 7));
+    let none = serde_json::to_string(&nv_stx_mgmt_api::trust::TrustView::unavailable()).unwrap();
+    let (code, _, err, reqs) = bed.run(
+        vec![Some((200, none)), Some((200, trust_view(TRUST_GEN, 7)))],
+        &words(&trust_apply(&bed, &[])),
+    );
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(reqs.len(), 1, "nothing written");
+    assert!(err.contains("trust reprovision"), "{err}");
+}
+
+/// DENY, usage: `trust apply` takes no `--if-match` (it sends the generation it reads) and no `--retry`, needs
+/// `--file`, and checks the key; `--dry-run` belongs to the apply verbs only. Each is exit 2 before any connection.
+#[test]
+fn s219_plan13_trust_apply_arguments_are_checked_before_any_connection() {
+    let bed = Bed::new("trust-args", &policy_text(TRUST_GEN, 7));
+    let f = bed.file.as_str();
+    for bad in [
+        vec!["trust", "apply", "--file", f, "--if-match", "5"],
+        vec!["trust", "apply", "--file", f, "--retry"],
+        vec!["trust", "apply"],
+        vec!["trust", "apply", "--file", f, "--idempotency-key", "short"],
+        vec!["trust", "get", "--dry-run"],
+        vec![
+            "trust",
+            "update",
+            "--file",
+            f,
+            "--if-match",
+            "5",
+            "--dry-run",
+        ],
+    ] {
+        let (code, _, err, reqs) = bed.run(Vec::new(), &bad);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(reqs.is_empty(), "{bad:?}");
+    }
+}
+
+/// DENY: `config apply` has no dry run, so `--dry-run` on it is a usage error (2) before any connection: the server,
+/// ready to answer, sees no request (before this fix the flag was accepted and dropped, and the apply wrote).
+/// PRESERVE: `config apply` without it still sends its one write.
+#[test]
+fn s219_plan13_config_apply_dry_run_is_refused_before_any_connection() {
+    let bed = Bed::new("config-dry", "{}");
+    let f = bed.file.as_str();
+    let (code, out, err, reqs) = bed.run(
+        vec![Some((200, "{}".to_owned()))],
+        &[
+            "config",
+            "apply",
+            "--file",
+            f,
+            "--if-match",
+            "0",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(reqs.is_empty(), "a request was sent");
+    assert!(
+        out.contains("has no dry run") || err.contains("has no dry run"),
+        "{out} {err}"
+    );
+    let (code, _, err, reqs) = bed.run(
+        vec![Some((200, "{\"generation\":\"1\"}".to_owned()))],
+        &["config", "apply", "--file", f, "--if-match", "0"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].starts_with(b"POST /v1/system/config/apply HTTP/1.1\r\n"));
+}

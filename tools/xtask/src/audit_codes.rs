@@ -138,6 +138,8 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // 116-117 are on open PR branches; S4.18 T2-1d takes 118 (its plan, 17 November 2026)
+    (118, "namespaces.backups.create"),
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
@@ -151,9 +153,25 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 2b (nv-stx3 as SEAM-18 owner, 18 November 2026; 116-120 are held by other lanes): the card op
     // dev.dumps.capture over the console channel, the action of its tel.capture.created record (not a registry row)
     (121, "dev.dumps.capture"),
+    // S4.19 T3 (nv-stx3 and the XO, 18 November 2026): the issue of a namespace's BudgetGrant, the action of its
+    // adm.budget_grant.issued record (CP-019 `ACTION_BUDGET_GRANT_ISSUE`, a non-route sub-step of
+    // metadata.namespace_limits.update); no route. 117-121, 123-132 and 135 are on open PR branches (18 November 2026)
+    (122, "budget_grant.issue"),
     // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
     // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
     (123, "dev.profiles.start"),
+    // S4.19 T3 user grant (nv-stx3's SEAM-17 ledger, 18 November 2026): PATCH /v1/tenants/{tenant_id}/users/{user_id}/
+    // limits, its T2 mgt.tenant.limits_updated event's action. 116-125 are held by other lanes.
+    (126, "tenants.users.limits.update"),
+    // S4.19 T1 slice 5 (nv-stx3 as SEAM-18 owner, 18 November 2026, the audit ledger; 120-126 are held by other lanes):
+    // a system-role caller's tenant get and list, audited on the agent's node stream (auz.system_read.*); the GET rows
+    // carry the code as the racks read's 102 does
+    (127, "tenants.get"),
+    (128, "tenants.list"),
+    // S4.19 T1 slice 6 (nv-stx3 as SEAM-18 owner, the audit ledger, 18 November 2026): a system-role caller's namespace
+    // list of one tenant and namespace get, audited as the tenant reads (auz.system_read.*)
+    (129, "tenants.namespaces.list"),
+    (130, "namespaces.get"),
     // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
     // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
     (131, "ext.job.finished"),
@@ -167,6 +185,8 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
+    // S4.3 slices (a)+(b): the key-rewrap step (the XO's number register)
+    (139, "namespaces.keys.rewrap"),
     // S3.6 slice 1a (EN-D2-07; nv-stx3's SEAM-18 ledger row 141, 19 November 2026): POST /v1/tenants. 137-140 are the
     // ledger's rows on main or open PR branches
     (141, "tenants.create"),
@@ -184,6 +204,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
     // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
     (146, "tenants.users.create"),
+    // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
+    // open PR branches above 146, re-scan of 20 November 2026)
+    (147, "tenants.users.s3_credentials.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

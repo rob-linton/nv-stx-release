@@ -3,8 +3,13 @@
 //!
 //! ```text
 //! cargo build -p nv-stx-backup --example nxbk-fixture
-//! nxbk-fixture --out DIR [--tenant tn_…] [--namespace ns_…] [--repository br_…] [--seqs N,…]
+//! nxbk-fixture --out DIR [--tenant tn_…] [--namespace ns_…] [--repository br_…] [--seqs N,…] [--descriptor-only]
 //! ```
+//!
+//! `--descriptor-only` writes only `repository` (and `anchor.pem`), no manifest or seal: the S4.18 T1 bed kit's
+//! stand-in descriptor for a real checkpoint's repository (no product path writes one). Kind 1 has no canonical-body
+//! rule (`container::signing_input` gives kinds 2 and 8 one since S4.18 T2-1d), so its placeholder body still encodes;
+//! the manifest and seal placeholders below no longer sign and are stale since #2803.
 //!
 //! It writes, under `DIR`, the objects CP-005's verify reads (plan B3a item 5), at their §3.10.1 keys under the
 //! repository root, every signed one under one key:
@@ -36,7 +41,8 @@ use nv_stx_backup::container::{
 use nv_stx_backup::verify::P256_SPKI_PREFIX;
 use nv_stx_types::id::{Id128, NamespaceId, RepositoryId, TenantId};
 
-const USAGE: &str = "usage: nxbk-fixture --out DIR [--tenant tn_…] [--namespace ns_…] [--repository br_…] [--seqs N,…]";
+const USAGE: &str = "usage: nxbk-fixture --out DIR [--tenant tn_…] [--namespace ns_…] [--repository br_…] [--seqs N,…] \
+                     [--descriptor-only]";
 
 /// Fixed test IDs (never all-zero), used when the caller names none.
 const TEST_TENANT: [u8; 16] = [0x7b; 16];
@@ -57,11 +63,13 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let mut namespace = NamespaceId::from_bytes(TEST_NAMESPACE).map_err(|e| format!("{e:?}"))?;
     let mut repository = RepositoryId::from_bytes(TEST_REPOSITORY).map_err(|e| format!("{e:?}"))?;
     let mut seqs = vec![1u64];
+    let mut descriptor_only = false;
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
             "--out" => out = Some(PathBuf::from(val()?)),
+            "--descriptor-only" => descriptor_only = true,
             "--tenant" => {
                 tenant = TenantId::parse_text(val()?).map_err(|e| format!("--tenant: {e:?}"))?;
             }
@@ -87,6 +95,10 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     }
     seqs.sort_unstable();
     seqs.dedup();
+    if descriptor_only {
+        // no checkpoint objects: the descriptor alone
+        seqs.clear();
+    }
     Ok(Args {
         out: out.ok_or("--out is required")?,
         tenant,
@@ -158,7 +170,7 @@ impl Signer {
 
     /// The trailer over `container::signing_input` of `h` (with bit 1 set) and `body`.
     fn trailer(&self, h: &ContainerHeader, body: &[u8]) -> Result<SignedTrailer, String> {
-        let input = container::signing_input(h, body).map_err(|e| e.to_string())?;
+        let input = container::signing_input(h, body, &sha256).map_err(|e| e.to_string())?;
         let sig = self
             .key
             .sign(&self.rng, &input)

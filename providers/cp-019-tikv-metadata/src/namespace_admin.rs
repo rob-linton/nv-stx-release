@@ -329,6 +329,7 @@ where
             audit_commit_order: at.seq,
             committed_unix_ms,
             resource_id: ns.namespace.as_bytes().to_vec(),
+            answer: Vec::new(),
         }),
         None,
     )?;

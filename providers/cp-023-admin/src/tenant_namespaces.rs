@@ -1,125 +1,78 @@
-//! S3.6 slice 1b (EN-D2-07): CP-023's handler for `POST /v1/tenants/{tenant_id}/namespaces` (SEAM-17 operation
-//! `tenants.namespaces.create`, cluster authority, action `mgmt:tenants.namespaces.create`), shaped as
-//! [`crate::tenants`]'s: CP-023 judges the request, CP-019 decides and writes it (the inner
-//! `metadata.tenant.namespace.create` through the agent's host method 0x0101).
+//! S4.19 task 1 (WP-D3-19, read-only inventories, slice 4): CP-023's handler for the namespace reads, SEAM-17
+//! `GET /v1/tenants/{tenant_id}/namespaces` (`tenants.namespaces.list`) and `GET /v1/namespaces/{namespace_id}`
+//! (`namespaces.get`), cluster authority, API-B05. The read and the decision are CP-019's (storage's
+//! `scc_metadata::tenant_namespaces`): CP-023 pre-checks and forwards the inner `metadata.tenant_namespaces.list` /
+//! `metadata.namespaces.get` through the agent (SEAM-16 host method 0x0101 `metadata.dispatch`).
 //!
 //! Order (each refusal forwards nothing):
-//! 1. The chain is exactly `[Tenant(the path's tenant)]` with a 16-byte non-zero ID, and the agent's fields 3, 4, 9 and
-//!    14 are present (else malformed). The tenant is the path's only, never a body value.
-//! 2. The caller is a system-home principal (a pre-check: a tenant-home one, any tenant's root included, its own tenant
-//!    or another, is `AUZ_DENIED`); the decision itself (a super administrator only, System scope) is CP-019's, in the
-//!    write's transaction on the System rows it locks, exactly as the tenant create's.
-//! 3. The body: `{"name": "<SEAM-02 NamespaceName>"}`; anything else (a `tenant_id` or `tenant` field, even one equal
-//!    to the path's, a client-chosen namespace ID, another field, a name outside the rule) is `MGT_FIELD_INVALID`.
-//! 4. The inner request carries the same request ID, chain, deadline and fields 4, 9 and 14, and its body is SEAM-03's
-//!    `NamespaceCreateRequest` with the canonical name only: the namespace ID is drawn by the storage kernel.
+//! 1. The target chain is exactly `[tenant]` for the list and `[tenant, namespace]` for the get (the agent fills the
+//!    caller's home tenant and the path's namespace), fields 3 and 4 agree on a cluster authority and field 14 is not 0;
+//!    no body, no `If-Match` and no path parameter (the IDs are the chain): anything else is malformed.
+//! 2. A system principal on a tenant chain is the system deny `AUZ_DENIED`, never the concealed not-found (SEAM-14 owner
+//!    nv-stx7's condition 5): the agent sends an authorized system caller on a `[System]` chain (below), so one reaching
+//!    CP-023 on a tenant chain carries no `ALLOW` CP-023 can see.
+//! 3. A tenant principal of another tenant than the chain's: the concealed not-found on the list and the get alike,
+//!    the answer a missing tenant or namespace gets (nv-stx7's condition 1; SEAM-03 owner nv-stx5's (a): refused before
+//!    any read).
+//! 4. Any query is `MGT_FIELD_INVALID` (the routes take none).
+//! 5. The inner request carries the same `request_id`, chain, principal, deadline and field 14. CP-019's answer is passed
+//!    through as it is; a forward that sent nothing or got no answer is `ERR_DEPENDENCY_UNAVAILABLE` (a read wrote
+//!    nothing: retry).
 //!
-//! CP-019's 201 carries the new `NamespaceOwnership` and revision 1; its namespace must be a valid `NamespaceId`, its
-//! tenant the chain's, and it must carry the System stream's T2 audit reference ([`dispatch::check_system_audit`],
-//! INV-MGT-12), else `ERR_OUTCOME_UNKNOWN`. It becomes `{"namespace_id", "tenant_id", "name"}`. An unknown tenant is
-//! CP-019's concealed not-found and a name the tenant holds its 409, both passed through. An ambiguous commit and an
-//! unanswered forward are `ERR_OUTCOME_UNKNOWN` reconciled by the key fingerprint; a forward never sent is
-//! `ERR_DEPENDENCY_UNAVAILABLE`.
+//! (S4.19 T1 slice 6; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026) A system caller's read arrives on a
+//! `[System(cluster)]` chain, after the agent's System evaluate allowed it (a `system.super-admin` or `system.read-only`
+//! binding), with the checks of the system tenant read ([`crate::tenants::forward_system`]): the list carries exactly
+//! the path parameter `tenant_id`, the get exactly `namespace_id`; a tenant principal on that chain is the system deny;
+//! any query is `MGT_FIELD_INVALID`. It forwards the inner `metadata.system_tenant_namespaces.list` /
+//! `metadata.system_namespaces.get` with the same fields and the path parameter; CP-019's answer (the plain 404 of a
+//! missing tenant or namespace, the list's `MD_BOUND_EXCEEDED`, the 503 of no catalog) passes through as it is. The
+//! decision is never CP-023's, and the tenant path above is unchanged.
 
-use nv_stx_errors::{ErrorCode, auz, err};
-use nv_stx_metadata::records::namespace_create::{NamespaceCreateRequest, NamespaceOwnership};
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
-use nv_stx_types::id::{NamespaceId, TenantId};
-use nv_stx_types::name::NamespaceName;
+use nv_stx_errors::{auz, err};
+use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
 use nv_stx_types::principal::PrincipalHome;
-use serde::Deserialize;
 
-use crate::security_profile::{
-    Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown,
-};
+use crate::security_profile::{Forwarded, MetadataForward, refuse};
+use crate::tenant_installation::reader_of;
 
-/// The route's operation.
-pub const OPERATION: &str = "tenants.namespaces.create";
-/// The inner operation CP-019 serves.
-pub const INNER: &str = "metadata.tenant.namespace.create";
+/// `GET /v1/tenants/{tenant_id}/namespaces` (SEAM-17 registry row).
+pub const LIST_OPERATION: &str = "tenants.namespaces.list";
+/// `GET /v1/namespaces/{namespace_id}` (SEAM-17 registry row).
+pub const GET_OPERATION: &str = "namespaces.get";
+/// The inner operations CP-019 serves for them (storage's allowlist rows for CP-023).
+pub const INNER_LIST: &str = "metadata.tenant_namespaces.list";
+pub const INNER_GET: &str = "metadata.namespaces.get";
+/// (S4.19 T1 slice 6) The inner operations CP-019 serves for a system caller (storage's allowlist rows for CP-023).
+pub const INNER_SYSTEM_LIST: &str = "metadata.system_tenant_namespaces.list";
+pub const INNER_SYSTEM_GET: &str = "metadata.system_namespaces.get";
+/// (S4.19 T1 slice 6) The list's path parameter on the system path.
+pub const PARAM_TENANT_ID: &str = "tenant_id";
+/// (S4.19 T1 slice 6) The get's path parameter on the system path.
+pub const PARAM_NAMESPACE_ID: &str = "namespace_id";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateBody {
-    name: String,
-}
-
-/// The inner body: the canonical name, nothing else (SEAM-02 INV-DM-03: no client-chosen ID; the tenant is the path's).
-fn create_body(body: &[u8]) -> Result<NamespaceCreateRequest, ErrorCode> {
-    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
-    // SEAM-14 INV-AUZ-15: a body naming a tenant (even the path's) is refused here, never read as the target
-    let b: CreateBody = serde_json::from_slice(body).map_err(|_| invalid)?;
-    // SEAM-02 INV-DM-04: the §3.3 rule, never folded: an uppercase name is refused, not lowered
-    let name = NamespaceName::parse(&b.name).map_err(|_| invalid)?;
-    Ok(NamespaceCreateRequest {
-        name: name.as_str().to_owned(),
-    })
-}
-
-/// The chain's one Tenant scope, if the chain is exactly that with a non-zero 16-byte ID.
-fn tenant_chain(request: &DispatchRequest) -> Option<TenantId> {
-    let [s] = request.target_chain.as_slice() else {
-        return None;
+/// The tenant a `[tenant, namespace]` (`get`) or `[tenant]` chain names, or `None` for any other chain or an all-zero
+/// ID.
+fn tenant_of(chain: &[ScopeRef], get: bool) -> Option<[u8; 16]> {
+    let id = |s: &ScopeRef, kind: ScopeKind| {
+        (s.kind == kind as i32)
+            .then(|| <[u8; 16]>::try_from(s.id.as_slice()).ok())
+            .flatten()
+            .filter(|i| *i != [0; 16])
     };
-    if s.kind != ScopeKind::Tenant as i32 {
-        return None;
-    }
-    TenantId::from_bytes(<[u8; 16]>::try_from(s.id.as_slice()).ok()?).ok()
-}
-
-/// The public answer to CP-019's (module docs).
-fn answer(
-    r: DispatchResponse,
-    tenant: TenantId,
-    sent: &str,
-    id: &[u8; 16],
-    fp: &[u8; 8],
-) -> DispatchResponse {
-    if r.status != 201 {
-        if outcome_unknown(&r) {
-            tracing::warn!("cp-023: CP-019's namespace create commit outcome is unknown");
-            return unknown(id, fp);
+    let t = match (get, chain) {
+        (true, [t, n]) => {
+            id(n, ScopeKind::Namespace)?;
+            t
         }
-        return r;
-    }
-    let record = prost::Message::decode(r.body.as_slice()).ok();
-    let namespace = record.as_ref().and_then(|o: &NamespaceOwnership| {
-        let ns =
-            NamespaceId::from_bytes(<[u8; 16]>::try_from(o.namespace_id.as_slice()).ok()?).ok()?;
-        // SEAM-03 INV-MD-02: the tenant CP-019 recorded is the path's, never another's
-        (o.tenant_id.as_slice() == tenant.as_bytes().as_slice()).then_some(ns)
-    });
-    let (Some(revision), Some(namespace)) = (r.etag_revision, namespace) else {
-        tracing::error!(
-            "cp-023: CP-019 answered a namespace create off the tenant or with no revision"
-        );
-        return unknown(id, fp);
+        (false, [t]) => t,
+        _ => return None,
     };
-    // SEAM-17 INV-MGT-12: the create's T2 event, in the System stream, committed with it
-    if let Err(why) = dispatch::check_system_audit(&r) {
-        tracing::error!(
-            ?why,
-            "cp-023: CP-019 answered a namespace create without the System T2 audit reference"
-        );
-        return unknown(id, fp);
-    }
-    let body = serde_json::json!({
-        "namespace_id": namespace.to_string(),
-        "tenant_id": tenant.to_string(),
-        "name": sent,
-    });
-    DispatchResponse {
-        status: 201,
-        body: body.to_string().into_bytes(),
-        etag_revision: Some(revision),
-        audit_ref: r.audit_ref,
-    }
+    id(t, ScopeKind::Tenant)
 }
 
-/// Handles one `POST /v1/tenants/{tenant_id}/namespaces` (module docs).
-pub fn create(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+/// Handles one namespace list or get (the order above). `request` is the route's dispatch as the agent sent it.
+pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
     let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
-        // decode_request refuses it first; never reached
         return DispatchResponse {
             status: 400,
             body: Vec::new(),
@@ -127,40 +80,60 @@ pub fn create(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
             audit_ref: Vec::new(),
         };
     };
-    let (Some(tenant), Some((principal, fp))) = (tenant_chain(request), caller_of(request)) else {
+    let get = request.operation == GET_OPERATION;
+    // (S4.19 T1 slice 6) a system caller's read on the `[System]` chain (module docs); the tenant path below is untouched
+    if let Some(cluster) = crate::tenants::system_chain(&request.target_chain) {
+        let (param, inner) = if get {
+            (PARAM_NAMESPACE_ID, INNER_SYSTEM_GET)
+        } else {
+            (PARAM_TENANT_ID, INNER_SYSTEM_LIST)
+        };
+        return crate::tenants::forward_system(request, forward, &id, cluster, Some(param), inner);
+    }
+    let (Some(tenant), Some(principal)) =
+        (tenant_of(&request.target_chain, get), reader_of(request))
+    else {
         return refuse(err::ERR_MALFORMED_MESSAGE, &id);
     };
-    // SEAM-14 INV-AUZ-17: a namespace is never created by a tenant-home principal here, its own tenant's included; a
-    // pre-check only, before the body
-    if principal.home != PrincipalHome::System {
-        tracing::info!("cp-023: namespace create refused by the pre-check: a tenant-home caller");
-        return refuse(auz::AUZ_DENIED, &id);
+    if request.if_match.is_some() || !request.body.is_empty() || !request.path_params.is_empty() {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
     }
-    let body = match create_body(&request.body) {
-        Ok(b) => b,
-        Err(code) => return refuse(code, &id),
-    };
-    // the SEAM-16 §3.19.5 inner hop: fields 4, 9 and 14 copied as they are (the agent compares them); field 3 unset
+    match principal.home {
+        // SEAM-14 INV-AUZ-17: (nv-stx7's condition 5) a system principal is never told a tenant or namespace is missing
+        PrincipalHome::System => {
+            tracing::info!(
+                "cp-023: namespace read refused: a system principal reached the handler"
+            );
+            return refuse(auz::AUZ_DENIED, &id);
+        }
+        // SEAM-14 INV-AUZ-62: only a principal of the tenant can be its root; another tenant's sees what a missing
+        // tenant or namespace sees, on the list and the get alike
+        PrincipalHome::Tenant(t) if *t.as_bytes() != tenant => {
+            tracing::info!("cp-023: namespace read refused: the caller is not of the tenant");
+            return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+        }
+        PrincipalHome::Tenant(_) => {}
+    }
+    // the routes take no query parameter: any query is refused, never ignored
+    if !request.query.is_empty() {
+        return refuse(nv_stx_errors::mgt::MGT_FIELD_INVALID, &id);
+    }
     let inner = DispatchRequest {
         request_id: request.request_id.clone(),
-        operation: INNER.to_owned(),
+        operation: if get { INNER_GET } else { INNER_LIST }.to_owned(),
         target_chain: request.target_chain.clone(),
         principal: request.principal.clone(),
         idempotency: request.idempotency.clone(),
-        body: prost::Message::encode_to_vec(&body),
         deadline_unix_ms: request.deadline_unix_ms,
         principal_state_generation: request.principal_state_generation,
         ..DispatchRequest::default()
     };
     match forward.forward(&inner) {
-        Forwarded::Answered(r) => answer(r, tenant, &body.name, &id, &fp),
-        Forwarded::NotSent => {
-            tracing::warn!("cp-023: namespace create not forwarded; nothing committed");
+        Forwarded::Answered(r) => r,
+        // a read wrote nothing whatever became of it: retry
+        Forwarded::NotSent | Forwarded::Unknown => {
+            tracing::warn!("cp-023: namespace read not answered by CP-019");
             refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
-        }
-        Forwarded::Unknown => {
-            tracing::warn!("cp-023: namespace create forwarded with no answer; outcome unknown");
-            unknown(&id, &fp)
         }
     }
 }

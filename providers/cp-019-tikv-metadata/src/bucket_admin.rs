@@ -703,11 +703,11 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
     if req.metered {
         txn.put_if_revision(
-            &UsageCounterShardKey {
-                bucket: req.bucket,
-                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
-                shard: 0,
-            },
+            &UsageCounterShardKey::bucket(
+                req.bucket,
+                nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                0,
+            ),
             &coverage_row(req.bucket),
             None,
         )?;
@@ -1261,6 +1261,7 @@ async fn stage_put_integrity<T: BucketAdminTxn, F: crate::namespace_profile::Pro
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.bucket.as_bytes().to_vec(),
+            answer: Vec::new(),
         },
         None,
     )?;

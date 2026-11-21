@@ -71,6 +71,9 @@ pub(crate) mod leaf_renew;
 pub(crate) mod clock_watch;
 pub(crate) mod listener;
 pub(crate) mod local;
+// S2.19 slice 8: the node real stack (the shipping nv-stxctl against agent.mgmt in process over TLS), tests only
+#[cfg(test)]
+mod node_e2e;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records
 pub(crate) mod lb_launch;
 // The activated roles' shared RoleActivation bookkeeping (kms, storage and lb): fold, reconcile, journal-first activation
@@ -105,6 +108,8 @@ pub(crate) mod realm_confirm;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
+// S4.19 T1 slice 5: the J1 records of a system-role caller's tenant reads (auz.system_read.allowed / .denied)
+pub(crate) mod system_read_audit;
 pub(crate) mod trust_record;
 pub(crate) mod unit_requests;
 // WP-D0-10 task 2: the J1 audit records of the core-upgrade plan and start (dep.upgrade.planned, dep.upgrade.started)

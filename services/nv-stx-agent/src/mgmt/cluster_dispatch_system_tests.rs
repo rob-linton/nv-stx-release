@@ -211,6 +211,7 @@ fn allow() -> SystemAnswer {
     SystemAnswer::Allow {
         snapshot_ts: 7,
         facts_digest: [0xFD; 32],
+        binding: Some([0xB1; 16]),
     }
 }
 
@@ -1014,6 +1015,320 @@ fn s42b_deny_a_system_principal_on_every_other_tenant_or_namespace_row() {
     }
 }
 
+/// S4.19 task 1: the tenant get's path for `tenant` and the list's (`None`).
+fn tenants_path(tenant: Option<&str>) -> String {
+    tenant.map_or_else(|| "/v1/tenants".to_owned(), |t| format!("/v1/tenants/{t}"))
+}
+
+// (S4.19 T1 slice 5) An authorized system principal's tenant get and list are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_tenants_tests` proves them through the real CP-023 route.
+
+/// S4.19 task 1, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers `CONCEALED`: no
+/// Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 5) gets the system deny, the `AUZ_DENIED`
+/// 403 problem byte for byte, on both routes; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1_an_unauthorized_system_principal_gets_the_system_deny() {
+    let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    for tenant in [Some(real.as_str()), None] {
+        let path = tenants_path(tenant);
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1, ALLOW (tenancy): a tenant caller's list asks storage no System evaluate and dispatches to CP-023 the
+/// list of exactly `[its own home tenant]`, the one tenant it is admitted to, with no path parameter, no key and no
+/// If-Match; CP-023's answer comes back.
+#[test]
+fn s419_t1_a_tenant_callers_list_is_its_own_home_tenant_only() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let path = tenants_path(None);
+    let i = input(&path, &[], None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "tenants.list");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    assert!(seen[0].if_match.is_none());
+}
+
+/// S4.19 task 1 slice 2: the bucket get's path for `ns` and `bucket`, and the list's (`None`).
+fn buckets_path(ns: &str, bucket: Option<&str>) -> String {
+    bucket.map_or_else(
+        || format!("/v1/namespaces/{ns}/buckets"),
+        |b| format!("/v1/namespaces/{ns}/buckets/{b}"),
+    )
+}
+
+/// S4.19 task 1 slice 2, DENY (SEAM-14 owner nv-stx7's condition 5 one level down): a system principal that HOLDS the
+/// action (storage's System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets
+/// `ERR_FEATURE_PLANNED` (501) on the bucket get and list, after exactly one evaluate for the row's own action, and
+/// never the concealed not-found: for a namespace that names none and for malformed namespace and bucket IDs alike, the
+/// path's IDs are never read. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_authorized_system_principal_gets_planned_never_a_404_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let unknown = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for (path, action) in [
+        (buckets_path(&ns, Some(&bk)), "mgmt:namespaces.buckets.get"),
+        (
+            buckets_path(&unknown, Some(&bk)),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (
+            buckets_path(&ns, Some("bk_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            "mgmt:namespaces.buckets.get",
+        ),
+        (buckets_path(&ns, None), "mgmt:namespaces.buckets.list"),
+        (buckets_path(&unknown, None), "mgmt:namespaces.buckets.list"),
+        (
+            buckets_path("ns_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+            "mgmt:namespaces.buckets.list",
+        ),
+    ] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem byte for
+/// byte, on the bucket get and list; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1b_an_unauthorized_system_principal_gets_the_system_deny_on_bucket_reads() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let bk = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    for path in [buckets_path(&ns, Some(&bk)), buckets_path(&ns, None)] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 2, ALLOW (tenancy): a tenant caller's bucket list asks storage no System evaluate and dispatches
+/// to CP-023 the list of `[its own home tenant, the path's namespace]`; CP-023's answer comes back.
+#[test]
+fn s419_t1b_a_tenant_callers_bucket_list_is_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    let path = buckets_path(&ns, None);
+    let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let i = input(&path, &params, None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "namespaces.buckets.list");
+    assert_eq!(seen[0].target_chain.len(), 2);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert_eq!(seen[0].target_chain[1].kind, ScopeKind::Namespace as i32);
+    assert_eq!(seen[0].target_chain[1].id, [0x81; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+}
+
+/// S4.19 task 1 slice 3: the user get's path for `tenant` and `user`, and the list's (`None`).
+fn users_path(tenant: &str, user: Option<&str>) -> String {
+    user.map_or_else(
+        || format!("/v1/tenants/{tenant}/users"),
+        |u| format!("/v1/tenants/{tenant}/users/{u}"),
+    )
+}
+
+/// S4.19 task 1 slice 3, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
+/// System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets `ERR_FEATURE_PLANNED` (501) on the
+/// user get and list, after exactly one evaluate for the row's own action, and never the concealed not-found: for a
+/// tenant that names none and for malformed tenant and principal IDs alike, the path's IDs are never read. Nothing is
+/// sent to CP-023.
+#[test]
+fn s419_t1c_an_authorized_system_principal_gets_planned_never_a_404_on_user_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let unknown = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let u = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    for (path, action) in [
+        (users_path(&t, Some(&u)), "mgmt:tenants.users.get"),
+        (users_path(&unknown, Some(&u)), "mgmt:tenants.users.get"),
+        (
+            users_path(&t, Some("pr_zzzzzzzzzzzzzzzzzzzzzzzzzz")),
+            "mgmt:tenants.users.get",
+        ),
+        (users_path(&t, None), "mgmt:tenants.users.list"),
+        (users_path(&unknown, None), "mgmt:tenants.users.list"),
+        (
+            users_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", None),
+            "mgmt:tenants.users.list",
+        ),
+    ] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 3, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem, on the
+/// user get and list; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1c_an_unauthorized_system_principal_gets_the_system_deny_on_user_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let u = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    for path in [users_path(&t, Some(&u)), users_path(&t, None)] {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 3, ALLOW (tenancy): a tenant caller's user list asks storage no System evaluate and dispatches
+/// to CP-023 the list of `[its own home tenant]`; CP-023's answer comes back.
+#[test]
+fn s419_t1c_a_tenant_callers_user_list_is_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let path = users_path(&t, None);
+    let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let i = input(&path, &params, None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "tenants.users.list");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+}
+
+/// S4.19 task 1 slice 4: the namespace list's path for `tenant` and the get's for `namespace`.
+fn namespace_paths(tenant: &str, namespace: &str) -> [(String, &'static str); 2] {
+    [
+        (
+            format!("/v1/tenants/{tenant}/namespaces"),
+            "mgmt:tenants.namespaces.list",
+        ),
+        (format!("/v1/namespaces/{namespace}"), "mgmt:namespaces.get"),
+    ]
+}
+
+// (S4.19 T1 slice 6) An authorized system principal's namespace list and get are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_namespaces_tests` proves them through the real CP-023 route.
+
+/// S4.19 task 1 slice 4, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
+/// `CONCEALED`: no Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 6) gets the system deny, the
+/// `AUZ_DENIED` 403 problem, on the namespace list and get; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1d_an_unauthorized_system_principal_gets_the_system_deny_on_namespace_reads() {
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for (path, _) in namespace_paths(&t, &n) {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1 slice 4, ALLOW (tenancy): a tenant caller's namespace list and get ask storage no System evaluate and
+/// dispatch to CP-023 the list of `[its own home tenant]` and the get of `[its own home tenant, the path's namespace]`;
+/// CP-023's answer comes back.
+#[test]
+fn s419_t1d_a_tenant_callers_namespace_reads_are_dispatched_for_its_home_tenant() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
+        .unwrap()
+        .to_text();
+    for ((path, _), (op, len)) in namespace_paths(&t, &n)
+        .into_iter()
+        .zip([("tenants.namespaces.list", 1), ("namespaces.get", 2)])
+    {
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&tenant, &i, vec![], never);
+        assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)), "{path}");
+        assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].operation, op);
+        assert_eq!(seen[0].target_chain.len(), len);
+        assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+        assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    }
+}
+
 /// nv-stx7's SEAM-14 owner ruling of 18 November 2026: a double generation bump on an ingress-group GET (STALE, the
 /// re-resolve validates the token again, STALE again) is 409 `AUZ_POLICY_CHANGED`, a generation race, never the
 /// token's 401: the rendered problem is 409 and the refusal is not the session layer's `Unauthenticated` (no
@@ -1274,7 +1589,7 @@ fn tenant_create_run(
 fn s36_the_tenant_create_row_is_cp023s_and_the_registrys() {
     assert_eq!(
         super::OP_TENANTS_CREATE,
-        nv_stx_cp_023_admin::tenants::OPERATION
+        nv_stx_cp_023_admin::tenant_create::OPERATION
     );
     let (row, params) = nv_stx_mgmt_api::route::resolve("POST", "/v1/tenants").unwrap();
     assert!(params.is_empty());
@@ -2275,10 +2590,6 @@ fn ttp_h_deny_who_and_the_rows_own_refusals_with_nothing_sent() {
 const USERS_BODY: &[u8] =
     br#"{"namespace_id":"ns_01h00000000000000000000035","initial_s3_credential":true}"#;
 
-fn users_path(tenant: &str) -> String {
-    format!("/v1/tenants/{tenant}/users")
-}
-
 /// One `POST T/users` on `path` with `key` for `session` against storage answering `script`.
 fn users_run(
     session: &VerifiedClusterSession,
@@ -2314,7 +2625,7 @@ fn s36u_the_tenant_users_row_is_cp023s_and_the_registrys() {
         nv_stx_cp_023_admin::tenant_users::OPERATION
     );
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
     assert_eq!(params.len(), 1);
     assert!(super::is_system_tenant_row(row));
@@ -2333,7 +2644,7 @@ fn s36u_the_tenant_users_row_is_cp023s_and_the_registrys() {
 #[test]
 fn s36u_allow_a_super_administrator_creates_on_the_paths_tenant() {
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     let (r, h, s) = users_run(&system_session(), &path, Some(KEY), vec![allow()]);
     assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
     let seen = h.seen.lock().unwrap();
@@ -2394,7 +2705,7 @@ fn s36u_allow_a_super_administrator_creates_on_the_paths_tenant() {
 #[test]
 fn s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_create() {
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     for home in [TENANT, [0x62; 16]] {
         let mut tenant = system_session();
         tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
@@ -2436,6 +2747,186 @@ fn s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_crea
         ),
     ] {
         let (r, h, s) = users_run(&system_session(), p, key, vec![allow()]);
+        assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
+        assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S3.6 slice 3: a tenant user's added S3 key, the same tenant row a system principal acts on, with `{user_id}` carried
+// as path parameter 6. Each DENY sends nothing to CP-023; those refused before authorization ask storage nothing either.
+
+const KEYS_BODY: &[u8] = br#"{"namespace_id":"ns_01h00000000000000000000035"}"#;
+const USER: [u8; 16] = [0x64; 16];
+
+fn keys_path(tenant: &str, user: &str) -> String {
+    format!("/v1/tenants/{tenant}/users/{user}/s3-credentials")
+}
+
+/// One `POST T/users/{user_id}/s3-credentials` on `path` with `key` for `session` against storage answering `script`.
+fn keys_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<TenantCp023>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: KEYS_BODY,
+        query: None,
+    };
+    let h = Arc::new(TenantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's names are CP-023's and the registry's; the row is a system principal's tenant row with two path
+/// parameters (key required, cluster authority only), neither a System row nor the System grant.
+#[test]
+fn s36c_the_s3_credentials_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE,
+        nv_stx_cp_023_admin::tenant_user_credentials::OPERATION
+    );
+    assert_eq!(
+        super::PARAM_USER_ID,
+        nv_stx_cp_023_admin::tenant_user_credentials::PARAM_USER_ID
+    );
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(
+        row.operation.0,
+        super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE
+    );
+    assert_eq!(params.len(), 2);
+    assert!(super::is_system_tenant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_grant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:tenants.users.s3_credentials.create`,
+/// the row's own action) adds a key on the path's tenant: the chain `[Tenant(path)]` only, the user as path parameter
+/// `user_id` in its canonical text (passed to CP-023, never dropped), field 4 the system-home principal, field 14 the
+/// session's generation, the body as sent. PRESERVE: the user create on the same fixture still sends no path parameter.
+#[test]
+fn s36c_allow_a_super_administrator_adds_a_key_carrying_the_user() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    let (r, h, s) = keys_run(&system_session(), &path, Some(KEY), vec![allow()]);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANT_USERS_S3_CREDENTIALS_CREATE);
+    assert_eq!(o.target_chain.len(), 1, "the user is no scope");
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(
+        o.path_param(super::PARAM_USER_ID),
+        Some(u.as_str()),
+        "the user rides to CP-023"
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, KEYS_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(dispatch::check_request(o).is_ok());
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(
+        rq.action.as_str(),
+        "mgmt:tenants.users.s3_credentials.create"
+    );
+    assert_ne!(rq.action.as_str(), "mgmt:tenants.users.create");
+    assert_eq!(rq.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    // PRESERVE: the user create's dispatch carries no path parameter
+    let (r, h, _) = users_run(
+        &system_session(),
+        &users_path(&t, None),
+        Some(KEY),
+        vec![allow()],
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    assert!(seen[0].path_params.is_empty());
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (this tenant's, its root
+/// included, or another's) before storage is asked; a system principal storage CONCEALs (an infrastructure
+/// administrator, a namespace administrator, the system-home root without a binding: no grant of the action), the same
+/// 403; no key, an unparseable tenant and an unparseable user before storage is asked. PRESERVE: the super
+/// administrator's add (above).
+#[test]
+fn s36c_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_add() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = keys_path(&t, &u);
+    for home in [TENANT, [0x62; 16]] {
+        let mut tenant = system_session();
+        tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
+        let (r, h, s) = keys_run(&tenant, &path, Some(KEY), vec![allow()]);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, s) = keys_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let other_tenant = keys_path("tn_not-a-tenant", &u);
+    let other_user = keys_path(&t, "pr_not-a-user");
+    let not_a_principal = keys_path(&t, &t);
+    for (p, key, want) in [
+        (
+            path.as_str(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            other_tenant.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            other_user.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+        (
+            not_a_principal.as_str(),
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+    ] {
+        let (r, h, s) = keys_run(&system_session(), p, key, vec![allow()]);
         assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
         assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
         assert!(h.seen.lock().unwrap().is_empty());

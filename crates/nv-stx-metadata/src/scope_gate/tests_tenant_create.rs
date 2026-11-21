@@ -346,7 +346,13 @@ fn s36_only_the_exact_tenant_create_scope_reaches_a_new_tenant() {
         let s = scope(p, 2);
         let what = format!("{p:?}");
         let g = ScopeGate::new(&s).unwrap();
-        scope_violation(g.get::<TenantRecord>(&t), &what);
+        // (S4.19 T1 slice 5, purpose 44) the system inventory read reaches any tenant's 0x01 by its exact key, by design
+        // (its own gate tests pin that shape); it still reaches no name row by point get
+        if p == ScopePurpose::SystemInventoryRead {
+            g.get::<TenantRecord>(&t).unwrap();
+        } else {
+            scope_violation(g.get::<TenantRecord>(&t), &what);
+        }
         scope_violation(g.get::<TenantNameIndex>(&n), &what);
     }
     let g = ScopeGate::new(&own).unwrap();

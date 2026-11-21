@@ -36,6 +36,8 @@ mod login;
 mod broker;
 // S1.19 B5-09: metadata quorum loss at the cluster session resolve (SEAM-20 OD-ERR-18 interim (b); SEAM-14 §6)
 mod quorum;
+// S4.3 slices (a)+(b): the key rewrap step through the real listener, CP-023 and the stand-in storage
+mod keys_rewrap;
 
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
@@ -342,22 +344,21 @@ fn routed_host(
 
 /// [`routed_host`] whose storage answers the resolve with `resolve`.
 fn routed_host_with(d: &Path, last: u8, resolve: Answer) -> (Arc<ClaimHost>, Arc<Seen>) {
-    routed_host_answering(d, last, resolve, Arc::new(profile_storage()))
+    routed_host_on(d, last, resolve, Arc::new(profile_storage()))
 }
 
-/// [`routed_host_with`] whose storage answers every relayed request other than the resolve with `metadata` (S3.6 slice
-/// 1a: the tenant create's).
-fn routed_host_answering(
+/// [`routed_host_with`] whose storage answers every relayed (non-resolve) request with `relayed`.
+fn routed_host_on(
     d: &Path,
     last: u8,
     resolve: Answer,
-    metadata: Answer,
+    relayed: Answer,
 ) -> (Arc<ClaimHost>, Arc<Seen>) {
     let answer: Answer = Arc::new(move |req: &DispatchRequest| {
         if req.operation == OP_SESSION_RESOLVE {
             resolve(req)
         } else {
-            metadata(req)
+            relayed(req)
         }
     });
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -1566,7 +1567,7 @@ fn s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal() {
     let tok = access();
     // DENY: unauthenticated
     let d = tmp("cluster-tenant-unauth");
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         53,
         resolve_homed(&tok, PrincipalHome::System),
@@ -1590,7 +1591,7 @@ fn s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal() {
     // DENY: a tenant-home principal
     let d = tmp("cluster-tenant-home");
     let home = nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap();
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         54,
         resolve_homed(&tok, PrincipalHome::Tenant(home)),
@@ -1610,7 +1611,7 @@ fn s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal() {
     }
     // ALLOW: a system principal
     let d = tmp("cluster-tenant-system");
-    let (h, seen) = routed_host_answering(
+    let (h, seen) = routed_host_on(
         &d.0,
         55,
         resolve_homed(&tok, PrincipalHome::System),

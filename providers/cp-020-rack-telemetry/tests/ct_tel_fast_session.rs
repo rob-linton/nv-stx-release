@@ -698,6 +698,19 @@ mod binary {
         }
     }
 
+    impl Provider {
+        /// Kill the provider and return everything it wrote to its piped stderr (empty if already taken).
+        fn kill_and_stderr(&mut self) -> String {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let mut err = String::new();
+            if let Some(mut pipe) = self.child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
+            }
+            err
+        }
+    }
+
     /// The binary with its two socket-unit listeners and `fast_addr` as its unit's NVSTX_CP020_FAST_ADDR; the agent's
     /// management session (this test's account) after the exclusive handshake.
     fn start(tag: &str, fast_addr: &str) -> Provider {
@@ -804,6 +817,9 @@ mod binary {
     /// signs into a ticket (no `ERR_FEATURE_DISABLED`), and a native client presenting that ticket gets hello-ack.
     #[tokio::test]
     async fn the_default_build_with_an_address_answers_sessions_and_admits_the_ticket() {
+        // No retry (operator ruling of 18 November 2026, XO 20 November): a failure prints the provider's stderr, so
+        // it names its cause. Known MINOR (HYPOTHESIS, train u779): `free_port` releases its port before the provider
+        // binds it, so another process can take it in between; the provider then reports "fast listener not bound".
         let port = free_port();
         let mut p = start("allow", &format!("127.0.0.1:{port}"));
         let rng = aws_lc_rs::rand::SystemRandom::new();
@@ -811,7 +827,12 @@ mod binary {
             Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
                 .unwrap();
         let (status, doc) = sessions(&mut p, issuer.public_key().as_ref());
-        assert_eq!(status, "", "the sessions route is served");
+        if !status.is_empty() {
+            let err = p.kill_and_stderr();
+            panic!(
+                "the sessions route is served: status {status:?} on 127.0.0.1:{port}; provider stderr:\n{err}"
+            );
+        }
         let doc = doc.unwrap();
         assert_eq!(
             doc["url"],
