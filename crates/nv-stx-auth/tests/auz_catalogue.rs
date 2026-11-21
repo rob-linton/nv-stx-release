@@ -291,8 +291,8 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     // 2026) and the tenant user's create; (S5.8 slice 3, nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for
     // §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov, standing rule (a)) write; (SEAM-06 §3.15.5,
     // nv-stx7's ruling of 20 November 2026) and the time policy's read and change; (S3.6 slice 3, nv-stx7's ruling Q2)
-    // and a tenant user's added S3 key; (S3.6 slice 1a, nv-stx7's ruling of 19 November 2026, condition 1) and the
-    // tenant create: exactly these thirteen
+    // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S3.6 slice 1a, nv-stx7's
+    // ruling of 19 November 2026, condition 1) and the tenant create: exactly these fourteen
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const GET: &str = "mgmt:tenants.get";
     const LIST: &str = "mgmt:tenants.list";
@@ -300,6 +300,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const NS_GET: &str = "mgmt:namespaces.get";
     const USERS: &str = "mgmt:tenants.users.create";
     const KEYS: &str = "mgmt:tenants.users.s3_credentials.create";
+    const REVOKE: &str = "mgmt:tenants.users.s3_credentials.revoke";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
@@ -320,6 +321,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             NS_GET,
             USERS,
             KEYS,
+            REVOKE,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -348,6 +350,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             NS_GET,
             USERS,
             KEYS,
+            REVOKE,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -751,6 +754,94 @@ fn s36c_the_s3_credential_action_is_the_registry_operation_and_only_super_admin_
                 .unwrap()
                 .iter()
                 .any(|a| a == want.as_str())
+        })
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["system.super-admin"]);
+    assert!(
+        !nv_stx_auth::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&want.as_str()),
+        "the system root's implicit set does not hold it"
+    );
+}
+
+/// (S3.6 slice 4; nv-stx7's SEAM-14 owner ruling Q2 of 20 November 2026, R3) `mgmt:tenants.users.s3_credentials.revoke`
+/// is `mgmt:` + the operation name SEAM-17's route registry gives `POST
+/// /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke` (read from the registry file, never
+/// copied from the catalogue), in both catalogue files with the add-credential's fields. ALLOW: `system.super-admin`
+/// holds it. DENY: no other built-in role does (SEAM-14:3047's grants deferred), and the system root's closed implicit
+/// set does not name it.
+#[test]
+fn s36r_the_revoke_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["method"] == "POST"
+                && r["path_template"]
+                    == "/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke"
+        })
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE, want);
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let rust = catalogue::action(&want).expect("in the Rust catalogue");
+    let add = catalogue::action(catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE).unwrap();
+    assert_eq!(
+        (
+            rust.scope_kind,
+            rust.system_only,
+            rust.requires_reason,
+            rust.min_assurance,
+            rust.separation_of_duties,
+            rust.data_access
+        ),
+        (
+            add.scope_kind,
+            add.system_only,
+            add.requires_reason,
+            add.min_assurance,
+            add.separation_of_duties,
+            add.data_access
+        )
+    );
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only);
+    let json = load("actions.v1.json");
+    let rows = json["actions"].as_array().unwrap();
+    let mut j = rows
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("in actions.v1.json")
+        .clone();
+    let mut a = rows
+        .iter()
+        .find(|r| r["id"] == catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE)
+        .unwrap()
+        .clone();
+    j.as_object_mut().unwrap().remove("id");
+    a.as_object_mut().unwrap().remove("id");
+    assert_eq!(j, a, "every field but the id is the add-credential's");
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == want.as_str())
         })
         .map(|r| r["name"].as_str().unwrap())
         .collect();

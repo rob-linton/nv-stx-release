@@ -183,6 +183,22 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
+        // (S4.18 T4-1c) the owner's restore create, read and abort, relayed by CP-005 only, each inside its own route
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            restores::CP_005,
+            dispatch::OPERATION_RESTORE_ABORT,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
         #[cfg(feature = "dev-gate")]
         (
@@ -382,6 +398,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE,
+        ),
+        // S3.6 slice 4 (nv-stx's SEAM-03 rulings 14a and 14d, nv-stx7's SEAM-14 rulings 14b, 20 November 2026): the revoke
+        // of one S3 key of a tenant user; the kernel mints its evaluate read grant and its revoke grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -2023,6 +2046,9 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
+            dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
+            dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
+            dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
@@ -2120,6 +2146,17 @@ impl MetadataHandler for ProductHandler {
                     nv_stx_kernel_clock::read(),
                     self.boot_epoch,
                     self.sealer.as_deref(),
+                )
+            }
+            // S3.6 slice 4: admitted for CP-023 only (`allowed`, then the kernel's two mints); no sealer
+            tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE => {
+                tenant_user_credential_revoke::answer(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                    self.boot_epoch,
                 )
             }
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
@@ -2316,6 +2353,8 @@ mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;
+// S4.18 T4-1c: `metadata.restore.create`, `.get` and `.abort`, behind `N/restores`
+pub(crate) mod restores;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
@@ -2351,6 +2390,9 @@ pub(crate) mod tenant_user;
 // S3.6 slice 3: one more S3 key of an existing tenant user (its end-to-end tests run over the same store,
 // `scc_session::evaluate_system_tests::tenant_user_credential`)
 pub(crate) mod tenant_user_credential;
+// S3.6 slice 4: the revoke of one S3 key of a tenant user (its end-to-end tests run over the same store,
+// `scc_session::evaluate_system_tests::tenant_user_credential_revoke`)
+pub(crate) mod tenant_user_credential_revoke;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard

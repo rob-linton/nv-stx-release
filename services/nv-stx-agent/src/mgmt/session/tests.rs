@@ -1150,6 +1150,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/limits",
         "GET /v1/namespaces/{namespace_id}/observability/racks/snapshot",
         "GET /v1/namespaces/{namespace_id}/observability/racks/stream",
+        // S4.18 T4-1c: the restore read (Backup)
+        "GET /v1/namespaces/{namespace_id}/restores/{restore_id}",
         "GET /v1/namespaces/{namespace_id}/usage",
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
@@ -1187,6 +1189,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
+        // S4.18 T4-1c: the restore create and abort (Backup)
+        "POST /v1/namespaces/{namespace_id}/restores",
+        "POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
@@ -1199,6 +1204,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/users",
         // S3.6 slice 3: a tenant user's added S3 key (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials",
+        // S3.6 slice 4: a tenant user's S3 key revoke (ProductAdmin)
+        "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke",
         "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",

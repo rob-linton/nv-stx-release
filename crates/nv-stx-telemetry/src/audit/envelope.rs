@@ -310,6 +310,7 @@ const DETAILS: Shape = Shape {
         (kinds::AUZ_SYSTEM_READ_DENIED, &MGT_MEMBER),
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
+        (kinds::AUZ_S3_CREDENTIAL_REVOKED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -355,6 +356,9 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
         (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_CREATED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_ABORTED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_FAILED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -448,6 +452,7 @@ fn member_number(d: &Details) -> u32 {
     match d {
         Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
+        Details::AuzS3CredentialRevoked(_) => kinds::AUZ_S3_CREDENTIAL_REVOKED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -495,6 +500,9 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
         Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
+        Details::BakRestoreCreated(_) => kinds::BAK_RESTORE_CREATED,
+        Details::BakRestoreAborted(_) => kinds::BAK_RESTORE_ABORTED,
+        Details::BakRestoreFailed(_) => kinds::BAK_RESTORE_FAILED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1633,6 +1641,45 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
+        Details::BakRestoreCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the trust anchor's SHA-256 fingerprint, never its bytes
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(matches!(m.target_mode, 1 | 2), "details.target_mode")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
+            // SEAM-24 INV-BAK-10: the backup-read mint audited for the restore reads seal, manifest and descriptor
+            ensure(m.objects_read == 3, "details.objects_read")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreAborted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; a terminal restore (8-10) is never aborted
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure((1..=7).contains(&m.from_state), "details.from_state")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakRestoreFailed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the registered generic code, never which scope differed
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
+            ensure((1..=3).contains(&m.objects_read), "details.objects_read")?;
+            ensure(
+                m.anchor_fingerprint.len() == 32,
+                "details.anchor_fingerprint",
+            )?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -1706,6 +1753,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.principal_id), "details.principal_id")?;
             ensure(id16(&m.credential_id), "details.credential_id")?;
             // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
+        Details::AuzS3CredentialRevoked(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 4) the user and its revoked credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret.
+            // `already_revoked` is a plain flag (nv-stx7's amended Q1), either value valid
             ensure(
                 access_key_id_text(&m.access_key_id),
                 "details.access_key_id",

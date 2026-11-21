@@ -4422,7 +4422,7 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
 
 /// WP-D1-07 slice 2: put.admit on a PutObject (`exec::put_admit`), the zero-plugin default and every refusal.
 #[cfg(feature = "data-path")]
-mod put_admit_gate {
+pub(crate) mod put_admit_gate {
     use super::*;
     use crate::exec::put_admit::run as run_with;
     use crate::exec::spans;
@@ -6179,9 +6179,10 @@ mod put_admit_gate {
     }
 
     /// Builds the checked-in `plugins/pdk-probe` from the nested `plugins/` workspace with its committed lock
-    /// (`--offline --locked`) and returns its executable and the SHA-256 of its bytes (the release pin).
+    /// (`--offline --locked`) and returns its executable and the SHA-256 of its bytes (the release pin). (S2.9b) The
+    /// metadata tests run its configuration callbacks through the binding resolver too.
     #[cfg(feature = "dev-worker")]
-    fn built_pdk_probe() -> (std::path::PathBuf, [u8; 32]) {
+    pub(crate) fn built_pdk_probe() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let probe = root.join("plugins/pdk-probe");
         assert!(

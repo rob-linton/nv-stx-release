@@ -482,6 +482,16 @@ pub enum ScopePurpose {
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
     Restore = 7,
+    /// (S4.18 T4-1b; the SEAM-03/SEAM-24 owner nv-stx5's ruling R4 of 21 November 2026: the next free number of the
+    /// ledger; 54 is the highest on main and every open branch on 21 November 2026, and the holes 24, 40, 43, 45, 47 and
+    /// 49-53 are held by open branches, so 55) CP-019's restore create and abort transactions for one namespace
+    /// ([`MetadataScope::for_restore_admin`] from a kernel-minted [`BackupPolicyGrant`]; the test constructor
+    /// [`MetadataScope::for_test_restore_admin`]): its own namespace's BackupRecord `0xB0` rows of kinds `0x06`
+    /// RestoreRecord and `0x0D` RestoreHead (point get, insert-if-absent or compare-and-set at the revision read) and
+    /// of kinds `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get), its actor's
+    /// Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other family, kind, range read, plain
+    /// overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    RestoreAdmin = 55,
     /// (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) A key-retirement census of one
     /// namespace under a kernel-minted [`RetireCensusGrant`] ([`MetadataScope::for_retire_census`]): read only, through
     /// a read snapshot ([`ReadSnapshot::scan_directory_census`], [`ReadSnapshot::scan_staging_leases`]), of its own
@@ -760,6 +770,13 @@ pub struct MetadataScope {
     /// (the user create's and the S3 CreatePrincipal's included), read only through
     /// [`MetadataScope::tenant_user_credential_principal`].
     credential_principal: Option<PrincipalId>,
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q1-Q2 of 20 November 2026) A grant-built revoke-credential
+    /// `PrincipalAdmin` scope's one principal and its one credential
+    /// ([`MetadataScope::for_tenant_user_s3_credential_revoke`]): the only `0x45`, `0x08` (the one that `0x45` names)
+    /// and mirror it point-reads, and the one `0x08` (plus its unchanged R18 `0x45` re-put) it writes. `None` for every
+    /// other scope (the user create's, the add-credential's and the S3 CreatePrincipal's included), read only through
+    /// [`MetadataScope::tenant_user_credential_revoke`].
+    credential_revoke: Option<(PrincipalId, CredentialId)>,
     /// (SEAM-06 §3.15.5, XO ruling M1 of 20 November 2026) A `TimePolicyWrite` scope's evaluated facts: the two
     /// administrative rows CP-019's change transaction locks and the values it re-checks. `None` for every other scope.
     time_policy_write: Option<TimePolicyWriteFacts>,
@@ -998,6 +1015,70 @@ impl MetadataScope {
     /// S3 CreatePrincipal's included).
     pub fn tenant_user_credential_principal(&self) -> Option<PrincipalId> {
         self.credential_principal
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
+    }
+
+    /// (S3.6 slice 4, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`; SEAM-03
+    /// owner nv-stx's rulings 14a Q1-Q3 of 20 November 2026: no new purpose, family or key change) The `PrincipalAdmin`
+    /// scope of a kernel-minted revoke-credential [`TenantUserCreateGrant`] (consumed: one grant, one scope): everything
+    /// [`MetadataScope::for_tenant_user_create`] builds from its grant (tenant, namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], the actor as its one `0x0B` actor, self-marked with the CommitId, the deadline, the
+    /// allow's facts for the M2 re-check), plus the grant's principal and credential
+    /// ([`MetadataScope::tenant_user_credential_revoke`]). Under it [`crate::scope_gate`] admits, in the namespace
+    /// domain, exactly three point reads besides its own fence: the credential's `0x45`, the `0x08` at the access key ID
+    /// that `0x45` named, and the principal's mirror (PolicyStripe `0x05` `scope_kind` `0x03`, stripe 0); and exactly
+    /// one compare-and-set of that `0x08` plus (nv-stx's 14d A1, SEAM-03 §3.6.11 R18) one compare-and-set re-put of that
+    /// `0x45` with its body unchanged (plus its audit row's outbox head and event). No range read, no other credential,
+    /// principal, stripe or family, no insert, no delete, never a changed `0x45` body or a mirror write.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another op (a create-user or add-credential grant): it is consumed
+    /// and no scope exists.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_s3_credential_revoke(
+        grant: TenantUserCreateGrant,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx's 14a Q1) the op variant is checked at consumption: a revoke grant only
+        let TenantUserGrantOp::RevokeS3Credential { user, credential } = grant.op() else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut s = Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            allow_of(&grant),
+            grant.commit(),
+            grant.deadline(),
+        );
+        s.credential_revoke = Some((user, credential));
+        Ok(s)
+    }
+
+    /// (S3.6 slice 4) A test revoke-credential `PrincipalAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_tenant_user_s3_credential_revoke`] builds one: `allow.principal` is its actor, `user` and
+    /// `credential` its one revoke target. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_s3_credential_revoke(
+        scope: NamespaceScope,
+        allow: IngressWriteFacts,
+        user: PrincipalId,
+        credential: CredentialId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::tenant_user_create(scope, allow, commit, deadline);
+        s.credential_revoke = Some((user, credential));
+        s
+    }
+
+    /// (S3.6 slice 4) A grant-built revoke-credential `PrincipalAdmin` scope's principal and credential: the one
+    /// `0x45`, mirror and (through that `0x45`) `0x08` it reads, and the one `0x08` (plus its unchanged R18 `0x45`
+    /// re-put) it writes. `None` for every other scope (the user create's, the add-credential's and the S3
+    /// CreatePrincipal's included).
+    pub fn tenant_user_credential_revoke(&self) -> Option<(PrincipalId, CredentialId)> {
+        self.credential_revoke
             .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin && self.system_allow.is_some())
     }
 
@@ -1269,6 +1350,9 @@ impl MetadataScope {
             && self.namespace_epoch == other.namespace_epoch
             && self.operation == other.operation
             && self.self_marked == other.self_marked
+            // (S3.6 slices 3-4) a credential scope's one principal or revoke target is part of its authority
+            && self.credential_principal == other.credential_principal
+            && self.credential_revoke == other.credential_revoke
     }
 
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
@@ -1427,6 +1511,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1550,6 +1635,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1680,6 +1766,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1717,6 +1804,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -1825,6 +1913,40 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = actor;
         scope
+    }
+
+    /// (S4.18 T4-1b; SEAM-03 owner nv-stx5, ruling R4 of 21 November 2026) The `RestoreAdmin` scope (purpose 55) of a
+    /// kernel-minted [`BackupPolicyGrant`] (consumed: one grant, one scope), built as [`MetadataScope::for_backup_ticket`]
+    /// builds its own: the namespace's backup grant (`mint_backup_policy_grant` on the live view), so no second grant
+    /// type exists for a restore. The grant's tenant, namespace, epoch and deadline, no principal, `commit` its reconcile
+    /// identity (self-marked), and `actor` the create's or abort's caller, which narrows only which `0x0B` rows it
+    /// reaches (`None`: no `0x0B` row). The store admits under it only what [`ScopePurpose::RestoreAdmin`] names
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_restore_admin(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut scope = Self::for_backup_ticket(grant, commit, actor);
+        scope.purpose = ScopePurpose::RestoreAdmin;
+        scope
+    }
+
+    /// (S4.18 T4-1b) A test `RestoreAdmin` scope that no kernel minted, as [`MetadataScope::for_restore_admin`] builds
+    /// one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_restore_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::RestoreAdmin;
+        s
     }
 
     /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
@@ -2000,6 +2122,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2236,6 +2359,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2621,6 +2745,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2812,6 +2937,7 @@ impl MetadataScope {
             target_user: None,
             system_allow: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2912,6 +3038,7 @@ impl MetadataScope {
             system_allow: None,
             ownership_bucket: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -2969,6 +3096,7 @@ impl MetadataScope {
             system_allow: None,
             ownership_bucket: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -3039,6 +3167,7 @@ impl MetadataScope {
             system_allow: None,
             ownership_bucket: None,
             credential_principal: None,
+            credential_revoke: None,
             time_policy_write: None,
         }
     }
@@ -4443,12 +4572,50 @@ impl ReadSetKey for CheckpointKey {
     }
 }
 
+/// BackupRecord kind `0x06` RestoreRecord (SEAM-24 §3.3, §3.14.2; S4.18 T4-1b).
+pub const BACKUP_KIND_RESTORE: u8 = 0x06;
+/// BackupRecord kind `0x0D` RestoreHead (S4.18 T4-1b; nv-stx5's ruling R4 of 21 November 2026, pilot, owed to the
+/// SEAM-24 kind table): the namespace's one open restore (SEAM-24 INV-BAK-12).
+pub const BACKUP_KIND_RESTORE_HEAD: u8 = 0x0D;
+
+/// RestoreRecord key (SEAM-24 §3.3): `(kind 0x06, id = restore_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreRecordKey {
+    pub restore: nv_stx_types::id::RestoreId,
+}
+
+impl ReadSetKey for RestoreRecordKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_RESTORE).id(self.restore.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// RestoreHead key: `(kind 0x0D, id = the namespace's own NamespaceId)`, one row per namespace. A row stored under
+/// another namespace's id is refused on read and write ([`Record::self_key_in`]), as BackupCoverage's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreHeadKey {
+    pub namespace: nv_stx_types::id::NamespaceId,
+}
+
+impl ReadSetKey for RestoreHeadKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_RESTORE_HEAD)
+            .id(self.namespace.as_bytes())?;
+        Ok(())
+    }
+}
+
 read_set_key!(
     BackupCoverageKey,
     BackupKeyDependencyKey,
     BackupPolicyKey,
     BackupStateKey,
-    CheckpointKey
+    CheckpointKey,
+    RestoreRecordKey,
+    RestoreHeadKey
 );
 
 /// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
@@ -4514,6 +4681,74 @@ backup_state_record!(
     "checkpoint_id is not a CheckpointId",
     |checkpoint| CheckpointKey { checkpoint }
 );
+
+impl Record for crate::records::restore::RestoreRecord {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::restore::RESTORE_SCHEMA_VERSION;
+    type Key = RestoreRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::restore::RESTORE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<RestoreRecordKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the restore it is stored under; a row naming another is refused
+        Ok(Some(RestoreRecordKey {
+            restore: body_id::<nv_stx_types::id::RestoreKind>(
+                &self.restore_id,
+                "restore_id is not a RestoreId",
+            )?,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        match self.self_key()? {
+            Some(k) => Ok(Some(k.encode_in(ns)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Record for crate::records::restore::RestoreHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::restore::RESTORE_SCHEMA_VERSION;
+    type Key = RestoreHeadKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::restore::RESTORE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<RestoreHeadKey>, MdError> {
+        // the body names nothing; the key's own namespace is checked where the namespace is known (self_key_in)
+        Ok(None)
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-24 INV-BAK-12: one head per namespace, stored under that namespace's own id; a head under another
+        // namespace's id never names this namespace's open restore
+        Ok(Some(
+            RestoreHeadKey {
+                namespace: ns.namespace,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
 
 impl Record for crate::records::backup_policy::BackupPolicy {
     const DOMAIN: DomainClass = DomainClass::Namespace;

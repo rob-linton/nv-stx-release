@@ -3330,7 +3330,9 @@ impl core::fmt::Debug for TenantCreateGrant {
 /// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`). (S3.6 slice 3) It also carries its
 /// [`TenantUserGrantOp`]: the same grant type authorises `metadata.tenant_user.s3_credential.create` (one more S3
 /// credential of an existing user, `MetadataScope::for_tenant_user_s3_credential_create`), and each scope constructor
-/// refuses a grant of the other op.
+/// refuses a grant of the other op. (S3.6 slice 4) A third op, `metadata.tenant_user.s3_credential.revoke`
+/// (`MetadataScope::for_tenant_user_s3_credential_revoke`), is refused by the other two constructors, and its own
+/// refuses theirs.
 ///
 /// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`. Its `Debug` prints nothing
 /// but its name.
@@ -3379,6 +3381,15 @@ pub enum TenantUserGrantOp {
     AddS3Credential {
         /// The principal the credential is added to.
         user: crate::id::PrincipalId,
+    },
+    /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q1 of 20 November 2026)
+    /// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke`: the revoke of the ONE S3
+    /// credential `credential` of the EXISTING principal `user` (both the route's path), nothing else of it.
+    RevokeS3Credential {
+        /// The principal the credential belongs to.
+        user: crate::id::PrincipalId,
+        /// The credential revoked.
+        credential: crate::id::CredentialId,
     },
 }
 
@@ -3444,6 +3455,37 @@ impl TenantUserCreateGrant {
             binding_revision: allow.binding_revision,
             commit: target.commit,
             op: TenantUserGrantOp::AddS3Credential { user },
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S3.6 slice 4) The kernel's constructor of a revoke-credential grant: as [`TenantUserCreateGrant::mint`], for the
+    /// revoke of the S3 credential `credential` of the existing principal `user` (both the route's path; CP-019 checks
+    /// the credential is that user's in the grant's namespace, in the write's transaction). Its op is
+    /// [`TenantUserGrantOp::RevokeS3Credential`].
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_s3_credential_revoke(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        target: TenantUserTarget,
+        user: crate::id::PrincipalId,
+        credential: crate::id::CredentialId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        // SEAM-14 INV-AUZ-30: the decision's values from the allow alone, as `mint`; the op names the path's user and
+        // credential
+        Self {
+            tenant: target.tenant,
+            namespace: target.namespace,
+            actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            commit: target.commit,
+            op: TenantUserGrantOp::RevokeS3Credential { user, credential },
             minted_by,
             deadline,
         }

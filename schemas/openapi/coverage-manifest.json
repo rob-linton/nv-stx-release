@@ -203,6 +203,9 @@
         "Tenant user S3 keys (S3.6 slice 3): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials adds one S3 key to an existing user in a namespace it is an Active member of, for a system-home super administrator only (the tenant administrator's, namespace.admin's and the user's own grants are deferred); the secret once, a replay with secret null;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller on an absent user (the deny, not 404), a user of another tenant, an inactive member, a user absent from the namespace, another tenant's namespace, an access key or credential ID collision, no sealing key, an extra body field, the user create's Idempotency-Key;",
         "allow: the super administrator's add, and the replay.",
+        "Tenant user S3 key revoke (S3.6 slice 4): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke revokes one S3 key of an existing user in the namespace the body names, for a system-home super administrator only (the same grants deferred); new SigV4 requests with the key are refused within 5 s;",
+        "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller whether or not the credential exists (the deny, not 404), the wrong namespace, another user's credential, an index naming another credential, an inactive member, a member homed outside the tenant, the add's Idempotency-Key reused;",
+        "allow: the super administrator's revoke (active, expired or disabled to revoked), a re-revoke under a new key audited with already_revoked and no credential write, the replay with the original audit reference.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -215,7 +218,8 @@
         "system.accounts.disable",
         "system.accounts.list",
         "tenants.users.create",
-        "tenants.users.s3_credentials.create"
+        "tenants.users.s3_credentials.create",
+        "tenants.users.s3_credentials.revoke"
       ],
       "owner": {
         "provider": null,
@@ -980,13 +984,30 @@
     {
       "feature_id": "API-B22",
       "interface_class": "public-management",
-      "operations": [],
+      "notes": [
+        "POST /v1/namespaces/{namespace_id}/restores, GET /v1/namespaces/{namespace_id}/restores/{restore_id} and POST /v1/namespaces/{namespace_id}/restores/{restore_id}/abort (namespaces.restores.create, .get, .abort, S4.18 T4-1): ProductDispatch(Backup) at cluster authority only;",
+        "CP-005 forwards metadata.restore.create (storage reads the seal, the manifest and the repository descriptor of the policy's own repository, the kernel plans V1/V2/V4 and CP-019 writes the restore planned or failed in one transaction), metadata.restore.get and metadata.restore.abort.",
+        "The feature stays planned until validation, staging and promotion land.",
+        "Planned: validate, stage, verify, promote, fence evidence, imports, disaster promotion and replacement."
+      ],
+      "operations": [
+        "namespaces.restores.abort",
+        "namespaces.restores.create",
+        "namespaces.restores.get"
+      ],
       "requirement_refs": [
         "COV API-B22"
       ],
       "stage": "M1",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "allow_the_create_forwards_the_plan_request_and_passes_the_202_through",
+        "s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route",
+        "s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects",
+        "s418_t41_deny_non_owner_foreign_tenant_other_policy_concealed_reads_nothing",
+        "s418_t41_m3_create_get_abort_through_cp005_and_storage",
+        "the_restores_rows_are_cluster_backup_dispatches"
+      ],
       "title": "restore, disaster promotion and replacement"
     },
     {
@@ -1061,7 +1082,7 @@
         "a journal that cannot persist the record (the audit reserve full, read-only) is 503 MGT_LOCAL_PERSIST_FAILED, and a failed write 500 ERR_OUTCOME_UNKNOWN with the request to reconcile by, each asking nothing (deny: no token, a node nvx1a_, another node's recovery token, the recovery token on agent.mgmt 401, each writing no frame and asking no reconcile;",
         "a full audit reserve 503 with no frame and no reconcile);",
         "GET /v1/recovery lists it possible.",
-        "`nv-stxctl recovery resume [--output table|json]` sends the recovery token file's token as the bearer of the bodiless POST and prints the answer (a refusal prints the problem to stderr with its SEAM-20 exit code).",
+        "`nv-stxctl recovery resume [--output table|json]` sends the recovery token file's token as the bearer of the bodiless POST and prints the answer (a refusal prints the problem on stdout with its SEAM-20 exit code).",
         "POST /v1/recovery/providers (WP-D1-18 slice 4, SEAM-17 §3.19 Reinstall provider;",
         "the same session and policy standing check) is the node's installation create, the very path of POST /v1/system/plugin-installations, for the recovery principal: Idempotency-Key required, the v1 InstallationCreate body (release.artifact_digest, the staged release;",
         "target_instance;",
@@ -1119,7 +1140,7 @@
         "`nv-stxctl recovery login --key-file F` (deny: a key file that is a link, not 0600, not the caller's, or a public key, and key or token material in an argument, each exit 2 before connecting;",
         "allow: a 0600 PKCS#8 Ed25519 key signs the challenge for the audience the agent names) writes the nvx1v_ token to --token-file or $XDG_STATE_HOME/nv-stxctl/recovery.session.token (0600, temporary file renamed, directory 0700) and never prints it;",
         "`nv-stxctl recovery status` sends it as the bearer of GET /v1/recovery and prints the view (deny: a token file others can read);",
-        "`nv-stxctl recovery evidence [--output table|json]` sends it as the bearer of GET /v1/recovery/evidence and prints one table line per section or the JSON (deny: a refusal prints the problem to stderr with its SEAM-20 exit code;",
+        "`nv-stxctl recovery evidence [--output table|json]` sends it as the bearer of GET /v1/recovery/evidence and prints one table line per section or the JSON (deny: a refusal prints the problem on stdout with its SEAM-20 exit code;",
         "a token file others can read).",
         "readiness lists agent.recovery.local only once the socket is bound.",
         "GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11;",

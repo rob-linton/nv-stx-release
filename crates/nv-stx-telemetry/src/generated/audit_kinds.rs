@@ -28,6 +28,9 @@ pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
 /// `auz.s3_credential.created` (owner SEAM-14).
 pub const AUZ_S3_CREDENTIAL_CREATED: u32 = 0x0001_0008;
 
+/// `auz.s3_credential.revoked` (owner SEAM-14).
+pub const AUZ_S3_CREDENTIAL_REVOKED: u32 = 0x0001_0009;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -249,6 +252,15 @@ pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
 
 /// `bak.checkpoint.opened` (owner SEAM-24).
 pub const BAK_CHECKPOINT_OPENED: u32 = 0x0009_0006;
+
+/// `bak.restore.created` (owner SEAM-24).
+pub const BAK_RESTORE_CREATED: u32 = 0x0009_0007;
+
+/// `bak.restore.aborted` (owner SEAM-24).
+pub const BAK_RESTORE_ABORTED: u32 = 0x0009_0008;
+
+/// `bak.restore.failed` (owner SEAM-24).
+pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -472,6 +484,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#AuzS3CredentialCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_S3_CREDENTIAL_REVOKED,
+        name: "auz.s3_credential.revoked",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzS3CredentialRevoked",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
@@ -1138,6 +1159,33 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakCheckpointOpened",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_CREATED,
+        name: "bak.restore.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_ABORTED,
+        name: "bak.restore.aborted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreAborted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_FAILED,
+        name: "bak.restore.failed",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreFailed",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

@@ -567,6 +567,9 @@ pub mod audit_details {
         /// 0x00010008 `auz.s3_credential.created` (SEAM-14; S3.6 slice 3).
         #[prost(message, tag = "65544")]
         AuzS3CredentialCreated(super::AuzS3CredentialCreated),
+        /// 0x00010009 `auz.s3_credential.revoked` (SEAM-14; S3.6 slice 4).
+        #[prost(message, tag = "65545")]
+        AuzS3CredentialRevoked(super::AuzS3CredentialRevoked),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -702,6 +705,15 @@ pub mod audit_details {
         /// 0x00090006 `bak.checkpoint.opened` (SEAM-24; S4.18 T2-1d-3b).
         #[prost(message, tag = "589830")]
         BakCheckpointOpened(super::BakCheckpointOpened),
+        /// 0x00090007 `bak.restore.created` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589831")]
+        BakRestoreCreated(super::BakRestoreCreated),
+        /// 0x00090008 `bak.restore.aborted` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589832")]
+        BakRestoreAborted(super::BakRestoreAborted),
+        /// 0x00090009 `bak.restore.failed` (SEAM-24; S4.18 T4-1c).
+        #[prost(message, tag = "589833")]
+        BakRestoreFailed(super::BakRestoreFailed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1179,6 +1191,96 @@ pub struct BakCheckpointOpened {
     pub key_fingerprint: Vec<u8>,
 }
 
+/// `BakRestoreCreated` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores` planned a
+/// restore, the record written Planned in the create's own transaction (T1). Also the audit of the planner's
+/// backup-read mint, audited for the restore (nv-stx ruling R5b). Identifiers and numbers only; the trust anchor's
+/// SHA-256 fingerprint, never its bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The resolved checkpoint sequence, ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// 16 B `CheckpointId` the seal names, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub checkpoint_id: Vec<u8>,
+    /// The target mode: 1 replace, 2 rollback.
+    #[prost(uint32, tag = "6")]
+    pub target_mode: u32,
+    /// 32 B: the plan digest.
+    #[prost(bytes = "vec", tag = "7")]
+    pub plan_digest: Vec<u8>,
+    /// 32 B: SHA-256 of the trust anchor's DER SPKI, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub anchor_fingerprint: Vec<u8>,
+    /// Repository objects read under the backup-read mint for this restore: exactly 3.
+    #[prost(uint32, tag = "9")]
+    pub objects_read: u32,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "10")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreAborted` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores/{id}/abort` moved
+/// a non-terminal restore to Aborted and cleared the namespace's restore head, in the abort's own transaction (T1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreAborted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// The SEAM-24 restore state it left: 1 Planning ..= 7 Promoting, never terminal.
+    #[prost(uint32, tag = "4")]
+    pub from_state: u32,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreFailed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-1c): the namespace owner's `POST N/restores` whose plan the
+/// kernel refused, the record written Failed{code} in the create's own transaction (T1). The registered generic code
+/// only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreFailed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+    /// Repository objects read before the refusal: 1 ..= 3.
+    #[prost(uint32, tag = "6")]
+    pub objects_read: u32,
+    /// 32 B: SHA-256 of the trust anchor's DER SPKI, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub anchor_fingerprint: Vec<u8>,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -1278,6 +1380,30 @@ pub struct AuzS3CredentialCreated {
     /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
     #[prost(string, tag = "4")]
     pub access_key_id: String,
+}
+
+/// `AuzS3CredentialRevoked` (S3.6 slice 4; the SEAM-14 owner's rulings Q5 and amended Q1 of 20 November 2026): one S3
+/// credential of a tenant user revoked by CP-019 in the revoke's own transaction (T1), or, under a new idempotency key,
+/// the attempt on a credential already `Revoked` (`already_revoked`, no credential write). The IDs and the access key ID
+/// only, never the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzS3CredentialRevoked {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the user, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the revoked credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
+    /// `true`: the credential was already `Revoked` and nothing of it was written (nv-stx7's amended Q1); absent (the
+    /// proto3 default `false`) for the revoke that moved it.
+    #[prost(bool, tag = "5")]
+    pub already_revoked: bool,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
