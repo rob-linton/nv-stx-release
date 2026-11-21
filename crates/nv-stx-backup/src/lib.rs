@@ -11,6 +11,7 @@ pub mod barrier;
 pub mod container;
 pub mod destination;
 pub mod destination_codec;
+pub mod export;
 pub mod families;
 pub mod manifest;
 pub mod proposal;
