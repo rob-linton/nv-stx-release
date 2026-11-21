@@ -1141,6 +1141,89 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Revokes one of a namespace's role bindings (the tenant root only).",
     ),
+    // S2.19 slice 15: a bucket's plugin bindings, cluster authority only (CP-023 then CP-019 judge each; the bucket
+    // owner only)
+    cluster(
+        "bucket.plugin-bindings.create",
+        &["bucket", "plugin-bindings", "create"],
+        &[R("namespaces.buckets.plugin_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Binds a tenant installation to a bucket with the file's PluginBindingCreate document (no If-Match: a create has \
+         no revision).",
+    ),
+    cluster(
+        "bucket.plugin-bindings.show",
+        &["bucket", "plugin-bindings", "show"],
+        &[R("namespaces.buckets.plugin_bindings.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "One plugin binding of a bucket: its desired and effective state at its generation.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.enable",
+        &["bucket", "plugin-bindings", "enable"],
+        &[R("namespaces.buckets.plugin_bindings.enable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            KEY,
+        ],
+        "Enables a plugin binding of a bucket.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.disable",
+        &["bucket", "plugin-bindings", "disable"],
+        &[R("namespaces.buckets.plugin_bindings.disable")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::opt("--teardown", "teardown"),
+            KEY,
+        ],
+        "Disables a plugin binding of a bucket; the body names the teardown, drain (the default) or cancel.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.show",
+        &["bucket", "plugin-bindings", "config", "show"],
+        &[R("namespaces.buckets.plugin_bindings.config.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+        ],
+        "A plugin binding's configuration: its values, revision and schema digest.",
+    ),
+    cluster(
+        "bucket.plugin-bindings.config.set",
+        &["bucket", "plugin-bindings", "config", "set"],
+        &[R("namespaces.buckets.plugin_bindings.config.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::pos("plugin_binding_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "binding_config_revision"),
+            KEY,
+        ],
+        "Changes a plugin binding's configuration with the file's PluginBindingConfigPatch document, at the revision \
+         config show reports.",
+    ),
     // S2.19 slice 13: the cluster's membership, system role bindings and ingress groups, cluster authority only
     cluster(
         "system.membership.show",
@@ -1299,6 +1382,88 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY,
         ],
         "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
+    ),
+    // S2.19 slice 16: the cluster's trusted-time policy, a bucket's integrity setting and a namespace's backup
+    // policies, cluster authority only (CP-023, CP-005 and storage judge each)
+    cluster(
+        "system.time-policy.show",
+        &["system", "time-policy", "show"],
+        &[R("system.time_policy.get")],
+        &[CLUSTER],
+        "The cluster's trusted-time policy; its ETag \"r<generation>\" names the generation `set --if-match` takes.",
+    ),
+    cluster(
+        "system.time-policy.set",
+        &["system", "time-policy", "set"],
+        &[R("system.time_policy.update")],
+        &[
+            CLUSTER,
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "time_policy_generation"),
+            KEY,
+        ],
+        "Replaces the cluster's trusted-time policy with the file's document (system.super-admin only).",
+    ),
+    cluster(
+        "bucket.integrity.show",
+        &["bucket", "integrity", "show"],
+        &[R("namespaces.buckets.integrity.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+        ],
+        "One bucket's \"requires whole SHA-256\" setting and its revision (the tenant root only).",
+    ),
+    cluster(
+        "bucket.integrity.set",
+        &["bucket", "integrity", "set"],
+        &[R("namespaces.buckets.integrity.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "integrity_revision"),
+            KEY,
+        ],
+        "Sets or clears one bucket's \"requires whole SHA-256\" setting from the file's document, at its revision.",
+    ),
+    cluster(
+        "namespace.backup-policies.create",
+        &["namespace", "backup-policies", "create"],
+        &[R("namespaces.backup_policies.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            KEY,
+        ],
+        "Creates a namespace's backup policy and its destination from the file's document.",
+    ),
+    cluster(
+        "namespace.backup-policies.show",
+        &["namespace", "backup-policies", "show"],
+        &[R("namespaces.backup_policies.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("backup_policy_id"),
+        ],
+        "One backup policy's public fields.",
+    ),
+    cluster(
+        "namespace.backup-policies.verify",
+        &["namespace", "backup-policies", "verify"],
+        &[R("namespaces.backup_policies.verify")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("backup_policy_id"),
+            Arg::req("--seq", "checkpoint_seq"),
+            Arg::req("--trust-anchor", "spki_base64"),
+        ],
+        "Verifies one checkpoint of a backup policy's repository against the trust anchor (non-mutating); exits 0 only when it verified, 14 (integrity failure) when it did not.",
     ),
     node(
         "logout",
@@ -2727,6 +2892,16 @@ pub(crate) const VALUES: &[Value] = &[
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
+        "backup_policy_id",
+        "a backup policy ID (bp_…)",
+        "bp_00000000000000000000000001",
+    ),
+    v(
+        "binding_config_revision",
+        "a plugin binding config's revision (config show's revision, the ETag r<n> without the r), a decimal, at least 1",
+        "3",
+    ),
+    v(
         "binding_id",
         "a console-binding ID (cb_…)",
         "cb_00000000000000000000000001",
@@ -2749,6 +2924,11 @@ pub(crate) const VALUES: &[Value] = &[
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",
         "observe",
+    ),
+    v(
+        "checkpoint_seq",
+        "a backup checkpoint's sequence, a decimal u64",
+        "7",
     ),
     v(
         "console_role",
@@ -2902,6 +3082,12 @@ pub(crate) const VALUES: &[Value] = &[
         "an installation's revision, the ETag installations show reports, a decimal",
         "2",
     ),
+    v(
+        "integrity_revision",
+        "a bucket's integrity revision (its ETag r<n> without the r, bucket integrity show's revision), a decimal, \
+         at least 1",
+        "1",
+    ),
     v("instance", "a provider instance name (cp-NNN)", "cp-023"),
     v(
         "job_id",
@@ -3006,6 +3192,11 @@ pub(crate) const VALUES: &[Value] = &[
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
     v(
+        "plugin_binding_id",
+        "a plugin binding ID (bd_…)",
+        "bd_00000000000000000000000001",
+    ),
+    v(
         "principal_id",
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
@@ -3066,6 +3257,11 @@ pub(crate) const VALUES: &[Value] = &[
         "data-service",
     ),
     v(
+        "spki_base64",
+        "a P-256 public key's DER SubjectPublicKeyInfo in base64, 124 characters ending == (public, never a private key)",
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==",
+    ),
+    v(
         "session_id",
         "a development session ID (ds_…)",
         "ds_00000000000000000000000001",
@@ -3120,6 +3316,11 @@ pub(crate) const VALUES: &[Value] = &[
         "10.0.0.1:443",
     ),
     v("text", "free text, at most 256 bytes", "maintenance"),
+    v(
+        "time_policy_generation",
+        "the time policy's generation (its ETag r<n> without the r), a decimal; 0 when no policy is stored yet",
+        "3",
+    ),
     v("trust_anchor", "a trust anchor name", "nv-stx-dev-root"),
     v("unit", "a systemd unit", "nv-stx-agent.service"),
     v(
