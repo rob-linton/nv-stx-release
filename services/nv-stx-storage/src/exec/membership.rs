@@ -51,8 +51,8 @@
 //! - **Pending buckets** (q162 C2, [`PendingList`]): a windowless process lists each bucket on its own entry (CP-019
 //!   `add_pending_bucket`, the ack waiting on the commit) before its first one-sync ack in it, and rechecks the flag
 //!   period right before the ack (else the write takes two-sync); the start empties the list only once its replay
-//!   settled ([`windowless_pass`]); this binary runs protocol 3 and raises the floor to 3 only when every member that
-//!   may hold an ack runs 3 ([`raise_floor`]).
+//!   settled ([`windowless_pass`]); the floor is raised to this binary's protocol (4 since S4.32 S5a, the first that
+//!   decodes RecordDirectory `coverage`) only when every member that may hold an ack runs it ([`raise_floor`]).
 //! - **Unblock after the timeout** (q163 = B, the operator's ruling of 20 November 2026; [`unblock_pass`]): a released
 //!   member's kept list makes every other member refuse its buckets (retryable) until it returns. When it stays absent
 //!   for `membership.unblock_after_ms` (default 24 h, [`check_unblock_after`]), observed by an Active member on TiKV
@@ -74,7 +74,8 @@ use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL, WINDOWLESS_PROTOCOL,
+    COVERAGE_PROTOCOL, ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL,
+    WINDOWLESS_PROTOCOL,
 };
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
@@ -89,12 +90,24 @@ use super::writer_lease::WriterLease;
 /// condition 1): at least 2, the first protocol that knows `Member::windowless_acks` (tag 6). q162 C2 (C1 review L2):
 /// 3, the first that knows the pending bucket list (tags 7 and 8). A record this binary creates carries floor 2
 /// ([`WINDOWLESS_PROTOCOL`]), raised to 3 by a write of this binary only once every member that may hold an ack runs 3
-/// ([`raise_floor`]): no binary that would drop a field the floor allows ever writes the record (M7).
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 3;
+/// ([`raise_floor`]): no binary that would drop a field the floor allows ever writes the record (M7). S4.32 S5a: 4
+/// ([`COVERAGE_PROTOCOL`]), the first that decodes RecordDirectory `0x22` field 16 (`coverage`); the same
+/// [`raise_floor`] lifts the floor to 4 once every member that may hold an ack runs 4, and M7 ([`refuse_protocol`])
+/// then keeps every protocol-3 binary out. Nothing writes field 16 in this binary.
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 4;
 const _: () = assert!(
     MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
         && MEMBERSHIP_PROTOCOL >= PENDING_LIST_PROTOCOL
+        && MEMBERSHIP_PROTOCOL >= COVERAGE_PROTOCOL
 );
+
+/// M7 (pure): whether a binary running `protocol` refuses a record whose `protocol_floor` is `floor`: never joined,
+/// never acked on (`MD_SCHEMA_TOO_NEW`). This binary calls it with [`MEMBERSHIP_PROTOCOL`]; a protocol-3 binary's
+/// identical check is what keeps it out of a floor-4 (S4.32 S5a) cluster.
+#[must_use]
+pub(crate) const fn refuse_protocol(floor: u32, protocol: u32) -> bool {
+    floor > protocol
+}
 /// q162 C2: how many add CASes one listing makes ([`PendingList::list`]) before its write takes two-sync.
 pub(crate) const LIST_TRIES: u32 = 4;
 /// q162 C2: the pause before the second listing CAS (doubled per attempt, plus up to as much jitter).
@@ -985,7 +998,7 @@ pub(crate) fn join_once_as(
         let stored = join.port.read()?;
         // M7: a record above this binary's protocol is never joined (so never acked on)
         if let Some((r, _)) = &stored
-            && r.protocol_floor > MEMBERSHIP_PROTOCOL
+            && refuse_protocol(r.protocol_floor, MEMBERSHIP_PROTOCOL)
         {
             return Err(NvStxError::builder(md::MD_SCHEMA_TOO_NEW).build());
         }

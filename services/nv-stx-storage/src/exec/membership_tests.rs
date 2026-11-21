@@ -1735,3 +1735,143 @@ fn s624_slice2_bed_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
         "a lift after the membership grew"
     );
 }
+
+// ---- S4.32 S5a: the coverage protocol floor (RecordDirectory `0x22` field 16, decode only) ----
+
+/// The protocol every storage binary ran before S4.32 S5a (main's `MEMBERSHIP_PROTOCOL`).
+const PROTOCOL_BEFORE_S5A: u32 = 3;
+
+fn floor4(members: Vec<Member>) -> ClusterMembership {
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: COVERAGE_PROTOCOL,
+        created_on_empty: false,
+        members,
+    }
+}
+
+/// S4.32 S5a (SEAM-03 grant condition (d); SEAM-11 condition 2). DENY: a floor-4 cluster refuses a protocol-3 member:
+/// the M7 check a protocol-3 binary runs refuses the record (never joined, never acked on), and a protocol-3 entry
+/// that is in the record anyway keeps every other member from going Active (below the floor). ALLOW: a floor-3
+/// record still admits protocol 3 (the rollout's start), and this binary (protocol 4) joins the floor-4 record at 4.
+#[test]
+fn s432_s5a_a_floor_4_cluster_refuses_a_protocol_3_member() {
+    use super::membership::{active_check, refuse_protocol};
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    assert_eq!(
+        MEMBERSHIP_PROTOCOL, COVERAGE_PROTOCOL,
+        "this binary decodes field 16"
+    );
+    // DENY: M7 at protocol 3 over floor 4
+    assert!(refuse_protocol(COVERAGE_PROTOCOL, PROTOCOL_BEFORE_S5A));
+    // ALLOW: the rollout's start, and this binary
+    assert!(!refuse_protocol(PROTOCOL_BEFORE_S5A, PROTOCOL_BEFORE_S5A));
+    assert!(!refuse_protocol(COVERAGE_PROTOCOL, MEMBERSHIP_PROTOCOL));
+    // ALLOW end to end: this binary joins a floor-4 record at its protocol, the floor kept
+    let clock = Clock::default();
+    let store = Arc::new(Record::default());
+    *store.rec.lock().unwrap() = Some((floor4(vec![Member::seeded(X), Member::seeded(Y)]), 5));
+    join_once(&join(&store, &[X, Y], false), id(X), 1, &clock).unwrap();
+    let (rec, _) = store.get();
+    assert_eq!(rec.protocol_floor, COVERAGE_PROTOCOL);
+    assert_eq!(rec.member(&X).unwrap().protocol, MEMBERSHIP_PROTOCOL);
+    // DENY: a protocol-3 entry (Joining, its lease live) blocks the other member's Active check under floor 4
+    let mut beside = rec.clone();
+    *beside
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == Y)
+        .unwrap() = Member {
+        state: MemberState::Joining as i32,
+        instance_generation: 1,
+        protocol: PROTOCOL_BEFORE_S5A,
+        ..Member::seeded(Y)
+    };
+    let live: std::collections::BTreeSet<[u8; 16]> = [Y].into_iter().collect();
+    assert!(
+        !active_check(&beside, id(X), &live).active,
+        "below the floor"
+    );
+    beside.members[1].protocol = MEMBERSHIP_PROTOCOL;
+    assert!(active_check(&beside, id(X), &live).active, "ALLOW at 4");
+}
+
+/// S4.32 S5a (SEAM-03 grant condition (d): the floor is monotonic). `raise_floor` never lowers a floor-4 record, even
+/// beside a protocol-3 member; this binary's join over it writes 4; CP-019's own-entry rule refuses any write lowering
+/// it (nothing written), and allows the raise from 3 to 4 only once every member that may hold an ack runs 4.
+#[test]
+fn s432_s5a_the_floor_never_drops() {
+    use super::membership::raise_floor;
+    use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
+    let at = |n: [u8; 16], protocol: u32| Member {
+        state: MemberState::Active as i32,
+        instance_generation: 1,
+        protocol,
+        ..Member::seeded(n)
+    };
+    let mut r = floor4(vec![at(Y, PROTOCOL_BEFORE_S5A)]);
+    raise_floor(&mut r);
+    assert_eq!(
+        r.protocol_floor, COVERAGE_PROTOCOL,
+        "raise_floor never lowers"
+    );
+    let joined = joined_record(Some(&r), id(X), 1, &[], false).unwrap();
+    assert_eq!(joined.protocol_floor, COVERAGE_PROTOCOL);
+    // DENY: a write lowering the floor, by any writer
+    for w in [X, Y] {
+        let mut lowered = joined.clone();
+        lowered.protocol_floor = PROTOCOL_BEFORE_S5A;
+        assert!(check_own_change(Some(&joined), &lowered, &w).is_err());
+    }
+    // DENY: the raise to 4 beside a member at 3; ALLOW once it runs 4 (X's write, its own entry at 4)
+    let three = ClusterMembership {
+        protocol_floor: PROTOCOL_BEFORE_S5A,
+        ..floor4(vec![at(X, PROTOCOL_BEFORE_S5A), at(Y, PROTOCOL_BEFORE_S5A)])
+    };
+    let mut up = three.clone();
+    up.members[0].protocol = MEMBERSHIP_PROTOCOL;
+    up.protocol_floor = COVERAGE_PROTOCOL;
+    assert!(
+        check_own_change(Some(&three), &up, &X).is_err(),
+        "Y still at 3"
+    );
+    let mut y4 = three.clone();
+    y4.members[1].protocol = MEMBERSHIP_PROTOCOL;
+    let mut up = y4.clone();
+    up.members[0].protocol = MEMBERSHIP_PROTOCOL;
+    raise_floor(&mut up);
+    assert_eq!(up.protocol_floor, COVERAGE_PROTOCOL);
+    check_own_change(Some(&y4), &up, &X).unwrap();
+}
+
+/// S4.32 S5a PRESERVE (a 1-member cluster): a lone node creates, joins and goes Active in one pass exactly as before
+/// S5a; the record differs from a protocol-3 binary's only in the protocol number on its entry and the floor it raised
+/// to (both [`MEMBERSHIP_PROTOCOL`]).
+#[test]
+fn s432_s5a_preserve_a_lone_node_record_is_unchanged_but_its_protocol() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X], true);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(3), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.active());
+    let (rec, _) = store.get();
+    // main's lone-node record, with the protocol number as the only parameter
+    let lone = |protocol: u32| ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: protocol,
+        created_on_empty: true,
+        members: vec![Member {
+            state: MemberState::Active as i32,
+            instance_generation: 3,
+            protocol,
+            ..Member::seeded(X)
+        }],
+    };
+    assert_eq!(rec, lone(MEMBERSHIP_PROTOCOL));
+    assert_eq!(store.creates.load(Ordering::SeqCst), 1);
+}

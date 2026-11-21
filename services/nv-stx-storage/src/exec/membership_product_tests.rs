@@ -1979,8 +1979,8 @@ fn own_of(map: &Map, node: NodeId) -> Member {
     r.member(node.as_bytes()).unwrap().clone()
 }
 
-/// q162 C2 (a), and the floor raise (L2). ALLOW: a lone product node at protocol 3 joins a record at floor 2 and raises
-/// it to 3 with its flag; its first one-sync PUT into bucket B lists B with one CAS that committed before the place is
+/// q162 C2 (a), and the floor raise (L2). ALLOW: a lone product node at this binary's protocol (4 since S4.32 S5a) joins
+/// a record at floor 2 and raises it to that protocol with its flag; its first one-sync PUT into bucket B lists B with one CAS that committed before the place is
 /// returned; a second PUT into B makes no CAS; the first into C makes one more; the list is sorted and the ticket holds.
 #[test]
 fn q162_c2_the_first_one_sync_put_in_a_bucket_lists_it_before_the_ack() {
@@ -1999,8 +1999,8 @@ fn q162_c2_the_first_one_sync_put_in_a_bucket_lists_it_before_the_ack() {
     assert!(lease.held_for_ack());
     let (r, _) = map.record.lock().unwrap().clone().unwrap();
     assert_eq!(
-        r.protocol_floor, 3,
-        "the lone protocol-3 joiner raised the floor"
+        r.protocol_floor, MEMBERSHIP_PROTOCOL,
+        "the lone joiner raised the floor to its protocol"
     );
     assert!(own_of(&map, x).windowless_acks, "flagged, sole");
     assert!(own_of(&map, x).pending_buckets.is_empty());
@@ -2520,7 +2520,7 @@ fn q162_c2_the_gate_never_shows_listed_without_its_set() {
 /// hold an ack (here flagged, the old sole node), a protocol-3 node's join keeps the floor at 2, so no list can be written
 /// (CP-019's rule refuses any add under it), the old node's empty-list flag keeps the newcomer Blocked on every bucket,
 /// and the newcomer makes no listing (it is not sole: two-sync). ALLOW (pure): the floor rises once every member that may
-/// hold an ack runs 3; a Declared-seeded member keeps it.
+/// hold an ack runs this binary's protocol (4 since S4.32 S5a); a Declared-seeded member keeps it.
 #[test]
 fn q162_c2_a_protocol_2_member_keeps_the_floor_and_no_list_is_written() {
     use super::bench_ack::BenchAck;
@@ -2564,12 +2564,12 @@ fn q162_c2_a_protocol_2_member_keeps_the_floor_and_no_list_is_written() {
         "an add under floor 2 is refused"
     );
     assert!(r.members.iter().all(|m| !m.lists_pending()));
-    // the pure raise rule
+    // the pure raise rule (S4.32 S5a: to this binary's protocol, 4, so a member at 3 keeps it below as one at 2 does)
     let mut two = ClusterMembership {
         protocol_floor: 2,
         ..record(vec![
             Member {
-                protocol: 3,
+                protocol: MEMBERSHIP_PROTOCOL,
                 ..old.clone()
             },
             Member::seeded([0x53; 16]),
@@ -2581,8 +2581,12 @@ fn q162_c2_a_protocol_2_member_keeps_the_floor_and_no_list_is_written() {
         "a Declared-seeded member keeps the floor"
     );
     two.members.pop();
+    let mut at_three = two.clone();
+    at_three.members[0].protocol = 3;
+    raise_floor(&mut at_three);
+    assert_eq!(at_three.protocol_floor, 2, "a protocol-3 member keeps it");
     raise_floor(&mut two);
-    assert_eq!(two.protocol_floor, 3);
+    assert_eq!(two.protocol_floor, MEMBERSHIP_PROTOCOL);
 }
 
 // ---- q163 = B: a dead member's listed buckets serve again after the unblock timeout, audited ----
