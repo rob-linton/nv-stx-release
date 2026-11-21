@@ -225,6 +225,7 @@ message ResponseEnvelope {
     StageReceipt stage_receipt = 29;          // PEER 1, the terminal answer after fdatasync
     StageAbandoned stage_abandoned = 30;      // PEER 3
     StageStatusAnswer stage_status_answer = 31;  // PEER 4
+    StageAccepted stage_accepted = 32;        // PEER 1 windowed (S4.32 S2b): not terminal; windows then StageReceipt
   }
-  reserved 32 to 63;                          // further meta, load and peer results (later slices)
+  reserved 33 to 63;                          // further meta, load and peer results (later slices)
 }
