@@ -933,23 +933,18 @@ fn the_meta_barrier_ignores_other_methods_and_garbage() {
 }
 
 /// Option (A)'s versioning rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: with any bucket Suspended or
-/// of an unknown state, and (S6.24 XO ruling R0) an Enabled one outside a `bed-config-source` build, that bucket's PUTs
-/// take two-sync (no early place). ALLOW: an Unversioned bucket's PUTs keep one-sync; the start is never refused. The
-/// bed build's Enabled bucket is `s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only`.
+/// of an unknown state, that bucket's PUTs take two-sync (no early place). ALLOW: an Unversioned bucket's PUTs keep
+/// one-sync; the start is never refused. An Enabled bucket (one-sync on a single holder since S6.24 slice 2) is
+/// `s624_an_enabled_bucket_keeps_one_sync_at_a_single_holder_start`.
 #[test]
 fn option_a_sends_a_versioned_buckets_puts_to_two_sync_and_keeps_unversioned_ones() {
     use nv_stx_metadata::records::policy_state::Versioning;
     let un = (vec![1u8; 16], Versioning::Unversioned as i32);
     for v in [
-        Versioning::Enabled as i32,
         Versioning::Suspended as i32,
         Versioning::Unspecified as i32,
         9,
     ] {
-        // S6.24 R0: a bed build keeps an Enabled bucket's PUTs one-sync (the test named above)
-        if cfg!(feature = "bed-config-source") && v == Versioning::Enabled as i32 {
-            continue;
-        }
         let states = [un.clone(), (vec![2u8; 16], v)];
         // S6.19: the versioned bucket is named for two-sync, the unversioned one is not; nothing refuses the start
         assert_eq!(versioned_buckets(&states), Some(vec![bucket(2)]));
@@ -1207,8 +1202,11 @@ fn one_sync_falls_back_when_versioning_is_unreadable() {
                     (1, true) => std::future::pending().await,
                     // a versioned bucket record whose ID is not 16 bytes (an unversioned one is never named)
                     (2, true) => Ok(vec![(vec![2u8; 3], Versioning::Enabled as i32)]),
-                    // PRESERVE: a versioned bucket in the second namespace
-                    (3, true) => Ok(vec![(vec![2u8; 16], Versioning::Enabled as i32)]),
+                    // PRESERVE: an Enabled and a Suspended bucket in the second namespace
+                    (3, true) => Ok(vec![
+                        (vec![2u8; 16], Versioning::Enabled as i32),
+                        (vec![4u8; 16], Versioning::Suspended as i32),
+                    ]),
                     _ => Ok(vec![(vec![n.tenant.as_bytes()[0]; 16], unversioned)]),
                 }
             }),
@@ -1239,20 +1237,18 @@ fn one_sync_falls_back_when_versioning_is_unreadable() {
     let (f, ack) = run(9);
     assert_eq!((f.process.as_deref(), f.buckets.len()), (None, 0));
     assert!(ack.admit(bucket(1), b"k").is_some() && ack.admit(bucket(2), b"k").is_some());
-    // PRESERVE: a readable versioned bucket takes two-sync alone (S6.24 R0: an Enabled one keeps one-sync for its PUTs
-    // on a bed build only)
+    // PRESERVE: a readable Suspended bucket takes two-sync alone (S6.24: an Enabled one keeps one-sync for its PUTs on a
+    // single holder, in every build)
     let (f, ack) = run(3);
-    let bed = cfg!(feature = "bed-config-source");
-    let (two_sync, puts_only) = if bed {
-        (vec![], vec![bucket(2)])
-    } else {
-        (vec![bucket(2)], vec![])
-    };
     assert_eq!(
         (f.process.as_deref(), f.buckets.clone(), f.puts_only.clone()),
-        (None, two_sync, puts_only)
+        (None, vec![bucket(4)], vec![bucket(2)])
     );
-    assert!(ack.admit(bucket(2), b"k").is_some() == bed && ack.admit(bucket(1), b"k").is_some());
+    assert!(
+        ack.admit(bucket(4), b"k").is_none(),
+        "Suspended took an early place"
+    );
+    assert!(ack.admit(bucket(2), b"k").is_some() && ack.admit(bucket(1), b"k").is_some());
     // PRESERVE: one-sync off reads nothing and falls back to nothing
     let mut off = OneSyncFallback::default();
     rt.block_on(off.read_versioning(false, &[ns(1)], bound, |_| async {
@@ -1707,23 +1703,21 @@ fn e5b_a_hold_file_holds_a_publication_while_it_exists() {
     let _ = std::fs::remove_dir(&dir);
 }
 
-/// S6.24 slice 1, XO ruling R0 (ALLOW/DENY; run plain AND with `bed-config-source`), the start's fallback and the PUT's
-/// decision at `T`:
-/// - ALLOW, bed build: an Enabled bucket keeps one-sync for its PUTs (its place is taken; its answer is versioned by
-///   the provider at `T`), while its Completes take two-sync (`BenchAck::puts_only`: a one-sync Complete names no
-///   version);
-/// - DENY, product/default/generic build: the Enabled bucket's PUTs take two-sync (`place` refuses: `admit` is `None`)
-///   and the decision at `T` refuses one-sync (`early_disposition` is `None`);
-/// - DENY, both builds: a Suspended bucket is two-sync; a bucket changed to Enabled at run time stays two-sync (the
-///   drain), so only a start's read lifts it;
-/// - PRESERVE, both builds: an Unversioned bucket keeps one-sync and its answer names no version.
+/// S6.24 (slice 1's rule, flipped by slice 2's gate: ALLOW/DENY in every data-path build), the start's fallback and the
+/// PUT's decision at `T`:
+/// - ALLOW: on a single-holder start, an Enabled bucket keeps one-sync for its PUTs (its place is taken; its answer is
+///   versioned by the provider at `T`), while its Completes take two-sync (`BenchAck::puts_only`: a one-sync Complete
+///   names no version) (the two-holder DENY is `s624_med3_a_two_holder_bed_keeps_the_enabled_fallback`);
+/// - DENY: a Suspended bucket is two-sync; a bucket whose versioning change has not committed (the drain's hold
+///   dropped: a refusal or an unknown outcome) stays two-sync (the run-time lift is
+///   `s624_slice2_only_a_lone_known_commit_to_enabled_on_a_single_holder_lifts_two_sync`);
+/// - PRESERVE: an Unversioned bucket keeps one-sync and its answer names no version.
 #[test]
-fn s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only() {
+fn s624_an_enabled_bucket_keeps_one_sync_at_a_single_holder_start() {
     use super::bench_ack::enabled_one_sync;
     use super::put::early_disposition;
     use nv_stx_metadata::records::policy_state::Versioning;
     use nv_stx_object_io::pipeline::versioning::{PublicVersion, UNVERSIONED_PUBLISH};
-    let bed = cfg!(feature = "bed-config-source");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -1749,14 +1743,9 @@ fn s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only() {
         f.process.is_none(),
         "never a refused start or a process fallback"
     );
-    let (two_sync, puts_only) = if bed {
-        (vec![bucket(3)], vec![bucket(2)])
-    } else {
-        (vec![bucket(2), bucket(3)], vec![])
-    };
     assert_eq!(
         (f.buckets.clone(), f.puts_only.clone()),
-        (two_sync, puts_only)
+        (vec![bucket(3)], vec![bucket(2)])
     );
     let place = |b: u8| {
         ack.admit(bucket(b), b"k").map(|t| {
@@ -1765,32 +1754,214 @@ fn s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only() {
     };
     // PRESERVE: Unversioned keeps one-sync
     assert!(place(1).is_some());
-    // DENY, both builds: Suspended takes two-sync
+    // DENY: Suspended takes two-sync
     assert!(place(3).is_none());
-    // R0: Enabled is one-sync on a bed build only; its Completes are two-sync there
-    assert_eq!(place(2).is_some(), bed, "Enabled, bed {bed}");
-    assert_eq!(ack.puts_only(bucket(2)), bed);
+    // ALLOW: Enabled is one-sync in every build; its Completes are two-sync
+    assert!(place(2).is_some(), "Enabled took two-sync");
+    assert!(ack.puts_only(bucket(2)));
     assert!(!ack.puts_only(bucket(1)) && !ack.puts_only(bucket(3)));
     // the decision at T, on the state the permit view read
-    assert_eq!(enabled_one_sync(en), bed);
+    assert!(enabled_one_sync(en));
     assert!(!enabled_one_sync(su) && !enabled_one_sync(un));
     assert_eq!(early_disposition(un), Some(UNVERSIONED_PUBLISH));
     assert!(early_disposition(su).is_none(), "Suspended: two-sync");
-    match early_disposition(en) {
-        Some(d) => {
-            assert!(
-                bed,
-                "a product build answered an Enabled bucket's PUT one-sync"
-            );
-            assert_eq!(d.version, PublicVersion::Versioned, "its own version ID");
-        }
-        None => assert!(!bed, "a bed build refused an Enabled bucket's PUT one-sync"),
-    }
-    // DENY, both builds: a change to Enabled at run time drains the bucket and keeps it two-sync
+    let d = early_disposition(en).expect("an Enabled bucket's PUT refused one-sync");
+    assert_eq!(d.version, PublicVersion::Versioned, "its own version ID");
+    // DENY: a change to Enabled at run time drains the bucket; with no known commit it stays two-sync
     let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(200));
-    rt.block_on(versioning_drain(Some(&ack), true, bucket(1), soon()))
+    drop(
+        rt.block_on(versioning_drain(Some(&ack), true, bucket(1), soon()))
+            .unwrap(),
+    );
+    assert!(
+        place(1).is_none(),
+        "two-sync after an uncommitted versioning change"
+    );
+}
+
+/// S6.24 slice 2 (XO V2 and the SEAM-05 owner's V2 rulings, 19 November 2026), the run-time lift
+/// (`VersioningChange::lift`), ALLOW/DENY:
+/// - ALLOW: on a single-holder start, a change to Enabled whose commit outcome is known lifts its bucket's two-sync when
+///   this build answers Enabled one-sync (every data-path build); the lifted bucket's Completes take
+///   two-sync (`puts_only`);
+/// - DENY: a change to Suspended (its commit never lifts); a change whose hold is dropped with no lift (an error
+///   outcome, an unknown outcome), after which a fresh change of the same bucket still lifts (the hold was released);
+/// - DENY: the cancellation (V2 (1)): a handler future dropped between its commit and its lift leaves the bucket
+///   two-sync, and its hold is released;
+/// - DENY: any overlapping change of the bucket: one still in flight at the lift, one begun after this change (ended
+///   first), and one begun BEFORE this change and ended before its lift (its Suspended may have committed last);
+/// - DENY: a two-holder start, a process fallback, and a process whose start applied no fallback;
+/// - DENY (V2 (2), V3 (a)): the membership's demotion (`demote_hook`, the SKEW pass) puts every lifted bucket, and
+///   every Enabled bucket the start kept one-sync, back on two-sync and no later change lifts; a writer lease that
+///   turned one-sync off refuses the lift.
+#[test]
+fn s624_slice2_only_a_lone_known_commit_to_enabled_on_a_single_holder_lifts_two_sync() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
         .unwrap();
-    assert!(place(1).is_none(), "two-sync after a versioning change");
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(200));
+    let drain = |ack: &Arc<BenchAck>, b: u8| {
+        rt.block_on(versioning_drain(Some(ack), true, bucket(b), soon()))
+            .unwrap()
+            .expect("a change to hold")
+    };
+    let place = |ack: &Arc<BenchAck>, b: u8| {
+        ack.admit(bucket(b), b"k").map(|t| {
+            ack.finish(&t);
+        })
+    };
+    let single = |f: OneSyncFallback| {
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        ack
+    };
+    // a single-holder start whose read kept Enabled bucket 9 one-sync
+    let ack = single(OneSyncFallback {
+        puts_only: vec![bucket(9)],
+        ..OneSyncFallback::default()
+    });
+    assert!(place(&ack, 9).is_some(), "harness: 9 one-sync at the start");
+    // ALLOW: a lone, known commit to Enabled
+    let change = drain(&ack, 1);
+    assert!(
+        place(&ack, 1).is_none(),
+        "two-sync while the change is in flight"
+    );
+    assert!(
+        change.lift(Versioning::Enabled),
+        "a lone known commit to Enabled"
+    );
+    assert!(place(&ack, 1).is_some(), "not lifted");
+    assert!(ack.puts_only(bucket(1)), "its Completes stay two-sync");
+    // DENY: Suspended
+    assert!(!drain(&ack, 2).lift(Versioning::Suspended));
+    assert!(place(&ack, 2).is_none() && !ack.puts_only(bucket(2)));
+    // DENY: an error outcome (CP-019 refused the commit: the handler returns without the lift)
+    drop(drain(&ack, 3));
+    assert!(place(&ack, 3).is_none(), "an error outcome lifted two-sync");
+    // DENY: an unknown outcome (MD_AMBIGUOUS_COMMIT: the same, no lift); a later lone change still lifts
+    drop(drain(&ack, 3));
+    assert!(
+        place(&ack, 3).is_none(),
+        "an unknown outcome lifted two-sync"
+    );
+    assert!(drain(&ack, 3).lift(Versioning::Enabled));
+    assert!(place(&ack, 3).is_some());
+    // DENY: the cancellation, a handler future dropped after its commit and before its lift
+    rt.block_on(async {
+        let a = Arc::clone(&ack);
+        let h = tokio::spawn(async move {
+            let change = versioning_drain(Some(&a), true, bucket(7), soon()).await;
+            // the commit returned; the future is cancelled here, before the lift
+            std::future::pending::<()>().await;
+            drop(change);
+        });
+        while !ack.two_sync_listed(bucket(7)) {
+            tokio::task::yield_now().await;
+        }
+        h.abort();
+        assert!(h.await.unwrap_err().is_cancelled());
+    });
+    assert!(
+        place(&ack, 7).is_none(),
+        "a cancelled change lifted two-sync"
+    );
+    assert!(
+        drain(&ack, 7).lift(Versioning::Enabled),
+        "the cancelled change's hold was released"
+    );
+    // DENY: another change still in flight at the lift (neither lifts)
+    let (a, b) = (drain(&ack, 4), drain(&ack, 4));
+    assert!(
+        !a.lift(Versioning::Enabled),
+        "lifted over an in-flight change"
+    );
+    assert!(
+        !b.lift(Versioning::Enabled),
+        "lifted over an overlapped change"
+    );
+    assert!(place(&ack, 4).is_none());
+    // DENY: a change begun after this one, ended before its lift
+    let a = drain(&ack, 5);
+    drop(drain(&ack, 5));
+    assert!(!a.lift(Versioning::Enabled), "lifted over a later change");
+    assert!(place(&ack, 5).is_none());
+    // DENY: a change begun before this one (its Enabled -> Suspended may commit last), ended before its lift
+    let b = drain(&ack, 6);
+    let a = drain(&ack, 6);
+    drop(b);
+    assert!(
+        !a.lift(Versioning::Enabled),
+        "lifted over an earlier, overlapping change"
+    );
+    assert!(place(&ack, 6).is_none());
+    // DENY: a two-holder start; a process fallback; a start that applied no fallback
+    let two = single(OneSyncFallback::of_holders(true, 2, "the bed source", true));
+    assert!(
+        !drain(&two, 1).lift(Versioning::Enabled),
+        "two holders lifted"
+    );
+    assert!(place(&two, 1).is_none() && !two.puts_only(bucket(1)));
+    let process = single(OneSyncFallback {
+        process: Some("test".to_owned()),
+        ..OneSyncFallback::default()
+    });
+    assert!(!drain(&process, 1).lift(Versioning::Enabled));
+    let unapplied = object_meta_gate(None, true).expect("on");
+    assert!(
+        !drain(&unapplied, 1).lift(Versioning::Enabled),
+        "no start fallback lifted"
+    );
+    assert!(place(&unapplied, 1).is_none());
+    // DENY: the membership's demotion re-demotes every lifted bucket (1, 3 and 7 above) and the start's Enabled one
+    // (9), and ends the lifts
+    super::bench_ack::demote_hook(&ack)("test: another member joined");
+    for b in [1, 3, 7, 9] {
+        assert!(
+            ack.two_sync_listed(bucket(b)),
+            "{b}: still lifted after a demotion"
+        );
+        assert!(place(&ack, b).is_none());
+    }
+    assert!(
+        !drain(&ack, 8).lift(Versioning::Enabled),
+        "a lift after a demotion"
+    );
+    // DENY: a writer lease that turned one-sync off (the SKEW pass's sticky demotion) refuses the lift
+    let leased = single(OneSyncFallback::default());
+    let lease = Arc::new(super::writer_lease::WriterLease::new(
+        true,
+        nv_stx_types::id::NodeId::from_bytes([0x4C; 16]).unwrap(),
+        [7; 16],
+        20_000,
+        5_000,
+    ));
+    lease.note_one_sync_off("test: another member that may hold an ack");
+    leased.set_lease(lease);
+    assert!(
+        !drain(&leased, 1).lift(Versioning::Enabled),
+        "lifted under a demoted lease"
+    );
+    assert!(leased.two_sync_listed(bucket(1)));
+}
+
+/// S6.24 V3 (c): the STATUS part that shows a replay floor held by a kept versioned PUT. DENY: nothing kept, no part
+/// (what the fault kit asserts). ALLOW: a live or a replay-kept version names both counts and the held floor, and
+/// never a key.
+#[test]
+fn s624_v3_the_status_line_shows_a_floor_held_by_a_kept_version() {
+    use super::bench_ack::kept_floor_part;
+    assert_eq!(kept_floor_part(0, 0), "");
+    assert_eq!(
+        kept_floor_part(1, 0),
+        "; answered_versioned_kept=1 replay_kept_versioned=0 replay_floor=held"
+    );
+    assert_eq!(
+        kept_floor_part(0, 2),
+        "; answered_versioned_kept=0 replay_kept_versioned=2 replay_floor=held"
+    );
 }
 
 /// S6.24 slice 1, review MED-3 (XO, 17 November 2026: single node only): on a bed whose `holders[]` names two storage
