@@ -849,6 +849,19 @@ impl Flat {
                     f.u(&format!("{p}barrier_ts"), x.barrier_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakExportStarted(x)) => {
+                    let p = f.m("details.bak_export_started");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.b(&format!("{p}checkpoint_id"), &x.checkpoint_id);
+                    f.b(&format!("{p}scope_digest"), &x.scope_digest);
+                    f.u(&format!("{p}buckets"), x.buckets);
+                    f.u(&format!("{p}trust_class"), u64::from(x.trust_class));
+                    f.u(&format!("{p}snapshot_ts"), x.snapshot_ts);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
