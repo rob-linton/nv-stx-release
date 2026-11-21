@@ -1,0 +1,50 @@
+# Storage release: /usr/local/lib/systemd/system/nv-stx-worker-ctl-storage@.service (SEAM-19 §3.5, OD-DEP-06; S4.23
+# task 5). One instance per connection to nv-stx-worker-ctl-storage.socket (Accept=yes), the connection on fd 0: the
+# storage release's nv-stx-worker-ctl reads one fixed-size request (verb, slot uid), checks that the peer is
+# nvstx-storage and the slot one of storage's, names the unit itself, runs /usr/bin/systemctl --no-ask-password
+# <verb> nvstx-worker@<uid>.service with a cleared environment and a 30 s bound, answers one fixed-size reply and exits.
+# Root with no capability: PID 1 authorises uid 0 on its private bus without polkit, and a root process with an empty
+# bounding set can do nothing else a capability would allow. Never enabled (a template instance of the socket).
+[Unit]
+Description=nv-stx storage worker unit control (one request)
+# a finished or failed instance is collected at once, so instances never pile up
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-worker-ctl serve
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+# the helper's bound is 30 s for systemctl and 5 s for the request; storage waits 40 s for the reply
+RuntimeMaxSec=45s
+TimeoutStopSec=5s
+# empty: no capability at all (uid 0 is all the private bus needs)
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# the accepted connection and systemctl's /run/systemd/private only
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+# no LimitCORE=0: that line marks a key-holding unit (nv-stx-config dev_dump KEY_HOLDING_UNITS), and the helper holds no
+# key material
+TasksMax=8
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes

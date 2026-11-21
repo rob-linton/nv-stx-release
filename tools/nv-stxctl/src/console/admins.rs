@@ -13,18 +13,21 @@
 //! no read: there is no list or show verb.
 //!
 //! The password comes only from `--password-file`, read by the token file's rules ([`read_secret_file`]: a regular
-//! file the caller owns, mode 0600, never a link), less one trailing newline. It is never on argv (there is no
-//! `--password`), never printed and never in an error message; it travels only in the request body over the pinned
-//! connection. The console's answers never carry it. The console decides who may write: only a `console.admin` holds
+//! file the caller owns, mode 0600, never a link), less one trailing newline, or (S2.19 slice C19) from
+//! `--password-ssm <parameter>`, the profile's `ssm_helper` over a pipe into a wiped buffer ([`crate::secrets::fetch`]:
+//! never on argv or in any environment; no helper, or a helper failure, is exit 2 with nothing sent). The two are
+//! mutually exclusive. It is never on argv (there is no `--password`), never printed and never in an error message;
+//! it travels only in the request body over the pinned connection. The console's answers never carry it. The console decides who may write: only a `console.admin` holds
 //! `console:administrators.admin`, so a read-only administrator's `AUZ_DENIED` (4) and the last admin's
 //! `CON_LAST_ADMIN` (6) exit by their problem kind. A lost answer to either write is `outcome_unknown` (12).
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 
 use nv_stx_types::id::PrincipalId;
 
 use super::{ConsoleRemote, answer, failed, groups::head, send};
+use crate::remote::login::PasswordSource;
 use crate::remote::{EXIT_USAGE, OwnerCheck, read_secret_file};
 
 /// The console's administrators (WP-D1-01 T3).
@@ -36,12 +39,13 @@ const ROLES: [&str; 2] = ["console.admin", "console.read-only"];
 /// A `console administrators` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdministratorsCommand {
-    /// `create <login> --role <role> --password-file <path>`.
+    /// `create <login> --role <role> --password-file <path>|--password-ssm <parameter>`.
     Create {
         login: String,
         role: &'static str,
-        /// The file holding the new administrator's first password; read only by [`run`].
-        password_file: PathBuf,
+        /// Where the new administrator's first password comes from (a file or the SSM helper, never a prompt); read
+        /// only by [`run`].
+        password: PasswordSource,
     },
     /// `set-role <principal_id> <role>`.
     SetRole {
@@ -51,7 +55,7 @@ pub(crate) enum AdministratorsCommand {
 }
 
 pub(super) const USAGE: &str = "console administrators serves `create <login> --role <console.admin|console.read-only> \
-                     --password-file <path>` and `set-role <principal_id> <console.admin|console.read-only>`";
+                     --password-file <path>|--password-ssm <parameter>` and `set-role <principal_id> <console.admin|console.read-only>`";
 
 fn role(s: &str) -> Result<&'static str, String> {
     ROLES
@@ -66,7 +70,8 @@ fn principal(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a principal ID (pr_…)"))
 }
 
-/// Parses the words after `console administrators`, with the `--role` and `--password-file` values if given.
+/// Parses the words after `console administrators`, with the `--role`, `--password-file` and `--password-ssm` values
+/// if given; `helper` is the profile's `ssm_helper`.
 ///
 /// # Errors
 /// A usage message, never a password (none is ever on argv).
@@ -74,6 +79,8 @@ pub(crate) fn parse(
     words: &[&str],
     role_flag: Option<&str>,
     password_file: Option<&str>,
+    password_ssm: Option<&str>,
+    helper: Option<&Path>,
 ) -> Result<AdministratorsCommand, String> {
     match words {
         ["create", login] => {
@@ -82,15 +89,18 @@ pub(crate) fn parse(
                 role: role(role_flag.ok_or(
                     "administrators create needs --role <console.admin|console.read-only>",
                 )?)?,
-                password_file: PathBuf::from(password_file.ok_or(
-                    "administrators create needs --password-file <path> (a 0600 file you own)",
-                )?),
+                password: super::me::file_or_ssm(
+                    "administrators create",
+                    ("--password-file", password_file),
+                    ("--password-ssm", password_ssm),
+                    helper,
+                )?,
             })
         }
         ["set-role", id, r] => {
-            if role_flag.is_some() || password_file.is_some() {
+            if role_flag.is_some() || password_file.is_some() || password_ssm.is_some() {
                 return Err(
-                    "--role and --password-file belong to `console administrators create` only"
+                    "--role, --password-file and --password-ssm belong to `console administrators create` only"
                         .to_owned(),
                 );
             }
@@ -117,25 +127,43 @@ pub(crate) fn run(
         AdministratorsCommand::Create {
             login,
             role,
-            password_file,
+            password,
         } => {
-            // read before any connection; a refusal names the file, never its content
-            let text = match read_secret_file(password_file, owned) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = writeln!(err, "nv-stxctl: {e}; nothing sent");
-                    return EXIT_USAGE;
+            // read before any connection; a refusal names the file or the parameter, never the content
+            let (text, wiped) = match password {
+                PasswordSource::File(password_file) => {
+                    let text = match read_secret_file(password_file, owned) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let _ = writeln!(err, "nv-stxctl: {e}; nothing sent");
+                            return EXIT_USAGE;
+                        }
+                    };
+                    if text.strip_suffix('\n').unwrap_or(&text).is_empty() {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: {} holds no password; nothing sent",
+                            password_file.display()
+                        );
+                        return EXIT_USAGE;
+                    }
+                    (text, None)
                 }
+                // S2.19 slice C19: the helper's stdout pipe into a wiped buffer (one trailing newline already
+                // stripped, non-empty UTF-8: `secrets::fetch`'s rules)
+                PasswordSource::Ssm(r) => match crate::secrets::fetch(r) {
+                    Ok(w) => (String::new(), Some(w)),
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {e}");
+                        return EXIT_USAGE;
+                    }
+                },
+                PasswordSource::Prompt => return EXIT_USAGE,
             };
-            let password = text.strip_suffix('\n').unwrap_or(&text);
-            if password.is_empty() {
-                let _ = writeln!(
-                    err,
-                    "nv-stxctl: {} holds no password; nothing sent",
-                    password_file.display()
-                );
-                return EXIT_USAGE;
-            }
+            let password = match &wiped {
+                Some(w) => std::str::from_utf8(&w.0).unwrap_or_default(),
+                None => text.strip_suffix('\n').unwrap_or(&text),
+            };
             let body = serde_json::json!({ "login": login, "password": password, "role": role });
             ("POST", ADMINISTRATORS_PATH.to_owned(), body.to_string())
         }
