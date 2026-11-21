@@ -4134,6 +4134,16 @@
         "required": ["tenant_id", "name"],
         "type": "object"
       },
+      "TenantInstallationChanged": {
+        "additionalProperties": false,
+        "description": "A tenant installation after an enable or disable (S2.7 task 3 lend, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the installation already was in the asked state. A replay of the same request answers the same body",
+        "properties": {
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["installation_id", "generation"],
+        "type": "object"
+      },
       "TenantInstallationCreate": {
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/plugin-installations (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.7 TenantInstallation): the admitted release to install for the tenant, by digest only (a name is never resolved), and the hooks its bindings may subscribe (1-26 distinct subscribable hook names). The release must be the one staged on the storage node. automatic_bucket_activation, when present, must be false; config is not accepted in slice 1 (the release is configless)",
@@ -10611,6 +10621,120 @@
           "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/disable": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.plugin_installations.disable",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationChanged" } }
+            },
+            "description": "The installation's generation after the disable (unchanged when it was already disabled)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Disable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-18 and INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller and an installation the tenant does not have are the concealed 404, with nothing written. Needs no release, staged provider or worker (never EXT_PROVIDER_MISSING), and a revoked installation is disabled too: desired Disabled, effective Disabled, a new generation and its T2 ext.tenant_installation.disabled event in the same transaction. Its bindings are not written: the host suspends them. An installation already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "x-nv-stx-action": "mgmt:tenants.plugin_installations.disable",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.plugin_installations.enable",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationChanged" } }
+            },
+            "description": "The installation's generation after the enable (unchanged when it was already enabled)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Enable a tenant installation (S2.7 task 3 lend; SEAM-16 §3.7.2; SEAM-17 INV-MGT-51; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; installation_id is the tenant installation's in_ ID, dispatched as a path parameter beside the [tenant] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The tenant's Active root only: any other caller (another tenant's principal, a non-root principal of the tenant, a system principal) and an installation the tenant does not have are the concealed 404, with nothing written. An installation with a revocation floor is 422 MGT_FIELD_INVALID, nothing written: an enable never revives a revoked installation. Otherwise the installation is desired Enabled, effective Active when its release is staged on the storage node, else Pending: a new generation and its T2 ext.tenant_installation.enabled event in the same transaction. Its bindings are not written. An installation already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body (a body is 422 MGT_FIELD_INVALID); no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "x-nv-stx-action": "mgmt:tenants.plugin_installations.enable",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/usage": {
       "get": {

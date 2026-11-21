@@ -931,6 +931,14 @@ mod tests {
                     }
                     c.send_close_notify();
                     let _ = c.complete_io(&mut s);
+                    // Close only after the client has: a socket closed with unread bytes in its receive queue (the
+                    // client's request, which `CloseNotify` never reads) answers with a TCP RST, and the RST can
+                    // reach the client before it reads close_notify ("Connection reset by peer" after the handshake;
+                    // merge-queue units u746, u832, u1182, u1373, u1913). FIN after close_notify, then drain to EOF.
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut sink = [0u8; 1024];
+                    while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
                 });
             }
         });
@@ -1067,6 +1075,23 @@ mod tests {
         );
         let m = matrix(&pki, addr);
         assert_eq!(listener_verdict(&m), Verdict::Pass, "{m:?}");
+    }
+
+    /// The clean-close listener never resets its client: 200 no-certificate probes against one `CloseNotify` server
+    /// each read close_notify (accepted, 0 bytes), never "Connection reset by peer" (the RST of a socket closed with
+    /// the client's request unread; units u746, u832, u1182, u1373, u1913).
+    #[test]
+    fn a_clean_close_listener_never_resets_its_client() {
+        let pki = RunPki::generate("t").unwrap();
+        let addr = tls_server_with(&pki.server, Auth::None, TLS13, Reply::CloseNotify);
+        let c = Clients::new(&pki).unwrap();
+        for i in 0..200 {
+            let o = c.probe(addr, Case::NoCert);
+            assert!(
+                matches!(o, Outcome::Accepted { bytes: 0, .. }),
+                "probe {i}: {o:?}"
+            );
+        }
     }
 
     /// Falsification (iv): a listener that drops every TLS hello but serves HTTP/2 in plaintext fails on (e), even
