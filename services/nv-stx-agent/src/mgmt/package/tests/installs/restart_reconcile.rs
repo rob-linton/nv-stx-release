@@ -119,6 +119,7 @@ impl Crashy {
                             outcome,
                             code: None,
                             detail: "crashy helper".to_owned(),
+                            transient: false,
                         };
                         let tmp = results.join(format!(".{name}"));
                         fs::write(&tmp, res.to_json()).unwrap();
