@@ -1736,6 +1736,14 @@ fn cli_calls_resolve_to_their_operations() {
                 .unwrap()
         }),
         ("trust show", get(Command::TrustShow)),
+        // S2.19 slice 13: `get` is `show`'s read; `apply` reads, then writes as `trust update` does
+        // (remote/declarative/trust.rs)
+        ("trust get", get(Command::TrustShow)),
+        ("trust apply", get(Command::TrustShow)),
+        (
+            "trust apply",
+            client.trust_update_head(7, key, None, 2).unwrap(),
+        ),
         (
             "trust update",
             client.trust_update_head(7, key, None, 2).unwrap(),
@@ -1934,7 +1942,7 @@ fn the_trust_update_timestamp_flag() {
     ] {
         assert_eq!(
             parse(bad).unwrap_err(),
-            "--timestamp belongs to `trust update` only",
+            "--timestamp belongs to `trust update` and `trust apply` only",
             "{bad:?}"
         );
     }
@@ -5700,7 +5708,14 @@ fn the_trust_show_verb() {
     let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
     let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
     assert_eq!(parse(&["trust", "show"]), Ok(Command::TrustShow));
-    for bad in [&["trust"][..], &["trust", "show", "x"], &["trust", "get"]] {
+    // S2.19 slice 13: `trust get` is the declarative read, the same request
+    assert_eq!(parse(&["trust", "get"]), Ok(Command::TrustShow));
+    for bad in [
+        &["trust"][..],
+        &["trust", "show", "x"],
+        &["trust", "get", "x"],
+        &["trust", "list"],
+    ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
     assert!(USAGE.contains("trust show"));
