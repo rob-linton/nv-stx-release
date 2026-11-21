@@ -17,7 +17,11 @@
 //! - `console devices desired-state get <node_id>` and `console devices desired-state put <node_id> --if-match <rev>
 //!   --file <json>` (S2.1 task 5; SEAM-23 §3.15.2): `GET` and `PUT /v1/system/registered-devices/{node_id}/desired-state`,
 //!   the card's desired state and its ETag `"r<revision>"`; the `PUT` replaces the whole document under `If-Match`
-//!   ([`devices_desired`]).
+//!   ([`devices_desired`]). `console devices desired-state apply <node_id> --file <json> [--dry-run]
+//!   [--idempotency-key <key>]` (S2.19 slice 13) is the declarative form: it reads first, sends nothing when the
+//!   canonical documents are equal (`changed:false`), else one `PUT` under `If-Match` = the revision read and an
+//!   `Idempotency-Key` (the caller's or generated, echoed); `--dry-run` prints the RFC 6902 diff with
+//!   `"validated_by":"none"` (the console has no validate route) and writes nothing.
 //! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
 //!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
 //!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
@@ -27,19 +31,22 @@
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
-//! - `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions <a,b,…>] [--reason <text>]`
-//!   (SEAM-23 §3.23): finds the one pending authorization under the user code, then
-//!   `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, delegated_actions, reason}`. The
-//!   console approves only when the fingerprint is the card's (§3.4.3), so a user code alone claims nothing
-//!   (INV-CON-04). Without `--actions` the approval delegates the seam's default set for an enrolled card (§3.5.3, the
-//!   PDK role's default: `standard` groups 1-6 plus `dev`, never `transfer`) narrowed to what the card requested, since
-//!   the console takes only `delegated_actions ⊆ requested_actions`; the set sent is printed on stderr. A card that
-//!   requested none of them is refused locally (exit 2, nothing approved): name the actions with `--actions`. With
-//!   `--actions` exactly that list is sent. Every console is a PDK console until WP-D3-29 adds the production role,
-//!   whose default omits `dev`.
+//! - `console authorizations approve <user_code> --fingerprint nvfp1:… --request-nonce-sha256 <64 hex>
+//!   [--actions <a,b,…>] [--reason <text>]` (SEAM-23 §3.23): finds the one pending authorization under the user code,
+//!   then `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, expected_request_nonce_sha256,
+//!   delegated_actions, reason}`. The console approves only when the fingerprint is the card's and the digest is the
+//!   SHA-256 of the card's request nonce (§3.4.3; nv-stx3's ruling, 21 November 2026), both as the card's `console
+//!   register` answer printed them (`fingerprint`, `request_nonce_sha256`), so a user code alone claims nothing
+//!   (INV-CON-04). `--request-nonce-sha256` is required: without it, or with anything but 64 hex characters (sent
+//!   lowercased), the command exits 2 with nothing sent. Without `--actions` the approval delegates the seam's default
+//!   set for an enrolled card (§3.5.3, the PDK role's default: `standard` groups 1-6 plus `dev`, never `transfer`)
+//!   narrowed to what the card requested, since the console takes only `delegated_actions ⊆ requested_actions`; the set
+//!   sent is printed on stderr. A card that requested none of them is refused locally (exit 2, nothing approved): name
+//!   the actions with `--actions`. With `--actions` exactly that list is sent. Every console is a PDK console until
+//!   WP-D3-29 adds the production role, whose default omits `dev`.
 //!   No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
-//!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint) exits by its problem; a lost answer to the approve
-//!   is 12 (`outcome_unknown`).
+//!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint or nonce digest, both `CON_FINGERPRINT_MISMATCH`)
+//!   exits by its problem; a lost answer to the approve is 12 (`outcome_unknown`).
 //! - `console authorizations deny <user_code> [--reason <text>]` (slice 4; SEAM-23 §3.4.3, §3.23): the same lookup, then
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
@@ -186,7 +193,6 @@ pub(crate) enum ConsoleCommand {
         /// The user code a card displays; `None` lists every pending authorization.
         user_code: Option<String>,
     },
-    /// `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions …] [--reason …]`.
     /// `console authorizations deny <user_code> [--reason …]`.
     AuthorizationsDeny {
         /// The user code the card displays.
@@ -213,11 +219,15 @@ pub(crate) enum ConsoleCommand {
     PackagesCache,
     /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
     PackagesCacheEvict(String),
+    /// `console authorizations approve <user_code> --fingerprint nvfp1:… --request-nonce-sha256 <hex> [--actions …]
+    /// [--reason …]`.
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
         /// The card's fingerprint in its canonical display form.
         fingerprint: String,
+        /// The SHA-256 of the card's request nonce, 64 lowercase hex characters (the card's `request_nonce_sha256`).
+        request_nonce_sha256: String,
         /// The delegated actions, in the order given; `None` for the seam's default set ([`DEFAULT_ACTIONS`]).
         actions: Option<Vec<String>>,
         /// The approval's reason.
@@ -285,6 +295,10 @@ impl ConsoleCommand {
                 | Self::Trust(trust::TrustCommand::Set { .. })
                 | Self::DevicesSet(_)
                 | Self::DevicesDesired(devices_desired::DesiredCommand::Put { .. })
+                | Self::DevicesDesired(devices_desired::DesiredCommand::Apply {
+                    dry_run: false,
+                    ..
+                })
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
@@ -309,6 +323,16 @@ fn user_code(s: &str) -> Result<String, String> {
     ((1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| s.to_owned())
         .ok_or_else(|| "the user code is 1-16 letters, digits and `-`".to_owned())
+}
+
+/// `--request-nonce-sha256 <hex>`: exactly 64 hex digits, returned lowercase (the form the console compares).
+fn nonce_digest(s: &str) -> Result<String, String> {
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| s.to_ascii_lowercase())
+        .ok_or_else(|| {
+            "--request-nonce-sha256 is the card's request_nonce_sha256: 64 hex characters"
+                .to_owned()
+        })
 }
 
 /// `--actions a,b,…`: each 1-64 of `[a-z0-9._-]`, the console's own rule (SEAM-23 §3.5.3 action names).
@@ -425,6 +449,8 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
+    // `authorizations approve`'s request nonce digest (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026)
+    let mut nonce_flag = None;
     // slice 7: `packages upload`'s own option
     let mut resume = None;
     // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
@@ -460,6 +486,8 @@ pub(crate) fn parse_argv_with(
     let mut wait_flag = None;
     // WP-D1-02 task 8: `console profile deploy`'s card and its repeated `--install`, in argv order
     let (mut device_flag, mut install_flags) = (None, Vec::new());
+    // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`
+    let mut dry_run = false;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -479,6 +507,14 @@ pub(crate) fn parse_argv_with(
             if wait_flag.replace(a).is_some() {
                 return Err("--wait given twice".to_owned());
             }
+            continue;
+        }
+        // S2.19 slice 13: `console devices desired-state apply`'s `--dry-run`, a bare flag
+        if a == "--dry-run" {
+            if dry_run {
+                return Err("--dry-run given twice".to_owned());
+            }
+            dry_run = true;
             continue;
         }
         // S2.19 slice 2 (D2): `login`'s opt-in prompt, a bare flag
@@ -519,6 +555,7 @@ pub(crate) fn parse_argv_with(
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
+            "--request-nonce-sha256" => &mut nonce_flag,
             "--actions" => &mut actions_flag,
             "--ttl" => &mut ttl,
             "--out" => &mut out_file,
@@ -623,9 +660,16 @@ pub(crate) fn parse_argv_with(
             actions_flag.take(),
             &std::mem::take(&mut set_flags),
         )?),
-        ["console", "devices", "desired-state", rest @ ..] => ConsoleCommand::DevicesDesired(
-            devices_desired::parse(rest, if_match.take(), file_flag.take())?,
-        ),
+        // S2.19 slice 13: `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `apply`
+        // takes it here, with `--dry-run`
+        ["console", "devices", "desired-state", rest @ ..] => {
+            ConsoleCommand::DevicesDesired(devices_desired::parse(
+                rest,
+                if_match.take(),
+                file_flag.take(),
+                (idempotency_key.take(), std::mem::take(&mut dry_run)),
+            )?)
+        }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -736,6 +780,11 @@ pub(crate) fn parse_argv_with(
             let fingerprint = NodeFingerprint::parse_display(fp)
                 .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
                 .display();
+            // the digest is required, so an approval always names the card's request as well as its key (SEAM-23
+            // §3.4.3; nv-stx3's ruling, 21 November 2026)
+            let request_nonce_sha256 = nonce_digest(nonce_flag.take().ok_or(
+                "authorizations approve needs --request-nonce-sha256 <64 hex> (the card's request_nonce_sha256)",
+            )?)?;
             let reason = reason.unwrap_or(DEFAULT_REASON);
             if reason.len() > 256 {
                 return Err("--reason is at most 256 bytes".to_owned());
@@ -743,6 +792,7 @@ pub(crate) fn parse_argv_with(
             ConsoleCommand::AuthorizationsApprove {
                 user_code: user_code(code)?,
                 fingerprint,
+                request_nonce_sha256,
                 actions: actions_flag.map(actions).transpose()?,
                 reason: reason.to_owned(),
             }
@@ -807,11 +857,13 @@ pub(crate) fn parse_argv_with(
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
-                 --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 --if-match <rev> --file <json>`, `console devices desired-state apply <node_id> --file <json> \
+                 [--dry-run] [--idempotency-key <key>]`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
                  <file.nvx> [--resume <upload_id>]`, `console packages import-dir <dir>`, `console packages cache`, `console packages cache evict \
                  <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 --request-nonce-sha256 <64 hex> [--actions <a,b>] [--reason <text>]`, `console authorizations deny \
+                 <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
                  stage|core_upgrade|service_upgrade|install|update|set_state] [--instance <name>] \
@@ -836,10 +888,17 @@ pub(crate) fn parse_argv_with(
     if wait_flag.is_some() {
         return Err("--wait belongs to `console deploy` among the console verbs".to_owned());
     }
+    // `devices_desired::parse` takes the switch; one still here was given to another verb
+    if dry_run {
+        return Err(
+            "--dry-run belongs to `console devices desired-state apply` among the console verbs"
+                .to_owned(),
+        );
+    }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
             "--targets and --action belong to `console deploy` only, --idempotency-key to it, `console profile \
-             deploy` and `console dev deployments create`"
+             deploy`, `console dev deployments create` and `console devices desired-state apply`"
                 .to_owned(),
         );
     }
@@ -917,7 +976,7 @@ pub(crate) fn parse_argv_with(
     if file_flag.is_some() {
         return Err(
             "--file belongs to `console trust set`, `console sources create|update` and `console devices \
-             desired-state put` only"
+             desired-state put|apply` only"
                 .to_owned(),
         );
     }
@@ -938,6 +997,12 @@ pub(crate) fn parse_argv_with(
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
     if ttl.is_some() || out_file.is_some() {
         return Err("--ttl and --out belong to `console grants create` only".to_owned());
+    }
+    // `authorizations approve` took its digest: one still here was given to another verb
+    if nonce_flag.is_some() {
+        return Err(
+            "--request-nonce-sha256 belongs to `console authorizations approve` only".to_owned(),
+        );
     }
     if !approve && (!fingerprints.is_empty() || actions_flag.is_some()) {
         return Err(
@@ -1096,6 +1161,7 @@ fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
 enum Decision<'a> {
     Approve {
         fingerprint: &'a str,
+        request_nonce_sha256: &'a str,
         explicit: &'a Option<Vec<String>>,
         reason: &'a str,
     },
@@ -1305,12 +1371,14 @@ pub(crate) fn run(
         ConsoleCommand::AuthorizationsApprove {
             user_code,
             fingerprint,
+            request_nonce_sha256,
             actions,
             reason,
         } => (
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Approve {
                 fingerprint,
+                request_nonce_sha256,
                 explicit: actions,
                 reason,
             }),
@@ -1418,6 +1486,7 @@ pub(crate) fn run(
         ),
         Decision::Approve {
             fingerprint,
+            request_nonce_sha256,
             explicit,
             reason,
         } => {
@@ -1443,6 +1512,7 @@ pub(crate) fn run(
                 format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve"),
                 serde_json::json!({
                     "expected_fingerprint": fingerprint,
+                    "expected_request_nonce_sha256": request_nonce_sha256,
                     "delegated_actions": actions,
                     "reason": reason,
                 })

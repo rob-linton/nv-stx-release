@@ -51,6 +51,8 @@ pub mod destination_grant;
 pub mod destination;
 // A namespace's backup policy, BackupRecord 0xB0 kind 0x01 (SEAM-24 §3.5.1; S4.18 B4; pilot schema 0x033F).
 pub mod backup_policy;
+// BackupRecord 0xB0 kinds 0x03 BackupState and 0x04 Checkpoint (SEAM-24 §3.3; S4.18 T2-1b; pilot 0x0341/0x0342).
+pub mod backup_state;
 // S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
 pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema

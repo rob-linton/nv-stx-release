@@ -84,14 +84,24 @@ pub mod tenant_create;
 /// S4.21 5a: `RecordAcceptance`, the meter acceptance facts and service assignments read from those records (a
 /// bounded, age-limited snapshot that fails closed).
 pub mod assign_cache;
+/// S4.18 T2-1b-3: a checkpoint's ACCEPT transaction (the kernel decides; CP-019 reads and writes in one commit).
+pub mod backup_accept;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
+/// S4.18 T2-1b: a checkpoint's snapshot page and recount at its barrier timestamp.
+pub mod backup_snapshot;
+/// S4.18 T2-1b: a checkpoint ticket opened (BackupReader lease, barrier, BackupState and Checkpoint `0xB0`) and
+/// abandoned.
+pub mod backup_ticket;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
+/// S4.3 slices (a)+(b): one key-rewrap step's decision, admit (idempotency record and T1 audit row) and finish, under
+/// the kernel-minted `KeyRewrapAdmin` grant scope (purpose 48).
+pub mod key_rewrap;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

@@ -422,7 +422,15 @@ impl Bed {
     fn start_a(&self, peer_unseal: bool) -> Member {
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let (args, socket) = self.a_args(listen, peer_unseal);
-        let m = spawn(self.dir(), "a", &args, Some(&self.share), socket);
+        let (m, listen) = spawn_on_free_port(
+            self.dir(),
+            "a",
+            args,
+            Some(&self.share),
+            socket,
+            listen,
+            free_port,
+        );
         Member {
             peer_addr: Some(listen),
             ..m
@@ -597,8 +605,65 @@ fn spawn(
     share: Option<&Path>,
     socket: PathBuf,
 ) -> Member {
+    try_spawn(dir, name, args, share, socket).unwrap_or_else(|(status, stderr)| {
+        panic!("nv-stx-kms serve ({name}) exited before READY=1: {status}; stderr: {stderr}")
+    })
+}
+
+/// How many times a member is started on a fresh port when its `kms.peer` bind finds the port taken.
+const PORT_ATTEMPTS: usize = 3;
+
+/// Starts a member with `kms.peer` on a fresh loopback port from `pick`, `args` carrying the first attempt's
+/// `--peer-listen` (`listen`). The port is chosen by binding port 0 and releasing it, so another process can take it
+/// before `serve` binds it; a start whose stderr says the address is in use is retried on a fresh port, at most
+/// [`PORT_ATTEMPTS`] times. Any other early exit fails the test.
+fn spawn_on_free_port(
+    dir: &Path,
+    name: &str,
+    mut args: Vec<OsString>,
+    share: Option<&Path>,
+    socket: PathBuf,
+    mut listen: SocketAddr,
+    pick: impl Fn() -> u16,
+) -> (Member, SocketAddr) {
+    for attempt in 1..=PORT_ATTEMPTS {
+        match try_spawn(dir, name, &args, share, socket.clone()) {
+            Ok(m) => return (m, listen),
+            // the port was taken between its release and serve's bind: a fresh one
+            Err((_, stderr))
+                if attempt < PORT_ATTEMPTS && stderr.contains("Address already in use") =>
+            {
+                listen.set_port(pick());
+                let at = args
+                    .iter()
+                    .position(|a| a == "--peer-listen")
+                    .expect("harness: --peer-listen in the arguments");
+                args[at + 1] = listen.to_string().into();
+            }
+            Err((status, stderr)) => {
+                panic!(
+                    "nv-stx-kms serve ({name}) exited before READY=1: {status}; stderr: {stderr}"
+                )
+            }
+        }
+    }
+    unreachable!("the last attempt returns or panics")
+}
+
+/// [`spawn`], answering an exit before `READY=1` with the exit status and `serve`'s stderr (kept in
+/// `<dir>/stderr-<name>.log`) instead of panicking.
+fn try_spawn(
+    dir: &Path,
+    name: &str,
+    args: &[OsString],
+    share: Option<&Path>,
+    socket: PathBuf,
+) -> Result<Member, (std::process::ExitStatus, String)> {
     let notify_path = dir.join(format!("notify-{name}.sock"));
+    // a retried start binds its notify socket again
+    let _ = fs::remove_file(&notify_path);
     let notify = UnixDatagram::bind(&notify_path).unwrap();
+    let stderr_path = dir.join(format!("stderr-{name}.log"));
     notify
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
@@ -628,6 +693,7 @@ fn spawn(
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr_path).unwrap())
         .spawn()
         .unwrap();
     let mut serve = Serve(child);
@@ -645,19 +711,19 @@ fn spawn(
             Err(e) => panic!("harness: NOTIFY_SOCKET: {e}"),
         }
         if let Some(status) = serve.0.try_wait().unwrap() {
-            panic!("nv-stx-kms serve ({name}) exited before READY=1: {status}");
+            return Err((status, fs::read_to_string(&stderr_path).unwrap_or_default()));
         }
         assert!(
             started.elapsed() < READY_WITHIN,
             "harness: no READY=1 from serve ({name}) within {READY_WITHIN:?}"
         );
     }
-    Member {
+    Ok(Member {
         _serve: serve,
         notify,
         socket,
         peer_addr: None,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1069,16 +1135,26 @@ fn ct_net_28_kms_peer_accepts_only_the_hybrid_profile() {
 // ---------------------------------------------------------------------------------------------------------------
 // the bind: SEAM-12 INV-NET-01 (CT-NET-01) on the loopback; CT-NET-29's Fabric/ClientRdma half stays multi-card
 
-/// A port free on 127.0.0.2 and on 127.0.0.1 at the time of the call (bound and released on both).
-fn free_port_on_both() -> u16 {
+/// A port free on 127.0.0.2 at the time of the call (bound and released), whose 127.0.0.1 twin the caller keeps: the
+/// returned socket is bound to 127.0.0.1 on that port and never listens, so no other test or process can listen
+/// there while it lives (its bind would fail), a connect to it is still refused, and `/proc/net/tcp` lists no
+/// LISTEN row for it.
+fn free_port_on_both() -> (u16, rustix::fd::OwnedFd) {
+    use rustix::net::{AddressFamily, SocketType, bind, socket};
     for _ in 0..64 {
         let port = TcpListener::bind("127.0.0.2:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        let guard = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        if bind(
+            &guard,
+            &std::net::SocketAddrV4::new([127, 0, 0, 1].into(), port),
+        )
+        .is_ok()
+        {
+            return (port, guard);
         }
     }
     panic!("HARNESS: no port free on both loopback addresses");
@@ -1141,10 +1217,17 @@ fn socket_inodes(pid: u32) -> Vec<u64> {
 #[test]
 fn kms_peer_listens_only_on_the_configured_plane_address() {
     let b = Bed::new("peer-bind");
-    let port = free_port_on_both();
-    let listen = SocketAddr::from(([127, 0, 0, 2], port));
+    // each port's 127.0.0.1 guard lives to the end of the test (free_port_on_both)
+    let guards = std::cell::RefCell::new(Vec::new());
+    let pick = || {
+        let (port, guard) = free_port_on_both();
+        guards.borrow_mut().push(guard);
+        port
+    };
+    let listen = SocketAddr::from(([127, 0, 0, 2], pick()));
     let (args, socket) = b.a_args(listen, true);
-    let a = spawn(b.dir(), "a", &args, Some(&b.share), socket);
+    let (a, listen) = spawn_on_free_port(b.dir(), "a", args, Some(&b.share), socket, listen, pick);
+    let port = listen.port();
     let on_port = listening_on(port);
     assert_eq!(
         on_port.iter().map(|(at, _)| *at).collect::<Vec<_>>(),

@@ -269,6 +269,9 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
+    /// The transaction's start ts: a test TSO drawn at begin, as TiKV's is from PD (S4.18 T2-1c-2: the A-commit
+    /// stores it as `accepted_commit_ts`, above the ticket's barrier).
+    start: u64,
     /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
     /// LimitsAdmin scope; (S4.19 T3) and always for a `BudgetGrantAdmin` scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
@@ -349,6 +352,23 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(self.scope_of::<R>())?;
+        // TikvTxn's rule for a ticket scope (S4.18 T2-1b): every put passes the real ScopeGate, which admits a `0xB0`
+        // row only by insert-if-absent or compare-and-set (s48 concurrent-accept: a plain put of 0x0C was refused there);
+        // a gated store's own gate below already checks it, so only an ungated one checks it here
+        if self.scope_of::<R>().purpose() == ScopePurpose::BackupTicket
+            && self.gate.is_none()
+            && let Some(v) = v
+        {
+            nv_stx_metadata::scope_gate::ScopeGate::new(self.scope_of::<R>())?.put(
+                &key,
+                v,
+                match expect {
+                    Expect::Any => None,
+                    Expect::Absent => Some(None),
+                    Expect::Revision(r) => Some(Some(r)),
+                },
+            )?;
+        }
         // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
         if let Some(g) = self.gate_of::<R>() {
             match v {
@@ -408,7 +428,7 @@ impl MemTxn<'_> {
 
 impl GuardedTxn for MemTxn<'_> {
     fn start_ts(&self) -> u64 {
-        1
+        self.start
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, false)
@@ -704,6 +724,7 @@ impl MetadataAuthority for Mem {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
+            start: crate::test_doubles::mem_tso(),
             gate,
             audit: None,
         })
@@ -958,13 +979,18 @@ fn concurrent_creates_of_one_name_commit_once() {
 /// (S4.19 metering-on follow-up) Stores bucket `b`'s UsageDelta `0x64` row of commit `[c; 16]` in namespace `ns`
 /// (tenant 1), holding `delta`, as a metered growth writes it; read back through CP-019's own decoder.
 pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
+    plant_delta_at(mem, ns, b, commit(c), delta);
+}
+
+/// [`plant_delta`] keyed by any CommitId (M32: a backlog past one read needs more than 256 distinct keys).
+pub(crate) fn plant_delta_at(mem: &Mem, ns: u8, b: u8, c: CommitId, delta: i64) {
     use nv_stx_metadata::authority::UsageDeltaKey;
     use nv_stx_metadata::records::usage_delta::UsageDelta;
     let s = scope(ns, OWNER, None);
     let key = UsageDeltaKey {
         bucket: bucket(b),
         dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        commit: commit(c),
+        commit: c,
     }
     .encode(&s)
     .unwrap();
@@ -972,7 +998,7 @@ pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
         dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
-        commit_id: commit(c).as_bytes().to_vec(),
+        commit_id: c.as_bytes().to_vec(),
         delta,
     };
     let mut bytes = Vec::new();
@@ -2796,6 +2822,12 @@ mod tenant_installation;
 #[cfg(test)]
 #[path = "backup_policy_tests.rs"]
 mod backup_policy;
+
+// S4.18 T2-1b: the checkpoint ticket's open and abandon, its snapshot page and recount (the double gains a snapshot
+// source and reader leases there); reuses the profile tests' actor and idempotency facts
+#[cfg(test)]
+#[path = "backup_ticket_tests.rs"]
+mod backup_ticket;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]

@@ -2407,6 +2407,46 @@ fn s623_l1_a_product_build_takes_release_after_with_its_refusals_and_a_default()
     }
 }
 
+/// q163 = B (the operator's ruling, 20 November 2026): every `data-path` build (bed and product) takes `[membership]
+/// unblock_after_ms`, default 24 h, so no node needs config for it. ALLOW: absent is 86 400 000; 1 h (the floor), 24 h and
+/// a week load; a value equal to a longer `release_after_ms` loads. DENY (refused naming the key, never clamped):
+/// 3 599 999 and 0, and a value below the configured `release_after_ms` (1 h against a 2 h release).
+#[cfg(feature = "data-path")]
+#[test]
+fn q163_b_unblock_after_defaults_to_24_h_and_has_a_floor() {
+    let absent = parse_t(&file(values("unblock-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.membership_unblock_after_ms, 86_400_000);
+    for (release, unblock) in [
+        (600_000u64, 3_600_000u64),
+        (600_000, 86_400_000),
+        (600_000, 604_800_000),
+        (7_200_000, 7_200_000),
+    ] {
+        let mut v = values("unblock-ok");
+        v["membership"] = json!({ "release_after_ms": release, "unblock_after_ms": unblock });
+        let c = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            (c.membership_release_after_ms, c.membership_unblock_after_ms),
+            (release, unblock)
+        );
+    }
+    for (release, unblock) in [
+        (600_000u64, 3_599_999u64),
+        (600_000, 0),
+        (7_200_000, 3_600_000),
+    ] {
+        let mut v = values("unblock-bad");
+        v["membership"] = json!({ "release_after_ms": release, "unblock_after_ms": unblock });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_UNBLOCK_AFTER_KEY
+            ),
+            "{release} {unblock}"
+        );
+    }
+}
+
 /// S6.25 item 1(b) (owner ruling STOP-4; S4.19 opened it to every `data-path` build): a build without the data path
 /// refuses `[billing]` as an unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "data-path"))]
@@ -3526,6 +3566,94 @@ fn kms_table_is_all_or_none_and_refuses_malformed_values() {
         matches!(refused(v), StorageConfigError::Effective(_)),
         "an unknown [kms] key is refused"
     );
+}
+
+/// S4.18 T2-0: `[recovery_provider]`, CP-005's session, in every build. ALLOW: an absolute socket, a 64-digit
+/// lower-case digest and a uid, byte for byte; absent, no session. DENY (exit 78), each at load: a relative socket, one
+/// with `..`, one longer than `sun_path`, an upper-case, short or all-zero digest, the invalid uid, a uid that is no
+/// u32, a missing key and an unknown key.
+#[test]
+fn the_recovery_provider_table_is_checked_at_load() {
+    let d = "5a".repeat(32);
+    let mut v = values("rp");
+    v["recovery_provider"] = json!({
+        "socket": "/run/nv-stx/providers/cp-005/nvpv.sock",
+        "release_digest": d,
+        "provider_uid": 990
+    });
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .recovery_provider
+        .expect("present");
+    assert_eq!(
+        c,
+        RecoveryProviderConfig {
+            socket: PathBuf::from("/run/nv-stx/providers/cp-005/nvpv.sock"),
+            release_digest: [0x5A; 32],
+            provider_uid: 990,
+        }
+    );
+    assert!(
+        parse_t(&file(values("rp-absent"), ROLE))
+            .expect("valid")
+            .recovery_provider
+            .is_none(),
+        "absent: no session"
+    );
+    let long = format!("/{}", "s".repeat(107));
+    for (bad, field_rule) in [
+        (
+            json!({"socket": "run/cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/../cp005.sock", "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": long, "release_digest": d, "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5A".repeat(32), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "5a", "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": "0".repeat(64), "provider_uid": 990}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": u32::MAX}),
+            true,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": -1}),
+            false,
+        ),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": "990"}),
+            false,
+        ),
+        (json!({"socket": "/run/c.sock", "release_digest": d}), false),
+        (
+            json!({"socket": "/run/c.sock", "release_digest": d, "provider_uid": 990, "uid": 1}),
+            false,
+        ),
+    ] {
+        let mut v = values("rp-bad");
+        v["recovery_provider"] = bad.clone();
+        let e = refused(v);
+        if field_rule {
+            assert!(
+                matches!(e, StorageConfigError::Field { key, .. } if key == RECOVERY_PROVIDER_KEY),
+                "{bad}: {e}"
+            );
+        }
+    }
 }
 
 /// S4.13 slice 2 (R34 (1)), ALLOW and PRESERVE: a build with CP-015 takes `accelerators.shim_release`, an artifact

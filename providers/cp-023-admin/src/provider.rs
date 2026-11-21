@@ -365,12 +365,18 @@ pub fn route_full(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        // S4.3 slices (a)+(b): one bounded key rewrap step (the key-admin decision is CP-019's, keys_rewrap docs)
+        crate::keys_rewrap::OPERATION => crate::keys_rewrap::rewrap(&request, forward),
         // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)
         }
         // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
         crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
+        // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision
+        crate::tenant_user_credentials::OPERATION => {
+            crate::tenant_user_credentials::create(&request, forward)
+        }
         // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
         crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
         // S2.7 task 3 slice 3: the bucket owner's binding enable and disable (decided by CP-019, the same docs)

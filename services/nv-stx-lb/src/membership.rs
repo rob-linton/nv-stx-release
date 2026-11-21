@@ -243,7 +243,7 @@ fn barring(s: MemberState) -> bool {
     matches!(s, MemberState::Fenced | MemberState::Removed)
 }
 
-fn hex(b: &[u8; 16]) -> String {
+pub(crate) fn hex(b: &[u8; 16]) -> String {
     use core::fmt::Write as _;
     b.iter().fold(String::with_capacity(32), |mut s, x| {
         let _ = write!(s, "{x:02x}");

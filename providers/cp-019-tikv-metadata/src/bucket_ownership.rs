@@ -469,6 +469,8 @@ async fn stage<T: BucketAdminTxn, F: TransferAudit>(
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.bucket.as_bytes().to_vec(),
+            // (merge with S4.3) one-phase route: no stored answer body
+            answer: Vec::new(),
         },
         None,
     )?;

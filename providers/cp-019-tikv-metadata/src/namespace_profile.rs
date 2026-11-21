@@ -324,6 +324,26 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
 ) -> Result<(), MdError> {
+    owner_check_for(
+        txn,
+        scope,
+        idem,
+        nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+    )
+    .await
+}
+
+/// [`owner_check`] for the SEAM-14 `action` a member's role binding must grant (S4.3: the key-rewrap step's own); the
+/// tenant's Active root passes it for every action.
+///
+/// # Errors
+/// As [`owner_check`].
+pub(crate) async fn owner_check_for<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    idem: &ProfileIdempotency,
+    action: &str,
+) -> Result<(), MdError> {
     // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
     let tenant = scope
         .tenant_id()
@@ -364,20 +384,15 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if member
-        && role_grants(
-            txn,
-            scope,
-            tenant,
-            idem.actor,
-            nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
-        )
-        .await
-        .map_err(fault)?
+        && role_grants(txn, scope, tenant, idem.actor, action)
+            .await
+            .map_err(fault)?
     {
         return Ok(());
     }
     tracing::info!(
-        "namespace profile update refused: the caller is neither this tenant's active root nor granted the update"
+        action,
+        "namespace admin refused: the caller is neither this tenant's active root nor granted the action"
     );
     Err(denied())
 }
@@ -439,8 +454,8 @@ const BINDINGS_SCANNED_MAX: u32 = nv_stx_metadata::authority::MAX_SCAN_READ;
 /// The most of the caller's own `Active` bindings the grant check locks: over it, nothing is granted.
 const OWN_BINDINGS_MAX: usize = 32;
 
-/// Whether a role binding of `scope`'s namespace grants `actor` the catalogue `action` (the profile update, or (S4.19
-/// T3) the bucket ownership transfer), by SEAM-14's
+/// Whether a role binding of `scope`'s namespace grants `actor` the SEAM-14 `action` (the profile update's, (S4.3) the
+/// key-rewrap step's, or (S4.19 T3) the bucket ownership transfer's), by SEAM-14's
 /// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
 /// write's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
 /// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
@@ -696,6 +711,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         },
         None,
     )?;

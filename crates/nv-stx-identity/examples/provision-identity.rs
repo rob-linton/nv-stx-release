@@ -10,7 +10,7 @@
 //!   --pki <new dir> --trust-domain <prod|dev-…> --cluster-id <32 hex> --now-ms "$(date +%s%3N)"
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
-//!   [--key-name <storage-service|service>] [--ttl-s 86400]
+//!   [--key-name <storage-service|service>] [--ttl-s 86400] [--instance <is_…>]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- sign-catalog \
 //!   --pki <dir> --catalog <catalog.json> --generation <n> --out <new file>
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
@@ -43,6 +43,16 @@
 //!   URI and signs the service decision with the member key. It writes `chain.pem`, `admission.cbor` and a copy of
 //!   `trust-bundle.cbor` into `--out`. Before it returns, it loads the result with `service_identity::load`, so it
 //!   never leaves an identity the service would refuse.
+//! - `issue --role storage --instance <is_…>` (S6.29 H1, SEAM-13 decision key 39) puts that SEAM-02 `InstanceId` in
+//!   the storage decision's `instance_id`: give it the `holders[].instance` text of `--node`'s row in the catalog the
+//!   node serves. nv-stx-lb refuses a `tcp://` storage peer whose decision carries no instance (`ID_ADMISSION_MISSING`)
+//!   or another instance than the one its HELLO_ACK asserts (`ID_ROLE_MISMATCH`), so a multi-host product cluster
+//!   needs it. Without the flag the decision carries none (a unix-socket peer needs none). Storage only: the lb's own
+//!   decision has no key 39 reader, so `--role lb --instance` is a usage error, as is a non-canonical or all-zero ID.
+//! - (S6.29 H2) every `issue` leaf carries two SAN URIs (SEAM-13 §3.12): the identity URI and the admission URI
+//!   `nvstx://<td>/<cluster>/admission/<ad_…>` naming the decision's `admission_id`, drawn before the leaf. Both peers
+//!   of a `tls.service` session (lb to a `tcp://` storage) refuse a leaf without it in the TLS handshake
+//!   (`service_peer` check 3a, `ID_CERT_CHAIN_INVALID`).
 //! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
 //!   v1 metadata catalog (`trust::sign_catalog`) at `--generation` (at least 1; give each new catalog a higher one, a
 //!   node refuses one below the highest it has accepted), for CP-019's product catalog source.
@@ -143,7 +153,7 @@ use nv_stx_identity::trust::{
 };
 use nv_stx_net::haproxy;
 use nv_stx_types::ServiceRole;
-use nv_stx_types::id::{ClusterId, IngressGroupId, NodeId};
+use nv_stx_types::id::{AdmissionId, ClusterId, IngressGroupId, InstanceId, NodeId};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::Zeroizing;
@@ -872,6 +882,23 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
         Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
         Err(_) => 86_400,
     };
+    // S6.29 H1 (SEAM-13 key 39): the instance `--node`'s catalog `holders[]` row names; checked before anything is
+    // written, so a typo never yields a decision without the binding
+    let instance_id = match get(f, "--instance") {
+        Err(_) => None,
+        Ok(_) if role != ServiceRole::Storage => {
+            return Err(
+                "--instance: storage only (the lb reads key 39 from storage's decision)".to_owned(),
+            );
+        }
+        Ok(v) => Some(
+            *InstanceId::parse_text(v)
+                .map_err(|_| {
+                    format!("--instance {v}: a canonical SEAM-02 InstanceId (is_…), never all zero")
+                })?
+                .as_bytes(),
+        ),
+    };
     let now = now_ms / 1000;
     let bundle_bytes = read(&pki.join("trust-bundle.cbor"))?;
     let root_der = read(&pki.join("root.der"))?;
@@ -910,19 +937,28 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
         names::role_token(role)
     );
     let cn = format!("{}.{}", names::role_token(role), node.to_text());
-    let leaf = svc_ca.issue_leaf(
-        pki::p256_point(&spki)?,
-        &cn,
-        Some(&uri),
-        now - SKEW_S,
-        now + ttl_s,
-    )?;
     let rng = SystemRandom::new();
     let mut ids = [[0u8; 16]; 3];
     for id in &mut ids {
         rng.fill(id).map_err(|_| "randomness".to_owned())?;
         id[0] |= 1;
     }
+    // S6.29 H2 (SEAM-13 §3.12 SAN URI 2): the leaf names its decision's admission, which both peers of a tls.service
+    // session require (lb `mtls_names_decision` of storage's leaf, storage's of the lb's); without it the
+    // TLS handshake refuses the leaf (`service_peer` check 3a, ID_CERT_CHAIN_INVALID)
+    let adm_uri = format!(
+        "nvstx://{td}/{}/admission/{}",
+        cluster.to_text(),
+        AdmissionId::from_bytes(ids[0])
+            .map_err(|_| "admission id".to_owned())?
+            .to_text()
+    );
+    let leaf = svc_ca.issue_leaf_with_uris(
+        pki::p256_point(&spki)?,
+        &cn,
+        &[&uri, &adm_uri],
+        (now - SKEW_S, now + ttl_s),
+    )?;
     let dev = names::is_dev_trust_domain(&td);
     let d = AdmissionDecision {
         common: DecisionCommon {
@@ -966,7 +1002,7 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
             },
             config_generation: 1,
             development_epoch: 1,
-            instance_id: None,
+            instance_id,
         }),
     };
     let decision = sign_decision(&d, |tbs| {
@@ -1664,6 +1700,131 @@ mod tests {
         init(&init_args(&plain, false)).unwrap();
         assert!(!plain.join("bootstrap.p8").exists());
         assert!(bootstrap(&boot_args(&plain, &dir.join("statement-2"))).is_err());
+    }
+
+    /// S6.29 H1 (SEAM-13 key 39). ALLOW: `issue --role storage --instance <is_…>` signs a decision whose verified
+    /// `instance_id` is exactly that instance (the one nv-stx-lb's TCP session check binds); PRESERVE: without the flag
+    /// it carries none. DENY: `--role lb --instance`, a non-canonical and an all-zero instance are usage errors that
+    /// write nothing (no `--out`, no key store), so a typo never yields a decision without the binding.
+    #[test]
+    fn issue_instance_sets_key_39_for_storage_only() {
+        use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+        let dir = std::env::temp_dir().join(format!(
+            "nvstx-provision-identity-inst-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pki = dir.join("pki");
+        let now = "1800000000000";
+        init(&s(&[
+            "--pki",
+            pki.to_str().unwrap(),
+            "--trust-domain",
+            "prod",
+            "--cluster-id",
+            "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "--now-ms",
+            now,
+        ]))
+        .unwrap();
+        let node = NodeId::from_bytes([0x3A; 16]).unwrap().to_text();
+        let inst = InstanceId::from_bytes([0x5B; 16]).unwrap();
+        let args = |role: &str, tag: &str, instance: Option<&str>| {
+            let out = dir.join(format!("out-{tag}"));
+            let keys = dir.join(format!("keys-{tag}"));
+            let mut v = vec![
+                "--pki".to_owned(),
+                pki.to_str().unwrap().to_owned(),
+                "--role".to_owned(),
+                role.to_owned(),
+                "--node".to_owned(),
+                node.clone(),
+                "--key-store".to_owned(),
+                keys.to_str().unwrap().to_owned(),
+                "--out".to_owned(),
+                out.to_str().unwrap().to_owned(),
+                "--now-ms".to_owned(),
+                now.to_owned(),
+            ];
+            if let Some(i) = instance {
+                v.extend(["--instance".to_owned(), i.to_owned()]);
+            }
+            (flags(&v).unwrap(), out, keys)
+        };
+        let pin = cert_spki_sha256(&fs::read(pki.join("root.der")).unwrap()).unwrap();
+        let bundle =
+            verify_trust_bundle(&fs::read(pki.join("trust-bundle.cbor")).unwrap(), &pin).unwrap();
+        let keys = bundle.member_keys(Capability::AdmissionSign);
+        let never = |_: &[u8; 16], _: u64| false;
+        let verified = |out: &Path| {
+            // the key binding a peer checks: the issued leaf's SPKI (chain.pem's first certificate)
+            let leaf = CertificateDer::pem_file_iter(out.join("chain.pem"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let ctx = VerifyContext {
+                trust_domain: bundle.trust_domain(),
+                cluster_id: bundle.cluster_id(),
+                audience: nv_stx_identity::service_identity::SERVICE_AUDIENCE,
+                expected_kind: DecisionKind::Service,
+                now_ms: 1_800_000_000_001,
+                member_keys: &keys,
+                require_production: true,
+                is_revoked: &never,
+                presented_spki_sha256: leaf_spki_sha256(leaf.as_ref()),
+            };
+            let d = verify_decision(&fs::read(out.join("admission.cbor")).unwrap(), &ctx)
+                .unwrap()
+                .decision;
+            (leaf.as_ref().to_vec(), d)
+        };
+        let instance_of = |out: &Path| verified(out).1.service.unwrap().instance_id;
+        // S6.29 H2 (SEAM-13 §3.12): the leaf names its decision exactly as both tls.service peers check it (lb and
+        // storage `mtls_names_decision`, through these same two functions): SAN URI 1 the decision's node and the
+        // role, SAN URI 2 the decision's admission. A leaf without SAN URI 2 is the lb handshake's DENY
+        // (`session::product_tests`, `Leaf::NoAdmissionUri`: refused in the TLS handshake, check 3a)
+        let names_its_decision = |out: &Path, role: ServiceRole| {
+            let (leaf, d) = verified(out);
+            let uri = names::svc_uri_of(&leaf).unwrap();
+            assert_eq!(
+                (*uri.node().as_bytes(), uri.role()),
+                (d.common.node_id, role)
+            );
+            assert_eq!(
+                *names::admission_uri_of(&leaf).unwrap().as_bytes(),
+                d.common.admission_id
+            );
+        };
+        // ALLOW: the verified decision names exactly the given instance
+        let text = inst.to_text();
+        let (a, out, _) = args("storage", "st", Some(&text));
+        issue(&a).unwrap();
+        assert_eq!(instance_of(&out), Some(*inst.as_bytes()));
+        names_its_decision(&out, ServiceRole::Storage);
+        // ALLOW (H2): the lb's leaf names its decision's admission too (storage checks it)
+        let (a, out, _) = args("lb", "lb-ok", None);
+        issue(&a).unwrap();
+        names_its_decision(&out, ServiceRole::Lb);
+        // PRESERVE: no flag, no key 39
+        let (a, out, _) = args("storage", "st-none", None);
+        issue(&a).unwrap();
+        assert_eq!(instance_of(&out), None);
+        // DENY: lb, non-canonical, all zero; each refused before anything is written
+        let zero = format!("is_{}", "0".repeat(26));
+        for (role, tag, i) in [
+            ("lb", "lb", text.as_str()),
+            ("storage", "bad", "is_not-an-id"),
+            ("storage", "hex", "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"),
+            ("storage", "zero", zero.as_str()),
+        ] {
+            let (a, out, keys) = args(role, tag, Some(i));
+            let e = issue(&a).unwrap_err();
+            assert!(e.starts_with("--instance"), "{tag}: {e}");
+            assert!(!out.exists() && !keys.exists(), "{tag}: nothing written");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ALLOW: init then issue for storage and lb yields identities `service_identity::load` accepts (the tool's own

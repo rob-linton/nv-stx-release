@@ -85,6 +85,13 @@
 //! revision read (never inserted, never a plain overwrite), and that namespace's bucket PolicyStripes `0x05` by put
 //! (never a namespace stripe); no range read, no delete.
 //!
+//! (S4.18 T2-1b; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupTicket`], CP-019's backup ticket and acceptance: its
+//! namespace's `0xB0` rows of kinds `0x01` (point get only), `0x03` BackupState, `0x04` Checkpoint, `0x0B`
+//! BackupKeyDependency (which the acceptance alone writes, SEAM-24 INV-BAK-28; SEAM-03/SEAM-24 owner ruling of 17
+//! November 2026) and `0x0C` BackupCoverage (point get; insert-if-absent or compare-and-set, never a plain put), its
+//! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
+//! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -188,6 +195,30 @@
 //! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
 //! (both scopes are self-marked) and the unchecked operations are refused.
 //!
+//! (B5-18 M1, design S1; SEAM-03 owner nv-stx5's yes of 17 November 2026 and its conditions; SEAM-14 owner nv-stx7's
+//! condition 3) [`ScopePurpose::NamespaceAuditSeal`], the namespace T1 sealer's scope, reaches exactly what today's
+//! seal transaction (`nv-stx-storage` `exec/audit_sealer.rs`, `queue_seal`) asks of the store, in its own namespace:
+//! - the T1 source rows, OutboxEvent `0x70`: range read only (`outbox_after`), inside ONE partition under the scope's
+//!   own namespace header, by the same [`ScopeGate::scan_range`] rule as `AdminAuditSeal`;
+//! - the sealer's cursor, OutboxConsumer `0x72` of consumer [`AUDIT_SEALER_CONSUMER`] only: get (and get for update),
+//!   and a write only as a compare-and-set at the revision this transaction read, forward of the value it read (the
+//!   owner's AuditStreamHead rule, applied to the family the cursor lives in);
+//! - AuditBatch `0x90` of stream T1: a range read inside one `(T1, partition)` (`last_audit_batch`) and
+//!   insert-if-absent of one exact batch key; never an overwrite.
+//!
+//! Decision on AuditStreamHead `0x91` (settled before the code; SEAM-03 co-owner nv-stx's condition 3): the sealer's
+//! cursor lives in OutboxConsumer `0x72`, not in `0x91`, and the seal transaction neither reads nor writes `0x91`, so
+//! the purpose does not reach `0x91` at all (no get, no put; the owners' ceiling was get only). Ownership in the value
+//! (co-owner condition 1): this gate sees keys only; every row the purpose reads (each T1 `0x70` row of `outbox_after`,
+//! the `0x90` row of `last_audit_batch`, each `0x72` point read) passes CP-019's decode site (`decode` →
+//! `decode_record` → `decode_value`), which refuses a value whose owner stamp differs from the key's tenant and
+//! namespace (`MD_OWNERSHIP_MISMATCH`), failing the whole read, never skipping the row. The page limit per call
+//! (co-owner condition 2) is CP-019's: `outbox_after` refuses a limit of 0 or above `MAX_OUTBOX_READ` (256), and
+//! `last_audit_batch` reads one row. The commit is self-marked with the scope's CommitId, so no PublicationMarker `0x16` (no bucket) is written.
+//! Every other family, every delete, another namespace's key, an unbounded or cross-partition range, a typed `scan`,
+//! and the unchecked operations are refused. The purpose and the operation are paired both ways at [`ScopeGate::new`]:
+//! the purpose opens only for an [`OP_AUDIT_SEAL`] scope, and an [`OP_AUDIT_SEAL`] scope opens no other purpose.
+//!
 //! (S4.19, WP-D3-19 task 3; nv-stx5's SEAM-03 C2 rules) [`ScopePurpose::BudgetGrantAdmin`] reaches its tenant's
 //! infrastructure BudgetGrant `0x0A` rows (its own grant and the tenant envelope by exact key; the tenant prefix by one
 //! bounded range read), the infrastructure audit partition 0 (`0x12` insert-if-absent, `0x13` get and
@@ -233,6 +264,15 @@
 //! purpose is refused but the AdminIdempotency `0x0B` keys of a grant-built scope's own actor under its own tenant's
 //! administrative header, by point get and insert-if-absent put only (no range read, overwrite or delete, never another
 //! tenant's or actor's); the S3 CreatePrincipal context reaches no administrative `0x0B`.
+//!
+//! (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q1, Q2 and Q2' of 20 November 2026) A fifth `PrincipalAdmin` arm, for
+//! the grant-built add-credential scope of `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials` only
+//! ([`MetadataScope::for_tenant_user_s3_credential_create`]): it closes the namespace domain the purpose otherwise
+//! leaves open. Exactly one PolicyStripe `0x05` key, the grant principal's mirror at stripe 0, by point get; the
+//! S3Credential `0x08` and S3CredentialById `0x45` rows by point get and insert-if-absent put only; the outbox head and
+//! event its audit `emit` writes; its own fence's point get. No range read (so no `0x08` scan), no other principal's
+//! mirror or stripe, no mirror write, no delete, no other family, and no untyped operation. The administrative domain
+//! keeps the three arms above, unchanged; the user create's and the S3 CreatePrincipal's scopes are untouched.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -242,9 +282,14 @@ use crate::admin_audit::{
     is_tenant_user_limits_admin,
 };
 // One name per `use`, so that two changes importing a new name touch different lines.
+use crate::authority::BACKUP_KIND_CHECKPOINT;
+use crate::authority::BACKUP_KIND_COVERAGE;
+use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::BACKUP_KIND_STATE;
 use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
+use crate::authority::FAMILY_AUDIT_BATCH;
 use crate::authority::FAMILY_BACKUP_RECORD;
 use crate::authority::FAMILY_BUCKET_NAME_CATALOG;
 use crate::authority::FAMILY_BUCKET_RECORD;
@@ -274,6 +319,9 @@ use crate::authority::FAMILY_PRINCIPAL_BY_LOGIN_NAME;
 use crate::authority::FAMILY_PRODUCT_REALM;
 use crate::authority::FAMILY_PUBLICATION_MARKER;
 use crate::authority::FAMILY_RECORD_DIRECTORY;
+use crate::authority::FAMILY_RECORD_OWNER;
+use crate::authority::FAMILY_S3_CREDENTIAL;
+use crate::authority::FAMILY_S3_CREDENTIAL_BY_ID;
 use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
@@ -289,8 +337,10 @@ use crate::authority::LimitsConfigKey;
 use crate::authority::MarkerPut;
 use crate::authority::MdError;
 use crate::authority::MetadataScope;
+use crate::authority::OP_AUDIT_SEAL;
 use crate::authority::OP_PARITY_SCRUB;
 use crate::authority::OP_SCRUB_OPEN;
+use crate::authority::OUTBOX_PARTITIONS;
 use crate::authority::OutboxConsumerKey;
 use crate::authority::PolicyStripeKey;
 use crate::authority::PrincipalKey;
@@ -323,13 +373,22 @@ use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
 
+/// (B5-18 M1) The SEAM-03 §3.12 mandatory consumer of the T1 sealer: the only OutboxConsumer `0x72` rows a
+/// [`ScopePurpose::NamespaceAuditSeal`] scope reaches.
+pub const AUDIT_SEALER_CONSUMER: &str = "audit-sealer";
+
+/// (B5-18 M1) SEAM-18 `stream_kind` T1 as the AuditBatch `0x90` key's `u8`: the only stream a
+/// [`ScopePurpose::NamespaceAuditSeal`] scope reads or writes batches of.
+const STREAM_T1: u8 = 1;
+
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
-/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin` and (q143 PR 3) `BucketIntegrityAdmin`): they share the owner
-/// check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
+/// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
+/// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
         ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::BucketOwnershipAdmin
             | ScopePurpose::NamespaceProfileAdmin
@@ -365,6 +424,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
         ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::BackupTicket
             | ScopePurpose::BindingAdmin
             | ScopePurpose::BucketIntegrityAdmin
             | ScopePurpose::BucketOwnershipAdmin
@@ -379,9 +439,11 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
+            | ScopePurpose::KeyRewrapAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceAuditSeal
             | ScopePurpose::NamespaceAuthzRead
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
@@ -618,13 +680,16 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
         // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
         // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), the SEAM-03 owner's widening; no purpose 49) and point gets of its
+        // own namespace's RecordOwner 0x2B rows, so a key-rewrap step names a selected record's object and generation;
+        // never a 0x2B range read or write
         return domain == DomainClass::Namespace
             && matches!(
                 (family, op),
                 (
                     FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
                     Get | Scan
-                )
+                ) | (FAMILY_RECORD_OWNER, Get)
             );
     }
     if purpose == ScopePurpose::IngressGroups {
@@ -796,6 +861,17 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) a key-rewrap step's admit and finish: the namespace's own
+        // role bindings, read only (a member's namespace.key-admin grant), the actor's own idempotency record (narrowed
+        // by `ScopeGate::put` to insert-if-absent or the finish's compare-and-set) and its outbox emit; no record, no
+        // SupersedingEnvelope, no delete
+        ScopePurpose::KeyRewrapAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
         ScopePurpose::OutboxScan => matches!(
             (family, op),
@@ -835,6 +911,27 @@ pub fn family_admitted(
                 | (FAMILY_USAGE_COUNTER_SHARD, Get)
                 | (FAMILY_POLICY_STRIPE, Get | Put)
                 | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's yes and conditions of 17 November 2026) exactly the seal
+        // transaction's store calls: the T1 source rows (0x70) by range read, the audit-sealer cursor (0x72) by get and
+        // compare-and-set, the T1 batches (0x90) by range read and insert; `ScopeGate` bounds every range to one
+        // partition and pins every key. No 0x91, no delete, nothing else
+        ScopePurpose::NamespaceAuditSeal => matches!(
+            (family, op),
+            (FAMILY_OUTBOX_EVENT, Scan)
+                | (FAMILY_OUTBOX_CONSUMER, Get | Put)
+                | (FAMILY_AUDIT_BATCH, Scan | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.18 T2-1b) the namespace's own 0xB0 rows (kinds narrowed by `ScopeGate`), its
+        // Destination 0x0E rows read only, the actor's idempotency record and outbox partition 0; no range read, no
+        // delete
+        ScopePurpose::BackupTicket => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_DESTINATION, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -934,6 +1031,9 @@ pub struct ScopeGate {
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// `BackupTicket` (S4.18 T2-1b; owner ruling of 17 November 2026): each BackupRecord `0xB0` row this transaction
+    /// point-read, with its revision (`None`: absent), the only revision a write of that row may expect.
+    ticket_rows: Vec<(Vec<u8>, Option<u64>)>,
     /// (S4.19 PR-A) A namespace target's `LimitsAdmin`: the key prefix of its own tenant's Principal `0x04` rows
     /// (`01 20 01 tenant 04`), so `/usage` resolves a bucket owner of that tenant by one exact point get (prefix and
     /// one 16-byte ID); `None` under every other scope.
@@ -972,6 +1072,11 @@ pub struct ScopeGate {
     /// allocated on first use (boxed so every other purpose's gate, and each transaction future holding one, stays
     /// its old size; `None` reads as nothing read or written).
     feed_audit: Option<Box<FeedAudit>>,
+    /// (S3.6 slice 3) A grant-built add-credential `PrincipalAdmin` scope
+    /// ([`MetadataScope::tenant_user_credential_principal`]): the exact key of its one principal's mirror (PolicyStripe
+    /// `0x05`, `scope_kind` `0x03`, stripe 0) under its own namespace, the one PolicyStripe key it may point-get.
+    /// `Some` marks the gate as that scope's ([`ScopeGate::principal_admin_credential`]); `None` for every other.
+    credential_mirror: Option<Vec<u8>>,
 }
 
 /// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
@@ -1067,6 +1172,12 @@ impl ScopeGate {
     /// part (b)) for a `ParityScrub` scope whose operation is not a scrub's or a scrub operation under another purpose;
     /// the key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+        // SEAM-14 INV-AUZ-13: (B5-18 M1, nv-stx7's condition 3) the purpose and the operation are paired both ways:
+        // NamespaceAuditSeal opens only for an audit-seal scope, and an audit-seal scope opens no other purpose
+        let sealing = scope.purpose() == ScopePurpose::NamespaceAuditSeal;
+        if sealing != (scope.operation() == Some(OP_AUDIT_SEAL)) {
+            return Err(violation());
+        }
         // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
         // system audit header, so it is refused outright (only a test can build one)
         if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
@@ -1099,6 +1210,17 @@ impl ScopeGate {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {
+            // SEAM-03 INV-MD-02: (B5-18 M1) the sealer's own cursor rows only, never another consumer's
+            ScopePurpose::NamespaceAuditSeal => {
+                let mut k = OutboxConsumerKey {
+                    consumer_id: AUDIT_SEALER_CONSUMER.to_owned(),
+                    partition: 0,
+                }
+                .encode(scope)?;
+                // the partition is the key's last two bytes (u16): what is left names the consumer
+                k.truncate(k.len().saturating_sub(2));
+                Some(k)
+            }
             ScopePurpose::FeedDelivery => {
                 let consumer = scope.delivery_consumer().ok_or_else(violation)?;
                 let mut k = OutboxConsumerKey {
@@ -1186,11 +1308,14 @@ impl ScopeGate {
             _ => None,
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
+            // (S4.18 T2-1b) a ticket open's actor too
             (p, Some(actor))
                 if (namespace_admin(p)
                     || matches!(
                         p,
-                        ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+                        ScopePurpose::BindingAdmin
+                            | ScopePurpose::InstallationAdmin
+                            | ScopePurpose::BackupTicket
                     ))
                     && !header.is_empty() =>
             {
@@ -1474,6 +1599,14 @@ impl ScopeGate {
             (ScopePurpose::BucketOwnershipAdmin, ..) => return Err(violation()),
             _ => None,
         };
+        // SEAM-03 INV-MD-02: (S3.6 slice 3, nv-stx's Q2') an add-credential scope's one mirror key, built by the codec
+        // under the verified scope from the grant's principal alone (stripe 0); every other scope gets none
+        let credential_mirror = match (scope.purpose(), scope.tenant_user_credential_principal()) {
+            (ScopePurpose::PrincipalAdmin, Some(principal)) => {
+                Some(PrincipalMirrorKey { principal }.encode(scope)?)
+            }
+            _ => None,
+        };
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -1497,6 +1630,7 @@ impl ScopeGate {
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            ticket_rows: Vec::new(),
             usage_owner_prefix,
             sessions: Vec::new(),
             system_admin: scope.domain() == DomainClass::Administrative
@@ -1517,6 +1651,7 @@ impl ScopeGate {
             limits_installed: false,
             limits_emitted: false,
             feed_audit: None,
+            credential_mirror,
         })
     }
 
@@ -1543,6 +1678,9 @@ impl ScopeGate {
     /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
     /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose == ScopePurpose::BackupTicket {
+            return self.ticket_key(family, key, false);
+        }
         if self.purpose == ScopePurpose::BindingAdmin {
             return self.binding_key(family, key);
         }
@@ -1648,6 +1786,40 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.19 T3) the name entry is keyed by name, so it is pinned at the put: only the entry
             // this transaction read, naming the scope's bucket, moves ([`Self::moves_owner`])
             FAMILY_BUCKET_NAME_CATALOG => self.ownership.is_some(),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BackupTicket` (S4.18 T2-1b): `key` (of `family`, already checked to be this scope's) is one the scope may
+    /// name, for a write when `write`: a `0xB0` row of kind `0x03`, `0x04`, `0x0B` or `0x0C` (and `0x01` read only); a
+    /// `0x0E` row read only; an Idempotency `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    fn ticket_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
+            // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
+            // policy and destination read only
+            FAMILY_BACKUP_RECORD => match tail.first().copied() {
+                Some(
+                    BACKUP_KIND_STATE
+                    | BACKUP_KIND_CHECKPOINT
+                    | BACKUP_KIND_KEY_DEPENDENCY
+                    | BACKUP_KIND_COVERAGE,
+                ) => true,
+                Some(BACKUP_KIND_POLICY) => !write,
+                _ => false,
+            },
+            FAMILY_DESTINATION => !write,
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -1945,6 +2117,17 @@ impl ScopeGate {
                 Err(violation())
             };
         }
+        if self.purpose == ScopePurpose::NamespaceAuditSeal {
+            // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's conditions) one exact key under the scope's own namespace header:
+            // an audit-sealer cursor row, or one T1 batch; another namespace's row, another consumer's cursor, another
+            // stream's batch, a prefix or a widened key never reaches the store
+            let exact = match family {
+                FAMILY_OUTBOX_CONSUMER => self.own_cursor(key),
+                FAMILY_AUDIT_BATCH => exact_t1_batch_key(&self.header, key),
+                _ => false,
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's items 3 and 5) the stripe and the subject's 0x04 are exact keys; any
         // other stripe, principal or home is refused
         if (self.purpose == ScopePurpose::NamespaceAuthzRead
@@ -2123,6 +2306,53 @@ impl ScopeGate {
         if own { Ok(()) } else { Err(violation()) }
     }
 
+    /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q2 and Q2' of 20 November 2026) The add-credential arm: under a
+    /// grant-built add-credential `PrincipalAdmin` scope (`credential_mirror` is `Some`; every other scope, the user
+    /// create's and the S3 CreatePrincipal's included, is unchanged), the namespace domain is closed to all but the
+    /// rows the add writes and reads:
+    /// - PolicyStripe `0x05`: exactly one key, the grant principal's mirror at stripe 0, by point get (`op` = `Get`);
+    ///   another principal's mirror, another stripe, an NsPolicy stripe, a range read, a write or a delete is refused;
+    /// - S3Credential `0x08` and S3CredentialById `0x45`: point get and insert-if-absent put only (`insert`); a range
+    ///   read (the `0x08` scan that would enumerate the namespace's keys), an overwrite and a delete are refused;
+    /// - the outbox's partition head and event (the T1 audit row's `emit`): point get and put, no range read or delete;
+    /// - the commit's standalone publication marker: insert-if-absent put only;
+    /// - NamespaceFence `0x0F`: point get only, its key left to [`ScopeGate::principal_admin_fence`];
+    /// - every other namespace family: refused.
+    ///
+    /// The administrative domain is the allow and idempotency arms', unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's Q2') one locked mirror Get from the grant, inserts of the new 0x08 + 0x45, nothing else
+    fn principal_admin_credential(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        op: FamilyOp,
+        key: Option<&[u8]>,
+        insert: bool,
+    ) -> Result<(), MdError> {
+        let Some(mirror) = self.credential_mirror.as_ref() else {
+            return Ok(());
+        };
+        if self.purpose != ScopePurpose::PrincipalAdmin || domain != DomainClass::Namespace {
+            return Ok(());
+        }
+        let ok = match (family, op) {
+            (FAMILY_POLICY_STRIPE, FamilyOp::Get) => key.is_some_and(|k| k == mirror.as_slice()),
+            (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Get) => key.is_some(),
+            (FAMILY_S3_CREDENTIAL | FAMILY_S3_CREDENTIAL_BY_ID, FamilyOp::Put) => {
+                key.is_some() && insert
+            }
+            (FAMILY_OUTBOX_PARTITION_HEAD | FAMILY_OUTBOX_EVENT, FamilyOp::Get | FamilyOp::Put) => {
+                key.is_some()
+            }
+            // the commit's standalone publication marker (`commit_placed`, as the user create's), inserted once
+            (FAMILY_PUBLICATION_MARKER, FamilyOp::Put) => key.is_some() && insert,
+            // the fence arm judges which 0x0F key (its one exact point get)
+            (FAMILY_NAMESPACE_FENCE, FamilyOp::Get) => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     /// Whether this gate restricts anything (module doc).
     pub fn restricted(&self) -> bool {
         restricts(self.purpose)
@@ -2164,13 +2394,11 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, Some(key))?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Get, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
-        if self.purpose == ScopePurpose::FeedDelivery
-            && R::FAMILY == FAMILY_OUTBOX_CONSUMER
-            && !self.own_cursor(key)
-        {
+        if self.cursor_ruled() && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
             return Err(violation());
         }
         // SEAM-03 INV-MD-30: (S3.7 task 4a) a delivery reads partition 0's head only, the one its audit emit moves
@@ -2181,6 +2409,15 @@ impl ScopeGate {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// Whether this purpose reaches only its own consumer's cursor rows, written forward by compare-and-set at the
+    /// revision read: `FeedDelivery` (S6.25 (F)) and (B5-18 M1) `NamespaceAuditSeal`.
+    fn cursor_ruled(&self) -> bool {
+        matches!(
+            self.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::NamespaceAuditSeal
+        )
     }
 
     /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
@@ -2306,6 +2543,13 @@ impl ScopeGate {
             o.rows.push((key.to_vec(), seen));
             return;
         }
+        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base
+        if self.purpose == ScopePurpose::BackupTicket && R::FAMILY == FAMILY_BACKUP_RECORD {
+            self.ticket_rows.retain(|(k, _)| k.as_slice() != key);
+            self.ticket_rows
+                .push((key.to_vec(), got.map(|v| v.revision)));
+            return;
+        }
         // (S3.7 task 4a) a FeedDelivery gate remembers each Job 0x82 row it point-read: the base of a terminal move
         if self.purpose == ScopePurpose::FeedDelivery
             && R::DOMAIN == DomainClass::Namespace
@@ -2317,7 +2561,7 @@ impl ScopeGate {
             a.jobs_read.push((key.to_vec(), seen));
             return;
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        if !self.cursor_ruled() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
         let seen = got.and_then(|v| cursor_of(&v.record).map(|c| (c.acked_order, v.revision)));
@@ -2335,7 +2579,9 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::BindingAdmin {
             return Err(violation());
         }
-        self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
+        self.admit(DomainClass::Namespace, family, FamilyOp::Scan)?;
+        // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope range-reads nothing, by name either
+        self.principal_admin_credential(DomainClass::Namespace, family, FamilyOp::Scan, None, false)
     }
 
     /// Before a typed range read of `R` (`GuardedTxn::scan`), by the record's own domain and family. Its bounds are
@@ -2345,6 +2591,11 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-07: (B5-18 M1, nv-stx5's condition) the audit sealer range-reads only through the named reads
+        // whose bounds `scan_range` checks; a typed scan's bounds are not checked here, so it is refused
+        if self.purpose == ScopePurpose::NamespaceAuditSeal {
+            return Err(violation());
+        }
         // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read needs its bounds checked (`scan_range`); a
         // transaction that asks without them is refused, never widened to the namespace
         if self.purpose == ScopePurpose::BindingAdmin {
@@ -2371,6 +2622,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -2394,11 +2646,13 @@ impl ScopeGate {
 
     /// (S1.18 (C)) Before a range read of `R` over `range`: the family's range read must be admitted, and under an
     /// Administrative audit purpose both bounds must lie inside ONE partition of `R`'s family under the scope's own
-    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty. (S2.7
-    /// task 3) Under `BindingAdmin` (nv-stx5's condition 1) both bounds lie inside the scope's bucket's `0x80` prefix
-    /// (`start` under it, `end` no later than its end). (S4.19 T1 slice 2, C5 (a)) Under `LimitsAdmin`, family-generic:
-    /// a namespace target's range lies inside its own `header ‖ R::FAMILY` prefix and is not empty; a tenant target's
-    /// is refused.
+    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty. (B5-18
+    /// M1) The same rule under `NamespaceAuditSeal`, over its namespace header: OutboxEvent `0x70` in one partition
+    /// (`P = header ‖ 0x70 ‖ u16(partition)`), AuditBatch `0x90` in one T1 partition (`P = header ‖ 0x90 ‖ u8(T1) ‖
+    /// u16(partition)`), the partition below `OUTBOX_PARTITIONS`. (S2.7 task 3) Under `BindingAdmin` (nv-stx5's
+    /// condition 1) both bounds lie inside the scope's bucket's `0x80` prefix (`start` under it, `end` no later than
+    /// its end). (S4.19 T1 slice 2, C5 (a)) Under `LimitsAdmin`, family-generic: a namespace target's range lies inside
+    /// its own `header ‖ R::FAMILY` prefix and is not empty; a tenant target's is refused.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
@@ -2409,6 +2663,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Scan, None, false)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -2441,6 +2696,7 @@ impl ScopeGate {
             }
             return Ok(());
         }
+        let sealing = self.purpose == ScopePurpose::NamespaceAuditSeal;
         // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
         // (S4.2-C) and the System grant's, under the System header
         let t2_append = matches!(
@@ -2497,8 +2753,15 @@ impl ScopeGate {
         // target's System 0x06 range read; S4.19 T3: a tenant target's 0x62 range read), so the store's typed scan,
         // which checks its range here, refuses what it refused through `scan_of`. (Merge: placed after the
         // InstallationAdmin, SystemInventoryRead and TenantInventoryRead range checks above, which return on their own
-        // bounds; `scan_of` refuses those purposes outright, because it has no bounds to check.)
-        self.scan_of::<R>()?;
+        // bounds; `scan_of` refuses those purposes outright, because it has no bounds to check.) The audit sealer is
+        // the exception: `scan_of` refuses its UNCHECKED typed scan, while here its range is checked below (one
+        // partition of 0x70 or of T1 0x90 under its own namespace header), as for its named reads (`outbox_after`,
+        // `last_audit_batch`). nv-stx5's SEAM-03 yes of 19 November 2026: the exception names exactly
+        // NamespaceAuditSeal, so no later purpose inherits it; a direct `scan_of` call still refuses the sealer
+        match self.purpose {
+            ScopePurpose::NamespaceAuditSeal => {}
+            _ => self.scan_of::<R>()?,
+        }
         if self.purpose == ScopePurpose::LimitsAdmin && !t2_append {
             // SEAM-03 INV-MD-02: (S4.19 T1 slice 2, nv-stx5's yes, 18 Nov, C5 (a), family-generic arm) both bounds inside
             // the scope namespace's own `header ‖ R::FAMILY` prefix, the header built by the gate from the verified scope,
@@ -2532,20 +2795,38 @@ impl ScopeGate {
             }
             return Ok(());
         }
-        if !is_admin_audit(self.purpose) && !t2_append {
+        if !is_admin_audit(self.purpose) && !sealing && !t2_append {
             return Ok(());
         }
         if self.header.is_empty() {
             return Err(violation());
         }
         let fam_len = self.header.len().saturating_add(1);
-        let part_len = fam_len.saturating_add(2);
+        // a partition: `u16(partition)` after the family byte; (B5-18 M1) a T1 batch's is `u8(stream) ‖ u16(partition)`
+        let part_bytes = if sealing && R::FAMILY == FAMILY_AUDIT_BATCH {
+            3
+        } else {
+            2
+        };
+        let part_len = fam_len.saturating_add(part_bytes);
         let within = |k: &[u8]| {
             k.starts_with(self.header.as_slice()) && k.get(self.header.len()) == Some(&R::FAMILY)
         };
         let Some(prefix) = range.start.get(..part_len) else {
             return Err(violation());
         };
+        // SEAM-03 INV-MD-02: (B5-18 M1) the sealer reads batches of stream T1 only, of one existing outbox partition
+        if sealing {
+            let stream_ok =
+                R::FAMILY != FAMILY_AUDIT_BATCH || prefix.get(fam_len) == Some(&STREAM_T1);
+            let partition = prefix
+                .get(part_len.saturating_sub(2)..part_len)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes);
+            if !stream_ok || partition.is_none_or(|p| p >= OUTBOX_PARTITIONS) {
+                return Err(violation());
+            }
+        }
         let Ok(limit) = crate::key::strinc(prefix) else {
             return Err(violation());
         };
@@ -2580,8 +2861,10 @@ impl ScopeGate {
     /// (`Some(None)`: expected absent) and `None` for a plain `put`.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery`, a cursor write that is not this scope's own
-    /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery` and (B5-18 M1) `NamespaceAuditSeal`, a cursor
+    /// write that is not this scope's own consumer's, not a compare-and-set at the revision this transaction read, or not
+    /// forward of the value it read; under `NamespaceAuditSeal`, a batch write that is not insert-if-absent; under
+    /// `BackupTicket`, a `0xB0` plain put or, for a row this transaction read, a write not at its revision.
     // SEAM-03 INV-MD-02: S6.25 (F) condition 2 (SEAM-14), the cursor moves forward only, by compare-and-set
     pub fn put<R: Record>(
         &mut self,
@@ -2599,8 +2882,36 @@ impl ScopeGate {
             Some(key),
             expected == Some(None),
         )?;
+        self.principal_admin_credential(
+            R::DOMAIN,
+            R::FAMILY,
+            FamilyOp::Put,
+            Some(key),
+            expected == Some(None),
+        )?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's rows are written only for what this transaction expects (insert
+        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted
+        if self.purpose == ScopePurpose::BackupTicket {
+            self.ticket_key(R::FAMILY, key, true)?;
+            let ok = match R::FAMILY {
+                FAMILY_BACKUP_RECORD | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-02: (owner ruling of 17 November 2026) a 0xB0 row this transaction read is written only
+            // at the revision it read: an insert-if-absent of a row read present, or a compare-and-set at a stale
+            // revision, is an overwrite without CAS and is refused here, before the store's own commit-time check
+            if R::FAMILY == FAMILY_BACKUP_RECORD
+                && let Some((_, seen)) = self.ticket_rows.iter().find(|(k, _)| k.as_slice() == key)
+                && expected != Some(*seen)
+            {
+                return Err(violation());
+            }
+        }
         self.meter_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin write is insert-if-absent or a compare-and-set at the revision
         // this transaction read, per key (`budget`); never an unconditional put
@@ -2799,6 +3110,18 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.3 slices (a)+(b), purpose 48) the step's idempotency record is inserted in progress by
+        // the admit and moved to its answer by the finish's compare-and-set at the revision read, never by a plain put;
+        // the audit event is inserted and the partition head moves only by compare-and-set
+        if self.purpose == ScopePurpose::KeyRewrapAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_IDEMPOTENCY | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (q143 PR 3) a bucket record is rewritten only by a compare-and-set at the revision this
         // transaction read, never inserted or plainly overwritten; the idempotency record and the outbox event are
         // inserted, the partition head moves by compare-and-set, the bucket stripes are put
@@ -2813,11 +3136,21 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (B5-18 M1, nv-stx5's condition on 0x90) a sealed batch is inserted only if absent: an
+        // existing row is a refusal at commit, never an overwrite (a plain put or a compare-and-set on a revision)
+        if self.purpose == ScopePurpose::NamespaceAuditSeal
+            && R::FAMILY == FAMILY_AUDIT_BATCH
+            && expected != Some(None)
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (B5-18 M1) the audit-sealer cursor moves as FeedDelivery's does, below: its own consumer's
+        // row only, by compare-and-set at the revision this transaction read, forward only; never a plain put
         // SEAM-03 INV-MD-02: (S3.7 task 4a) a delivery's job and audit writes (`feed_write`)
         if self.purpose == ScopePurpose::FeedDelivery {
             self.feed_write(key, v, expected)?;
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        if !self.cursor_ruled() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
         }
@@ -2949,6 +3282,7 @@ impl ScopeGate {
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
         self.principal_admin_idem(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
+        self.principal_admin_credential(R::DOMAIN, R::FAMILY, FamilyOp::Delete, Some(key), false)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
@@ -2989,7 +3323,8 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` under either grant purpose.
     pub fn unchecked(&self) -> Result<(), MdError> {
-        if self.restricted() {
+        // SEAM-03 INV-MD-02: (S3.6 slice 3) an add-credential scope names every key it reaches; an untyped one is refused
+        if self.restricted() || self.credential_mirror.is_some() {
             return Err(violation());
         }
         Ok(())
@@ -3021,6 +3356,10 @@ impl ScopeGate {
             // (S4.19 T3) self-marked as a role binding write is
             | ScopePurpose::BucketOwnershipAdmin
             | ScopePurpose::BackupPolicyAdmin
+            // (S4.3) the key-rewrap step's admit and finish are self-marked as the profile update is
+            | ScopePurpose::KeyRewrapAdmin
+            // (S4.18 T2-1b) the ticket and acceptance commits are self-marked
+            | ScopePurpose::BackupTicket
             | ScopePurpose::LimitsAdmin
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin
@@ -3045,6 +3384,9 @@ impl ScopeGate {
             | ScopePurpose::SystemInventoryRead
             // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
             | ScopePurpose::IngressGroupsWrite
+            // SEAM-03 INV-MD-02: (B5-18 M1) the namespace audit sealer is self-marked: its commit carries its scope's
+            // CommitId and writes no 0x16 row, so no bucket is named
+            | ScopePurpose::NamespaceAuditSeal
             // (SEAM-06 §3.15.5) the TimePolicy change writes nothing through the gate
             | ScopePurpose::TimePolicyWrite
             // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
@@ -3168,6 +3510,30 @@ fn exact_admin_audit_key(header: &[u8], family: u8, key: &[u8]) -> bool {
         _ => false,
     };
     tuple && r.finish().is_ok()
+}
+
+/// Under `NamespaceAuditSeal` (B5-18 M1): `key` is exactly one AuditBatch `0x90` row of stream T1 under `header` (the
+/// scope's own namespace header): `header ‖ 0x90 ‖ u8(T1) ‖ u16(partition < OUTBOX_PARTITIONS) ‖ u64(batch_seq ≥ 1)`,
+/// with nothing after the tuple.
+// SEAM-03 INV-MD-02: (nv-stx5's conditions) the header is proven to be the scope's before the tuple is parsed, so no other
+// namespace's batch, no other stream's and no prefix is ever written
+fn exact_t1_batch_key(header: &[u8], key: &[u8]) -> bool {
+    if header.is_empty()
+        || !key.starts_with(header)
+        || key.get(header.len()) != Some(&FAMILY_AUDIT_BATCH)
+    {
+        return false;
+    }
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Namespace
+        && h.family == FAMILY_AUDIT_BATCH
+        && h.record_family == FAMILY_AUDIT_BATCH
+        && r.byte().is_ok_and(|s| s == STREAM_T1)
+        && r.u16().is_ok_and(|p| p < OUTBOX_PARTITIONS)
+        && r.u64().is_ok_and(|s| s != 0)
+        && r.finish().is_ok()
 }
 
 /// Under `ClusterAccountLookup` and `ClusterSessionIssue` (S1.18 issuer): `key` is exactly one row of `family`. A
