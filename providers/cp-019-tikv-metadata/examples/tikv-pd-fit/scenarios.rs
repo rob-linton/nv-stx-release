@@ -3523,7 +3523,7 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             traced(
                 "s18_split_write_set_two_phase",
-                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+                Box::pin(s18_split_write_set_two_phase(auth, &a, bucket, p)).await,
             ),
         ));
     }
