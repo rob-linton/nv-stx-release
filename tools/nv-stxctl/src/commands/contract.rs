@@ -162,21 +162,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         None,
         "a chunk body served only to CP-023's provider process (KmsAdmin, OD-MGT-08); never an operator verb",
     ),
+    // S4.3 slices (a)+(b): one key-rewrap step, cluster authority only
     allow(
         Registry,
-        "namespaces.limits.get",
+        "namespaces.keys.rewrap",
         ApiCallOnly,
         Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.limits.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
     ),
     allow(
         Registry,
@@ -204,22 +197,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "namespaces.usage.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.limits.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.limits.update",
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
@@ -262,20 +239,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.users.limits.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
-    ),
-    allow(
-        Registry,
-        "tenants.users.limits.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
     ),
     allow(
         Registry,

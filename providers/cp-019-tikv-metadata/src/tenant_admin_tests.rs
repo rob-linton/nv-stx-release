@@ -438,6 +438,7 @@ fn s36_a_failed_create_leaves_neither_the_tenant_rows_nor_the_root() {
         audit_commit_order: 9,
         committed_unix_ms: 1_800_000_000_000,
         resource_id: vec![0x77; 16],
+        answer: Vec::new(),
     });
     let r = block_on(create_tenant(
         &mem,

@@ -1233,6 +1233,73 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Creates or replaces an ingress group's network desired state with the file's document, at the record's \
          revision (0 creates only).",
     ),
+    // S2.19 slice 14: tenant, namespace and user limits, cluster authority only (CP-023 judges the caller, CP-019 the
+    // body)
+    cluster(
+        "tenant.limits.show",
+        &["tenant", "limits", "show"],
+        &[R("tenants.limits.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's configured limits; its etag \"r<n>\" gives `tenant limits set` its --if-match n.",
+    ),
+    cluster(
+        "tenant.limits.set",
+        &["tenant", "limits", "set"],
+        &[R("tenants.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "limits_revision"),
+            KEY,
+        ],
+        "Changes a tenant's configured limits with the file's LimitsPatch (a super administrator only).",
+    ),
+    cluster(
+        "namespace.limits.show",
+        &["namespace", "limits", "show"],
+        &[R("namespaces.limits.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's configured limits; its etag \"r<n>\" gives `namespace limits set` its --if-match n.",
+    ),
+    cluster(
+        "namespace.limits.set",
+        &["namespace", "limits", "set"],
+        &[R("namespaces.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "limits_revision"),
+            KEY,
+        ],
+        "Changes a namespace's configured limits with the file's LimitsPatch.",
+    ),
+    cluster(
+        "user.limits.show",
+        &["user", "limits", "show"],
+        &[R("tenants.users.limits.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+        ],
+        "A tenant user's per-namespace grants, each with its grant_generation.",
+    ),
+    cluster(
+        "user.limits.set",
+        &["user", "limits", "set"],
+        &[R("tenants.users.limits.update")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "grant_revision"),
+            KEY,
+        ],
+        "Changes a tenant user's grants in 1 to 64 namespaces with the file's UserLimitsPatch (the tenant root only).",
+    ),
     node(
         "logout",
         &["logout"],
@@ -2762,6 +2829,12 @@ pub(crate) const VALUES: &[Value] = &[
         "eg_00000000000000000000000001",
     ),
     v(
+        "grant_revision",
+        "a user's grant revision: every changing entry's grant_generation + 1 (1 for no grant yet), a decimal, at \
+         least 1; sent as the ETag r<n>",
+        "1",
+    ),
+    v(
         "group_id",
         "a device group ID (gp_…)",
         "gp_00000000000000000000000001",
@@ -2838,6 +2911,12 @@ pub(crate) const VALUES: &[Value] = &[
     v("key_prefix", "an object key prefix", "docs/"),
     v("label", "a label key=value", "site=lab1"),
     v("label_filter", "a label filter key:value", "site:lab1"),
+    v(
+        "limits_revision",
+        "a tenant's or namespace's limits revision: n of the show's etag r<n> (configured_generation + 1; 1 before \
+         any document), a decimal, at least 1; sent as the ETag r<n>",
+        "2",
+    ),
     v("log_level", "error, warn or info", "warn"),
     v("login", "a login name", "admin"),
     v(
@@ -3204,6 +3283,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.keys.rewrap", "KeyRewrapStepResult"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
     (
         "namespaces.backup_policies.verify",

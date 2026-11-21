@@ -1355,6 +1355,9 @@ pub(crate) async fn product_prestart(
                         );
                         #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
                         let h = h.with_repository_reader(e.repository_reader(), None);
+                        // (S4.3 slices (a)+(b)) the key-rewrap step, through this exec server's data path and keys
+                        #[cfg(feature = "provider-cp-011")]
+                        let h = h.with_key_rewrap(e.key_rewrap());
                         h
                     },
                 );

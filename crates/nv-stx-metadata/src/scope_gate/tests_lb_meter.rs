@@ -235,6 +235,7 @@ fn row(actor: u8, operation: &str) -> IdempotencyRecord {
         audit_commit_order: 1,
         committed_unix_ms: 1_800_000_000_000,
         resource_id: Vec::new(),
+        answer: Vec::new(),
     }
 }
 

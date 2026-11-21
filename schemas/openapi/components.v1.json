@@ -2551,6 +2551,32 @@
           "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
         }
       },
+      "KeyRewrapStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap (S4.3 slices (a)+(b), API-B14): the key version to rewrap this namespace's key to, at least 1. Nothing else: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["to_version"],
+        "properties": {
+          "to_version": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 }
+        }
+      },
+      "KeyRewrapStepResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One rewrap step's answer (S4.3 slices (a)+(b), API-B14): the key and the version it rewraps to, how many wrapped keys this step rewrapped, how many it refused, by error code, how many are still outstanding, and whether the rewrap to to_version is complete",
+        "required": ["key_id", "to_version", "rewrapped", "refused", "outstanding", "complete"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "to_version": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+          "rewrapped": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+          "refused": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+          },
+          "outstanding": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+          "complete": { "type": "boolean" }
+        }
+      },
       "RoleBindingRevoke": {
         "type": "object",
         "additionalProperties": false,
