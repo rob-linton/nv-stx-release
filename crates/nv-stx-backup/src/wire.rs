@@ -13,6 +13,7 @@ use prost::Message;
 
 use crate::barrier::BarrierVector;
 use crate::destination::{DurabilityClass, ObjectLockMode};
+use crate::envelope::EnvelopeCommitment;
 use crate::proposal::{
     AcceptedRef, BackupEncryption, CheckpointKind, CheckpointProposal, CheckpointTicket,
     InventoryCommitment, KeyDependency, ManifestReadback, ProtectionCommitment, ReceiptCommitment,
@@ -138,7 +139,7 @@ pub struct Protection {
     pub ledger_frontier: Option<u64>,
 }
 
-/// §3.11 `KeyDependency` (the T2-1 subset).
+/// §3.11 `KeyDependency` (S4.18 T2-1e-2: fields 5-7 complete the seven).
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct KeyDep {
     #[prost(bytes = "vec", tag = "1")]
@@ -149,6 +150,23 @@ pub struct KeyDep {
     pub key_id: Vec<u8>,
     #[prost(uint64, tag = "4")]
     pub key_version: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub bep: Vec<u8>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub provider: Vec<u8>,
+    #[prost(uint32, tag = "7")]
+    pub wrap_alg: u32,
+}
+
+/// §3.11 `KeyDependencies.envelopes` (S4.18 T2-1e-2): the envelope root, the encrypted records and the `env/` parts.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct Envelopes {
+    #[prost(bytes = "vec", tag = "1")]
+    pub merkle_root: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub records: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub parts: Vec<Receipt>,
 }
 
 /// `BackupEncryption`: the SEAM-02 §3.11 code, never 0 ([`ENCRYPTION_NONE`] is the explicit none).
@@ -222,6 +240,11 @@ pub struct Ticket {
     pub profile_version: u64,
     #[prost(uint64, tag = "18")]
     pub provider_profile_generation: u64,
+    /// (S4.18 T2-1e-1b) The largest repository object the host's `PutRepositoryObject` takes, `min(960 KiB, B4)`, which
+    /// bounds every part and `FetchRecords` chunk CP-005 sends (refused past it, never truncated); answered by the host's
+    /// `OpenCheckpoint` only, never part of the kernel's ticket. 0: not named.
+    #[prost(uint32, tag = "19")]
+    pub object_max: u32,
 }
 
 /// `ReadSnapshot` (`0x0214`) request: the next page of the ticket's snapshot after `cursor` (empty: the start).
@@ -244,6 +267,66 @@ pub struct SnapshotPage {
     pub next_cursor: Vec<u8>,
     #[prost(bool, tag = "3")]
     pub done: bool,
+    /// (S4.18 T2-1e) One per live RecordDirectory `0x22` row the page's frames carry (top level or grouped), in frame
+    /// order.
+    #[prost(message, repeated, tag = "4")]
+    pub records: Vec<SnapshotRecord>,
+}
+
+/// (S4.18 T2-1e) One record a snapshot page names: its ID, its `stored_length` and the opaque `record_ref` CP-005 passes
+/// back to `FetchRecords`. The image length is not known here (the SEAM-24 owner's ruling): the first `FetchRecords`
+/// answer carries it.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SnapshotRecord {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stored_length: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub record_ref: Vec<u8>,
+}
+
+/// `FetchRecords` (`0x0216`) request (S4.18 T2-1e): `max_len` bytes of the record image `record_ref` names, from
+/// `offset` (offsets run in order from 0).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub attempt: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub record_ref: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub offset: u64,
+    #[prost(uint32, tag = "4")]
+    pub max_len: u32,
+}
+
+/// The `FetchRecords` answer: the chunk of the record image at `offset`, the image's length (every answer) and its
+/// SHA-256 (the last chunk's answer only; empty otherwise). (S4.18 T2-1e-1b) Every answer also repeats the two fields of
+/// the record's inventory entry the kernel took from the record it read and CP-005 cannot know without decoding it: its
+/// SEAM-02 encryption code and its security domain.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsAnswer {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub bytes: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub image_len: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub image_sha256: Vec<u8>,
+    #[prost(uint32, tag = "6")]
+    pub representation: u32,
+    #[prost(bytes = "vec", tag = "7")]
+    pub security_domain: Vec<u8>,
+    /// (S4.18 T2-1e-2) The record's envelope, its stored `WRAPPED_DEK` value verbatim, every answer; empty for a record
+    /// whose encryption is `none`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub envelope: Vec<u8>,
+    /// (S4.18 T2-1e-2) The key version its sealed header names, every answer; absent for a `none` record.
+    #[prost(message, optional, tag = "9")]
+    pub key: Option<KeyDep>,
 }
 
 /// `PutRepositoryObject` request (S4.18 T2-1c, the loopback put): one repository object under the attempt's prefix,
@@ -336,6 +419,9 @@ pub struct Proposal {
     pub extension_state_digest: Vec<u8>,
     #[prost(message, optional, tag = "24")]
     pub encryption: Option<Encryption>,
+    /// (S4.18 T2-1e-2) `KeyDependencies.envelopes`.
+    #[prost(message, optional, tag = "25")]
+    pub envelopes: Option<Envelopes>,
 }
 
 /// `CheckpointAcceptance`, the `ProposeCheckpoint` reply and the seal body (§3.10.3 kind 8). The signature covers
@@ -438,6 +524,9 @@ pub struct Manifest {
     /// Advisory (§3.11), never a recovery ordering input.
     #[prost(uint64, tag = "23")]
     pub created_tso: u64,
+    /// (S4.18 T2-1e-2) `KeyDependencies.envelopes`: the signed manifest binds the envelope root (nv-stx7's I3).
+    #[prost(message, optional, tag = "24")]
+    pub envelopes: Option<Envelopes>,
 }
 
 // ---- domain -> wire ----
@@ -519,6 +608,19 @@ impl From<&KeyDependency> for KeyDep {
             purpose: u32::from(k.purpose),
             key_id: k.key_id.to_vec(),
             key_version: k.key_version,
+            bep: k.bep.to_vec(),
+            provider: k.provider.to_vec(),
+            wrap_alg: u32::from(k.wrap_alg),
+        }
+    }
+}
+
+impl From<&EnvelopeCommitment> for Envelopes {
+    fn from(e: &EnvelopeCommitment) -> Self {
+        Self {
+            merkle_root: e.merkle_root.to_vec(),
+            records: e.records,
+            parts: e.parts.iter().map(Receipt::from).collect(),
         }
     }
 }
@@ -576,6 +678,7 @@ impl From<&CheckpointTicket> for Ticket {
             expires_at_tso_ms: t.expires_at_tso_ms,
             profile_version: t.profile_version,
             provider_profile_generation: t.provider_profile_generation,
+            object_max: 0,
         }
     }
 }
@@ -624,6 +727,7 @@ impl From<&CheckpointProposal> for Proposal {
             key_dependencies: p.key_dependencies.iter().map(KeyDep::from).collect(),
             extension_state_digest: p.extension_state_digest.to_vec(),
             encryption: Some(Encryption::from(&p.encryption)),
+            envelopes: Some(Envelopes::from(&p.envelopes)),
         }
     }
 }
@@ -724,12 +828,44 @@ impl TryFrom<&Encryption> for BackupEncryption {
     }
 }
 
-fn key_dep(k: &KeyDep) -> Result<KeyDependency, WireError> {
+/// The domain form of a wire `KeyDep`: every ID 16 non-zero bytes, a non-zero purpose, version and wrap algorithm.
+///
+/// # Errors
+/// [`WireError`] naming the field.
+pub fn key_dep(k: &KeyDep) -> Result<KeyDependency, WireError> {
+    // SEAM-24 INV-BAK-09: a dependency missing a field is refused, never read with a default
+    let nz16 = |b: &[u8], f: &'static str| {
+        d16(b, f).and_then(|a| (a != [0; 16]).then_some(a).ok_or(WireError(f)))
+    };
+    let purpose = u16::try_from(k.purpose).map_err(|_| WireError("key_dependency.purpose"))?;
+    let wrap_alg = u16::try_from(k.wrap_alg).map_err(|_| WireError("key_dependency.wrap_alg"))?;
+    if purpose == 0 || wrap_alg == 0 || k.key_version == 0 {
+        return Err(WireError("key_dependency"));
+    }
     Ok(KeyDependency {
-        security_domain: d16(&k.security_domain, "key_dependency.security_domain")?,
-        purpose: u16::try_from(k.purpose).map_err(|_| WireError("key_dependency.purpose"))?,
-        key_id: d16(&k.key_id, "key_dependency.key_id")?,
+        security_domain: nz16(&k.security_domain, "key_dependency.security_domain")?,
+        bep: nz16(&k.bep, "key_dependency.bep")?,
+        purpose,
+        key_id: nz16(&k.key_id, "key_dependency.key_id")?,
         key_version: k.key_version,
+        provider: nz16(&k.provider, "key_dependency.provider")?,
+        wrap_alg,
+    })
+}
+
+/// The domain form of a wire `Envelopes`.
+///
+/// # Errors
+/// [`WireError`] naming the field.
+pub fn envelopes_of(e: &Envelopes) -> Result<EnvelopeCommitment, WireError> {
+    Ok(EnvelopeCommitment {
+        merkle_root: d32(&e.merkle_root, "envelopes.merkle_root")?,
+        records: e.records,
+        parts: e
+            .parts
+            .iter()
+            .map(ObjectReceipt::try_from)
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -848,6 +984,7 @@ impl TryFrom<&Proposal> for CheckpointProposal {
                 .collect::<Result<_, _>>()?,
             extension_state_digest: d32(&p.extension_state_digest, "extension_state_digest")?,
             encryption: BackupEncryption::try_from(need(p.encryption.as_ref(), "encryption")?)?,
+            envelopes: envelopes_of(need(p.envelopes.as_ref(), "envelopes")?)?,
         })
     }
 }

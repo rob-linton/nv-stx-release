@@ -105,6 +105,9 @@ fn local_family(argv: &[&str]) -> Option<(&'static str, Result<(), String>)> {
     if crate::s3::folder::is_folder_security(argv) {
         return Some(("folder", crate::s3::folder::parse_argv(argv).map(drop)));
     }
+    if crate::s3::bucket::is_s3_bucket(argv) {
+        return Some(("bucket", crate::s3::bucket::parse_argv(argv).map(drop)));
+    }
     None
 }
 
@@ -375,6 +378,7 @@ fn usage_texts_name_only_table_commands_and_options() {
         crate::s3::USAGE,
         crate::s3::identity::USAGE,
         crate::s3::folder::USAGE,
+        crate::s3::bucket::USAGE,
     ] {
         named.extend(cli_usage(t));
     }
