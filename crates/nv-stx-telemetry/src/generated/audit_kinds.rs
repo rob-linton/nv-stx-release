@@ -244,6 +244,12 @@ pub const BAK_CHECKPOINT_ABANDONED: u32 = 0x0009_0005;
 /// `bak.checkpoint.opened` (owner SEAM-24).
 pub const BAK_CHECKPOINT_OPENED: u32 = 0x0009_0006;
 
+/// `bak.import.admitted` (owner SEAM-24).
+pub const BAK_IMPORT_ADMITTED: u32 = 0x0009_000B;
+
+/// `bak.import.refused` (owner SEAM-24).
+pub const BAK_IMPORT_REFUSED: u32 = 0x0009_000C;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -1114,6 +1120,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakCheckpointOpened",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_IMPORT_ADMITTED,
+        name: "bak.import.admitted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportAdmitted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_IMPORT_REFUSED,
+        name: "bak.import.refused",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportRefused",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },

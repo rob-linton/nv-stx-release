@@ -1747,6 +1747,32 @@ details_schema = "audit-event.v1.proto#BakCheckpointOpened"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (backup checkpoints recorded in the namespace's security audit); SEAM-24 §3.7.2 (ticket)"
 
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import admitted by `POST /v1/namespaces/{namespace_id}/imports` (SEAM-17 audit code 152 `namespaces.imports.create`),
+# written by the destination kernel with the import record after ImportAdmission I1-I5 passed. Details the import, the
+# source export, the verified manifest's object count and the Idempotency-Key's fingerprint; identifiers and numbers
+# only, never a path, name, key or address.
+[[kind]]
+code           = 0x0009000B
+name           = "bak.import.admitted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportAdmitted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
+# S4.18 T5-2 (SEAM-24 §3.16 ImportAdmission, INV-BAK-10; SEAM-18 allocation by nv-stx3): an operator-directed namespace
+# import refused by ImportAdmission. Details the import, the source export, the first failed check (1..5 = I1..I5),
+# its SEAM-20 code and the Idempotency-Key's fingerprint; identifiers and numbers only.
+[[kind]]
+code           = 0x0009000C
+name           = "bak.import.refused"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakImportRefused"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.16 ImportAdmission; MVP §4 L347 (operator-directed import)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

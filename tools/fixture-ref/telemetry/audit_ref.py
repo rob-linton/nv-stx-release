@@ -770,6 +770,22 @@ def validate_member(name, m):
         need(m.get("kind", 0) in (1, 2), "details.kind")
         need(m.get("barrier_ts", 0) >= 1, "details.barrier_ts")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_import_admitted":
+        # S4.18 T5-2 (SEAM-24 §3.16, INV-BAK-10): identifiers and numbers only; objects_total may be 0; the request
+        # key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(id16(m.get("import_id", b"")), "details.import_id")
+        need(id16(m.get("export_id", b"")), "details.export_id")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_import_refused":
+        # S4.18 T5-2 (SEAM-24 §3.16, INV-BAK-10): the first failed ImportAdmission check 1..5 = I1..I5, a SEAM-20 code
+        # name, the request key's 8-byte fingerprint
+        common_ok(m.get("common"))
+        need(id16(m.get("import_id", b"")), "details.import_id")
+        need(id16(m.get("export_id", b"")), "details.export_id")
+        need(1 <= m.get("check", 0) <= 5, "details.check")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
         # fingerprint, never the key; no limit values
@@ -1369,6 +1385,10 @@ K_BAK_CK_ACCEPTED, K_BAK_CK_REJECTED, K_BAK_CK_ABANDONED = 0x00090003, 0x0009000
 PROPOSE_CHECKPOINT, ABANDON_CHECKPOINT = 0x0217, 0x0218
 # S4.18 T2-1d-3b: POST /v1/namespaces/{namespace_id}/backups' T1 record in the ticket open's transaction, action 118
 K_BAK_CK_OPENED, BACKUPS_CREATE = 0x00090006, 118
+# S4.18 T5-2 (SEAM-18 allocation by nv-stx3): POST /v1/namespaces/{namespace_id}/imports' T1 record, action 152
+# (SEAM-17 audit_code namespaces.imports.create): admitted after ImportAdmission I1-I5, or refused at the first failed
+# check
+K_BAK_IMPORT_ADMITTED, K_BAK_IMPORT_REFUSED, IMPORTS_CREATE = 0x0009000B, 0x0009000C, 152
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2402,6 +2422,27 @@ def goldens():
         "policy_id": policy_id, "seq": 3, "kind": 1, "barrier_ts": 0x0663_2B1C_0004_0002,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020306")}}
     g["kind-bak-checkpoint-opened"] = ev
+    # S4.18 T5-2: the namespace owner's POST /v1/namespaces/{namespace_id}/imports, admitted after ImportAdmission
+    # I1-I5 or refused at its first failed check: one T1 record by the destination kernel with the import record, outbox
+    # partition 0; actor the dispatch's principal, target the import, action 152, origin http-cluster
+    import_id = bytes([0xB4]) + bytes(14) + bytes([0x0B])
+    export_id = bytes([0xB3]) + bytes(14) + bytes([0x0A])
+    for n, kind, outcome, member, details in (
+            (193, K_BAK_IMPORT_ADMITTED, {"succeeded": {}}, "bak_import_admitted", {
+                "common": common("namespaces.imports.create", origin=2), "import_id": import_id,
+                "export_id": export_id, "objects_total": 4096, "key_fingerprint": bytes.fromhex("a1b2c3d40102030b")}),
+            (194, K_BAK_IMPORT_REFUSED, {"denied": {"reason": "BAK_IMPORT_NOT_ADMITTED"}}, "bak_import_refused", {
+                "common": common("namespaces.imports.create", origin=2), "import_id": import_id,
+                "export_id": export_id, "check": 3, "code": "BAK_IMPORT_NOT_ADMITTED",
+                "key_fingerprint": bytes.fromhex("a1b2c3d40102030c")})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "namespace_import", "resource_id": import_id},
+                  action=IMPORTS_CREATE, outcome=outcome, request_id=REQ, trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)

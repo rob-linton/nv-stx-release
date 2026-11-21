@@ -355,6 +355,8 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
         (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_ADMITTED, &MGT_MEMBER),
+        (kinds::BAK_IMPORT_REFUSED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -493,6 +495,8 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
         Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
+        Details::BakImportAdmitted(_) => kinds::BAK_IMPORT_ADMITTED,
+        Details::BakImportRefused(_) => kinds::BAK_IMPORT_REFUSED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1627,6 +1631,24 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.seq >= 1, "details.seq")?;
             ensure(matches!(m.kind, 1 | 2), "details.kind")?;
             ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakImportAdmitted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; objects_total may be 0 (an empty verified manifest)
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakImportRefused(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only
+            ensure(id16(&m.import_id), "details.import_id")?;
+            ensure(id16(&m.export_id), "details.export_id")?;
+            // SEAM-24 §3.16: the first failed ImportAdmission check, 1..=5 = I1..I5
+            ensure((1..=5).contains(&m.check), "details.check")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
