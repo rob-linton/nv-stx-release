@@ -19,7 +19,8 @@
 //!    already has (naming the existing bucket ID); none of them writes anything. Otherwise it writes, each
 //!    insert-if-absent: the catalog entry `0x02`, the record `0x03` (versioning `Unversioned`, `Active`, owner
 //!    `--principal`, and a `BucketContext` whose encryption is the explicit `none` profile with its security domain and
-//!    whose compression and deduplication are explicit `none`), the `S` bucket PolicyStripes and the owner-only policy
+//!    whose compression and deduplication are explicit `none`, or with `--compression lz4` compression the built-in
+//!    CP-010 LZ4 selection, S6.21 T1), the `S` bucket PolicyStripes and the owner-only policy
 //!    document `0x06`, all at generation 1. No BucketEncryptionProfile `0xC1` or BucketTransformConfig `0xC2` record is
 //!    written: neither family has a body schema (`schemas/records/md/key-layout.v1.toml`). Nothing is written for
 //!    `--principal` itself: no principal mirror, membership or other record.
@@ -60,11 +61,12 @@ pub(crate) const FLAGS: &[&str] = &[
     "--bucket",
     "--trust-domain",
     "--meta-link",
+    "--compression",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-bucket --pd <host:port> --ca <pem> --cert <pem> --key <0600 pem> \
 --tenant <tn_…> --namespace <ns_…> --principal <pi_…> [--bucket <name, default p5-3d-seed>] \
-[--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext]";
+[--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext] [--compression none|lz4]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -93,6 +95,10 @@ pub(crate) struct Args {
     pub(crate) trust_domain: Option<String>,
     /// F: `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The trust-domain gate runs either way.
     pub(crate) meta_link: Option<String>,
+    /// S6.21 T1: `--compression` (`none` when absent): `lz4` writes the bucket compressed with the built-in CP-010
+    /// selection, the one value the namespace security-profile PATCH accepts (#3204), so a bench can measure a
+    /// compressed bucket's PUT without the management API.
+    pub(crate) compression: nv_stx_types::Selection<nv_stx_types::profile::CodecSelection>,
 }
 
 /// The bucket-name rule (SEAM-02 §3.3 `BucketName`), the library's (`bed_source::is_bucket_name`), so a bad name is
@@ -154,6 +160,17 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             None => None,
             Some(v) if v == "mtls" || v == "loopback-plaintext" => Some(v),
             Some(_) => return Err("--meta-link must be mtls or loopback-plaintext".into()),
+        },
+        compression: match opt("--compression").as_deref() {
+            None | Some("none") => nv_stx_types::Selection::None,
+            Some("lz4") => nv_stx_types::Selection::Selected(
+                nv_stx_types::profile::CodecSelection::new(
+                    nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                    nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                )
+                .map_err(|_| "the built-in CP-010 codec is not selectable".to_string())?,
+            ),
+            Some(_) => return Err("--compression must be none or lz4".into()),
         },
     })
 }
@@ -312,6 +329,7 @@ fn seed(a: &Args, writer: &dyn BucketWriter) -> Result<String, String> {
             .map_err(|_| "security domain ID")?,
         created_at_ns: now_ns()?,
         policy_stripes: PolicyStripes::BED_DEFAULT,
+        compression: a.compression.clone(),
     };
     // 5. TiKV
     match writer.write(a, &s)? {

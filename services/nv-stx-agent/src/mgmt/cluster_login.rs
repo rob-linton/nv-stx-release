@@ -5,8 +5,9 @@
 //!   request body names no realm: `LoginRequest` refuses unknown fields (nv-stx7's ruling Q5, one realm per cluster).
 //! - **Order.** The bounded login queue ([`LOGIN_QUEUE`]; full: `ADM_PREAUTH_BUDGET` before any store read), then
 //!   `LocalAccountAuthenticator::login`: the throttle (`AttemptLimiter`, SEAM-14 §3.5.1 values, account key (Cluster
-//!   authority, realm, `local`, login), source key the peer's), one of this login's own `HASH_PERMITS` (a pair
-//!   separate from the node realm's, nv-stx7's ruling Q3, so a cluster flood never delays node break-glass), the
+//!   authority, realm, `local`, login), source key the peer's), one of the process's `HASH_PERMITS` (the one
+//!   `HashPermitPool` the node realm's logins share too, so the agent never runs more than two Argon2id at once, XO
+//!   21 Nov 2026 superseding nv-stx7's ruling Q3; a local-socket break-glass login is still served first), the
 //!   lookup ([`SccAccountStore`]: `internal.auz.account_lookup` over the shared storage SCC session, queue 8, 503 when
 //!   full), exactly one Argon2id. Then exactly one `internal.auz.session_issue`: a real issue after a match, a probe
 //!   storage refuses without writing after any miss (nv-stx7's ruling Q4 (a)), so unknown user, wrong password,

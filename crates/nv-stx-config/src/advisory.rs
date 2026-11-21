@@ -18,14 +18,19 @@ pub enum AdvisoryCode {
     RevocationFeedStalenessNotBelowAdmissionLifetime,
     /// No `[identity.feed]` is configured, in a `dev-*` trust domain (in any other domain the start is refused).
     RevocationFeedUnconfigured,
+    /// nv-stx-storage's SEAM-18 S1 audit spool did not open, so every audited refusal is counted and none written, and
+    /// the work that needs its boot epoch is refused (SEAM-18 §3.7 "Failure": storage readiness reports it). An alert:
+    /// the data path still serves.
+    AuditSpoolUnavailable,
 }
 
 impl AdvisoryCode {
     /// Every advisory, in declaration order.
-    pub const ALL: [AdvisoryCode; 3] = [
+    pub const ALL: [AdvisoryCode; 4] = [
         AdvisoryCode::RevocationFeedStale,
         AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime,
         AdvisoryCode::RevocationFeedUnconfigured,
+        AdvisoryCode::AuditSpoolUnavailable,
     ];
 
     /// The wire name (the serde name).
@@ -36,6 +41,7 @@ impl AdvisoryCode {
                 "revocation_feed_staleness_not_below_admission_lifetime"
             }
             AdvisoryCode::RevocationFeedUnconfigured => "revocation_feed_unconfigured",
+            AdvisoryCode::AuditSpoolUnavailable => "audit_spool_unavailable",
         }
     }
 
@@ -96,6 +102,8 @@ mod tests {
                 RevocationFeedStalenessNotBelowAdmissionLifetime,
             ],
             vec![RevocationFeedUnconfigured],
+            vec![AuditSpoolUnavailable],
+            vec![RevocationFeedStale, AuditSpoolUnavailable],
         ] {
             let part = AdvisoryCode::status_part(&set);
             assert_eq!(AdvisoryCode::from_status(&format!("serving; {part}")), set);
@@ -121,7 +129,7 @@ mod tests {
         );
     }
 
-    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (a): the advisory set is closed. ALLOW: each of the three names
+    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (a): the advisory set is closed. ALLOW: each name
     /// round-trips, and `as_str` is the serde name. DENY: a name outside the set, a reason code's name and a near-miss
     /// spelling do not decode, so an unknown advisory cannot be represented.
     #[test]
@@ -130,6 +138,7 @@ mod tests {
             "revocation_feed_stale",
             "revocation_feed_staleness_not_below_admission_lifetime",
             "revocation_feed_unconfigured",
+            "audit_spool_unavailable",
         ];
         for (a, name) in AdvisoryCode::ALL.into_iter().zip(names) {
             assert_eq!(a.as_str(), name);
@@ -144,7 +153,8 @@ mod tests {
             match a {
                 AdvisoryCode::RevocationFeedStale
                 | AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime
-                | AdvisoryCode::RevocationFeedUnconfigured => {}
+                | AdvisoryCode::RevocationFeedUnconfigured
+                | AdvisoryCode::AuditSpoolUnavailable => {}
             }
         }
         for unknown in [

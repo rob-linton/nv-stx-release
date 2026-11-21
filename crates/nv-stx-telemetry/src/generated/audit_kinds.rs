@@ -25,6 +25,9 @@ pub const AUZ_SYSTEM_READ_DENIED: u32 = 0x0001_0006;
 /// `auz.principal.created` (owner SEAM-14).
 pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
 
+/// `auz.s3_credential.created` (owner SEAM-14).
+pub const AUZ_S3_CREDENTIAL_CREATED: u32 = 0x0001_0008;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -451,6 +454,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_S3_CREDENTIAL_CREATED,
+        name: "auz.s3_credential.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzS3CredentialCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
