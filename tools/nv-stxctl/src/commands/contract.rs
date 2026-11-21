@@ -137,7 +137,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 14
+    // the route registry: 13
     allow(
         Registry,
         "system.kms.admin_requests.create",
