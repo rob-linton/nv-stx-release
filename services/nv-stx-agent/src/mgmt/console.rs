@@ -1,7 +1,9 @@
 //! `POST /v1/system/console-bindings` (SEAM-17 §3.17.2, SEAM-23 §3.4.1; MASTER_PLAN §9.4.19 task 1, slices 1 and 2a):
 //! the card reserves a pending console binding and its `console_pairing` claim, sends the console the SEAM-23 §3.4.2
 //! device-authorization create, seals the console's secrets into the claim, and answers `202` with what the operator
-//! needs to approve it (the user code, the verification URI, the console's identity and the card's fingerprint).
+//! needs to approve it (the user code, the verification URI, the console's identity, the card's fingerprint and the
+//! SHA-256 of the attempt's request nonce, `request_nonce_sha256`, which the approver passes as
+//! `expected_request_nonce_sha256`: SEAM-23 §3.4.3, nv-stx3's ruling of 21 November 2026).
 //!
 //! A register is two host-journal batches, each acknowledged only after its `fdatasync` (SEAM-19 INV-DEP-09; SEAM-17
 //! INV-MGT-07):
@@ -17,7 +19,8 @@
 //! the `Idempotency-Key` like a `202`. Everything after batch 1 runs as a spawned task that owns the register gate, so
 //! a request cancelled by the listener's deadline still finishes, remembers its answer and only then frees the gate.
 //! One nonce per attempt, no resume (ruling G7). Registers on one host run one at a time, so a duplicate key waits for
-//! the first and then replays it. The `202` never carries the device code.
+//! the first and then replays it. The `202` never carries the device code or the request nonce (a redeem secret), only
+//! the nonce's digest.
 //!
 //! Interim (nv-stx3's rulings R2 and R4 of 7 November 2026; seam rows in the docs PR):
 //! - `Idempotency-Key` is required and checked before the body is read. A `202` is recorded durably: batch 2 carries
@@ -120,6 +123,13 @@ use renew::RenewStore;
 
 /// The most remembered refusals (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
 pub(crate) const MAX_REPLAYS: usize = 1024;
+
+/// The `202`'s `request_nonce_sha256` (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026): the SHA-256 of the
+/// attempt's request nonce, lowercase hex, which the approver passes as `expected_request_nonce_sha256`. A digest only:
+/// the nonce itself is a redeem secret and never leaves the card except in the create.
+pub(crate) fn request_nonce_sha256(nonce: &[u8; 32]) -> String {
+    super::inventory::sha256_hex(nonce)
+}
 
 /// The register's operation name (route registry `system.console_bindings.create`), the idempotency binding's.
 const REGISTER_OPERATION: &str = "system.console_bindings.create";
@@ -1122,6 +1132,7 @@ impl ConsoleHost {
             console_identity: a.console_identity,
             console_role: a.console_role,
             fingerprint,
+            request_nonce_sha256: request_nonce_sha256(&req.request_nonce),
         })
         .map_err(|_| internal())?;
         self.persist_authorized(r, bytes, &accepted)

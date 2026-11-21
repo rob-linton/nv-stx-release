@@ -67,7 +67,9 @@ impl Source {
 pub(super) enum Reason {
     /// Served only to a service (a provider process), never an operator verb.
     ServiceOnly,
-    /// A reserved or planned row: the server answers 501 until its stage.
+    /// A reserved or planned row: the server answers 501 until its stage. No row uses it since slices 10 and 12 removed
+    /// the last ones; it stays as part of the plan's closed set.
+    #[allow(dead_code)]
     ReservedPlanned,
     /// Reachable only through the generic `api call` (a cluster-authority row with `--authority cluster`, S4.21, which
     /// retired the plan's `cluster_not_served`: no row is refused for its authority alone any more).
@@ -139,20 +141,13 @@ const fn dev(op: &'static str, slice: &'static str) -> Allow {
     )
 }
 
-use Reason::{ApiCallOnly, ReservedPlanned, ServiceOnly};
+use Reason::{ApiCallOnly, ServiceOnly};
 use Source::Registry;
 
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 28
-    allow(
-        Registry,
-        "system.plugin_packages.staged.delete",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins staged delete` comes with slice 9",
-    ),
+    // the route registry: 34
     allow(
         Registry,
         "system.plugin_installations.list",
@@ -162,125 +157,10 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.plugin_installations.update",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations set-state` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.get",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations show` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.delete",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations remove` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.plugin_installations.revoke",
-        ApiCallOnly,
-        Some("slice 9"),
-        "reachable through `api call` only; `plugins installations revoke` comes with slice 9",
-    ),
-    allow(
-        Registry,
-        "system.upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage M1): the node answers 501; `api call` reaches it; `upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.cancel",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades cancel` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "recovery.control_state.create",
-        ReservedPlanned,
-        Some("slice 12"),
-        "a reserved recovery row (stage D1) on agent.recovery.local; `recovery control-state create` comes with \
-         slice 12",
-    ),
-    allow(
-        Registry,
         "system.kms.admin_requests.create",
         ServiceOnly,
         None,
         "a chunk body served only to CP-023's provider process (KmsAdmin, OD-MGT-08); never an operator verb",
-    ),
-    allow(
-        Registry,
-        "namespaces.security_profile.update",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "namespaces.role_bindings.create",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "namespaces.role_bindings.revoke",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03), reachable
-    // through `api call --authority cluster` (#2591/#2764) until S2.19 slice 11 adds their verbs
-    allow(
-        Registry,
-        "system.membership.get",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "system.membership.members.declare",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "system.membership.members.drain",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
-    ),
-    allow(
-        Registry,
-        "system.membership.members.remove",
-        ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
     ),
     allow(
         Registry,
@@ -296,6 +176,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         ApiCallOnly,
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.14 added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.keys.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.14 added the route after \
          slice 1)",
     ),
     allow(
@@ -329,15 +225,25 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
-    // S4.2-C: the System super-admin grant, cluster authority only (421 on agent.mgmt), reachable through `api call
-    // --authority cluster` until S2.19 slice 11 adds its verb
+    // S3.6 slice 2: the tenant user's create, cluster authority only (421 on agent.mgmt), reachable through `api call
+    // --authority cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
     allow(
         Registry,
-        "system.role_bindings.create",
+        "tenants.users.create",
         ApiCallOnly,
-        Some("slice 11"),
+        Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
+         a later slice",
+    ),
+    // S3.6 slice 3: a tenant user's added S3 key, cluster authority only, reachable through `api call --authority
+    // cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
+    allow(
+        Registry,
+        "tenants.users.s3_credentials.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
     ),
     allow(
         Registry,
@@ -349,27 +255,33 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.ingress_groups.get",
+        "tenants.users.limits.get",
         ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
     ),
     allow(
         Registry,
-        "system.ingress_groups.frontend_config",
+        "tenants.users.limits.update",
         ApiCallOnly,
-        Some("slice 11"),
-        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
     ),
     allow(
         Registry,
-        "system.ingress_groups.update",
+        "system.time_policy.get",
         ApiCallOnly,
-        Some("slice 11"),
+        Some("a later slice"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
-         slice 11",
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "system.time_policy.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
     ),
     allow(
         Registry,
@@ -397,6 +309,37 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.backups.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.backups.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
+         An older release cannot read a bucket with this flag set; clear it before a rollback",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -421,6 +364,22 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.config.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         read, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
+         PATCH, #2711, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.get",
         ApiCallOnly,
         Some("a later slice"),
@@ -435,14 +394,32 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's tenant installation \
          create, #2394, landed after slice 1)",
     ),
-    // /dev/v1: 12
+    allow(
+        Registry,
+        "tenants.plugin_installations.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.plugin_installations.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
+         installation reads landed after slice 1)",
+    ),
+    // /dev/v1: 13
+    // Test-clock slice (c) of SEAM-06: the card's development test-clock script; its console verb is a later slice
+    dev("dev.sessions.cards.test_clock.get", "a later slice"),
+    dev("dev.sessions.cards.test_clock.set", "a later slice"),
     dev("dev.sessions.checkpoints.create", "slice 7"),
     dev("dev.sessions.checkpoints.list", "slice 7"),
     dev("dev.sessions.checkpoints.get", "slice 7"),
     dev("dev.sessions.checkpoints.restore", "slice 7"),
     dev("dev.sessions.checkpoints.export", "slice 7"),
     dev("dev.sessions.bundles.restore", "slice 7"),
-    dev("dev.sessions.bundles.export", "slice 7"),
     dev("dev.sessions.requests.explanation.get", "slice 7"),
     dev("dev.sessions.jobs.explanation.get", "slice 7"),
     dev("dev.sessions.traces.query", "slice 7"),

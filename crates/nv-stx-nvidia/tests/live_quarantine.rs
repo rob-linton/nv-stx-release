@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use nv_stx_nvidia::{
     Access, AdmittedArtifact, Completion, ContextConfig, Engine, EngineConfig, EngineKind,
-    NativeContext, NodeMode, Op, OwnedBuffer, OwnerTag, Region, RegistrableMemory, ShimLibrary,
-    SignatureState, build_flags,
+    NativeContext, NativeError, NodeMode, Op, OwnedBuffer, OwnerTag, Region, RegistrableMemory,
+    ShimLibrary, SignatureState, build_flags,
 };
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -60,6 +60,7 @@ fn live_withheld_quiesced_quarantines_memory() {
         lib,
         ContextConfig {
             development_mode: true,
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
             ..ContextConfig::default()
         },
     )
@@ -83,6 +84,7 @@ fn live_withheld_quiesced_quarantines_memory() {
     )
     .expect("b");
     let mut e = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine");
+    assert!(c.ready(), "a fresh context is ready");
     let t = e
         .submit(
             owner,
@@ -102,6 +104,23 @@ fn live_withheld_quiesced_quarantines_memory() {
     assert_eq!(e.in_flight(), 0);
     assert_eq!((a.pinned(), b.pinned()), (1, 1)); // still pinned: never released
     assert_eq!(c.quarantined_bytes(), 8192); // both regions' memory, held forever
+    // CT-FFI-10 (S0.9 task 5): no quiescence proof fail-stops the engine and closes readiness; no new work is
+    // accepted on it or on a fresh engine of the same context (fail closed until the process restarts).
+    assert!(!c.ready());
+    let op = || Op::DmaCopy {
+        src: a.range(64, 64).expect("r"),
+        dst: b.range(64, 64).expect("r"),
+    };
+    assert!(matches!(
+        e.submit(owner, 2, op()),
+        Err(NativeError::FailStopped)
+    ));
+    let mut e2 = Engine::open(&dev, EngineKind::Dma, EngineConfig::default()).expect("engine 2");
+    assert!(matches!(
+        e2.submit(owner, 3, op()),
+        Err(NativeError::FailStopped)
+    ));
+    drop(e2);
     let strong_before = Arc::strong_count(&mem_a);
     drop(a);
     drop(b);

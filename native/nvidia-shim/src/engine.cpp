@@ -138,6 +138,12 @@ void finish_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, nvst
     ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "completion dropped");
   } else if (c == fault::Action::WithholdQuiesced) {
     push_ready_locked(e, t, NVSTX_OK, 0, produced, 0, NVSTX_VC_SHIM);
+  } else if (c == fault::Action::VendorError) {
+    // S0.9 task 5 (CT-FFI-10): a vendor error completion for a task the device ran. No profile records
+    // fence_proof = "vendor-documented", so it carries no QUIESCED and no bytes (seam 0.3, S30).
+    // SEAM-10 INV-FFI-08: without quiescence proof the task's regions stay pinned (quarantine).
+    push_ready_locked(e, t, NVSTX_E_DEVICE_ERROR, 0, 0, -1, NVSTX_VC_DOCA);
+    ctx.log.push(kLogError, NVSTX_VC_DOCA, msg::kFenceUnproven, "injected vendor error without proof: pinned");
   } else if (c == fault::Action::Delay) {
     // Visible from the next poll: build it in `ready`, then move it to `delayed`.
     push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
@@ -648,7 +654,7 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
   uint32_t synthesized = 0;
   uint64_t quarantined = 0;
   // Task 2b-ii (plan E5): STOP, or a fail-stopped engine: a task still in the device after the drain has no proof of
-  // completion (fence_proof is qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
+  // completion (fence_proof unproven): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
   // the device later reports it, drain_device_locked no longer finds it and ignores the report; its references are
   // never released. SEAM-10 INV-FFI-09: nor is the Task itself (`fenced`), so no later task can take its address and
   // with it the late report. Reserved first: a bad_alloc here changes nothing.

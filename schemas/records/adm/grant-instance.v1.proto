@@ -1,0 +1,33 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.8.1 record body of a namespace's accepted grant (S4.19, WP-D3-19 task 3): SEAM-03 GrantInstance `0x62`
+// (namespace domain), keyed `(grant_kind:u8, grant_id:id128)`, `schema_id` 0x1506 (a pilot allocation in SEAM-21's
+// 0x15xx range), `schema_version` 1. The SEAM-03 §3.6.11 row and the key-layout `schemas` entry are owed in the daily
+// docs PR.
+//
+// The Rust mirror is `nv-stx-metadata::records::budget_grant::GrantInstance` (hand-written). The namespace authority
+// writes it when it accepts a grant (§3.8.2 step two, under a LimitsAdmin namespace-target scope), beside the namespace
+// UsageCounterShard 0x61 rows (scope_kind 0x03) it sizes from it: Σ allowance = amount.
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - grant_kind: 0x01 or 0x02 (an envelope is never installed in a namespace); grant_id 16 bytes, not all zero; both
+//   equal the key's.
+// - grant_generation >= 1, fence >= 1: the grant's values this instance holds.
+// - amounts: the BudgetGrant amount rules (budget-grant.v1.proto), never Disabled.
+// - state: 1 Active, 2 Shrinking, 3 Fenced, 4 Released.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+import "budget-grant.v1.proto";
+
+message GrantInstance {
+  uint32 grant_kind = 1;              // 0x01, 0x02
+  bytes grant_id = 2;                 // GrantId 0x00B1
+  uint64 grant_generation = 3;        // >= 1
+  uint64 fence = 4;                   // >= 1
+  repeated GrantAmount amounts = 5;   // dimension strictly ascending, never Disabled
+  uint32 state = 6;                   // 1 Active, 2 Shrinking, 3 Fenced, 4 Released
+  uint64 accepted_tso_ms = 7;
+}

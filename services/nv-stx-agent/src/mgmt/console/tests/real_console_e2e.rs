@@ -416,14 +416,28 @@ impl RealConsole {
         json(&body)
     }
 
-    /// The administrator approves `dz` for `fingerprint` with `actions` (§3.4.3).
-    fn approve(&self, token: &str, dz: &str, fingerprint: &str, actions: &[&str]) -> (u16, String) {
+    /// The administrator approves `dz` for `fingerprint` and `nonce_sha256` (the card's register answer's
+    /// `request_nonce_sha256`) with `actions` (§3.4.3).
+    fn approve(
+        &self,
+        token: &str,
+        dz: &str,
+        fingerprint: &str,
+        nonce_sha256: &str,
+        actions: &[&str],
+    ) -> (u16, String) {
         let body = serde_json::json!({
             "expected_fingerprint": fingerprint,
+            "expected_request_nonce_sha256": nonce_sha256,
             "delegated_actions": actions,
             "reason": "e2e",
         })
         .to_string();
+        self.approve_body(token, dz, &body)
+    }
+
+    /// `POST …/{dz}/approve` with `body` as given (a malformed one included).
+    fn approve_body(&self, token: &str, dz: &str, body: &str) -> (u16, String) {
         self.ask(format!(
             "POST /v1/system/device-authorizations/{dz}/approve HTTP/1.1\r\nhost: {NAME}:{}\r\n\
              authorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
@@ -551,7 +565,13 @@ fn activate_with(card: &RealCard, console: &RealConsole, last: u8, actions: &[&s
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), actions);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &card.fingerprint(last),
+        v["request_nonce_sha256"].as_str().unwrap(),
+        actions,
+    );
     assert_eq!(st, 200, "approve: {body}");
     wait_state(card, &binding_id, BindingState::Active, console);
     binding_id
@@ -733,8 +753,9 @@ fn register_against_the_real_console_answers_202_and_the_console_holds_the_same_
     );
     let v = json(&out);
     let o = v.as_object().unwrap();
-    assert_eq!(o.len(), 12, "{out}");
+    assert_eq!(o.len(), 13, "{out}");
     assert!(!o.contains_key("device_code"), "{out}");
+    assert!(o.contains_key("request_nonce_sha256"), "{out}");
     assert_eq!(
         (v["binding_generation"].as_str(), v["state"].as_str()),
         (Some("1"), Some("pending"))
@@ -1013,7 +1034,13 @@ fn register_then_admin_approves_then_the_card_activates() {
         BindingState::Pending
     );
 
-    let (st, body) = console.approve(&token, &dz, &fp, &["observe", "packages"]);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &fp,
+        v["request_nonce_sha256"].as_str().unwrap(),
+        &["observe", "packages"],
+    );
     assert_eq!(st, 200, "approve: {body}");
     wait_state(&card, &binding_id, BindingState::Active, &console);
     assert_eq!(
@@ -1147,6 +1174,184 @@ fn register_then_admin_denies_then_the_claim_fails() {
     assert_eq!(card.record_types().len(), n, "polling stopped");
 }
 
+/// The console's view of authorization `dz`: its `state`.
+fn authorization_state(console: &RealConsole, token: &str, dz: &str) -> String {
+    let (st, body) = console.ask(format!(
+        "GET /v1/system/device-authorizations/{dz} HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {token}\r\n\r\n",
+        console.port
+    ));
+    assert_eq!(st, 200, "authorization: {body}");
+    json(&body)["state"].as_str().unwrap().to_owned()
+}
+
+/// An approval body for `fingerprint` (delegating `observe`) with `nonce` as `expected_request_nonce_sha256`, or
+/// without that member.
+fn approval_text(fingerprint: &str, nonce: Option<&str>) -> String {
+    let mut v = serde_json::json!({
+        "expected_fingerprint": fingerprint,
+        "delegated_actions": ["observe"],
+        "reason": "e2e",
+    });
+    if let Some(n) = nonce {
+        v["expected_request_nonce_sha256"] = serde_json::json!(n);
+    }
+    v.to_string()
+}
+
+/// A well-formed digest that is no card's here: the SHA-256 of 32 zero bytes.
+fn foreign_digest() -> String {
+    crate::mgmt::inventory::sha256_hex(&[0u8; 32])
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026), ALLOW through the real card and the real console:
+/// the card's register `202` carries `request_nonce_sha256`, 64 lowercase hex characters; before it is used, two
+/// approvals with a foreign digest (the right fingerprint) are the console's `CON_FINGERPRINT_MISMATCH` and three
+/// malformed ones (no member, uppercase, 63 characters) its 400 `ERR_MALFORMED_MESSAGE`, the authorization stays
+/// pending and the card's binding pending through one of its polls. The approval with the digest the `202` printed then
+/// approves, and the card redeems and activates end to end: so the malformed bodies were not counted (a third counted
+/// mismatch would have expired it).
+#[test]
+fn apn_the_register_answers_digest_approves_and_the_card_activates() {
+    let console = RealConsole::start("apn-allow");
+    let d = tmp("real-apn-allow");
+    let card = real_card_timed(&d.0, 0x3a, E2E);
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let digest = v["request_nonce_sha256"].as_str().unwrap().to_owned();
+    assert!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{digest}"
+    );
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let fp = card.fingerprint(0x3a);
+    for _ in 0..2 {
+        let (st, body) =
+            console.approve_body(&token, &dz, &approval_text(&fp, Some(&foreign_digest())));
+        assert_eq!(st, 403, "{body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "CON_FINGERPRINT_MISMATCH",
+            "{body}"
+        );
+    }
+    for nonce in [
+        None,
+        Some(digest.to_ascii_uppercase()),
+        Some(digest[..63].to_owned()),
+    ] {
+        let (st, body) = console.approve_body(&token, &dz, &approval_text(&fp, nonce.as_deref()));
+        assert_eq!(st, 400, "{nonce:?}: {body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "ERR_MALFORMED_MESSAGE",
+            "{body}"
+        );
+    }
+    assert_eq!(authorization_state(&console, &token, &dz), "pending");
+    // the card polls once meanwhile (500 ms units) and stays pending
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Pending
+    );
+    let (st, body) = console.approve(&token, &dz, &fp, &digest, &["observe"]);
+    assert_eq!(st, 200, "approve: {body}");
+    assert_eq!(json(&body)["state"], "approved", "{body}");
+    wait_state(&card, &binding_id, BindingState::Active, &console);
+    let (st, body) = console.registered_device(&token, &node(0x3a));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["fingerprint"], fp.as_str(), "{body}");
+}
+
+/// SEAM-23 §3.4.3, EX-D0-05 (nv-stx3's ruling, 21 November 2026), DENY through the real card and the real console: an
+/// approval with the right fingerprint and a well-formed digest that is not the card's (another nonce's digest, then
+/// the hex of 32 bytes the card never sent) is `CON_FINGERPRINT_MISMATCH`, nothing is approved and the card journals
+/// nothing (its binding pending, its claim authorized); the third such mismatch expires the authorization, after which
+/// the right digest is `CON_AUTHORIZATION_EXPIRED` and the card's own redeem (a resumed poller) fails its claim
+/// `expired` and removes the binding, with no `0x8020`. The console registers no device.
+#[test]
+fn apn_a_wrong_nonce_digest_is_refused_and_the_third_expires_the_cards_request() {
+    let console = RealConsole::start("apn-deny");
+    let d = tmp("real-apn-deny");
+    let card = real_card(&d.0, 0x3b);
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let digest = v["request_nonce_sha256"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let fp = card.fingerprint(0x3b);
+    let n = card.record_types().len();
+    for wrong in [foreign_digest(), "07".repeat(32)] {
+        assert_ne!(wrong, digest);
+        let (st, body) = console.approve(&token, &dz, &fp, &wrong, &["observe"]);
+        assert_eq!(st, 403, "{body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "CON_FINGERPRINT_MISMATCH",
+            "{body}"
+        );
+        assert_eq!(authorization_state(&console, &token, &dz), "pending");
+    }
+    assert_eq!(card.record_types().len(), n, "the card journals nothing");
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Pending
+    );
+    assert_eq!(card.last_claim().state, ClaimState::Authorized);
+    // the third mismatch expires it; the right digest then finds it expired
+    let (st, body) = console.approve(&token, &dz, &fp, &foreign_digest(), &["observe"]);
+    assert_eq!(
+        (st, json(&body)["detail_code"].clone()),
+        (403, serde_json::json!("CON_FINGERPRINT_MISMATCH")),
+        "{body}"
+    );
+    assert_eq!(authorization_state(&console, &token, &dz), "expired");
+    let (st, body) = console.approve(&token, &dz, &fp, &digest, &["observe"]);
+    assert_eq!(
+        (st, json(&body)["detail_code"].clone()),
+        (410, serde_json::json!("CON_AUTHORIZATION_EXPIRED")),
+        "{body}"
+    );
+    // the card's own redeem: a resumed poller (100 ms units) gets the console's 410 and fails the claim
+    let dynj: Arc<Mutex<dyn Journal>> = card.journal.clone();
+    let resumed = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            WALL_MS + 60_000,
+            E2E,
+        )
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL),
+    );
+    resumed.resume();
+    wait_state(&card, &binding_id, BindingState::Removed, &console);
+    let claim = card.last_claim();
+    assert_eq!(
+        (claim.state, claim.cause),
+        (ClaimState::Failed, Some(ClaimCause::Expired))
+    );
+    assert!(!card.record_types().contains(&CONSUMED_RECORD_TYPE));
+    let (st, body) = console.registered_device(&token, &node(0x3b));
+    assert_eq!(st, 404, "an expired request registers no device: {body}");
+}
+
 /// Slice 3b e2e 3, resume across a restart: the first agent (its poller waits hours) registers and the administrator
 /// approves; the console restarts (its device-management CA is re-issued, same key, new serial); a restarted agent
 /// (a later wall clock) resumes the authorized claim and activates it once, at a poll seq above its own clock, so the
@@ -1167,7 +1372,13 @@ fn resume_after_restart_activates_once() {
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(0x36), &["observe"]);
+    let (st, body) = console.approve(
+        &token,
+        &dz,
+        &card.fingerprint(0x36),
+        v["request_nonce_sha256"].as_str().unwrap(),
+        &["observe"],
+    );
     assert_eq!(st, 200, "approve: {body}");
     console.restart();
     assert_eq!(
@@ -1718,11 +1929,16 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
                 "dev.bundles.capture",
                 "dev.capabilities.get",
                 "dev.dumps.capture",
+                "dev.dumps.fetch",
                 "dev.dumps.list",
                 "dev.faults.arm",
                 "dev.faults.disarm",
                 "dev.processes.list",
+                "dev.profiles.start",
                 "dev.state.snapshot",
+                // test-clock slice (c) of SEAM-06
+                "dev.test_clock.get",
+                "dev.test_clock.set",
                 "dev.workspace.reseed",
                 "dev.workspace.reset"
             ],
@@ -2060,11 +2276,12 @@ fn a_fault_create_is_relayed_to_the_real_card_which_arms_or_refuses_it() {
 }
 
 /// S2.13 condition (5) DENY, both ends real, on every build: once the card leaves development mode (a local disable,
-/// the only way its mode changes), the console still holds the session's pinned epoch and relays the arm; the card
-/// refuses it (`CON_MODE_EPOCH_STALE`, 409), the console answers that code unchanged and records the fault `refused`
-/// with it, and the card's registry holds nothing.
+/// the only way its mode changes) its channel reconnects with a HELLO out of `Development` (S2.4, EX-D1-02), the
+/// console fences the session (`invalidated`), and a fault create on it is refused at the console (the concealed 404):
+/// no fault is recorded and the card's registry holds nothing. The card's own refusal of a stale-epoch arm
+/// (`CON_MODE_EPOCH_STALE`, §3.12 check 8) is the delegation tests' (`dev.faults.arm` out of `Development`).
 #[test]
-fn a_fault_create_on_a_card_out_of_development_is_refused_by_the_card_and_relayed_unchanged() {
+fn a_fault_create_on_a_card_out_of_development_is_refused_and_nothing_is_armed() {
     use crate::devmode::tests::{ROOT, dev_card, request};
     let console = RealConsole::start("chan-devfault-mode");
     let d = tmp("real-chan-devfault-mode");
@@ -2072,27 +2289,170 @@ fn a_fault_create_on_a_card_out_of_development_is_refused_by_the_card_and_relaye
     dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
     let (_card, ds) = faults_session(&console, &d.0, 0x3f, &dc);
     dc.dev.disable(ROOT, "s2.13 e2e").unwrap();
+    wait_within("the session invalidated", &console, MODE_FENCE_WAIT, || {
+        dev_session(&console, &ds)["state"] == "invalidated"
+    });
     let faults = format!("/dev/v1/sessions/{ds}/faults");
     let (st, body) = console_send(&console, "POST", &faults, &journal_fault(0x3f));
+    assert_eq!(st, 404, "{body}; console log: {}", console.log());
+    let (st, body) = console_send(&console, "GET", &faults, "");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["items"], serde_json::json!([]), "{body}");
+    assert_eq!(
+        dc.dev.faults().len(tokio::time::Instant::now()),
+        0,
+        "nothing armed on the card"
+    );
+}
+
+/// How long a local enable or disable may take to reach the real console as a fence (S2.4): the card closes its
+/// session at once and redials without backoff; 10 s is the bound, the e2e reconnect takes milliseconds.
+const MODE_FENCE_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits up to `limit` for `cond`, polling every 50 ms.
+fn wait_within(what: &str, console: &RealConsole, limit: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !cond() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not reached in {limit:?}; console log: {}",
+            console.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}` of the real console, 200 asserted.
+fn dev_session(console: &RealConsole, ds: &str) -> serde_json::Value {
+    let (st, body) = console_send(console, "GET", &format!("/dev/v1/sessions/{ds}"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    json(&body)
+}
+
+/// S2.4 (WP-D1-04, EX-D1-02 "epoch change invalidates session"), both ends real (the console process, role `pdk`, and
+/// the card's `nvcc/1` channel). The card is in `Development` at 2 with a started session pinned at 2.
+/// - DENY: a local `development disable` (epoch 3, `ProductionIneligible`) closes the card's channel session, which
+///   reconnects at once with a fresh HELLO; within 10 s the console reads the started session `invalidated`, and a new
+///   session is created but its start is refused, 409 `CON_MODE_EPOCH_STALE`, and stays `created`.
+/// - ALLOW: a local `development enable` (epoch 4) reaches the console the same way; the new session's start answers
+///   200 pinned at 4, and the card's state read over it is accepted by the card's own checks (`development` at 4).
+///   The disabled session stays `invalidated`, and a read over it is the concealed 404.
+/// - No reconnect storm: by the console's own log, each transition opened exactly one new channel session (the
+///   disable's two durable batches coalesce into one).
+#[test]
+fn a_local_disable_invalidates_the_started_session_and_an_enable_lets_a_new_one_start() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devepoch");
+    let d = tmp("real-chan-devepoch");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    assert_eq!(dc.dev.state().epoch.get(), 2);
+    let (_card, ds) = faults_session(&console, &d.0, 0x3d, &dc);
+    let nd = node(0x3d).to_text();
+    let pins =
+        |epoch: u64| serde_json::json!([{"node_id": nd, "development_epoch": epoch.to_string()}]);
+    let v = dev_session(&console, &ds);
+    assert_eq!(
+        (&v["state"], &v["development_epochs"]),
+        (&serde_json::json!("active"), &pins(2))
+    );
+    // the reconnect storm guard's oracle: the sessions the console itself opened for this card (its log)
+    let opens = || {
+        console
+            .log()
+            .matches("\"msg\":\"nvcc/1 session open\"")
+            .count()
+    };
+    let n0 = opens();
+    assert!(n0 >= 1, "console log: {}", console.log());
+
+    // DENY: the disable reaches the console as a fence; nobody reconnects by hand
+    dc.dev.disable(ROOT, "s2.4 e2e").unwrap();
+    assert_eq!(dc.dev.state().epoch.get(), 3);
+    wait_within(
+        "the started session invalidated",
+        &console,
+        MODE_FENCE_WAIT,
+        || dev_session(&console, &ds)["state"] == "invalidated",
+    );
+    let create = serde_json::json!({
+        "cards": [nd],
+        "workspace": "ws-e2e-epoch",
+        "permitted_operations": ["faults"],
+    })
+    .to_string();
+    let (st, body) = console_send(&console, "POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds2 = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let start = format!("/dev/v1/sessions/{ds2}/start");
+    let (st, body) = console_send(&console, "POST", &start, "");
     assert_eq!(
         (st, json(&body)["detail_code"].as_str()),
         (409, Some("CON_MODE_EPOCH_STALE")),
         "{body}; console log: {}",
         console.log()
     );
-    let (st, body) = console_send(&console, "GET", &format!("{faults}/1"), "");
-    assert_eq!(st, 200, "{body}");
+    assert_eq!(dev_session(&console, &ds2)["state"], "created");
+    wait_within(
+        "the console logged the new session",
+        &console,
+        MODE_FENCE_WAIT,
+        || opens() > n0,
+    );
+    assert_eq!(
+        opens(),
+        n0 + 1,
+        "one reconnect for the disable's two batches"
+    );
+
+    // ALLOW: the enable reaches the console the same way; until its HELLO lands the start is refused as above (or the
+    // channel is between sessions), never anything else
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    assert_eq!(dc.dev.state().epoch.get(), 4);
+    let mut started = None;
+    wait_within("the new session started", &console, MODE_FENCE_WAIT, || {
+        let (st, body) = console_send(&console, "POST", &start, "");
+        let code = json(&body)["detail_code"].as_str().map(str::to_owned);
+        match (st, code.as_deref()) {
+            (200, _) => {
+                started = Some(json(&body));
+                true
+            }
+            (409, Some("CON_MODE_EPOCH_STALE")) | (_, Some("CON_CHANNEL_DISCONNECTED")) => false,
+            _ => panic!(
+                "start answered {st}: {body}; console log: {}",
+                console.log()
+            ),
+        }
+    });
+    let started = started.unwrap();
+    assert_eq!(
+        (&started["state"], &started["development_epochs"]),
+        (&serde_json::json!("active"), &pins(4)),
+        "{started}"
+    );
+    let (st, body) = console_send(
+        &console,
+        "GET",
+        &format!("/dev/v1/sessions/{ds2}/cards/{nd}/state"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
     let v = json(&body);
     assert_eq!(
-        (v["state"].as_str(), v["detail_code"].as_str()),
-        (Some("refused"), Some("CON_MODE_EPOCH_STALE")),
+        (v["mode"].as_str(), v["development_epoch"].as_str()),
+        (Some("development"), Some("4")),
         "{body}"
     );
-    assert_eq!(
-        dc.dev.faults().len(tokio::time::Instant::now()),
-        0,
-        "nothing armed on the card"
+    assert_eq!(dev_session(&console, &ds)["state"], "invalidated");
+    let (st, body) = console_send(
+        &console,
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/state"),
+        "",
     );
+    assert_eq!(st, 404, "{body}");
+    assert_eq!(opens(), n0 + 2, "one reconnect for the enable");
 }
 
 /// WP-D1-04 task 3, both ways over the real channel: the card's HELLO key 20.2 is its data stack as sampled before the

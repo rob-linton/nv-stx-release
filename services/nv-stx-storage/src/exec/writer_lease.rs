@@ -43,6 +43,9 @@
 //!   counts (`FinalCounts`: late_published, superseded, dropped, held_unresolved) in its own transaction, and the start's
 //!   second pass then publishes the held acks ([`WriterLease::acquired`] says when). A rejoin with no FINAL to write
 //!   (no PROVISIONAL of its release, or a FINAL already) writes nothing and keeps the stop for good.
+//! - **Unblock** (q163 = B, `super::membership::unblock_pass`): the same renewed pass of an Active process also
+//!   observes the Fenced members that still list pending buckets, and expires the list of one silent for
+//!   `membership.unblock_after_ms` (default 24 h), with its one audit record and one WARN.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -205,6 +208,10 @@ pub(crate) struct WriterLease {
     release_watch: super::membership::ReleaseWatch,
     /// S6.23 M6a: releases this process committed (each one PROVISIONAL loss report).
     releases: AtomicU64,
+    /// q163 = B: the Fenced, still-listing members as this process's unblock observer last saw them.
+    unblock_watch: super::membership::ReleaseWatch,
+    /// q163 = B: pending bucket lists this process expired (each one LIST_EXPIRED record and one WARN).
+    unblocks: AtomicU64,
     /// S6.23 M6a: this process's start replay left no pending ack, so a fenced row may be re-acquired (the rejoin).
     rejoin: AtomicBool,
     /// S6.23 (XO design B): its start replay's counts, the FINAL record's.
@@ -225,6 +232,9 @@ pub(crate) struct WriterLease {
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
+    /// q163 = B: the last unblock report this process emitted (tests).
+    #[cfg(test)]
+    last_unblock: Mutex<Option<super::membership::UnblockReport>>,
 }
 
 impl core::fmt::Debug for WriterLease {
@@ -292,6 +302,8 @@ impl WriterLease {
             protocol_refused: AtomicBool::new(false),
             release_watch: super::membership::ReleaseWatch::default(),
             releases: AtomicU64::new(0),
+            unblock_watch: super::membership::ReleaseWatch::default(),
+            unblocks: AtomicU64::new(0),
             rejoin: AtomicBool::new(false),
             rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
@@ -300,6 +312,8 @@ impl WriterLease {
             membership_revision: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
+            #[cfg(test)]
+            last_unblock: Mutex::new(None),
         }
     }
 
@@ -479,6 +493,36 @@ impl WriterLease {
         )
     }
 
+    /// q163 = B: the unblock observer's memory (the Fenced members that still list, `super::membership::unblock_pass`).
+    pub(crate) fn unblock_watch(&self) -> &super::membership::ReleaseWatch {
+        &self.unblock_watch
+    }
+
+    /// q163 = B: a pending bucket list this process expired (its CAS committed): its one WARN is emitted and counted.
+    pub(crate) fn note_unblock(&self, report: super::membership::UnblockReport) {
+        self.unblocks.fetch_add(1, Ordering::Relaxed);
+        report.emit();
+        #[cfg(test)]
+        {
+            *self
+                .last_unblock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(report);
+        }
+    }
+
+    /// q163 = B: the lists this process expired, and the last one's report.
+    #[cfg(test)]
+    pub(crate) fn unblocks(&self) -> (u64, Option<super::membership::UnblockReport>) {
+        (
+            self.unblocks.load(Ordering::Relaxed),
+            self.last_unblock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
     /// S6.23 M6a: this process's start replay left no pending ack: if its row was fenced by a release, its acquire
     /// rejoins at a new generation instead of stopping for good (set before its first acquire).
     /// S6.23 (XO design B): `counts` is what that replay found, the FINAL record's four counts.
@@ -584,6 +628,11 @@ impl WriterLease {
     /// The node this lease is held for.
     pub(crate) fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// S6.23 MAJOR-B: this process's instance ID (its lease row's `instance`; the HeldKeyMarker writer).
+    pub(crate) fn instance(&self) -> [u8; 16] {
+        self.instance
     }
 
     /// Whether this process may ack a one-sync write now: always when not `required`; otherwise only while its own
@@ -871,6 +920,10 @@ pub(crate) fn renew_and_join(
                     && stored.0.protocol_floor <= super::membership::MEMBERSHIP_PROTOCOL
                 {
                     super::membership::release_pass(lease, j, stored);
+                    // q163 = B: an Active one also expires the list of a Fenced member absent past unblock_after_ms
+                    if lease.active() {
+                        super::membership::unblock_pass(lease, j, stored);
+                    }
                 }
                 // S6.23 M9-2b: this process's own Draining, Drained or Removed entry
                 if let Some(stored) = &rec {

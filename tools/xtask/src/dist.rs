@@ -83,8 +83,25 @@ pub fn shipped_graph_findings(package: &str, example: bool, nodes: &[Node]) -> V
         .collect()
 }
 
-/// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
+/// The one artifact whose graph may resolve `nv-stx-extension/local-launch` (SEAM-16 §3.21).
+const LOCAL_LAUNCH_ARTIFACT: &str = "nv-stx-plugin";
+
+/// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph of a binary dist.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
+    audit_built_graph(pkg, class, false, nodes, layers, f);
+}
+
+/// [`audit_graph`] for one dist build: `example` is a `--example` build, whose record says
+/// `artifact_kind = "example"` (INV-WS-50, never packed). An example may resolve `nv-stx-extension/local-launch`
+/// (`gate_overhead`'s required feature, the tier-U M4 harness); a binary of the same graph is still refused.
+pub fn audit_built_graph(
+    pkg: &str,
+    class: &str,
+    example: bool,
+    nodes: &[Node],
+    layers: &Layers,
+    f: &mut Findings,
+) {
     // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
     let sealed = layers.dev_only_grants();
     for n in nodes {
@@ -103,6 +120,21 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
                 ));
             }
         }
+    }
+    // S4.23 task 5 L4 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 5): cargo's own resolved graph, an oracle
+    // independent of check-layers' manifest closure, never holds the unsandboxed local-development launch in an
+    // artifact; nv-stx-plugin (`dev --invoke`, its own [artifacts] row) is exempt by package name, and an example
+    // build is no artifact (its `artifact_kind = "example"` record is refused by package-core and package-console)
+    if pkg != LOCAL_LAUNCH_ARTIFACT
+        && !example
+        && nodes
+            .iter()
+            .any(|n| n.name == "nv-stx-extension" && n.features.iter().any(|x| x == "local-launch"))
+    {
+        f.err(format!(
+            "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of {pkg}; only \
+             {LOCAL_LAUNCH_ARTIFACT} may ship the local-development launch"
+        ));
     }
     if pkg == "nv-stxctl"
         && class == "card"
@@ -1067,7 +1099,14 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
     fn graph(&mut self, nodes: &[Node]) -> Result<Vec<(String, bool)>> {
         let o = self.o;
         let mut audit = Findings::default();
-        audit_graph(&o.package, self.class, nodes, &self.layers, &mut audit);
+        audit_built_graph(
+            &o.package,
+            self.class,
+            o.example.is_some(),
+            nodes,
+            &self.layers,
+            &mut audit,
+        );
         audit_release_failpoints(&o.profile, nodes, &mut audit);
         // SEAM-01 INV-WS-09: the built graph itself, so features the caller adds are covered too (0.21). A binary
         // only: an example is never packaged (INV-WS-50) and its `normal,dev` graph may hold test-only unsafe crates.
@@ -2292,6 +2331,92 @@ mod tests {
         assert!(forbidden_feature(BENCH));
         let f = audit(&["generic", "bed-config-source", "bed-file-identity"]);
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// S4.23 task 5 L4 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 5): a cargo-resolved
+    /// `nv-stx-extension/local-launch` is refused in every artifact graph but nv-stx-plugin's, whatever check-layers'
+    /// manifest closure said.
+    #[test]
+    fn s423_l4_dist_refuses_a_resolved_local_launch_outside_the_plugin_tool() {
+        let audit = |pkg: &str, ext: &[&str]| {
+            let mut f = Findings::default();
+            let nodes = [n(pkg, &["default"]), n("nv-stx-extension", ext)];
+            audit_graph(pkg, "card", &nodes, &layers(), &mut f);
+            f
+        };
+        // DENY: storage and the lb resolving it, beside the unit launcher or not
+        for (pkg, ext) in [
+            (
+                "nv-stx-storage",
+                &[
+                    "full",
+                    "gate",
+                    "systemd-units",
+                    "webhook-egress",
+                    "local-launch",
+                ][..],
+            ),
+            ("nv-stx-lb", &["gate", "local-launch"][..]),
+        ] {
+            let f = audit(pkg, ext);
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of {pkg}"
+                )),
+                "{pkg}: {f:?}"
+            );
+        }
+        // PRESERVE: storage's shipped set (units and egress, no local launch), and nv-stx-plugin's own graph
+        let f = audit(
+            "nv-stx-storage",
+            &[
+                "full",
+                "gate",
+                "systemd-units",
+                "webhook-egress",
+                "cabi-prototype",
+            ],
+        );
+        assert!(f.ok(), "{f:?}");
+        let f = audit("nv-stx-plugin", &["local-launch", "webhook-egress"]);
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// The tier-U M4 harness (`--example gate_overhead`, `required-features = ["local-launch"]`; WP-M0-15 task 4) is
+    /// built by `offcard_build.py dist --example`, recorded `artifact_kind = "example"` and never packed (INV-WS-50:
+    /// package-core and package-console refuse that record). ALLOW: that example graph passes the local-launch check.
+    /// DENY: the same graph built as a binary is refused with the SEAM-16 §3.21 message.
+    #[test]
+    fn local_launch_allowed_in_an_example_build_refused_in_a_binary_of_the_same_graph() {
+        let nodes = [
+            n("nv-stx-extension", &["default", "local-launch"]),
+            n("nv-stx-provider-sdk", &["default"]),
+        ];
+        let built = |example: bool| {
+            let mut f = Findings::default();
+            audit_built_graph(
+                "nv-stx-extension",
+                "card",
+                example,
+                &nodes,
+                &layers(),
+                &mut f,
+            );
+            f
+        };
+        let f = built(true);
+        assert!(f.ok(), "ALLOW --example gate_overhead: {f:?}");
+        let f = built(false);
+        assert!(
+            f.has(
+                "SEAM-16 §3.21: nv-stx-extension/local-launch is resolved in the artifact graph of nv-stx-extension"
+            ),
+            "DENY the same graph as a binary: {f:?}"
+        );
+        // and `audit_graph`, every other caller's binary audit, still refuses it
+        let mut f = Findings::default();
+        audit_graph("nv-stx-extension", "card", &nodes, &layers(), &mut f);
+        assert!(!f.ok(), "{f:?}");
     }
 
     /// Option (A) left the bench flag (XO, 9 November 2026): storage's data path (`bed-config-source`, the bed build

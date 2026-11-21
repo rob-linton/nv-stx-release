@@ -16,8 +16,13 @@
 //!   namespace path); otherwise SEAM-14's [`system_permission`] (assurance 1, no reason; `rbac::effective_permission`
 //!   and `evaluate_permits` unchanged) over the subject's own `Active` System-scope bindings, the Active filtering done
 //!   here, not in the store (nv-stx5's item (e)); a Revoked row, another principal's, a group's (membership is not
-//!   read) and a non-System row grant nothing. The system-home root ([`SessionResolveDeps::system_root`]) holds an
-//!   implicit `system.infrastructure-admin` (`Grounds::ImplicitSystemRoot`). Time-limited bindings count as on the
+//!   read) and a non-System row grant nothing. The system-home root ([`SessionResolveDeps::system_root`]) holds only
+//!   its closed implicit set, the single-use first grant `mgmt:system.role_bindings.create`
+//!   (`rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, `Grounds::ImplicitSystemRoot`; S4.2-D, nv-stx7's SEAM-14 ruling of 18
+//!   November 2026, superseding OD-AUZ-30 part I's implicit `system.infrastructure-admin`): every other System action,
+//!   the ingress-group reads included, needs an explicit binding. That one action is decided only inside the grant's
+//!   write ([`decide_timed`] with the root named), whose own transaction opens it while the first-grant marker is
+//!   absent; `internal.auz.evaluate` names no root, so the root's evaluate stands on its bindings alone. Time-limited bindings count as on the
 //!   namespace path: only on qualified time, at both ends of the reading.
 //! - **Generation token (STALE, nv-stx5).** No System policy stripe exists, so an `ALLOW` carries the read's snapshot TSO
 //!   and CP-019's facts digest (the `(binding_id, record_revision)` of every System `0x06` row read and the subject's
@@ -28,7 +33,9 @@
 
 use nv_stx_auth::authz_evaluate::{SystemAnswer, SystemEvaluateRequest, Unavailable};
 use nv_stx_auth::cluster_session::wire;
-use nv_stx_auth::rbac::{Condition, HeldBinding, Permission, ResourceScope, system_permission};
+use nv_stx_auth::rbac::{
+    Condition, Grounds, HeldBinding, Permission, ResourceScope, system_permission,
+};
 use nv_stx_cp_019_tikv_metadata::system_authz::{SystemAuthzFacts, read_system_authz};
 use nv_stx_errors::{ErrorCode, md};
 use nv_stx_kernel::authority::DispatchOriginRef;
@@ -141,7 +148,11 @@ pub(crate) fn decide<D: SessionResolveDeps>(
             return unavailable(e.code());
         }
     };
-    decide_on(rq, &facts, now.as_ref(), deps.system_root())
+    // SEAM-14 INV-AUZ-17: (S4.2-D; the XO's least-privilege ruling, nv-stx7's of 18 November 2026) the evaluate never
+    // applies the system root's implicit set: its one member, the single-use first grant, is decided only inside the
+    // grant's own write, which reads the first-grant marker; this read cannot, so the root here holds only what its
+    // explicit bindings give it
+    decide_on(rq, &facts, now.as_ref(), None)
 }
 
 /// The decision on what was read (module docs, "Decision"); pure. A time-limited binding that only qualified time could
@@ -202,31 +213,31 @@ pub(crate) fn decide_timed(
         .collect();
     let (timeless, timed): (Vec<HeldBinding>, Vec<HeldBinding>) =
         held.into_iter().partition(|h| !time_limited(h));
-    // SEAM-14 OD-AUZ-30: (nv-stx7's part I interim) the root as an authority record names it, never by name or login
+    // SEAM-14 INV-AUZ-17: the root as an authority record names it, never by name or login; (S4.2-D) it holds only the
+    // closed implicit set `system_permission` applies
     let root = system_root == Some(rq.principal);
-    let allows = |bindings: &[HeldBinding], at_ns: u64| {
-        matches!(
-            system_permission(
-                rq.principal,
-                PrincipalHome::System,
-                root,
-                &rq.action,
-                bindings,
-                at_ns
-            ),
-            Permission::Allow(_)
-        )
+    // (S4.19 T1 slice 5) the grounds of an allow: the granting binding is echoed (field 10) for the system read's audit
+    let allows = |bindings: &[HeldBinding], at_ns: u64| match system_permission(
+        rq.principal,
+        PrincipalHome::System,
+        root,
+        &rq.action,
+        bindings,
+        at_ns,
+    ) {
+        Permission::Allow(g) => Some(g),
+        _ => None,
     };
     // SEAM-14 OD-AUZ-05: a timeless grant (or the root's implicit one) needs no clock
-    let granted = if allows(&timeless, 0) {
-        true
+    let granted = if let Some(g) = allows(&timeless, 0) {
+        Some(g)
     } else if timed.is_empty() {
-        false
+        None
     } else if let Some(t) = now {
-        // a time-limited grant counts only at both ends of the qualified reading
+        // a time-limited grant counts only at both ends of the qualified reading (the lower end's grounds are named)
         let all: Vec<HeldBinding> = timeless.iter().chain(&timed).cloned().collect();
         allows(&all, t.lower_ms.saturating_mul(1_000_000))
-            && allows(&all, t.upper_ms.saturating_mul(1_000_000))
+            .filter(|_| allows(&all, t.upper_ms.saturating_mul(1_000_000)).is_some())
     } else {
         tracing::debug!(
             outcome = "unavailable",
@@ -236,14 +247,19 @@ pub(crate) fn decide_timed(
         // SEAM-14 OD-AUZ-05: never decided on the local clock, and never a deny
         return Err(TimeUntrusted);
     };
-    if granted {
-        tracing::debug!(outcome = "allow", "SCC evaluate (system)");
-        Ok(SystemAnswer::Allow {
-            snapshot_ts: facts.snapshot_ts,
-            facts_digest: facts.digest,
-        })
-    } else {
-        Ok(concealed(Reason::NoGrant))
+    match granted {
+        Some(g) => {
+            tracing::debug!(outcome = "allow", "SCC evaluate (system)");
+            Ok(SystemAnswer::Allow {
+                snapshot_ts: facts.snapshot_ts,
+                facts_digest: facts.digest,
+                binding: match g {
+                    Grounds::Binding(b) => Some(*b.as_bytes()),
+                    _ => None,
+                },
+            })
+        }
+        None => Ok(concealed(Reason::NoGrant)),
     }
 }
 

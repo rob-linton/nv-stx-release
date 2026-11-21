@@ -1541,7 +1541,7 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
 
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
 /// `body` verbatim.
-fn binding_request(body: &str) -> DispatchRequest {
+pub(super) fn binding_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();
     r.operation = plugin_binding::OP_BINDING_CREATE.into();
     r.target_chain.push(ScopeRef {
@@ -1553,7 +1553,7 @@ fn binding_request(body: &str) -> DispatchRequest {
     r
 }
 
-fn binding_body(subs: &str) -> String {
+pub(super) fn binding_body(subs: &str) -> String {
     let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
         .unwrap()
         .to_text();
@@ -1592,6 +1592,17 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     );
     let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
     assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
+    assert_eq!(i.output, None);
+    // (S3.5 (b)) an output grant is carried as the 16 bytes its 32 hex digits name, read later by CP-019
+    let with = binding_body(subs).replace(
+        r#""subscriptions""#,
+        &format!(
+            r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+            "6d".repeat(16)
+        ),
+    );
+    let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
+    assert_eq!(i.output.map(|g| *g.as_bytes()), Some([0x6d; 16]));
 }
 
 /// S3.3: the create's 201 body says whether the binding is Active or Pending, as `effective_state` in lowercase, beside
@@ -1659,6 +1670,36 @@ fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
         binding_body("[]"),
         format!(
             r#"{{"installation_id":"{install}","release_digest":"sha256:AB","subscriptions":[{{"hook":"put.admit","mode":"sync","deadline_ms":5}}]}}"#
+        ),
+        // (S3.5 (b)) an output grant that is not 32 lower-case hex digits, all zero, missing, or with the unbuilt prefix
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6D".repeat(16)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "6d".repeat(15)
+            ),
+        ),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}"}},"subscriptions""#,
+                "00".repeat(16)
+            ),
+        ),
+        ok.replace(r#""subscriptions""#, r#""output":{},"subscriptions""#),
+        ok.replace(
+            r#""subscriptions""#,
+            &format!(
+                r#""output":{{"destination_grant":"{}","prefix":"out/"}},"subscriptions""#,
+                "6d".repeat(16)
+            ),
         ),
     ];
     for (i, body) in bad.iter().enumerate() {
@@ -1760,6 +1801,227 @@ fn s27_a_malformed_installation_create_is_refused_before_any_grant() {
             nv_stx_errors::mgt::MGT_FIELD_INVALID,
             "case {i}: {body}"
         );
+    }
+}
+
+/// S3.6 task 1: an installation read as CP-023 forwards it: `[tenant]`, field 4 and 14, no key, body or If-Match;
+/// the get's one path parameter when `id` is given.
+fn installation_read(op: &str, id: Option<&str>) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = op.into();
+    r.target_chain.truncate(1);
+    r.if_match = None;
+    r.idempotency = None;
+    r.body = Vec::new();
+    r.path_params = id
+        .map(|v| nv_stx_mgmt_api::dispatch::PathParam {
+            name: "installation_id".into(),
+            value: v.into(),
+        })
+        .into_iter()
+        .collect();
+    r
+}
+
+/// S3.6 task 1, ALLOW: both reads are on CP-023's allowlist (never the host's); a get naming a canonical installation
+/// ID and a bare list are admitted for the chain's tenant and the dispatch's principal at its generation.
+#[test]
+fn s36_installation_reads_are_admitted_for_cp_023() {
+    for op in [
+        tenant_installation::OP_INSTALLATION_GET,
+        tenant_installation::OP_INSTALLATION_LIST,
+    ] {
+        assert!(allowed(
+            &Origin::Provider {
+                code: HOST_METHOD_METADATA_DISPATCH,
+                provider: "cp-023".into(),
+                release_digest: [0xc2; 32],
+            },
+            op
+        ));
+        assert!(!allowed(&Origin::Host, op));
+    }
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let i = tenant_installation::read_input(
+        &installation_read(
+            tenant_installation::OP_INSTALLATION_GET,
+            Some(&install.to_text()),
+        ),
+        true,
+    )
+    .unwrap();
+    assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+    assert_eq!(i.install, Some(install));
+    assert_eq!(i.principal_state_generation, PSG);
+    let l = tenant_installation::read_input(
+        &installation_read(tenant_installation::OP_INSTALLATION_LIST, None),
+        false,
+    )
+    .unwrap();
+    assert_eq!(l.install, None);
+}
+
+/// S3.6 task 1, DENY (nv-stx6's tenancy condition): a malformed installation ID (not an ID, another kind's text, the
+/// right ID in upper case) is the concealed not-found, the code an unknown or another tenant's installation gets, and
+/// its rendered answer is byte for byte that one's; a list with a path parameter, a get without one, a body, a query,
+/// an If-Match, no field 4 and field 14 of 0 are malformed.
+#[test]
+fn s36_a_malformed_installation_id_is_the_concealed_not_found() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let get = |v: &str| {
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, Some(v)),
+            true,
+        )
+    };
+    for bad in [
+        "in_zzzz".to_owned(),
+        "not-an-id".to_owned(),
+        nv_stx_types::id::TenantId::from_bytes([0x42; 16])
+            .unwrap()
+            .to_text(),
+        install.to_text().to_uppercase(),
+    ] {
+        assert_eq!(
+            get(&bad).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{bad}"
+        );
+    }
+    let concealed = |code| {
+        let r = plugin_binding::refuse(code, &RID);
+        (r.status, r.body)
+    };
+    assert_eq!(
+        concealed(get("in_zzzz").unwrap_err()),
+        concealed(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    let malformed = [
+        installation_read(
+            tenant_installation::OP_INSTALLATION_LIST,
+            Some(&install.to_text()),
+        ),
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.body = b"{}".to_vec();
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.query = vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "page_size".into(),
+                value: "1".into(),
+            }];
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.if_match = Some(1);
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal = None;
+            r
+        },
+        {
+            let mut r = installation_read(tenant_installation::OP_INSTALLATION_LIST, None);
+            r.principal_state_generation = 0;
+            r
+        },
+    ];
+    for (i, r) in malformed.iter().enumerate() {
+        assert_eq!(
+            tenant_installation::read_input(r, false).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE,
+            "case {i}"
+        );
+    }
+    assert_eq!(
+        tenant_installation::read_input(
+            &installation_read(tenant_installation::OP_INSTALLATION_GET, None),
+            true
+        )
+        .unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+}
+
+fn stored_installation() -> nv_stx_metadata::records::tenant_installation::TenantInstallation {
+    nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation: 3,
+        release_digest: vec![0xab; 32],
+        schema_digest: vec![0; 32],
+        // put.admit (1), object.committed (8): stored in code order
+        allowed_hooks: vec![1, 8],
+        desired_state: 1,
+        effective_state: 1,
+        revocation_floor: 12,
+    }
+}
+
+/// S3.6 task 1, ALLOW (nv-stx6's conditions (a)-(e)): the view carries the create's two fields, the digests in the
+/// create's `sha256:` form (a configless release's all-zero schema digest absent, a configured one present), the hook
+/// names in stored code order, the state names, the floor as a decimal string, `automatic_bucket_activation: false`,
+/// and nothing else.
+#[test]
+fn s36_the_installation_view_mirrors_the_create_and_never_activates_a_bucket() {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let v = tenant_installation::view_of(&stored_installation()).unwrap();
+    let want = serde_json::json!({
+        "installation_id": install.to_text(),
+        "generation": "3",
+        "release_digest": format!("sha256:{}", "ab".repeat(32)),
+        "allowed_hooks": ["put.admit", "object.committed"],
+        "desired_state": "enabled",
+        "effective_state": "pending",
+        "revocation_floor": "12",
+        "automatic_bucket_activation": false,
+    });
+    assert_eq!(v, want);
+    assert_eq!(
+        v["automatic_bucket_activation"],
+        serde_json::Value::Bool(false)
+    );
+    let configured = nv_stx_metadata::records::tenant_installation::TenantInstallation {
+        schema_digest: vec![0x5d; 32],
+        effective_state: 6,
+        desired_state: 2,
+        ..stored_installation()
+    };
+    let v = tenant_installation::view_of(&configured).unwrap();
+    assert_eq!(v["schema_digest"], format!("sha256:{}", "5d".repeat(32)));
+    assert_eq!(
+        (v["desired_state"].as_str(), v["effective_state"].as_str()),
+        (Some("disabled"), Some("disabled"))
+    );
+}
+
+/// S3.6 task 1, DENY (nv-stx6's conditions (a) and (c)): a hook code the catalogue does not name, and an effective
+/// state outside the cluster summary's three (a binding's `draining`, an unknown code), have no view: the read is
+/// `ERR_INTERNAL`, never a skipped hook or a mapped state.
+#[test]
+fn s36_an_unknown_hook_or_state_has_no_view() {
+    for bad in [
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            allowed_hooks: vec![1, 250],
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 3,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            effective_state: 99,
+            ..stored_installation()
+        },
+        nv_stx_metadata::records::tenant_installation::TenantInstallation {
+            desired_state: 0,
+            ..stored_installation()
+        },
+    ] {
+        assert!(tenant_installation::view_of(&bad).is_none(), "{bad:?}");
     }
 }
 
@@ -2170,6 +2432,8 @@ fn stored_binding() -> nv_stx_metadata::records::plugin_binding::PluginBinding {
         ],
         order: 1,
         settings: None,
+        output: None,
+        created_by: None,
     }
 }
 
@@ -2395,6 +2659,8 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
         }],
         order: 1,
         settings: None,
+        output: None,
+        created_by: None,
     };
     assert_eq!(
         plan_from(std::slice::from_ref(&active), Some(release)),
@@ -2432,6 +2698,278 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
     ));
 }
 
+/// A config PATCH body naming `digest` (64 hex) with `changes` (JSON text).
+fn config_patch_body(digest: &str, changes: &str) -> Vec<u8> {
+    format!(r#"{{"schema_digest":"sha256:{digest}","changes":{changes}}}"#).into_bytes()
+}
+
+/// S2.7 task 3 slice 4, ALLOW: CP-023's config read and change are on the allowlist (and nobody else's); a read with
+/// fields 4 and 14, field 6 and no key, If-Match or body is admitted, and a PATCH with its If-Match and a well-formed
+/// body is admitted with the digest and the changes as sent, in order.
+#[test]
+fn s27g_the_config_routes_are_admitted() {
+    use nv_stx_mgmt_api::pcfg::settings::Change as PcfgChange;
+    use plugin_binding::{
+        OP_BINDING_CONFIG_GET, OP_BINDING_CONFIG_UPDATE, config_get_input, config_update_input,
+    };
+    for op in [OP_BINDING_CONFIG_GET, OP_BINDING_CONFIG_UPDATE] {
+        let cp023 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        };
+        assert!(allowed(&cp023, op), "{op}");
+        assert!(!allowed(&Origin::Host, op), "{op}");
+        let cp005 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-005".into(),
+            release_digest: [0xc5; 32],
+        };
+        assert!(!allowed(&cp005, op), "{op}");
+    }
+    let mut get = change_request(OP_BINDING_CONFIG_GET, b"");
+    get.idempotency = None;
+    let g = config_get_input(&get).unwrap();
+    assert_eq!(g.bucket.as_bytes(), &[0x91; 16]);
+    assert_eq!(g.binding.as_bytes(), &[0xBD; 16]);
+    assert_eq!(g.actor.as_bytes(), &PRINCIPAL);
+    let mut patch = change_request(
+        OP_BINDING_CONFIG_UPDATE,
+        &config_patch_body(
+            &"5c".repeat(32),
+            r#"[{"op":"set","path":"/mode","value":"observe"},{"op":"unset","path":"/max_id_len"}]"#,
+        ),
+    );
+    patch.if_match = Some(4);
+    let u = config_update_input(&patch).unwrap();
+    assert_eq!((u.if_match, u.schema_digest), (4, [0x5c; 32]));
+    assert_eq!(u.binding.as_bytes(), &[0xBD; 16]);
+    assert_eq!(
+        u.changes,
+        vec![
+            PcfgChange::Set {
+                path: "/mode".into(),
+                value: serde_json::json!("observe"),
+            },
+            PcfgChange::Unset {
+                path: "/max_id_len".into(),
+            },
+        ]
+    );
+}
+
+/// S2.7 task 3 slice 4, DENY: a read with an If-Match (412), a body or no field 14 (malformed), or a field 6 naming no
+/// well-formed binding (concealed); a PATCH without If-Match (428), without its caller (malformed), with a field 6
+/// naming no binding (concealed), or with a body that is not `{"schema_digest","changes"}` of well-formed changes (an
+/// unknown member, a bad digest text, an unknown op, a set without a value, an unset with one, a change with another
+/// member, a path that is no string): each refused before any grant.
+#[test]
+fn s27g_a_malformed_config_request_is_refused_before_any_grant() {
+    use plugin_binding::{
+        OP_BINDING_CONFIG_GET, OP_BINDING_CONFIG_UPDATE, PLUGIN_BINDING_ID, config_get_input,
+        config_update_input,
+    };
+    let get = || {
+        let mut r = change_request(OP_BINDING_CONFIG_GET, b"");
+        r.idempotency = None;
+        r
+    };
+    let mut r = get();
+    r.if_match = Some(1);
+    assert_eq!(
+        config_get_input(&r).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    let mut r = get();
+    r.body = b"{}".to_vec();
+    assert_eq!(
+        config_get_input(&r).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut r = get();
+    r.principal_state_generation = 0;
+    assert_eq!(
+        config_get_input(&r).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut r = get();
+    r.path_params = vec![path_param(
+        PLUGIN_BINDING_ID,
+        "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+    )];
+    assert_eq!(
+        config_get_input(&r).unwrap_err(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    let good = config_patch_body(&"5c".repeat(32), "[]");
+    let patch = |body: &[u8]| {
+        let mut r = change_request(OP_BINDING_CONFIG_UPDATE, body);
+        r.if_match = Some(1);
+        r
+    };
+    config_update_input(&patch(&good)).unwrap();
+    let mut blind = patch(&good);
+    blind.if_match = None;
+    assert_eq!(
+        config_update_input(&blind).unwrap_err(),
+        err::ERR_PRECONDITION_REQUIRED
+    );
+    let mut anon = patch(&good);
+    anon.idempotency = None;
+    assert_eq!(
+        config_update_input(&anon).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut nobody = patch(&good);
+    nobody.path_params = vec![];
+    assert_eq!(
+        config_update_input(&nobody).unwrap_err(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    let d = "5c".repeat(32);
+    for body in [
+        format!(r#"{{"schema_digest":"sha256:{d}","changes":[],"schema_version":"1"}}"#)
+            .into_bytes(),
+        br#"{"schema_digest":"sha256:5c","changes":[]}"#.to_vec(),
+        format!(r#"{{"schema_digest":"{d}","changes":[]}}"#).into_bytes(),
+        format!(r#"{{"schema_digest":"sha256:{d}"}}"#).into_bytes(),
+        config_patch_body(&d, r#"[{"op":"replace","path":"/mode","value":"x"}]"#),
+        config_patch_body(&d, r#"[{"op":"set","path":"/mode"}]"#),
+        config_patch_body(&d, r#"[{"op":"unset","path":"/mode","value":"x"}]"#),
+        config_patch_body(&d, r#"[{"op":"unset","path":"/mode","from":"/x"}]"#),
+        config_patch_body(&d, r#"[{"op":"unset","path":7}]"#),
+        b"not json".to_vec(),
+    ] {
+        assert_eq!(
+            config_update_input(&patch(&body)).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+/// S2.7 task 3 slice 4 (SEAM-17 §3.16.6 step 2): the apply step refuses a `schema_digest` other than the one the
+/// binding pins with `MGT_FIELD_INVALID`, before any value is looked at; the pinned digest is admitted (a configless
+/// binding's empty change list changes nothing).
+#[test]
+fn s27g_apply_refuses_another_schema_digest() {
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    let row = PluginBinding {
+        schema_digest: vec![0; 32],
+        ..Default::default()
+    };
+    assert_eq!(
+        plugin_binding::apply_patch(None, &[0x5c; 32], &[], &row).err(),
+        Some(nv_stx_errors::mgt::MGT_FIELD_INVALID)
+    );
+    let next = plugin_binding::apply_patch(None, &[0; 32], &[], &row).unwrap();
+    assert_eq!((next.settings, next.changed_count), (None, 0));
+}
+
+/// S2.7 task 3 slice 4: the GET and PATCH body is `{"values","revision","schema_digest"}` (the revision a decimal
+/// string, the digest `sha256:` and lowercase hex), and a superseded replay's omits `values`.
+#[test]
+fn s27g_the_config_body_names_values_revision_and_digest() {
+    let body =
+        plugin_binding::config_body(Some(serde_json::json!({"mode": "observe"})), 3, &[0xab; 32])
+            .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "values": {"mode": "observe"},
+            "revision": "3",
+            "schema_digest": format!("sha256:{}", "ab".repeat(32)),
+        })
+    );
+    let bare: serde_json::Value =
+        serde_json::from_slice(&plugin_binding::config_body(None, 2, &[0; 32]).unwrap()).unwrap();
+    assert!(bare.get("values").is_none());
+    assert_eq!(bare["revision"], "2");
+}
+
+/// S2.7 task 3 slice 4: the config event passes the SEAM-18 codec under its registered kind with the PATCH row's
+/// action (held to the registry), the generations and the changed count, and carries no value; a count above 256
+/// is refused by the codec.
+#[test]
+fn s27g_the_config_event_passes_the_audit_codec_with_the_registrys_action() {
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::ConfigAudit;
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let row = nv_stx_mgmt_api::generated::routes::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == plugin_binding::CONFIG_UPDATE_OPERATION)
+        .unwrap();
+    assert_eq!(
+        row.audit_code.map(u32::from),
+        Some(plugin_binding::CONFIG_UPDATE_ACTION)
+    );
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    };
+    let e = plugin_binding::ConfigEvent {
+        common: plugin_binding::BindingEvent {
+            event_id: [0xAF; 16],
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
+            commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+            policy_generation: 4,
+            node: [0x0D; 16],
+            boot_epoch: 2,
+            scope,
+            bucket: nv_stx_types::id::BucketId::from_bytes([0x91; 16]).unwrap(),
+            actor: PRINCIPAL,
+            request_id: RID,
+            occurred_unix_ns: 1_800_000_000_000_000_000,
+            idempotency_digest: Some([0xA7; 32]),
+        },
+    };
+    let binding = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 4,
+        installation_id: vec![0x42; 16],
+        release_digest: vec![0xD1; 32],
+        settings: Some(br#"{"mode":"SECRETVALUE"}"#.to_vec()),
+        ..Default::default()
+    };
+    let a = ConfigAudit {
+        binding: &binding,
+        binding_set_generation: 5,
+        changed_count: 2,
+    };
+    let bytes = nv_stx_telemetry::audit::encode(&e.event(&a)).unwrap();
+    assert!(
+        !bytes.windows(11).any(|w| w == b"SECRETVALUE"),
+        "no value in the event"
+    );
+    let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    let ev = d.event();
+    assert_eq!(
+        (ev.kind_code, ev.action),
+        (
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_CONFIG_UPDATED,
+            117
+        )
+    );
+    match ev.details.as_ref().and_then(|x| x.details.as_ref()) {
+        Some(Details::ExtBindingConfigUpdated(x)) => assert_eq!(
+            (
+                x.binding_generation,
+                x.binding_set_generation,
+                x.changed_count
+            ),
+            (4, 5, 2)
+        ),
+        other => panic!("{other:?}"),
+    }
+    let too_many = ConfigAudit {
+        changed_count: 257,
+        ..a
+    };
+    assert!(nv_stx_telemetry::audit::encode(&e.event(&too_many)).is_err());
+}
+
 /// S2.7 3e, the create routes' staging step with no `[dev_gate]` release: an installed plugin tree stages its release
 /// with its admitted descriptor, whose schema digest an installation pins (ALLOW); no store, a release not on this
 /// node, or a tree whose manifest is not the pin is refused (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`).
@@ -2464,7 +3002,8 @@ fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
 }
 
 /// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs
-/// (put.admit, object.pre-publish, get.admit); any other (object.committed, put.inspect) is named and refused.
+/// (put.admit, (S3.8) put.inspect, object.pre-publish, get.admit); any other (object.committed, head.admit) is named
+/// and refused.
 #[test]
 fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
     use nv_stx_metadata::records::plugin_binding::{HookMode, Subscription};
@@ -2474,12 +3013,21 @@ fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
         required: true,
         deadline_ms: 1_000,
     };
+    // (S4.23 task 5 slice 1c) object.committed (8) is delivered to the binding's own worker by the committed feed
     assert_eq!(
-        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(8), sub(9)]),
         None
     );
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
+    // S3.8: put.inspect is the product route's W2 gate, so a binding may subscribe to it
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(1), sub(2), sub(6), sub(9)]),
+        None
+    );
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(2), sub(0x18)]),
+        Some(0x18)
+    );
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(3)]), Some(3));
 }
 
 /// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.
@@ -2588,4 +3136,23 @@ fn the_discovery_query_is_answered_by_one_report() {
         assert!(!r.error.is_empty() && r.discoveries.is_empty());
     }
     assert_eq!(failing.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// DENY: tenant-installation and binding create (one staging step) refuse a withdrawn release; ALLOW: unmarked.
+#[test]
+fn s16_withdraw_tenant_installation_and_binding_create_refuse_a_withdrawn_release() {
+    use crate::releases::tests::{
+        Plugin, WITHDRAWN_LINE, WORKER, logged, me, state_scratch, withdraw,
+    };
+    let state = state_scratch("scc-withdrawn");
+    let release = Plugin::new(WORKER).install(&state.join(crate::releases::RELEASES));
+    let store = crate::releases::ReleaseTree::at_state(&state, me());
+    // ALLOW: an installed, unmarked release stages (both routes call `installed_release`: tenant_installation.rs
+    // `TenantInstallation` create and plugin_binding.rs binding create, through `ProductHandler::installed`)
+    assert!(installed_release(Some(&store), &release).is_ok());
+    withdraw(&state, &release);
+    let (r, text) = logged(|| installed_release(Some(&store), &release).map(|_| ()));
+    assert_eq!(r, Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE));
+    assert_eq!(text.matches(WITHDRAWN_LINE).count(), 1, "{text}");
+    let _ = std::fs::remove_dir_all(&state);
 }

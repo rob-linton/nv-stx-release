@@ -114,6 +114,10 @@ pub(crate) struct Store {
     /// S6.25 item 1(b): how many times each key was read inside a transaction (every read path: `get`,
     /// `get_for_update`, `get_many`, the fenced reads), for the "read once per attempt" oracle.
     pub(crate) reads_of: BTreeMap<Vec<u8>, usize>,
+    /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
+    pub(crate) membership: Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
+    /// S6.29-P4b: for each `cluster_membership_for_update`, the keys its transaction held locked when it ran.
+    pub(crate) membership_reads: Vec<Vec<Vec<u8>>>,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -411,6 +415,16 @@ impl GuardedTxn for MemTxn {
             remove: true,
         });
         Ok(())
+    }
+    // S6.29-P4b: as CP-019's locked point read of the 0x22 record, logging what this transaction held locked then
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>, NvStxError>
+    {
+        let held: Vec<Vec<u8>> = self.locked.iter().map(|(k, _)| k.clone()).collect();
+        let mut s = self.store.lock().unwrap();
+        s.membership_reads.push(held);
+        Ok(s.membership.clone())
     }
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), NvStxError> {
         // as CP-019: an Abandoned object marker only, expected absent, in this transaction's write set
@@ -3559,6 +3573,7 @@ fn seed_bucket_folders(md: &Mem, ctx: &RequestContext, folders_ever: bool) {
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever,
+        require_whole_sha256: false,
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -4163,6 +4178,10 @@ mod group_tests;
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec_tests.rs"]
 mod publication_ec_tests;
+
+// S4.18 T2-1c-1: a backup writer's repository publication under its ticket rows
+#[path = "publication_backup_tests.rs"]
+pub(crate) mod publication_backup_tests;
 
 // S4.3 C2: the publication guard of SEAM-03 ruling R-S43C1-c (a sealed record's DEK lease deadline + G, D)
 #[path = "lease_guard_tests.rs"]

@@ -1473,12 +1473,91 @@ fn deny_more_than_sixteen_pools() {
     assert_pools_field(
         load(&on_bed(&base, rows(17))),
         "pools",
-        "lists more than 16 rows",
+        "lists more than 16 rows for one node",
         "",
         "17 rows",
     );
     // PRESERVE: 16 rows (`/mnt/p1` and `/mnt/p10` are siblings)
     assert_eq!(load(&on_bed(&base, rows(16))).unwrap().pools().len(), 16);
+}
+
+/// S6.29 H3: the pool bound is per node (storage's own `config::MAX_POOLS`), so a 3-host catalog may list 3 x 8 (up to
+/// 3 x 16) rows. PRESERVE: 16 rows on each of 3 holders (48) loads. DENY: 17 rows on one node beside two nodes of 16;
+/// and the whole file stays bounded by `MAX_FILE_LEN` (64 KiB): the same 48 rows with long mounts, one byte over, are
+/// refused before they are parsed, and at exactly 64 KiB they load.
+#[test]
+fn pools_are_bounded_per_node_and_the_file_by_64_kib() {
+    let d = Dir::new("pools-per-node");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let holders = vec![
+        holder_row(0x61, 0x71, 1),
+        holder_row(0x62, 0x72, 1),
+        holder_row(0x63, 0x73, 1),
+    ];
+    // `per[j]` rows on holder 0x61 + j; every pool and fs UUID distinct; each mount `pad` bytes longer
+    let rows = |per: [u8; 3], pad: usize| {
+        let mut v = Vec::new();
+        let mut k = 0u8;
+        for (j, n) in per.into_iter().enumerate() {
+            for i in 0..n {
+                let mount = format!("/mnt/{}p{i}", "x".repeat(pad));
+                v.push(pool_row(
+                    0x61 + j as u8,
+                    &mount,
+                    0x80 + k,
+                    0x10 + k,
+                    "host-exported",
+                ));
+                k += 1;
+            }
+        }
+        v
+    };
+    // PRESERVE: 3 x 16
+    let src = load(&with_pools(&base, holders.clone(), rows([16, 16, 16], 0))).unwrap();
+    assert_eq!(src.pools().len(), 48);
+    for n in [0x61, 0x62, 0x63] {
+        assert_eq!(
+            src.pools()
+                .iter()
+                .filter(|r| r.node == holder_node(n))
+                .count(),
+            16
+        );
+    }
+    // DENY: 17 on the second node, the others at the bound
+    assert_pools_field(
+        load(&with_pools(&base, holders.clone(), rows([16, 17, 16], 0))),
+        "pools",
+        "lists more than 16 rows for one node",
+        "",
+        "17 rows on one node",
+    );
+    // the file cap: pad the mounts until the document is exactly 64 KiB (spaces after the JSON), then one byte more
+    let bytes = |pad: usize| {
+        serde_json::to_vec(&with_pools(&base, holders.clone(), rows([16, 16, 16], pad))).unwrap()
+    };
+    // each pad byte lengthens each of the 48 mounts by one
+    let pad = (MAX_FILE_LEN as usize - 64 - bytes(0).len()) / 48;
+    let mut at = bytes(pad);
+    assert!(
+        at.len() as u64 <= MAX_FILE_LEN && at.len() > 32 * 1024,
+        "harness: {} bytes",
+        at.len()
+    );
+    at.resize(MAX_FILE_LEN as usize, b' ');
+    let exact = d.file("exact.json", &at, 0o600);
+    assert!(
+        BedConfigSource::load_with(&exact, &dev_t1(), mapped_uids).is_ok(),
+        "64 KiB loads"
+    );
+    at.push(b' ');
+    let over = d.file("over.json", &at, 0o600);
+    assert!(matches!(
+        BedConfigSource::load_with(&over, &dev_t1(), mapped_uids),
+        Err(BedSourceError::File { .. })
+    ));
 }
 
 #[test]
@@ -2231,4 +2310,38 @@ fn s3_credential_seal_active_seals_with_its_member_and_absent_refuses() {
         Err(AuthError::DependencyUnavailable)
     );
     assert_eq!(*none.open(s, cid, &sealed).unwrap(), secret);
+}
+
+/// PluginBinding field 30 (SEAM-03 owner's condition 3): a later generation (enable or disable) carries the creator
+/// byte-equal and never rewrites it; a binding with no creator gains none.
+#[test]
+fn a_later_binding_generation_keeps_its_creator() {
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, DisableMode, EffectiveState, PluginBinding,
+    };
+    let created = PluginBinding {
+        generation: 1,
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        created_by: Some(vec![0x7A; 16]),
+        ..Default::default()
+    };
+    let disabled = next_binding(&created, BindingChange::Disable(DisableMode::Drain))
+        .unwrap()
+        .unwrap();
+    assert_eq!(disabled.generation, 2);
+    assert_eq!(disabled.created_by, created.created_by);
+    let enabled = next_binding(&disabled, BindingChange::Enable)
+        .unwrap()
+        .unwrap();
+    assert_eq!(enabled.generation, 3);
+    assert_eq!(enabled.created_by, created.created_by);
+    let legacy = PluginBinding {
+        created_by: None,
+        ..created
+    };
+    let next = next_binding(&legacy, BindingChange::Disable(DisableMode::Cancel))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.created_by, None);
 }

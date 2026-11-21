@@ -198,6 +198,10 @@ pub struct RegisterConsoleAccepted {
     pub console_role: String,
     /// The card's `nvfp1:` fingerprint (SEAM-13 §3.5), for the approver to compare.
     pub fingerprint: String,
+    /// The SHA-256 of this attempt's 32-byte `request_nonce`, 64 lowercase hex characters: the approve's
+    /// `expected_request_nonce_sha256` (SEAM-23 §3.4.3; nv-stx3's ruling, 21 November 2026). A digest only, never the
+    /// nonce, which is a redeem secret.
+    pub request_nonce_sha256: String,
 }
 
 /// The item route of one binding (slice 3b): `GET /v1/system/console-bindings/{binding_id}`.
@@ -420,10 +424,13 @@ mod tests {
             console_identity: "c.test".to_owned(),
             console_role: "production".to_owned(),
             fingerprint: "nvfp1:AAAA".to_owned(),
+            request_nonce_sha256: "ab".repeat(32),
         };
         let v: serde_json::Value = serde_json::to_value(&a).unwrap();
         let o = v.as_object().unwrap();
-        assert_eq!(o.len(), 12);
+        assert_eq!(o.len(), 13);
+        assert_eq!(o["request_nonce_sha256"], "ab".repeat(32).as_str());
+        assert!(!o.contains_key("request_nonce"));
         assert!(o["binding_id"].as_str().unwrap().starts_with("cb_"));
         assert!(o["claim_id"].as_str().unwrap().starts_with("nc_"));
         assert!(o["console_id"].as_str().unwrap().starts_with("cs_"));

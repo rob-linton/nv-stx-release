@@ -180,6 +180,29 @@
         ],
         "type": "object"
       },
+      "BackupCheckpointView": {
+        "additionalProperties": false,
+        "description": "One checkpoint as the kernel holds it (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.3 Checkpoint): its ID, its sequence and the barrier's PD TSO as decimal strings, kind full, and state open, accepted, rejected or abandoned. code names the SEAM-20 code that ended a rejected or abandoned checkpoint; manifest_digest (the manifest commitment, hex) and accepted_commit_ts (the A-commit's start TSO) are present exactly when accepted",
+        "properties": {
+          "accepted_commit_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "barrier_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "checkpoint_id": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" },
+          "kind": { "enum": ["full"], "type": "string" },
+          "manifest_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "seq": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["open", "accepted", "rejected", "abandoned"], "type": "string" }
+        },
+        "required": ["checkpoint_id", "seq", "kind", "barrier_ts", "state"],
+        "type": "object"
+      },
+      "BackupCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups (S4.18 T2-1d-3b, API-B21; SEAM-24 §3.7.2): the backup policy of this namespace whose next Full checkpoint opens. Unknown members are refused",
+        "properties": { "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" } },
+        "required": ["policy_id"],
+        "type": "object"
+      },
       "BackupPolicyCreate": {
         "additionalProperties": false,
         "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
@@ -284,6 +307,51 @@
           "repository_id": { "pattern": "^br_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         },
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
+        "type": "object"
+      },
+      "BucketIntegrityUpdate": {
+        "additionalProperties": false,
+        "description": "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity (q143 PR 3, API-B10; SEAM-03 BucketRecord field 12): true makes every later PUT into the bucket compute and store the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; false clears it and rewrites no object. An older release cannot read a bucket with this flag set; clear it before a rollback. Any other member is refused",
+        "properties": { "require_whole_sha256": { "type": "boolean" } },
+        "required": ["require_whole_sha256"],
+        "type": "object"
+      },
+      "BucketIntegrityView": {
+        "additionalProperties": false,
+        "description": "One bucket's integrity setting as recorded (q143 PR 3, API-B10): its namespace, its ID, require_whole_sha256 and its revision (the bucket's policy generation; the ETag is \"r<revision>\"), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "require_whole_sha256": { "type": "boolean" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["namespace_id", "bucket_id", "require_whole_sha256", "revision"],
+        "type": "object"
+      },
+      "BucketList": {
+        "additionalProperties": false,
+        "description": "A namespace's Active and Deleting buckets (S4.19 task 1 slice 2, WP-D3-19), whole, in bucket ID order, as BucketViews, read in one snapshot. Carries nothing of another namespace or tenant: no count, no continuation. More than 256 buckets refuses the whole list (MD_BOUND_EXCEEDED), never a truncated one",
+        "properties": {
+          "buckets": {
+            "items": { "$ref": "#/components/schemas/BucketView" },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": ["buckets"],
+        "type": "object"
+      },
+      "BucketView": {
+        "additionalProperties": false,
+        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag). No owner principal (SEAM-14 owner's ruling (b), 18 November 2026), creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "name": { "maxLength": 63, "minLength": 1, "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["active", "deleting"], "type": "string" }
+        },
+        "required": ["namespace_id", "bucket_id", "name", "state", "generation"],
         "type": "object"
       },
       "ByteRange": {
@@ -1020,6 +1088,56 @@
         "required": ["class", "source", "observed_at"],
         "type": "object"
       },
+      "KeyDetail": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys/{key_id} (S4.14; SEAM-22 §3.19 op 0x0228 GetKey, GetKeyAnswer): one key lineage with its Active version (\"0\" when it has none), the next version it will create, both u64 as decimal strings as KeyList renders them, and its versions in ascending order from the first, at most 128, each with its SEAM-22 §3.7 state; nothing of any key's material, wrap or provider. more is true when versions follow the last one listed",
+        "properties": {
+          "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "more": { "type": "boolean" },
+          "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "versions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": ["active", "decrypt_only", "retired", "revoked", "destroy_pending", "destroyed"],
+                  "type": "string"
+                },
+                "version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["version", "state"],
+              "type": "object"
+            },
+            "maxItems": 128,
+            "type": "array"
+          }
+        },
+        "required": ["key_id", "current_active", "next_version", "versions", "more"],
+        "type": "object"
+      },
+      "KeyList": {
+        "additionalProperties": false,
+        "description": "GET /v1/namespaces/{namespace_id}/keys (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys, ListKeysAnswer): the namespace's key lineages in KeyId byte order, at most 256, with each lineage's Active version (\"0\" when it has none) and the next version it will create, both u64 as decimal strings; nothing of any key's material, wrap or provider. more is true when lineages follow the last one listed",
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "current_active": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "key_id": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "next_version": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["key_id", "current_active", "next_version"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "more": { "type": "boolean" }
+        },
+        "required": ["keys", "more"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -1260,6 +1378,19 @@
         "required": ["cluster_epoch", "protocol_floor", "members", "etag"],
         "type": "object"
       },
+      "NamespaceList": {
+        "additionalProperties": false,
+        "description": "A tenant's namespaces (S4.19 task 1 slice 4, WP-D3-19) as NamespaceViews in namespace ID byte order, whole: at most 256 (more is refused MD_BOUND_EXCEEDED, never truncated). Carries nothing of another tenant: no count, no continuation",
+        "properties": {
+          "namespaces": {
+            "items": { "$ref": "#/components/schemas/NamespaceView" },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": ["namespaces"],
+        "type": "object"
+      },
       "NamespaceSecurityProfileUpdate": {
         "additionalProperties": false,
         "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
@@ -1332,6 +1463,16 @@
         "required": ["namespace_id", "encryption_default", "revision"],
         "type": "object"
       },
+      "NamespaceView": {
+        "additionalProperties": false,
+        "description": "One namespace as its tenant's Active root reads it (S4.19 task 1 slice 4, WP-D3-19): exactly its namespace ID and its tenant's ID. No namespace record body exists (SEAM-03 OD-MD-36): the tenant is the verified catalog stand-in's, checked against the caller's own tenant; nothing else of the catalog row is shown (no mirror generation, owner, default bucket profile or namespace authority stand-in)",
+        "properties": {
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "tenant_id"],
+        "type": "object"
+      },
       "NodeAccelerators": {
         "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
         "properties": {
@@ -1364,7 +1505,7 @@
       },
       "NodeCapabilities": {
         "additionalProperties": false,
-        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the five requirements with met or pending once the node has entered development, [] for a node that never did",
         "properties": {
           "development": {
             "additionalProperties": false,
@@ -1399,7 +1540,8 @@
                     "verified_core_restored",
                     "unsigned_artifacts_removed",
                     "credentials_rotated",
-                    "fresh_admission"
+                    "fresh_admission",
+                    "test_clock_frontiers_discarded"
                   ],
                   "type": "string"
                 },
@@ -1408,7 +1550,7 @@
               "required": ["requirement", "state"],
               "type": "object"
             },
-            "maxItems": 4,
+            "maxItems": 5,
             "type": "array"
           }
         },
@@ -1568,6 +1710,29 @@
         "properties": {
           "agent_build": { "type": "string" },
           "content_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "properties": {
+              "core_pattern": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[ -~]+$",
+                "type": ["string", "null"]
+              },
+              "lockdown": {
+                "enum": ["none", "integrity", "confidentiality", null],
+                "type": ["string", "null"]
+              },
+              "memlock": {
+                "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$",
+                "type": ["string", "null"]
+              },
+              "perf_event_paranoid": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] },
+              "ptrace_scope": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] }
+            },
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "type": ["object", "null"]
+          },
           "dpu": {
             "properties": {
               "claim": { "$ref": "#/components/schemas/InventoryClaim" },
@@ -1633,6 +1798,7 @@
           "dpu",
           "host_class",
           "nics",
+          "debug_qualification",
           "content_digest"
         ],
         "type": "object"
@@ -1729,7 +1895,7 @@
                     "properties": {
                       "active": { "type": "boolean" },
                       "delegate_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
-                      "rights": { "enum": ["observe", "use", "own"], "type": "string" }
+                      "rights": { "enum": ["observe", "use", "allocate", "own"], "type": "string" }
                     },
                     "required": ["delegate_id", "rights", "active"],
                     "type": "object"
@@ -2247,11 +2413,51 @@
         "required": ["binding_id", "generation"],
         "type": "object"
       },
+      "PluginBindingConfig": {
+        "additionalProperties": false,
+        "description": "A plugin binding's configuration (S2.7 task 3 slice 4, API-B29): values, its bucket_binding settings object ({} for a configless binding); revision, the binding's generation, a JSON decimal string (also the ETag, and the PATCH's If-Match); schema_digest, the schema the binding pins. A replay of a PATCH answers its first revision; values are absent only on a replay whose revision was since superseded (only the revision is recorded with the outcome; the current values are a GET away)",
+        "properties": {
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "schema_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "values": { "type": "object" }
+        },
+        "required": ["revision", "schema_digest"],
+        "type": "object"
+      },
+      "PluginBindingConfigPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config (S2.7 task 3 slice 4, API-B29; the minimal SEAM-17 §3.16.6): schema_digest is the digest the binding pins (the GET's schema_digest; another is 422 MGT_FIELD_INVALID), and changes are up to 256 set or unset operations by RFC 6901 JSON Pointer to a declared property of the bucket_binding schema. set carries value, unset none; a pointer naming nothing, the root, an array element, the same path twice or two overlapping paths refuse the whole list (422 MGT_PATCH_PATH_INVALID). Omitted fields keep their values; unset of an absent field changes nothing. The merged candidate is validated whole (422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, never echoing a value). An unknown member is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "op": { "enum": ["set", "unset"], "type": "string" },
+                "path": { "pattern": "^(/[a-z][a-z0-9_]{0,63})+$", "type": "string" },
+                "value": { "description": "The field's new value (set only); null is never a value" }
+              },
+              "required": ["op", "path"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "schema_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["schema_digest", "changes"],
+        "type": "object"
+      },
       "PluginBindingCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "output": {
+            "additionalProperties": false,
+            "properties": { "destination_grant": { "pattern": "^[0-9a-f]{32}$", "type": "string" } },
+            "required": ["destination_grant"],
+            "type": "object"
+          },
           "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
           "settings": { "type": "object" },
           "subscriptions": {
@@ -3101,7 +3307,7 @@
       },
       "RegisterConsoleAccepted": {
         "additionalProperties": false,
-        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05) or the request nonce",
         "properties": {
           "binding_generation": {
             "description": "The reservation g, a decimal string",
@@ -3126,6 +3332,11 @@
           "fingerprint": {
             "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare",
             "pattern": "^nvfp1:",
+            "type": "string"
+          },
+          "request_nonce_sha256": {
+            "description": "The SHA-256 of the attempt's request nonce, lowercase hex: the approve's expected_request_nonce_sha256 (SEAM-23 §3.4.3). A digest, never the nonce",
+            "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           },
           "state": {
@@ -3160,7 +3371,8 @@
           "console_id",
           "console_identity",
           "console_role",
-          "fingerprint"
+          "fingerprint",
+          "request_nonce_sha256"
         ],
         "type": "object"
       },
@@ -3606,11 +3818,14 @@
       },
       "SystemRoleBindingCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin or system.infrastructure-admin (the system root's first grant is system.super-admin only); an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
         "properties": {
           "not_after": { "format": "date-time", "type": "string" },
           "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-          "role": { "enum": ["system.super-admin"], "type": "string" }
+          "role": {
+            "enum": ["system.super-admin", "system.infrastructure-admin"],
+            "type": "string"
+          }
         },
         "required": ["principal_id", "role"],
         "type": "object"
@@ -3713,6 +3928,230 @@
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         },
         "required": ["installation_id", "generation"],
+        "type": "object"
+      },
+      "TenantInstallationList": {
+        "additionalProperties": false,
+        "description": "Every installation of the caller's own tenant (S3.6 task 1, API-B29), each a TenantInstallationView, in installation ID order. Whole, never paged and never truncated: a tenant holding more than 128 installations is refused (400 MD_BOUND_EXCEEDED, kind limit_exceeded) instead. Carries nothing of another tenant: no count, no continuation",
+        "properties": {
+          "installations": {
+            "items": { "$ref": "#/components/schemas/TenantInstallationView" },
+            "maxItems": 128,
+            "type": "array"
+          }
+        },
+        "required": ["installations"],
+        "type": "object"
+      },
+      "TenantInstallationView": {
+        "additionalProperties": false,
+        "description": "One tenant installation as stored (S3.6 task 1, API-B29; SEAM-16 §3.7 TenantInstallation 0x07): the create's installation_id and generation, the pinned release digest, the schema digest the installation pins (absent for a configless release), the hooks its bindings may subscribe as catalogue names in code order, the desired state, the effective state (the CLUSTER summary: pending, active or disabled; never a node's state), the revocation floor (a JSON decimal string) and automatic_bucket_activation, always false: nothing activates a bucket (INV-MGT-49)",
+        "properties": {
+          "allowed_hooks": {
+            "items": { "pattern": "^[a-z]+(\\.[a-z-]+)+$", "type": "string" },
+            "maxItems": 26,
+            "minItems": 1,
+            "type": "array"
+          },
+          "automatic_bucket_activation": { "enum": [false], "type": "boolean" },
+          "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
+          "effective_state": { "enum": ["pending", "active", "disabled"], "type": "string" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "revocation_floor": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "schema_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": [
+          "installation_id",
+          "generation",
+          "release_digest",
+          "allowed_hooks",
+          "desired_state",
+          "effective_state",
+          "revocation_floor",
+          "automatic_bucket_activation"
+        ],
+        "type": "object"
+      },
+      "TenantList": {
+        "additionalProperties": false,
+        "description": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19): for a tenant caller exactly one, its own home tenant, as a TenantView. Carries nothing of another tenant: no count, no continuation. A super administrator's list of all tenants is planned (501 ERR_FEATURE_PLANNED)",
+        "properties": {
+          "tenants": {
+            "items": { "$ref": "#/components/schemas/TenantView" },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["tenants"],
+        "type": "object"
+      },
+      "TenantUserCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
+        "properties": {
+          "initial_s3_credential": { "enum": [true], "type": "boolean" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "initial_s3_credential"],
+        "type": "object"
+      },
+      "TenantUserCreated": {
+        "additionalProperties": false,
+        "description": "The created tenant user and its first S3 credential (S3.6 slice 2, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same IDs with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "properties": {
+          "access_key_id": { "pattern": "^NX[A-Z2-7]{18}$", "type": "string" },
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "secret": { "maxLength": 40, "minLength": 40, "type": ["string", "null"] },
+          "secret_status": { "enum": ["already_delivered"], "type": "string" },
+          "user_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["user_id", "credential_id", "access_key_id", "secret"],
+        "type": "object"
+      },
+      "TenantUserS3CredentialCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials (S3.6 slice 3, API-B03; SEAM-14 owner ruling Q1 of 20 November 2026): the namespace of the path's tenant the new S3 key is for; the path's user must be an Active member of it. No other field (400 otherwise)",
+        "properties": {
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id"],
+        "type": "object"
+      },
+      "TenantUserS3CredentialCreated": {
+        "additionalProperties": false,
+        "description": "The added S3 credential of a tenant user (S3.6 slice 3, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same credential with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "properties": {
+          "access_key_id": { "pattern": "^NX[A-Z2-7]{18}$", "type": "string" },
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "secret": { "maxLength": 40, "minLength": 40, "type": ["string", "null"] },
+          "secret_status": { "enum": ["already_delivered"], "type": "string" }
+        },
+        "required": ["credential_id", "access_key_id", "secret"],
+        "type": "object"
+      },
+      "TenantView": {
+        "additionalProperties": false,
+        "description": "One tenant as its Active root reads it (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01): exactly the tenant's ID, its canonical name (SEAM-02 §3.3 TenantName), its state by name, its root principal's ID and its state generation (a JSON decimal string). No other principal, secret reference, limit or usage",
+        "properties": {
+          "name": {
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            "type": "string"
+          },
+          "root_principal": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["active", "suspended", "deleted"], "type": "string" },
+          "state_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["tenant_id", "name", "state", "root_principal", "state_generation"],
+        "type": "object"
+      },
+      "TimePolicyPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
+        "type": "object"
+      },
+      "TimePolicyView": {
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "properties": {
+          "block_view_max_age_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "drift_bound_ppm": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "evidence_max_age_ms": { "maximum": 86400000, "minimum": 1000, "type": "integer" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "hardening": { "enum": ["baseline", "strict"], "type": "string" },
+          "max_forward_step_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_peer_disagreement_ms": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+          "max_uncertainty_ms": { "maximum": 60000, "minimum": 1, "type": "integer" },
+          "min_agreeing_sources": { "maximum": 16, "minimum": 1, "type": "integer" },
+          "rollback_tolerance_ms": { "maximum": 60000, "minimum": 0, "type": "integer" },
+          "sample_interval_ms": { "maximum": 3600000, "minimum": 1000, "type": "integer" },
+          "sources": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_ref": { "maxLength": 255, "type": "string" },
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9._-]{1,64}$",
+                  "type": "string"
+                },
+                "kind": { "enum": ["nts", "development_test_clock"], "type": "string" },
+                "trust_anchor_ref": { "maxLength": 255, "type": "string" }
+              },
+              "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "sources",
+          "min_agreeing_sources",
+          "max_uncertainty_ms",
+          "drift_bound_ppm",
+          "sample_interval_ms",
+          "evidence_max_age_ms",
+          "max_forward_step_ms",
+          "rollback_tolerance_ms",
+          "max_peer_disagreement_ms",
+          "block_view_max_age_ms",
+          "hardening"
+        ],
         "type": "object"
       },
       "TrustPolicyDocument": {
@@ -4091,6 +4530,153 @@
         "required": ["scope", "dimensions"],
         "type": "object"
       },
+      "UserLimitsPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). 1 to 64 entries (zero, more or a duplicate namespace_id is a 422 field error before anything is read), issued all or nothing in one transaction; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error; a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "properties": {
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "limits": { "$ref": "#/components/schemas/LimitsPatch" },
+                "namespace_id": { "type": "string" }
+              },
+              "required": ["namespace_id", "limits"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["namespaces"],
+        "type": "object"
+      },
+      "UserLimitsView": {
+        "additionalProperties": false,
+        "description": "A tenant user's per-namespace grants (S4.19 T3 user grant): per namespace that holds one, the grant's generation, its enforced generation (the grant's once its instance is installed, else \"0\"), apply_state \"pending\" (nothing charges principal shards yet) and its ceilings. A grant confers no membership, data right or credential",
+        "properties": {
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+                "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "grant_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "limits": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ceiling": {
+                        "properties": { "mode": { "type": "string" }, "value": { "type": "string" } },
+                        "required": ["mode"],
+                        "type": "object"
+                      },
+                      "dimension": { "type": "string" }
+                    },
+                    "required": ["dimension", "ceiling"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "namespace_id": { "type": "string" }
+              },
+              "required": [
+                "namespace_id",
+                "grant_generation",
+                "enforced_generation",
+                "apply_state",
+                "limits"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "tenant_id": { "type": "string" },
+          "user_id": { "type": "string" }
+        },
+        "required": ["tenant_id", "user_id", "namespaces"],
+        "type": "object"
+      },
+      "UserLimitsWritten": {
+        "additionalProperties": false,
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet), and installed (whether its install completed). A failed install is reported here (installed false), never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "properties": {
+          "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+          "configured_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "etag": { "type": "string" },
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+                "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "grant_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "installed": {
+                  "description": "Whether this request's install of the entry's grant completed (false: the grant stays Issued, pending, and the namespace keeps its previously enforced limits until a later PATCH installs it)",
+                  "type": "boolean"
+                },
+                "namespace_id": { "type": "string" }
+              },
+              "required": [
+                "namespace_id",
+                "grant_generation",
+                "enforced_generation",
+                "apply_state",
+                "installed"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "required": [
+          "configured_generation",
+          "enforced_generation",
+          "apply_state",
+          "etag",
+          "namespaces"
+        ],
+        "type": "object"
+      },
+      "UserList": {
+        "additionalProperties": false,
+        "description": "A tenant's tenant-homed principals (S4.19 task 1 slice 3, WP-D3-19), the root included, as UserViews in principal ID byte order, read in one snapshot: the first 256, and truncated true exactly when a further one exists (false when the list is whole). Carries nothing of another tenant or of the system home: no count, no continuation",
+        "properties": {
+          "truncated": { "type": "boolean" },
+          "users": {
+            "items": { "$ref": "#/components/schemas/UserView" },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": ["users", "truncated"],
+        "type": "object"
+      },
+      "UserView": {
+        "additionalProperties": false,
+        "description": "One tenant-homed principal as its tenant's Active root reads it (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04): exactly its principal ID, its kind (SEAM-02 PrincipalKind) by name and its state by name. No credential, password hash, state generation, role binding, login name or home tenant (the tenant is the path's); the tenant's root is marked by nothing but its kind",
+        "properties": {
+          "kind": {
+            "enum": [
+              "local_user",
+              "service_account",
+              "mapped_external",
+              "service_identity",
+              "node_maintenance",
+              "extension_job"
+            ],
+            "type": "string"
+          },
+          "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["active", "suspended", "deleted"], "type": "string" }
+        },
+        "required": ["principal_id", "kind", "state"],
+        "type": "object"
+      },
       "VerificationResult": {
         "additionalProperties": false,
         "properties": {
@@ -4389,6 +4975,46 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/namespaces/{namespace_id}": {
+      "get": {
+        "operationId": "namespaces.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NamespaceView" } }
+            },
+            "description": "The namespace"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One namespace of the caller's tenant (S4.19 task 1 slice 4, WP-D3-19; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespaces.get in storage under the namespace limits read's LimitsAdmin scope; no gate change). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the caller's home tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.get): the target is [the caller's home tenant, the path's namespace], the kernel mints the scope only for a live namespace of that tenant, CP-019's owner check runs in one read-only transaction, rolled back, and the verified catalog stand-in must list the namespace under that tenant (no namespace record body exists, SEAM-03 OD-MD-36). Another tenant's principal, a non-root, a stale session, an unknown or malformed namespace ID and another tenant's namespace are the same concealed 404. No verified catalog is 503 ERR_DEPENDENCY_UNAVAILABLE (the tenant usage read's answer). (S4.19 T1 slice 6) A system principal is authorized by storage's System evaluate first, before the path ID is read: an Active System-scope system.super-admin or system.read-only binding gets the same NamespaceView of any namespace the catalog stand-in names (CP-019 metadata.system_namespaces.get: the owner tenant's TenantRecord 0x01 by one exact get under the read-only SystemInventoryRead scope); a namespace the catalog does not name, one whose owner tenant has no record, and a malformed ID are the plain 404 AUZ_NOT_FOUND, never the concealed one; no verified catalog is 503. Any other system principal (no binding, a revoked, expired or not-yet-active one, another system role, a stale session) gets the system deny, 403 AUZ_DENIED. Every system caller's get is audited on the agent's node stream (SEAM-18 auz.system_read.allowed with the binding, the owner tenant and the namespace, durable before the 200, or the read is refused; auz.system_read.denied with its reason). The view is exactly namespace_id and tenant_id. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:namespaces.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/namespaces/{namespace_id}/backup-policies": {
       "parameters": [
         {
@@ -4560,6 +5186,313 @@
         "x-nv-stx-route-class": "ProductDispatch"
       }
     },
+    "/v1/namespaces/{namespace_id}/backups": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.backups.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BackupCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupCheckpointView" } }
+            },
+            "description": "The checkpoint is open and its build started: its ID, sequence, kind, barrier and state open (or the replay of the same key and body)",
+            "headers": {
+              "Location": {
+                "description": "the checkpoint's URL, `/v1/namespaces/{namespace_id}/backups/{checkpoint_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Open an on-demand Full checkpoint of one of the namespace's backup policies (S4.18 T2-1d-3b; SEAM-24 §3.7.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Backups cover inline, unencrypted namespaces; others are refused until slice e (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace and an unknown policy are the same 404. CP-005 forwards metadata.backup.open to storage, whose kernel opens the policy's ticket at a barrier (seq = accepted + 1, kind full) with its T1 audit row and idempotency record in one transaction, then starts the build on CP-005's recovery session without waiting for it. Another open checkpoint of the policy refuses the request (412 ERR_REVISION_CONFLICT; nothing written). Idempotency-Key is required; a replay answers the first 202",
+        "x-nv-stx-action": "mgmt:namespaces.backups.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 512,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}": {
+      "get": {
+        "operationId": "namespaces.backups.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupCheckpointView" } }
+            },
+            "description": "The checkpoint's state, sequence, kind and barrier"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One checkpoint of the namespace as the kernel holds it (S4.18 T2-1d-3b; SEAM-24 §3.3, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.get). Backups cover inline, unencrypted namespaces; others are refused until slice e. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404. Read-only, not audited. state is open, accepted, rejected or abandoned (the last two with the code that ended it); an accepted checkpoint also names its manifest digest and the acceptance's commit timestamp",
+        "x-nv-stx-action": "mgmt:namespaces.backups.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "checkpoint_id",
+          "required": true,
+          "schema": { "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets": {
+      "get": {
+        "operationId": "namespaces.buckets.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketList" } }
+            },
+            "description": "The namespace's buckets"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A namespace's buckets (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_buckets.list in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the namespace's tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.buckets.list, held by no role), gets the namespace's Active and Deleting buckets, whole, as BucketViews, read in one snapshot; nothing of another namespace or tenant, no count, no continuation. More than 256 buckets in the namespace refuses the whole list, 400 MD_BOUND_EXCEEDED, never a truncated one. Another tenant's principal, a non-root, a stale session, an unknown namespace ID and a malformed one are the same concealed 404, never an empty list. A system principal is authorized by storage's System evaluate first and its path ID is never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}": {
+      "get": {
+        "operationId": "namespaces.buckets.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketView" } }
+            },
+            "description": "The bucket",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the bucket record's generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One bucket of a namespace (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_buckets.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the namespace's tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.buckets.get, held by no role). {bucket_id} is a bucket ID, never a name. Another tenant's principal, a non-root, a stale session, an unknown or malformed namespace ID, an unknown or malformed bucket ID, a bucket of another namespace and a tombstoned bucket are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly namespace_id, bucket_id, name, state and generation (no owner principal). No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the record's generation (its MD record revision), \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity": {
+      "get": {
+        "operationId": "namespaces.buckets.integrity.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityView" } }
+            },
+            "description": "The bucket's integrity setting and its revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One bucket's integrity setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. require_whole_sha256 true: every PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client. The ETag is \"r<bucket_policy_generation>\"",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.integrity.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B10",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "put": {
+        "operationId": "namespaces.buckets.integrity.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityUpdate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BucketIntegrityView" } }
+            },
+            "description": "The bucket's integrity setting as recorded, with its revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Set or clear one bucket's \"requires whole SHA-256\" setting (q143 PR 3; SEAM-03 BucketRecord field 12; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.bucket_integrity.update). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only (the tenant's Active root); any other caller, an unknown bucket, a bucket of another namespace and another tenant's are the concealed 404. Set: every later PUT into the bucket computes and stores the whole-body SHA-256, also for an UNSIGNED-PAYLOAD client; nv-stx-lb refuses a PUT it cannot give a SHA-256 permit, never falling back to CRC. A change advances the bucket's policy generation and its stripes; the change, its idempotency record and its T1 audit row (mgt.bucket.integrity_updated) commit in one transaction (INV-MGT-12); asking for the state the bucket is already in changes nothing and advances nothing. Clearing it rewrites no object: each object keeps the checksum it stored. An older release cannot read a bucket with this flag set; clear it before a rollback. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key; a body member other than require_whole_sha256 is refused",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.integrity.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B10",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 4096,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes": {
       "get": {
         "operationId": "namespaces.buckets.metadata_indexes.list",
@@ -4727,6 +5660,114 @@
           "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config": {
+      "get": {
+        "operationId": "namespaces.buckets.plugin_bindings.config.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfig" } }
+            },
+            "description": "The binding's values at its current revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Read a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.5 GET P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope; a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404. Answers the binding's live row: values (its bucket_binding settings object, {} for a configless binding), revision (the binding's generation, a JSON decimal string, also the ETag) and schema_digest (the schema the binding pins, sha256: and 64 lowercase hex). A read: nothing is written and nothing is audited. No If-Match (a tag sent is ignored), no Idempotency-Key",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.config.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "plugin_binding_id",
+          "required": true,
+          "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "namespaces.buckets.plugin_bindings.config.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfigPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingConfig" } }
+            },
+            "description": "The binding's values at its revision after the change (unchanged when the values were)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a plugin binding's configuration (S2.7 task 3 slice 4, the minimal SEAM-17 §3.16.6 PATCH P/config; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; the binding is a path parameter beside the [tenant, namespace, bucket] chain, as on the GET, and the bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. If-Match is required (the binding's revision, the GET's ETag: 428 ERR_PRECONDITION_REQUIRED missing, 412 ERR_REVISION_CONFLICT stale) and Idempotency-Key is required (a replay answers the first outcome; the same key with another request is 409 ERR_IDEMPOTENCY_KEY_REUSED). The body is schema_digest (the binding's pinned digest, else 422 MGT_FIELD_INVALID) and changes, set or unset by JSON Pointer, applied to the stored values and the complete candidate validated against the pinned release's bucket_binding schema (a refused path 422 MGT_PATCH_PATH_INVALID, a refused value 422 MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER; the problem never echoes a value). A release whose descriptor this node does not hold is 503 EXT_PROVIDER_MISSING; one declaring a validate callback is 503 MGT_VALIDATION_UNAVAILABLE. One CP-019 transaction writes the binding's next generation with the new settings, advances the bucket's binding set generation, emits binding.changed and the T1 ext.binding.config_updated row (a changed count only: never a value, a pointer or schema text) with the idempotency record. Values left unchanged write no generation: 200 at the same revision, with the audit row and the record only. The patch never changes the binding's desired or effective state, which may be any. Answers values, revision (also the ETag) and schema_digest, as the GET; a replay whose revision was since superseded answers revision and schema_digest without values (only the revision is recorded with the outcome)",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.config.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 32768,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable": {
       "parameters": [
@@ -4911,6 +5952,89 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys": {
+      "get": {
+        "operationId": "namespaces.keys.list",
+        "responses": {
+          "200": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/KeyList" } } },
+            "description": "The namespace's KeyList"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's key lineages (S4.14; SEAM-22 §3.19 op 0x0228 ListKeys; SEAM-17 §3.21.3 path 2). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.list on the path's namespace with the op and the SHA-256 of its body; on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a KMS refusal is its own code. No query parameters or body are read. 503 when storage cannot mint (no qualified time, no KMS authority learned, no signing leaf), when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/keys/{key_id}": {
+      "get": {
+        "operationId": "namespaces.keys.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyDetail" } }
+            },
+            "description": "The lineage's KeyDetail"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One key lineage of the namespace and its versions (S4.14; SEAM-22 §3.19 op 0x0228 GetKey; SEAM-17 §3.21.3 N/keys item GET). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.list: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.keys.get on the path's namespace with the op and the SHA-256 of its body (GetKeyBody {key_id, sub_op GET, after_version 0}); on the explicit allow storage mints the SEAM-14 KmsAdminAssertion, and the agent dispatches the op, its body and that assertion to CP-023, which posts the KmsAdminRequest over mutual TLS to the KMS card's agent (POST /v1/system/kms/admin-requests) and returns the KmsAdminResult unchanged; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a lineage the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; another KMS refusal is 503. No query parameters or body are read. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "x-nv-stx-action": "mgmt:namespaces.keys.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "key_id",
+          "required": true,
+          "schema": { "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },
@@ -8066,6 +9190,104 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/time-policy": {
+      "get": {
+        "operationId": "system.time_policy.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The stored policy",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The cluster's trusted-time policy (SEAM-06 §3.15.2, §3.15.5 GET S/time-policy; the TimePolicy 0x0F record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.get). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.read on the system target first (built-in system.infrastructure-admin and system.super-admin, SEAM-14; the system-home root implicitly): a tenant principal and an unbound system principal are 403. No path or query parameter (any query is 422 MGT_FIELD_INVALID). No policy stored is the concealed 404. generation is the policy's TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "patch": {
+        "operationId": "system.time_policy.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TimePolicyView" } }
+            },
+            "description": "The policy as stored",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the policy's new generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Replace the cluster's trusted-time policy (SEAM-06 §3.15.5 PATCH S/time-policy; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.time_policy.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.time_policy.update on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.super-admin only, SEAM-14: the time policy is trust, not infrastructure): an infrastructure administrator, a read-only, unbound or tenant principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" (or \"r0\") expects no policy, \"r<n>\" (the ETag GET answered) the stored generation n; any other is 412 ERR_REVISION_CONFLICT naming the current generation, with nothing written. Idempotency-Key is required (400 without it). The body is the whole policy without generation, at most 16384 bytes; an unknown, missing or ill-typed field, or a record rule broken, is 422 MGT_FIELD_INVALID; a policy that is not NTS only, from at least two independent operators (no single operator able to reach min_agreeing_sources alone), is 422 MGT_FIELD_INVALID naming the rule. The change and its T2 audit event lk.time_policy.updated (action 144) commit in one CP-019 compare-and-swap transaction (INV-MGT-12); every node then re-qualifies its time (Qualifying) at its next sample. A body equal to the stored policy is answered unchanged, with no new generation and no audit event. The answer is the policy as stored, the ETag \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:system.time_policy.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B35",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/system/trust": {
       "get": {
         "operationId": "system.trust.get",
@@ -8321,6 +9543,83 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/tenants": {
+      "get": {
+        "operationId": "tenants.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantList" } }
+            },
+            "description": "The caller's own tenant, or every tenant for a system reader"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19; SEAM-14 §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.list in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A tenant's Active root, at its session's principal state generation (the tenant root's implicit mgmt:tenants.list), gets exactly one item, its own home tenant as a TenantView, and nothing of another tenant: no count, no continuation. Any other tenant principal (a non-root, a stale session) is 403 AUZ_DENIED, never an empty list. (S4.19 T1 slice 5) A system principal is authorized by storage's System evaluate first, before any tenant row is read: an Active System-scope system.super-admin or system.read-only binding gets every tenant as TenantViews in TenantNameIndex order (CP-019 metadata.system_tenants.list under the read-only SystemInventoryRead scope), at most 256; more refuse the whole answer, 400 MD_BOUND_EXCEEDED. Any other system principal (no binding, a revoked, expired or not-yet-active one, another system role, a stale session) gets the system deny, 403 AUZ_DENIED. Every system caller's list is audited on the agent's node stream (SEAM-18 auz.system_read.allowed with the binding and the count, durable before the 200, or the read is refused; auz.system_read.denied with its reason). No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:tenants.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}": {
+      "get": {
+        "operationId": "tenants.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantView" } }
+            },
+            "description": "The tenant",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<state_generation>\"`, the tenant's state generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One tenant (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01, §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.get): another tenant's principal, a non-root, a stale session, an unknown tenant ID and a malformed one are the same concealed 404. (S4.19 T1 slice 5) A system principal is authorized by storage's System evaluate first, before the path ID is read: an Active System-scope system.super-admin or system.read-only binding gets any tenant (CP-019 metadata.system_tenants.get under the read-only SystemInventoryRead scope), and a tenant with no record (or a malformed ID) is the plain 404 AUZ_NOT_FOUND, never the concealed one. Any other system principal (no binding, a revoked, expired or not-yet-active one, another system role, a stale session) gets the system deny, 403 AUZ_DENIED. Every system caller's get is audited on the agent's node stream (SEAM-18 auz.system_read.allowed with the binding and the target tenant, durable before the 200, or the read is refused; auz.system_read.denied with its reason). The view is exactly tenant_id, name, state, root_principal and state_generation. No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the tenant's state generation, \"r<state_generation>\"",
+        "x-nv-stx-action": "mgmt:tenants.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/tenants/{tenant_id}/limits": {
       "get": {
         "operationId": "tenants.limits.get",
@@ -8417,7 +9716,76 @@
         "x-nv-stx-route-class": "ProductDispatch"
       }
     },
+    "/v1/tenants/{tenant_id}/namespaces": {
+      "get": {
+        "operationId": "tenants.namespaces.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NamespaceList" } }
+            },
+            "description": "The tenant's namespaces"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's namespaces (S4.19 task 1 slice 4, WP-D3-19; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_namespaces.list in storage under the tenant limits read's LimitsAdmin scope; no gate change). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.namespaces.list): CP-019's owner check in one read-only transaction, rolled back, then the verified catalog stand-in (no namespace record body exists, SEAM-03 OD-MD-36). The answer is the tenant's namespaces as NamespaceViews in namespace ID byte order, whole up to 256; more is 400 MD_BOUND_EXCEEDED, never truncated; no count, no continuation; nothing of another tenant. Another tenant's principal and an unknown or malformed tenant ID are the same concealed 404; a non-root or stale caller of the tenant is 403 AUZ_DENIED, never an empty list. No verified catalog is 503 ERR_DEPENDENCY_UNAVAILABLE (the tenant usage read's answer), never an empty 200. (S4.19 T1 slice 6) A system principal is authorized by storage's System evaluate first, before the path ID is read: an Active System-scope system.super-admin or system.read-only binding gets the same NamespaceViews of any tenant in the same order (CP-019 metadata.system_tenant_namespaces.list: the tenant's TenantRecord 0x01 by one exact get under the read-only SystemInventoryRead scope, then the catalog stand-in), at most 256; a tenant with no record (or a malformed ID) is the plain 404 AUZ_NOT_FOUND, never the concealed one; no verified catalog is 503. Any other system principal (no binding, a revoked, expired or not-yet-active one, another system role, a stale session) gets the system deny, 403 AUZ_DENIED. Every system caller's list is audited on the agent's node stream (SEAM-18 auz.system_read.allowed with the binding, the tenant and the count, durable before the 200, or the read is refused; auz.system_read.denied with its reason). No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:tenants.namespaces.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/tenants/{tenant_id}/plugin-installations": {
+      "get": {
+        "operationId": "tenants.plugin_installations.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationList" } }
+            },
+            "description": "The tenant's installations"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's plugin installations (S3.6 task 1, WP-D2-06; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_plugin_installations.list in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.plugin_installations.list, held by no role): another tenant's caller, a system principal, a non-root and a stale session are the concealed 404, the answer an unknown tenant gets, never a 200 with an empty list. Every installation of the tenant, each a TenantInstallationView, in installation ID order, read with the owner check in one snapshot that writes nothing. No query parameters (any query is 422 MGT_FIELD_INVALID) and no paging: a tenant holding more than 128 installations is 400 MD_BOUND_EXCEEDED, never a truncated list. No ETag",
+        "x-nv-stx-action": "mgmt:tenants.plugin_installations.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
       "parameters": [
         {
           "in": "path",
@@ -8476,6 +9844,57 @@
         "x-nv-stx-route-class": "ProductDispatch"
       }
     },
+    "/v1/tenants/{tenant_id}/plugin-installations/{installation_id}": {
+      "get": {
+        "operationId": "tenants.plugin_installations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationView" } }
+            },
+            "description": "The installation",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<generation>\"`, the installation's generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One tenant plugin installation (S3.6 task 1, WP-D2-06; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_plugin_installations.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.plugin_installations.get, held by no role): another tenant's caller, a system principal, a non-root, a stale session, an unknown ID, another tenant's ID and a malformed ID are the same concealed 404. The view mirrors the create's 201 (installation_id, generation) plus the stored fields; automatic_bucket_activation is always false. No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the installation's generation, \"r<generation>\"",
+        "x-nv-stx-action": "mgmt:tenants.plugin_installations.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/tenants/{tenant_id}/usage": {
       "get": {
         "operationId": "tenants.usage.get",
@@ -8514,6 +9933,306 @@
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/users": {
+      "get": {
+        "operationId": "tenants.users.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserList" } }
+            },
+            "description": "The tenant's users"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's users (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_users.list in storage under the read-only TenantInventoryRead scope, SEAM-03 purpose 42). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.users.list, held by no role), gets the tenant's tenant-homed principals, the root included (marked only by its kind), as UserViews in principal ID byte order, read in one snapshot: the first 256 and truncated true exactly when a further one exists, false otherwise; no count, no continuation; nothing of another tenant or of the system home. Another tenant's principal and an unknown or malformed tenant ID are the same concealed 404; a non-root or stale caller of the tenant is 403 AUZ_DENIED, never an empty list. A system principal is authorized by storage's System evaluate first and its path ID is never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:tenants.users.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreated" } }
+            },
+            "description": "The user's and credential's IDs, the access key ID and, the first time only, the secret"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a tenant user and its first S3 credential in a namespace of the path's tenant (S3.6 slice 2, EN-D2-07; SEAM-14 owner ruling of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.create through an Active System system.super-admin binding; the tenant administrator's grant is deferred, SEAM-14 line 3043): any other caller, a tenant-home principal and the tenant's root included, is 403. initial_s3_credential must be true (400 otherwise). One CP-019 transaction reads the namespace's own record (another tenant's namespace, an absent one and one that is not active are the concealed 404, nothing written), writes the principal, the credential and its index, the namespace's T1 audit event (auz.principal.created) and the actor's idempotency record. The secret is returned once; a replay answers secret null with secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}": {
+      "get": {
+        "operationId": "tenants.users.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserView" } }
+            },
+            "description": "The user"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One user of a tenant (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_users.get in storage under the read-only TenantInventoryRead scope, SEAM-03 purpose 42). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.users.get, held by no role). {user_id} is the user's principal ID (PrincipalId text form), homed in the tenant; the same parameter name as SEAM-17's /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials. Another tenant's principal, a non-root, a stale session, an unknown or malformed tenant ID, an unknown or malformed principal ID, a principal of another tenant and a system-home principal are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly principal_id, kind and state: no credential, state generation, role binding, login name or home tenant. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:tenants.users.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}/limits": {
+      "get": {
+        "operationId": "tenants.users.limits.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsView" } }
+            },
+            "description": "The user's per-namespace grants"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant user's per-namespace grants (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04; CP-023 forwarding to CP-019 metadata.user_limits.get). Cluster authority only. The tenant's root, or the user itself (its own limits only); another same-tenant caller is 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404. Per namespace: grant_generation, enforced_generation (the grant's once its instance is installed), apply_state \"pending\", the ceilings. Not audited",
+        "x-nv-stx-action": "mgmt:tenants.users.limits.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "tenants.users.limits.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsWritten" } }
+            },
+            "description": "The user's grant generation and each namespace entry's apply state"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a tenant user's grants in 1 to 64 namespaces (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error. Zero, more than 64 or a duplicate namespace_id is a 422 field error before anything is read; a user-level ceiling and a decrease in any entry are ERR_FEATURE_PLANNED for the whole body. One infrastructure transaction issues every entry, all or nothing: the sum of the user's grants and the body's new amounts within its envelope and each grant within its own namespace's grant (ADM_PARENT_LIMIT, never clamped); then each namespace installs its grant (0x06 shards, its own limits.changed), and an install that fails stays pending and is reported per entry. One If-Match covers the body: the revision every changing entry's grant is at, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as one mgt.tenant.limits_updated (action 126) per namespace entry in the tenant's T2 stream. A grant confers no access",
+        "x-nv-stx-action": "mgmt:tenants.users.limits.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.s3_credentials.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserS3CredentialCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserS3CredentialCreated" } }
+            },
+            "description": "The credential's ID, the access key ID and, the first time only, the secret"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Add one S3 credential to an existing user of the path's tenant, in a namespace the user is an Active member of (S3.6 slice 3; SEAM-14 owner rulings Q1-Q5 of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.s3_credential.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.s3_credentials.create through an Active System system.super-admin binding; the tenant administrator's, namespace.admin's and the user's own grants are deferred, SEAM-14 line 3047): any other caller, a tenant-home principal and the tenant's root included, is 403, decided before the user is looked up. The body is namespace_id only (any other field is 400). One CP-019 transaction reads the namespace's own record and, locked, the user's membership in it (another tenant's namespace, a user of another tenant, absent from the namespace or not an Active member are the concealed 404, nothing written), writes the credential and its index (never the user), the namespace's T1 audit event (auz.s3_credential.created) and the actor's idempotency record. The secret is returned once; a replay answers the same credential with secret null and secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.s3_credentials.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     }
   },
   "servers": [

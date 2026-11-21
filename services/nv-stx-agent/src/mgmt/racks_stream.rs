@@ -174,7 +174,7 @@ fn page(
             tracing::warn!("racks stream: CP-020's page does not parse; refused");
             Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE)
         }),
-        Routed::Ok(status, _, _) | Routed::Problem(status, _) => {
+        Routed::Ok(status, _, _) | Routed::Problem(status, _) | Routed::Located(status, _, _) => {
             tracing::warn!(status, "racks stream: CP-020 did not answer a page");
             Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
         }

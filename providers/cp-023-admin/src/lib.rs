@@ -10,11 +10,18 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// q143 PR 3: one bucket's integrity setting (`get`, `update`)
+pub mod bucket_integrity;
+// S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
+pub mod kms_admin;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+// (SEAM-06 §3.15.5) the cluster trusted-time policy read and change
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;
+/// S4.19 task 1 slice 2: a namespace's bucket reads (`namespaces.buckets.get`, `.list`), decided by CP-019.
+pub mod namespace_buckets;
 pub mod plugin_binding;
 pub mod provider;
 pub mod role_bindings;
@@ -22,5 +29,17 @@ pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
 pub mod tenant_installation;
+/// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
+pub mod tenant_namespaces;
+/// S3.6 slice 3: `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`, one more S3 key of an existing tenant
+/// user (storage and CP-019 write it).
+pub mod tenant_user_credentials;
+/// S4.19 task 1 slice 3: the tenant user reads (`tenants.users.get`, `.list`), decided by CP-019.
+pub mod tenant_user_reads;
+/// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
+pub mod tenant_users;
+/// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
+pub mod tenants;
+pub mod time_policy;
 
 pub use provider::serve_listener;

@@ -48,6 +48,19 @@
 //!   fence), and the lease's rejoin commits the release's FINAL `top.membership.changed` record with it (CP-019
 //!   `rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
 //!   A failed withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
+//! - **Pending buckets** (q162 C2, [`PendingList`]): a windowless process lists each bucket on its own entry (CP-019
+//!   `add_pending_bucket`, the ack waiting on the commit) before its first one-sync ack in it, and rechecks the flag
+//!   period right before the ack (else the write takes two-sync); the start empties the list only once its replay
+//!   settled ([`windowless_pass`]); this binary runs protocol 3 and raises the floor to 3 only when every member that
+//!   may hold an ack runs 3 ([`raise_floor`]).
+//! - **Unblock after the timeout** (q163 = B, the operator's ruling of 20 November 2026; [`unblock_pass`]): a released
+//!   member's kept list makes every other member refuse its buckets (retryable) until it returns. When it stays absent
+//!   for `membership.unblock_after_ms` (default 24 h, [`check_unblock_after`]), observed by an Active member on TiKV
+//!   time as the release is, that member expires the list (CP-019 `expire_fenced_list`: the list cleared and ONE
+//!   LIST_EXPIRED audit record naming every bucket, in one transaction) and logs ONE WARN ([`UnblockReport`]). The
+//!   buckets then serve with no operator step; writes only the dead disk held read as their older version (the q90
+//!   single-copy risk the operator accepted). A member that returns before the timeout resolves as before (its
+//!   reconcile, then its rejoin and start shrink empty the list) and no loss is recorded.
 //!
 //! No lb in this slice.
 
@@ -55,30 +68,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+use nv_stx_cp_019_tikv_metadata::authority::membership_unblock::ListExpiryOutcome;
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, PendingAddOutcome, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, Member, MemberState, WINDOWLESS_PROTOCOL,
+    ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL, WINDOWLESS_PROTOCOL,
 };
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
 };
 use nv_stx_types::id::AuditEventKind;
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{BucketId, NodeId};
 
 use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
 
-/// This binary's membership protocol (design §3 M7): written on its own entry and as the floor of a record it creates.
-/// SKEW-STALE-READ (the SEAM-03 co-owners' condition 1): 2, the first protocol that knows `Member::windowless_acks`
-/// (tag 6): a record this binary creates carries floor 2, so no binary that would drop the flag on a re-encode ever
-/// writes it (M7).
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 2;
+/// This binary's membership protocol (design §3 M7), written on its own entry. SKEW-STALE-READ (the SEAM-03 co-owners'
+/// condition 1): at least 2, the first protocol that knows `Member::windowless_acks` (tag 6). q162 C2 (C1 review L2):
+/// 3, the first that knows the pending bucket list (tags 7 and 8). A record this binary creates carries floor 2
+/// ([`WINDOWLESS_PROTOCOL`]), raised to 3 by a write of this binary only once every member that may hold an ack runs 3
+/// ([`raise_floor`]): no binary that would drop a field the floor allows ever writes the record (M7).
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 3;
 const _: () = assert!(
     MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
+        && MEMBERSHIP_PROTOCOL >= PENDING_LIST_PROTOCOL
 );
+/// q162 C2: how many add CASes one listing makes ([`PendingList::list`]) before its write takes two-sync.
+pub(crate) const LIST_TRIES: u32 = 4;
+/// q162 C2: the pause before the second listing CAS (doubled per attempt, plus up to as much jitter).
+pub(crate) const LIST_BACKOFF: Duration = Duration::from_millis(2);
 /// How many CAS attempts one join makes before it gives up until the next renewal.
 pub(crate) const JOIN_TRIES: u32 = 5;
 /// The first backoff after a conflict (doubled per attempt: 50, 100, 200, 400 ms).
@@ -132,6 +152,36 @@ pub(crate) trait MembershipPort: Send + Sync {
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
+    /// q163 = B: expires the pending bucket list of the Fenced `victim` by `writer` (an Active member) over record
+    /// revision `expected`, only if its activity is still `seen` (CP-019 `expire_fenced_list`): the list cleared and
+    /// its one LIST_EXPIRED `top.membership.changed` record (event `ids`) committed in one transaction. A port with none
+    /// (a test double) answers unavailable: nothing ever expires through it.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (M8), `MD_CONFLICT`, `TEL_AUDIT_RESERVE_FULL` (nothing expired), the store's (the outcome
+    /// may be unknown).
+    fn expire_fenced_list(
+        &self,
+        _writer: NodeId,
+        _victim: NodeId,
+        _expected: u64,
+        _seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+    }
+    /// q162 C (C1): adds `bucket` to `writer`'s own pending bucket list over record revision `expected` (CP-019
+    /// `add_pending_bucket`: insert only, own windowless entry at floor 3). C2: [`PendingList::list`], before a
+    /// windowless one-sync ack in a bucket this process's mirror does not list.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (not an own windowless entry at floor 3), the store's (the outcome may be unknown).
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, NvStxError>;
     /// S6.23 (b2): the S6.23 floor's TSO, inserted when every member advertises md.cleared_at and md.delete-mark at its
     /// current lease (CP-019 `ensure_delete_mark_floor`); `None` while it may not be written. A port with none (a test
     /// double) answers `None`.
@@ -171,6 +221,10 @@ pub(crate) struct Join {
     /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
     /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
     pub(crate) release_after: Duration,
+    /// q163 = B: how long a Fenced member that still lists pending buckets must show no activity before this node, if
+    /// Active, expires its list (the config's `membership.unblock_after_ms`, checked at load by
+    /// [`check_unblock_after`]; [`DEFAULT_UNBLOCK_AFTER_MS`] by default).
+    pub(crate) unblock_after: Duration,
     /// S6.23 M9-2b: this process's one-sync acks not yet published (`BenchAck::pending_all`), read by the drain pass
     /// ([`drain_pass`]); `None` (no count to read): this node never marks itself Drained (fail closed).
     pub(crate) pending: Option<PendingCount>,
@@ -187,8 +241,12 @@ pub(crate) enum GateState {
     /// Not judged: no record read yet, or this node's own entry missing or not one that may hold an ack (a record
     /// deleted or re-created, Removed, Fenced): refused (retryable, fail closed).
     Unread,
-    /// Another member that may hold an ack declares windowless acks: refused until it clears them.
+    /// Another member that may hold an ack declares windowless acks with no bucket list it can be trusted to keep
+    /// (`pending_all`, an empty list, or a protocol below `PENDING_LIST_PROTOCOL`): refused until it clears them.
     Blocked,
+    /// q162 C: every other flagged member that may hold an ack lists its pending buckets (and Fenced members may keep
+    /// theirs): META reads of a listed bucket are refused, every other bucket is served ([`PeerGate::serves`]).
+    Listed,
     /// No other member declares windowless acks, and this node's own entry may hold an ack (so any later joiner sees it
     /// and can never be windowless): served.
     Clear,
@@ -199,12 +257,18 @@ pub(crate) enum GateState {
 /// joined as the sole member starts Clear; any other starts Unread. One WARN at the start of a refusing gate and at
 /// every change.
 #[derive(Debug)]
-pub(crate) struct PeerGate(std::sync::atomic::AtomicU8);
+pub(crate) struct PeerGate {
+    state: std::sync::atomic::AtomicU8,
+    /// q162 C: the refused buckets while [`GateState::Listed`] (written before the state, so a reader that sees
+    /// `Listed` sees its set).
+    listed: std::sync::RwLock<Arc<BTreeSet<[u8; 16]>>>,
+}
 
 impl PeerGate {
     const UNREAD: u8 = 0;
     const BLOCKED: u8 = 1;
     const CLEAR: u8 = 2;
+    const LISTED: u8 = 3;
 
     /// A gate in `Unread` (one WARN: the start's refusal window).
     pub(crate) fn unread() -> Self {
@@ -212,35 +276,85 @@ impl PeerGate {
             "SKEW-STALE-READ: this node's META reads are refused (retryable) until its first ClusterMembership read \
              shows no other member holding windowless one-sync acks"
         );
-        Self(std::sync::atomic::AtomicU8::new(Self::UNREAD))
+        Self {
+            state: std::sync::atomic::AtomicU8::new(Self::UNREAD),
+            listed: std::sync::RwLock::new(Arc::new(BTreeSet::new())),
+        }
     }
 
     /// The gate's state.
     pub(crate) fn state(&self) -> GateState {
-        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+        match self.state.load(std::sync::atomic::Ordering::Acquire) {
             Self::CLEAR => GateState::Clear,
             Self::BLOCKED => GateState::Blocked,
+            Self::LISTED => GateState::Listed,
             _ => GateState::Unread,
         }
     }
 
-    /// Whether a META read may be served now.
+    /// Whether every META read may be served now (`Clear`; a `Listed` gate is not clear).
     pub(crate) fn clear(&self) -> bool {
         self.state() == GateState::Clear
     }
 
-    /// Sets the gate (one line at a change: INFO to Clear, WARN to a refusing state naming `blocking`).
+    /// q162 C: whether a META read (or a Dispatch barrier) of `bucket` may be served now: always while `Clear`, while
+    /// `Listed` only for a bucket no other member lists, never while `Blocked` or `Unread`.
+    pub(crate) fn serves(&self, bucket: &[u8; 16]) -> bool {
+        match self.state() {
+            GateState::Clear => true,
+            GateState::Listed => !self
+                .listed
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(bucket),
+            GateState::Blocked | GateState::Unread => false,
+        }
+    }
+
+    /// Sets the gate with no bucket list ([`Self::set_listed`]).
     pub(crate) fn set(&self, to: GateState, blocking: &[NodeId]) {
+        self.set_listed(to, blocking, BTreeSet::new());
+    }
+
+    /// Sets the gate, and the refused buckets `listed` (used only while [`GateState::Listed`]). One line at a change of
+    /// the state or, while `Listed`, of the set: INFO to Clear, WARN to a refusing state naming `blocking`.
+    pub(crate) fn set_listed(
+        &self,
+        to: GateState,
+        blocking: &[NodeId],
+        listed: BTreeSet<[u8; 16]>,
+    ) {
         let v = match to {
             GateState::Unread => Self::UNREAD,
             GateState::Blocked => Self::BLOCKED,
             GateState::Clear => Self::CLEAR,
+            GateState::Listed => Self::LISTED,
         };
-        let old = self.0.swap(v, std::sync::atomic::Ordering::AcqRel);
-        if old == v {
+        let buckets = listed.len();
+        // q162 C2 (C1 review M1): the set is replaced only on the way INTO Listed, before the state (a reader that sees
+        // Listed sees its set); leaving Listed swaps the state alone and keeps the old set, so no reader ever sees
+        // Listed with a set that lacks a bucket the record still lists
+        let moved = to == GateState::Listed && {
+            let mut l = self.listed.write().unwrap_or_else(PoisonError::into_inner);
+            let moved = **l != listed;
+            if moved {
+                *l = Arc::new(listed);
+            }
+            moved
+        };
+        let old = self.state.swap(v, std::sync::atomic::Ordering::AcqRel);
+        if old == v && !moved {
             return;
         }
-        if to == GateState::Clear {
+        if to == GateState::Listed {
+            let members: Vec<String> = blocking.iter().map(NodeId::to_text).collect();
+            tracing::warn!(
+                ?members,
+                buckets,
+                "q162 C: this node's META reads of the buckets other members list as pending are refused \
+                 (retryable); every other bucket is served"
+            );
+        } else if to == GateState::Clear {
             tracing::info!(
                 "SKEW-STALE-READ: no other cluster member holds windowless one-sync acks; this node's META reads are \
                  served"
@@ -266,8 +380,269 @@ pub(crate) struct Windowless {
     pub(crate) flaggable: bool,
     /// Whether every one-sync ack this process answered before its demotion is published and its start replay done
     /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
-    /// too (not on main yet). Read only after the demotion took effect.
+    /// too (not on main yet). Read only after the demotion took effect. q162 C2: also the start's post-reconcile shrink
+    /// of its own pending bucket list waits for it ([`windowless_pass`]).
     pub(crate) settled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// q162 C2: this process's mirror of its own entry's pending bucket list, and the listing before each one-sync ack.
+    pub(crate) list: PendingList,
+}
+
+/// q162 C2 (SEAM-05 owner conditions 1-5, SEAM-11 co-owner conditions): before a windowless one-sync ack in a bucket
+/// its own ClusterMembership entry does not list, this process adds the bucket with one CP-019 `add_pending_bucket` CAS
+/// and acks only after it committed ([`Self::list`]); a bucket the mirror lists costs nothing.
+///
+/// - **The mirror** is loaded from a record read of this process's flagged entry at its generation (never assumed
+///   empty), and only ever holds buckets the record lists: it grows only from a committed CAS (or a read showing the
+///   bucket listed), and it is dropped or emptied BEFORE this process writes its own list smaller.
+/// - **The flag period** (the epoch an ack's listing is valid in): a counter bumped when the mirror is dropped (the flag
+///   cleared or about to be, the own entry gone, not flagged, Fenced, Removed or at another generation) or emptied (the
+///   post-reconcile shrink). An ack rechecks it right before it is sent ([`Self::holds`]); a changed period takes the
+///   full two-sync path.
+/// - **Below floor 3** ([`PENDING_LIST_PROTOCOL`]) as loaded, nothing is listed for the rest of the flag period (the
+///   behaviour before C: the flagged entry with an empty list blocks every bucket on the other members).
+#[derive(Default)]
+pub(crate) struct PendingList {
+    /// The ClusterMembership port (CP-019 on a product node), set once at the start's lease setup.
+    port: std::sync::OnceLock<Arc<dyn MembershipPort>>,
+    mirror: Mutex<Mirror>,
+    /// The start's post-reconcile shrink is done (or there was nothing to shrink): the only shrink of this process.
+    shrunk: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Mirror {
+    period: u64,
+    /// The newest record revision this process knows (read, or written by itself: the next add's expected revision).
+    revision: u64,
+    /// `None`: not loaded in this period (every one-sync ack takes two-sync until a pass loads it).
+    loaded: Option<Loaded>,
+    /// The start's shrink emptied the mirror ([`PendingList::empty`]) and its CAS has not been seen to commit: a
+    /// `Listed` answer or a read showing the bucket is no proof (the shrink may commit over that same revision and
+    /// erase it), so only a committed add (`Added`, `AllPending`) lists a bucket; any other answer takes two-sync.
+    shrinking: bool,
+}
+
+#[derive(Debug)]
+struct Loaded {
+    /// The record's floor (and this entry's protocol) was at least [`PENDING_LIST_PROTOCOL`] at the load.
+    listing: bool,
+    buckets: BTreeSet<[u8; 16]>,
+    all: bool,
+}
+
+impl core::fmt::Debug for PendingList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingList")
+            .field("mirror", &*self.lock())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingList {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Mirror> {
+        self.mirror.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the port (once; a second call is ignored).
+    pub(crate) fn set_port(&self, port: Arc<dyn MembershipPort>) {
+        let _ = self.port.set(port);
+    }
+
+    /// SEAM-05 INV-IO-01: (q162 C2 condition 2) whether an ack whose listing was made in `period` may still be sent
+    /// one-sync: the period unchanged and the mirror still loaded.
+    pub(crate) fn holds(&self, period: u64) -> bool {
+        let m = self.lock();
+        m.period == period && m.loaded.is_some()
+    }
+
+    /// Lists `bucket` on `node`'s own entry before a one-sync ack: the flag period the ack is valid in, or `None` (the
+    /// write takes two-sync: no mirror loaded, no port, the entry no longer flagged, a store error or an unknown outcome
+    /// (which may over-list: safe), [`LIST_TRIES`] lost CASes, or the period ended meanwhile). Blocking: the ack waits
+    /// on the CAS commit (condition 5), never on an enqueue. Lost CASes re-read the record after a jittered pause.
+    pub(crate) fn list(&self, node: NodeId, bucket: BucketId) -> Option<u64> {
+        let b = *bucket.as_bytes();
+        let (period, mut expected) = {
+            let m = self.lock();
+            let l = m.loaded.as_ref()?;
+            if !l.listing || l.all || l.buckets.contains(&b) {
+                return Some(m.period);
+            }
+            (m.period, m.revision)
+        };
+        let port = self.port.get()?;
+        let mut pause = LIST_BACKOFF;
+        for attempt in 0..LIST_TRIES {
+            if attempt > 0 {
+                // the first lost CAS re-reads at once (most often a revision this process did not see); later ones
+                // after a jittered, doubling pause
+                if attempt > 1 {
+                    std::thread::sleep(pause.saturating_add(jitter(pause)));
+                    pause = pause.saturating_mul(2);
+                }
+                let Ok(Some((r, rev))) = port.read() else {
+                    return None;
+                };
+                let m = r.member(node.as_bytes()).filter(|m| m.windowless_acks)?;
+                if m.pending_all
+                    || m.pending_buckets
+                        .binary_search_by(|x| x.as_slice().cmp(b.as_slice()))
+                        .is_ok()
+                {
+                    return self.note(period, b, m.pending_all, rev, None);
+                }
+                expected = rev;
+            }
+            match port.add_pending_bucket(node, bucket, expected) {
+                Ok(PendingAddOutcome::Added { revision }) => {
+                    return self.note(period, b, false, revision, Some(expected));
+                }
+                Ok(PendingAddOutcome::AllPending { revision }) => {
+                    return self.note(period, b, true, revision, Some(expected));
+                }
+                Ok(PendingAddOutcome::Listed) => {
+                    return self.note(period, b, false, expected, None);
+                }
+                Ok(PendingAddOutcome::Changed) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        code = %e.code(),
+                        "q162 C2: the pending bucket listing failed (or its outcome is unknown); this write takes \
+                         two-sync"
+                    );
+                    return None;
+                }
+            }
+        }
+        tracing::warn!(
+            tries = LIST_TRIES,
+            "q162 C2: the pending bucket listing kept losing its CAS; this write takes two-sync"
+        );
+        None
+    }
+
+    /// Notes `bucket` listed (or `all`) at `revision` in `period`'s mirror; `None` when the period ended meanwhile.
+    /// `added`: the revision the committed CAS was made over (one INFO line, and one per `pending_all` transition).
+    fn note(
+        &self,
+        period: u64,
+        bucket: [u8; 16],
+        all: bool,
+        revision: u64,
+        added: Option<u64>,
+    ) -> Option<u64> {
+        let mut m = self.lock();
+        if m.period != period {
+            return None;
+        }
+        // SEAM-05 INV-IO-01: (q162 C2 review H1) while the shrink's CAS may still commit over the revision this
+        // evidence was read at, only a committed add (which moves the revision, so that CAS loses) lists the bucket
+        if added.is_none() && m.shrinking {
+            tracing::debug!(
+                "q162 C2: the bucket is listed only in a record the start shrink may still empty; this write takes \
+                 two-sync"
+            );
+            return None;
+        }
+        m.revision = m.revision.max(revision);
+        let l = m.loaded.as_mut()?;
+        let was_all = l.all;
+        if all {
+            l.all = true;
+            l.buckets.clear();
+        } else {
+            l.buckets.insert(bucket);
+        }
+        if let Some(read_revision) = added {
+            let bucket_id: String = bucket.iter().map(|x| format!("{x:02x}")).collect();
+            if all && !was_all {
+                tracing::info!(
+                    bucket_id,
+                    read_revision,
+                    revision,
+                    pending_all = true,
+                    "q162 C2: this node's pending bucket list is full; its entry now lists every bucket (pending_all)"
+                );
+            } else {
+                tracing::info!(
+                    bucket_id,
+                    read_revision,
+                    revision,
+                    listed = l.buckets.len(),
+                    "q162 C2: this node listed a bucket as pending before its first one-sync ack in it"
+                );
+            }
+        }
+        Some(period)
+    }
+
+    /// Loads the mirror from `own` (this process's flagged entry at its generation) in record `revision` under `floor`,
+    /// when none is loaded; else only notes the revision.
+    fn load(&self, own: &Member, floor: u32, revision: u64) {
+        let mut m = self.lock();
+        m.revision = m.revision.max(revision);
+        if m.loaded.is_some() {
+            return;
+        }
+        m.loaded = Some(Loaded {
+            listing: floor >= PENDING_LIST_PROTOCOL && own.protocol >= PENDING_LIST_PROTOCOL,
+            buckets: own
+                .pending_buckets
+                .iter()
+                .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+                .collect(),
+            all: own.pending_all,
+        });
+    }
+
+    /// Notes `revision`, a record revision this process read or wrote itself (a join, an Active or Drained CAS, a
+    /// shrink), so its next add is made over it.
+    pub(crate) fn note_revision(&self, revision: u64) {
+        let mut m = self.lock();
+        m.revision = m.revision.max(revision);
+    }
+
+    /// Ends the flag period: the mirror dropped, the period bumped (an ack listed in it takes two-sync).
+    fn invalidate(&self) {
+        let mut m = self.lock();
+        if m.loaded.take().is_some() {
+            m.period = m.period.wrapping_add(1);
+        }
+    }
+
+    /// Before the post-reconcile shrink: a new period with an EMPTY mirror at `revision` (a later ack adds its bucket
+    /// again, over the shrink or before it, so the mirror never lists a bucket the record may not).
+    fn empty(&self, revision: u64) {
+        let mut m = self.lock();
+        m.period = m.period.wrapping_add(1);
+        m.revision = m.revision.max(revision);
+        m.shrinking = true;
+        if let Some(l) = m.loaded.as_mut() {
+            l.buckets.clear();
+            l.all = false;
+        }
+    }
+
+    fn shrunk(&self) -> bool {
+        self.shrunk.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The shrink committed (or there was nothing to shrink): a `Listed` answer is proof again.
+    fn note_shrunk(&self) {
+        self.lock().shrinking = false;
+        self.shrunk
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Up to `bound` of OS-random jitter (none when the source fails).
+fn jitter(bound: Duration) -> Duration {
+    use nv_stx_types::id::IdEntropy as _;
+    let mut r = [0u8; 16];
+    if super::entropy::OsEntropy::new().fill(&mut r).is_err() {
+        return Duration::ZERO;
+    }
+    let micros = u64::try_from(bound.as_micros()).unwrap_or(u64::MAX).max(1);
+    Duration::from_micros(u64::from(u16::from_be_bytes([r[0], r[1]])) % micros)
 }
 
 impl core::fmt::Debug for Windowless {
@@ -278,29 +653,75 @@ impl core::fmt::Debug for Windowless {
     }
 }
 
-/// SKEW-STALE-READ (pure): the gate `rec` gives `own` ([`GateState`]) and the members blocking it.
+/// SKEW-STALE-READ (pure): the gate `rec` gives `own` ([`GateState`]) and the members blocking it
+/// ([`peer_verdict`]).
 pub(crate) fn peer_gate_of(rec: &ClusterMembership, own: NodeId) -> (GateState, Vec<NodeId>) {
+    let (state, blocking, _) = peer_verdict(rec, own);
+    (state, blocking)
+}
+
+/// q162 C (pure): the buckets `rec` refuses to `own` while its gate is [`GateState::Listed`] ([`peer_verdict`]).
+pub(crate) fn peer_buckets_of(rec: &ClusterMembership, own: NodeId) -> BTreeSet<[u8; 16]> {
+    peer_verdict(rec, own).2
+}
+
+/// SKEW-STALE-READ (pure), narrowed per bucket by q162 C (C1):
+///
+/// - `Unread` while `own`'s entry is missing or not one that may hold an ack.
+/// - `Blocked` (every META read refused) when another member that may hold an ack declares windowless acks with
+///   `pending_all`, an EMPTY list, or a protocol below [`PENDING_LIST_PROTOCOL`] (today's writers list nothing, so
+///   this is the gate before C exactly), or a Fenced member keeps `pending_all`.
+/// - Otherwise `Listed` with the union of the lists of every other flagged member that may hold an ack and of every
+///   Fenced member (a released member keeps its list until it returns or, q163 = B, the list expires), or `Clear` when
+///   that union is empty.
+///
+/// Answers the state, the members it names and the refused buckets (empty unless `Listed`).
+fn peer_verdict(
+    rec: &ClusterMembership,
+    own: NodeId,
+) -> (GateState, Vec<NodeId>, BTreeSet<[u8; 16]>) {
     let mine = rec
         .member(own.as_bytes())
         .is_some_and(|m| may_hold_ack(m.member_state()));
     if !mine {
-        return (GateState::Unread, Vec::new());
+        return (GateState::Unread, Vec::new(), BTreeSet::new());
     }
-    let blocking: Vec<NodeId> = rec
+    let mut all = false;
+    let mut blocking = Vec::new();
+    let mut listed = BTreeSet::new();
+    for m in rec
         .members
         .iter()
-        .filter(|m| {
-            m.node.as_slice() != own.as_bytes()
-                && m.windowless_acks
-                && may_hold_ack(m.member_state())
-        })
-        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
-        .filter_map(|b| NodeId::from_bytes(b).ok())
-        .collect();
-    if blocking.is_empty() {
-        (GateState::Clear, blocking)
+        .filter(|m| m.node.as_slice() != own.as_bytes())
+    {
+        let fenced = m.member_state() == MemberState::Fenced;
+        if m.windowless_acks && may_hold_ack(m.member_state()) {
+            // q162 C: a list counts only where its member keeps it (C2 writes it before the ack)
+            all |=
+                m.pending_all || m.pending_buckets.is_empty() || m.protocol < PENDING_LIST_PROTOCOL;
+        } else if fenced && m.lists_pending() {
+            all |= m.pending_all;
+        } else {
+            continue;
+        }
+        listed.extend(
+            m.pending_buckets
+                .iter()
+                .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
+        );
+        if let Some(n) = <[u8; 16]>::try_from(m.node.as_slice())
+            .ok()
+            .and_then(|b| NodeId::from_bytes(b).ok())
+        {
+            blocking.push(n);
+        }
+    }
+    if all {
+        (GateState::Blocked, blocking, BTreeSet::new())
+    } else if listed.is_empty() {
+        (GateState::Clear, blocking, listed)
     } else {
-        (GateState::Blocked, blocking)
+        (GateState::Listed, blocking, listed)
     }
 }
 
@@ -335,6 +756,8 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
         protocol: MEMBERSHIP_PROTOCOL,
         windowless_acks: false,
         fenced_at_generation: 0,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -371,6 +794,7 @@ pub(crate) fn joined_record_as(
     windowless: bool,
 ) -> Option<ClusterMembership> {
     let mut next = joined_record_base(stored, node, generation, holders, empty)?;
+    raise_floor(&mut next);
     let prev = stored.and_then(|r| r.member(node.as_bytes()));
     let kept = prev.is_some_and(|p| p.windowless_acks);
     let join = prev.is_none_or(|p| {
@@ -387,8 +811,36 @@ pub(crate) fn joined_record_as(
     {
         m.windowless_acks = windowless
             && (kept || (join && sole && floor && m.member_state() == MemberState::Joining));
+        // q162 C: the own pending list rides with the flag: carried while the flag is (never shrunk by a join), and
+        // never without it (a body rule)
+        match prev.filter(|_| m.windowless_acks) {
+            Some(p) => {
+                m.pending_buckets.clone_from(&p.pending_buckets);
+                m.pending_all = p.pending_all;
+            }
+            None => {
+                m.pending_buckets.clear();
+                m.pending_all = false;
+            }
+        }
     }
     Some(next)
+}
+
+/// q162 C2 (C1 review L2; the SEAM-11 co-owner's floor condition), pure: lifts `rec`'s `protocol_floor` to
+/// [`MEMBERSHIP_PROTOCOL`] when every member that may hold an ack (this node's own entry, written at it, among them) runs
+/// at least that protocol; a Declared-seeded member (protocol 0) keeps it where it is. Never lowers it. CP-019's
+/// own-entry rule checks the same (`floor_raise_ok`).
+pub(crate) fn raise_floor(rec: &mut ClusterMembership) {
+    if rec.protocol_floor < MEMBERSHIP_PROTOCOL
+        && rec
+            .members
+            .iter()
+            .filter(|m| may_hold_ack(m.member_state()))
+            .all(|m| m.protocol >= MEMBERSHIP_PROTOCOL)
+    {
+        rec.protocol_floor = MEMBERSHIP_PROTOCOL;
+    }
 }
 
 fn joined_record_base(
@@ -414,9 +866,10 @@ fn joined_record_base(
         if !members.iter().any(|m| m.node.as_slice() == node.as_bytes()) {
             members.push(own);
         }
+        // q162 C2 (L2): created at floor 2; `raise_floor` lifts it to 3 when every member that may hold an ack runs 3
         return Some(ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: MEMBERSHIP_PROTOCOL,
+            protocol_floor: WINDOWLESS_PROTOCOL,
             created_on_empty: empty,
             members,
         });
@@ -568,7 +1021,10 @@ pub(crate) fn join_once_as(
             ));
         };
         match join.port.put(node, stored.map(|(_, rev)| rev), &new) {
-            Ok(_) => return Ok(Joined::of(&new, node, draining)),
+            Ok(rev) => {
+                wrote(join, rev);
+                return Ok(Joined::of(&new, node, draining));
+            }
             Err(e) if e.code() == md::MD_CONFLICT => {
                 tracing::debug!(
                     attempt,
@@ -580,6 +1036,13 @@ pub(crate) fn join_once_as(
         }
     }
     Err(last)
+}
+
+/// q162 C2: notes a record revision this process's own write committed, for its next listing ([`PendingList`]).
+fn wrote(join: &Join, revision: u64) {
+    if let Some(w) = join.windowless.as_ref() {
+        w.list.note_revision(revision);
+    }
 }
 
 /// S6.23 M4: whether this node's cross-node serving waits on the membership ([`WriterLease::cross_node_gated`]).
@@ -815,7 +1278,10 @@ pub(crate) fn activate(
         return;
     };
     match join.port.put(node, Some(*revision), &new) {
-        Ok(_) => lease.note_active(),
+        Ok(rev) => {
+            wrote(join, rev);
+            lease.note_active();
+        }
         Err(e) => tracing::debug!(
             code = %e.code(),
             "S6.23 M4: the Active CAS did not commit (or its outcome is unknown); the next pass's read decides"
@@ -892,11 +1358,14 @@ pub(crate) fn drain_pass(
                 return;
             };
             match join.port.put(node, Some(*revision), &new) {
-                Ok(_) => tracing::info!(
+                Ok(rev) => {
+                    wrote(join, rev);
+                    tracing::info!(
                     node_id = %node.to_text(),
                     cluster_epoch = rec.cluster_epoch,
                     "S6.23 M9-2b: this node's own cluster membership entry is Drained (no one-sync ack unpublished)"
-                ),
+                    );
+                }
                 Err(e) => tracing::debug!(
                     code = %e.code(),
                     "S6.23 M9-2b: the Drained CAS did not commit (or its outcome is unknown); the next pass's read \
@@ -932,19 +1401,29 @@ pub(crate) fn windowless_pass(
     let (rec, revision) = stored;
     let node = lease.node();
     let (gate, blocking) = peer_gate_of(rec, node);
-    w.gate.set(gate, &blocking);
+    w.gate
+        .set_listed(gate, &blocking, peer_buckets_of(rec, node));
     if !lease.joined() {
         return;
     }
     let own = rec.member(node.as_bytes());
     let flagged = own.is_some_and(|m| m.windowless_acks);
     let other = has_other_ack_member(rec, node);
+    // q162 C2: the mirror follows this process's own flagged entry at its generation; anything else ends the flag period
+    let ours = own.filter(|m| {
+        m.windowless_acks && m.instance_generation == lease.generation() && m.member_state().own()
+    });
+    match ours {
+        Some(m) => w.list.load(m, rec.protocol_floor, *revision),
+        None => w.list.invalidate(),
+    }
     if !flagged {
         // SEAM-05 INV-IO-01: a windowless process answers one-sync only under its own flag as the sole member
         lease.note_one_sync_off("this node's own membership entry declares no windowless acks");
         return;
     }
     if !other {
+        shrink_pass(lease, join, w, rec, renewed);
         return;
     }
     let earlier = lease.note_one_sync_off("another cluster member that may hold an ack");
@@ -966,6 +1445,11 @@ pub(crate) fn windowless_pass(
         return;
     };
     m.windowless_acks = false;
+    // q162 C: the list clears with the flag (a body rule: no list on an unflagged running entry); C2 (condition 2): the
+    // mirror and its flag period end first, so no ack listed before this write is sent one-sync after it
+    m.pending_buckets.clear();
+    m.pending_all = false;
+    w.list.invalidate();
     match join.port.put(node, Some(*revision), &next) {
         Ok(_) => tracing::info!(
             node_id = %node.to_text(),
@@ -976,6 +1460,90 @@ pub(crate) fn windowless_pass(
             code = %e.code(),
             "SKEW-STALE-READ: the windowless flag clear did not commit (or its outcome is unknown); the next pass's read \
              decides"
+        ),
+    }
+}
+
+/// q162 C2 (SEAM-05 owner condition 4; SEAM-11 co-owner: the start's only shrink): the post-reconcile rewrite of this
+/// process's own pending bucket list (its flagged entry at its generation, in `rec` and again in a fresh read) to EMPTY,
+/// the flag kept. Once per process, at a pass that renewed the lease, within this binary's protocol, and only while
+/// `settled` (the start replay done and every one-sync ack published or withdrawn): a failed or partial replay or
+/// reconcile keeps the list. The mirror is emptied in a new flag period before the CAS (an ack listed earlier takes
+/// two-sync), and `settled` is read again after that, so an ack answered before it holds a place this second read sees;
+/// one admitted after that read lists its bucket only by a committed add, which makes this CAS lose (`Mirror::shrinking`).
+/// A lost CAS or an unknown outcome writes nothing more: the next pass decides again (an over-listing meanwhile is safe).
+fn shrink_pass(
+    lease: &WriterLease,
+    join: &Join,
+    w: &Windowless,
+    rec: &ClusterMembership,
+    renewed: bool,
+) {
+    if w.list.shrunk() || !renewed || rec.protocol_floor > MEMBERSHIP_PROTOCOL {
+        return;
+    }
+    let node = lease.node();
+    let ours = |r: &ClusterMembership| {
+        r.member(node.as_bytes())
+            .filter(|m| {
+                m.windowless_acks
+                    && m.instance_generation == lease.generation()
+                    && m.member_state().own()
+            })
+            .cloned()
+    };
+    let Some(own) = ours(rec) else {
+        return;
+    };
+    if !own.lists_pending() {
+        w.list.note_shrunk();
+        return;
+    }
+    // SEAM-05 INV-IO-01: the list shrinks only after the reconcile published or withdrew every acked commit
+    if !(w.settled)() {
+        tracing::debug!(
+            "q162 C2: the start replay or reconcile is not settled; this node's pending bucket list is kept"
+        );
+        return;
+    }
+    // over a fresh read: this pass's own join or Active CAS may have moved the record since its read
+    let Ok(Some((fresh, revision))) = join.port.read() else {
+        return;
+    };
+    let Some(own) = ours(&fresh).filter(|_| fresh.protocol_floor <= MEMBERSHIP_PROTOCOL) else {
+        return;
+    };
+    w.list.empty(revision);
+    if !(w.settled)() {
+        return;
+    }
+    let mut next = fresh.clone();
+    let Some(m) = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == node.as_bytes())
+    else {
+        return;
+    };
+    m.pending_buckets.clear();
+    m.pending_all = false;
+    match join.port.put(node, Some(revision), &next) {
+        Ok(new_revision) => {
+            w.list.note_shrunk();
+            w.list.note_revision(new_revision);
+            tracing::info!(
+                node_id = %node.to_text(),
+                listed = own.pending_buckets.len(),
+                pending_all = own.pending_all,
+                read_revision = revision,
+                revision = new_revision,
+                "q162 C2: the start replay settled every one-sync ack; this node's pending bucket list is emptied (its \
+                 windowless flag kept)"
+            );
+        }
+        Err(e) => tracing::debug!(
+            code = %e.code(),
+            "q162 C2: the pending bucket list shrink did not commit (or its outcome is unknown); the next pass decides"
         ),
     }
 }
@@ -1114,6 +1682,28 @@ pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'
     Ok(())
 }
 
+/// q163 = B: the unblock timeout's default (24 h, the operator's ruling), `membership.unblock_after_ms`'s.
+pub(crate) const DEFAULT_UNBLOCK_AFTER_MS: u64 = 86_400_000;
+/// q163 = B: the least unblock timeout the config takes (1 h): a returning node's reboot or repair usually ends within
+/// it, and below it an outage that would have resolved turns into a declared loss.
+pub(crate) const UNBLOCK_AFTER_MIN_MS: u64 = 3_600_000;
+
+/// The config rule of `membership.unblock_after_ms` (q163 = B): at least [`UNBLOCK_AFTER_MIN_MS`] and at least the
+/// release delay `release_ms` (T). Its clock starts only once the member is Fenced (after T) and this observer sees its
+/// listing entry, so a listed bucket serves again no earlier than T + the timeout after the member's last activity.
+///
+/// # Errors
+/// The rule broken, as text.
+pub(crate) fn check_unblock_after(unblock_ms: u64, release_ms: u64) -> Result<(), &'static str> {
+    if unblock_ms < UNBLOCK_AFTER_MIN_MS {
+        return Err("below 3 600 000 ms (1 h, the least time a dead disk's buckets stay refused)");
+    }
+    if unblock_ms < release_ms {
+        return Err("below membership.release_after_ms (the release delay)");
+    }
+    Ok(())
+}
+
 /// THE BRANCH POINT (S6.23 M6a; decided rule, XO MAJOR + SEAM-11 co-owner nv-stx3 option 2, 15 November 2026): whether
 /// a member unchanged for T may be released, as this observer saw it: `created_on_empty` (the record's), `lease_seen`
 /// (a MemberLease `0x21` row of it was seen at some observation), `window_rows` (its NodeWindow `0x1B` rows in the bed
@@ -1126,9 +1716,22 @@ pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'
 ///   writer answers a CAS conflict by re-reading its row and writing its still-pending buckets back over the settled
 ///   one, and it keeps acking with no writer lease). Residual (the M7 rollout class): a pre-protocol binary that first
 ///   boots on a released node at or after its release.
+/// - q162 option A (XO, 20 Nov 2026): a member whose entry declares windowless acks: NO, ever. No window row lists
+///   the keys it may hold unpublished, so its release would let every other member serve them at their prior
+///   version (the S1 window); kept, their META reads stay refused (retryable, the SKEW-STALE-READ gate) until it
+///   returns, publishes and clears its flag. No administrator path passes it yet (a DELETE refuses an Active member);
+///   the dead-disk step is q134's, and option C (per-bucket pending list) replaces this cluster-wide pause.
+/// - q163 (20 Nov 2026, C2 implements B instead of the A default): `windowless_acks` is the caller's
+///   `ClusterMembership::windowless_unlisted`, so a flagged member that lists under floor 3 is released (its list keeps
+///   its buckets refused); option A holds for pre-list clusters and for a flagged entry that lists nothing.
 #[must_use]
-pub(crate) fn release_allowed(created_on_empty: bool, lease_seen: bool, window_rows: bool) -> bool {
-    created_on_empty || lease_seen || !window_rows
+pub(crate) fn release_allowed(
+    created_on_empty: bool,
+    lease_seen: bool,
+    window_rows: bool,
+    windowless_acks: bool,
+) -> bool {
+    !windowless_acks && (created_on_empty || lease_seen || !window_rows)
 }
 
 /// A member's entry (state, instance generation), and its lease and window row revisions.
@@ -1142,6 +1745,8 @@ struct Watched {
     first_ms: u64,
     /// A lease row of it was seen at some observation.
     lease_seen: bool,
+    /// q162 option A: the one WARN for a silent member kept because it declares windowless acks was written.
+    kept_warned: bool,
 }
 
 /// S6.23 M6a, the release observer's memory (design rev 2 §3 M6, TiKV time, cond. 4): per other member that may hold
@@ -1162,6 +1767,48 @@ impl ReleaseWatch {
         now_ms: u64,
         t: Duration,
     ) -> Vec<usize> {
+        self.due(
+            rec,
+            subjects,
+            acts,
+            now_ms,
+            t,
+            |lease_seen, act, flagged| {
+                release_allowed(
+                    rec.created_on_empty,
+                    lease_seen,
+                    act.windows.iter().any(Option::is_some),
+                    flagged,
+                )
+            },
+        )
+    }
+
+    /// q163 = B: [`Self::observe`]'s silence rule alone (no release rule), for the unblock observer's own memory: the
+    /// indices of the subjects (the Fenced members that still list) unchanged for at least `t`.
+    pub(crate) fn observe_silent(
+        &self,
+        rec: &ClusterMembership,
+        subjects: &[NodeId],
+        acts: &[MemberActivity],
+        now_ms: u64,
+        t: Duration,
+    ) -> Vec<usize> {
+        self.due(rec, subjects, acts, now_ms, t, |_, _, _| true)
+    }
+
+    /// The silence rule: notes `acts` over `rec`, forgets nodes not in `subjects`, and answers the subjects unchanged
+    /// for at least `t` that `admit` (whether a lease row of it was ever seen, its activity now, whether its entry
+    /// declares windowless acks) admits. q162 option A: a flagged subject `admit` refuses gets one WARN per silence.
+    fn due(
+        &self,
+        rec: &ClusterMembership,
+        subjects: &[NodeId],
+        acts: &[MemberActivity],
+        now_ms: u64,
+        t: Duration,
+        admit: impl Fn(bool, &MemberActivity, bool) -> bool,
+    ) -> Vec<usize> {
         let t_ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX);
         let mut w = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         w.retain(|n, _| subjects.iter().any(|s| s.as_bytes() == n));
@@ -1176,20 +1823,29 @@ impl ReleaseWatch {
                 seen: seen.clone(),
                 first_ms: now_ms,
                 lease_seen: lease,
+                kept_warned: false,
             });
             e.lease_seen |= lease;
             if e.seen != seen {
                 e.seen = seen;
                 e.first_ms = now_ms;
             }
-            if now_ms.saturating_sub(e.first_ms) >= t_ms
-                && release_allowed(
-                    rec.created_on_empty,
-                    e.lease_seen,
-                    act.windows.iter().any(Option::is_some),
-                )
-            {
+            // q163 (C2 implements B instead of the q162 A default): flagged with no list that covers its acks, as
+            // CP-019's release transaction judges it (`authority::windowless_unlisted`)
+            let flagged = rec.windowless_unlisted(node.as_bytes());
+            if now_ms.saturating_sub(e.first_ms) < t_ms {
+                e.kept_warned = false;
+            } else if admit(e.lease_seen, act, flagged) {
                 due.push(k);
+            } else if flagged && !e.kept_warned {
+                e.kept_warned = true;
+                tracing::warn!(
+                    member = %node.to_text(),
+                    silent_ms = now_ms.saturating_sub(e.first_ms),
+                    "S6.23 M6a (q162 A): a member silent for release_after_ms is NOT released: its entry declares \
+                     windowless one-sync acks no window lists; this cluster's META reads stay refused until it returns \
+                     and publishes them"
+                );
             }
         }
         due
@@ -1319,6 +1975,156 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
             code = %e.code(),
             ?victim,
             "S6.23 M6a: the release did not commit (or its outcome is unknown); the next pass's read decides"
+        ),
+    }
+}
+
+/// q163 = B: the other members of `rec` whose pending bucket list may expire: Fenced and still listing (a bucket or
+/// `pending_all`).
+pub(crate) fn unblock_subjects(rec: &ClusterMembership, own: NodeId) -> Vec<NodeId> {
+    rec.members
+        .iter()
+        .filter(|m| {
+            m.node.as_slice() != own.as_bytes()
+                && m.member_state() == MemberState::Fenced
+                && m.lists_pending()
+        })
+        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
+        .filter_map(|n| NodeId::from_bytes(n).ok())
+        .collect()
+}
+
+/// q163 = B: the report of one committed list expiry: the loss the operator accepted, named once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnblockReport {
+    /// The Fenced member whose list expired.
+    pub(crate) victim: NodeId,
+    /// The buckets its list named, ascending (empty with `all`).
+    pub(crate) buckets: Vec<[u8; 16]>,
+    /// Its list was `pending_all`: every bucket.
+    pub(crate) all: bool,
+    /// The record's cluster epoch.
+    pub(crate) cluster_epoch: u64,
+    /// The seq of the expiry's LIST_EXPIRED `top.membership.changed` record on the infrastructure T2 stream
+    /// (partition 0), committed in the expiry's transaction.
+    pub(crate) audit_seq: u64,
+}
+
+impl UnblockReport {
+    /// The affected key range of each bucket: q162 C tracks buckets only.
+    pub(crate) const KEY_RANGE: &'static str = "the whole bucket";
+
+    /// The buckets as text: each BucketId in hex, or `all` for a `pending_all` list.
+    pub(crate) fn bucket_text(&self) -> Vec<String> {
+        if self.all {
+            return vec!["all".to_owned()];
+        }
+        self.buckets
+            .iter()
+            .map(|b| b.iter().map(|x| format!("{x:02x}")).collect())
+            .collect()
+    }
+
+    /// Emits its ONE WARN. Only the member whose expiry CAS committed calls it, so a loss is never warned twice; the
+    /// durable record is the SEAM-18 one CP-019 committed with the expiry (`bed-meta.py audit --infrastructure`).
+    pub(crate) fn emit(&self) {
+        tracing::warn!(
+            audit_event = "top.membership.changed",
+            audit_status = "LIST_EXPIRED",
+            audit_seq = self.audit_seq,
+            victim = %self.victim.to_text(),
+            cluster_epoch = self.cluster_epoch,
+            buckets = ?self.bucket_text(),
+            pending_all = self.all,
+            key_range = Self::KEY_RANGE,
+            "q163: a released member stayed absent for unblock_after_ms; its pending bucket list expired and these \
+             buckets serve again (key range: the whole bucket; pending_all: every bucket). Writes acknowledged by \
+             that member alone and never published read as their older version: they are lost unless it returns; \
+             the LIST_EXPIRED record is infrastructure audit seq audit_seq"
+        );
+    }
+}
+
+/// q163 = B (operator ruling, 20 November 2026): one unblock pass of this joined, Active process holding its renewed
+/// lease over `stored` (the record this pass read): one activity read of the Fenced members that still list
+/// ([`unblock_subjects`]), then at most one expiry, of the first one [`ReleaseWatch::observe_silent`] answers silent for
+/// `unblock_after` on TiKV time (the release's rule: this process's own memory, so a restart restarts the watch, a
+/// delay and never an early expiry). CP-019 `expire_fenced_list` decides again inside its transaction (the record at
+/// the revision read, the member still Fenced and listing, its rows unchanged). On `Expired` only, one WARN
+/// ([`UnblockReport::emit`]); `Changed`, `NotAllowed`, a conflict or an unknown outcome are decided by the next
+/// pass's reads (a committed expiry then answers `Changed` or `NotAllowed` and warns nothing).
+pub(crate) fn unblock_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMembership, u64)) {
+    let (rec, revision) = stored;
+    let own = lease.node();
+    let subjects = unblock_subjects(rec, own);
+    let watch = lease.unblock_watch();
+    if subjects.is_empty() {
+        // forget every earlier sighting: a member that lists again starts a new clock
+        watch.observe_silent(rec, &[], &[], 0, join.unblock_after);
+        return;
+    }
+    let due = match join.port.activity(&subjects) {
+        Ok((now_ms, acts)) if acts.len() == subjects.len() => watch
+            .observe_silent(rec, &subjects, &acts, now_ms, join.unblock_after)
+            .first()
+            .map(|k| (subjects[*k], acts[*k].clone())),
+        Ok(_) | Err(_) => {
+            tracing::debug!(
+                "q163: the listing Fenced members' activity was not read; no unblock this pass"
+            );
+            None
+        }
+    };
+    let Some((victim, seen)) = due else { return };
+    let ids = match release_ids() {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(
+                code = %e.code(),
+                victim = %victim.to_text(),
+                "q163: no audit event ID could be minted; the list does not expire"
+            );
+            return;
+        }
+    };
+    match join
+        .port
+        .expire_fenced_list(own, victim, *revision, &seen, &ids)
+    {
+        Ok(ListExpiryOutcome::Expired {
+            buckets,
+            all,
+            cluster_epoch,
+            audit_seq,
+        }) => {
+            watch.forget(victim);
+            lease.note_unblock(UnblockReport {
+                victim,
+                buckets,
+                all,
+                cluster_epoch,
+                audit_seq,
+            });
+        }
+        // SEAM-18 INV-TEL-02: the infrastructure stream at its mutation-floor refuses the expiry with its record
+        Err(e) if e.code() == tel::TEL_AUDIT_RESERVE_FULL => tracing::warn!(
+            code = %e.code(),
+            victim = %victim.to_text(),
+            "q163: the list expiry was refused TEL_AUDIT_RESERVE_FULL (the infrastructure audit stream is at its \
+             mutation-floor); nothing expired, its buckets stay refused, the next pass tries again"
+        ),
+        Ok(ListExpiryOutcome::Changed) => tracing::debug!(
+            victim = %victim.to_text(),
+            "q163: the member or the record changed since the observation; its list did not expire"
+        ),
+        Ok(ListExpiryOutcome::NotAllowed) => tracing::debug!(
+            victim = %victim.to_text(),
+            "q163: the member lists nothing any more (expired already, or it returned); nothing to expire"
+        ),
+        Err(e) => tracing::warn!(
+            code = %e.code(),
+            victim = %victim.to_text(),
+            "q163: the list expiry did not commit (or its outcome is unknown); the next pass's read decides"
         ),
     }
 }
@@ -1511,5 +2317,36 @@ impl MembershipPort for MdMembership {
             &self.namespaces,
             ids,
         ))
+    }
+
+    fn expire_fenced_list(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        self.rt.block_on(self.meta.authority().expire_fenced_list(
+            writer,
+            victim,
+            expected,
+            seen,
+            &self.namespaces,
+            ids,
+        ))
+    }
+
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, NvStxError> {
+        self.rt.block_on(
+            self.meta
+                .authority()
+                .add_pending_bucket(writer, bucket, expected),
+        )
     }
 }

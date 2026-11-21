@@ -329,6 +329,7 @@ fn proposal(invoker: Option<[u8; 16]>) -> DerivedOutputProposal {
             fence: 3,
         },
         invoker: invoker.map(|p| PrincipalId::from_bytes(p).unwrap()),
+        grant: nv_stx_extension_api::publication::OutputGrant::Host,
     }
 }
 
@@ -376,6 +377,7 @@ fn admit_at(
 fn record_at(generation: u64, folders_ever: bool) -> BucketRecord {
     BucketRecord {
         folders_ever,
+        require_whole_sha256: false,
         bucket_policy_generation: generation,
         ..bucket_record(BucketState::Active)
     }

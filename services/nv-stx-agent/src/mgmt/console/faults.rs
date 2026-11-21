@@ -39,8 +39,8 @@
 //! monotonic deadline or after `max_hits` hits; an ended entry leaves the live set (a later arm under its key arms
 //! afresh) and its count is kept in a bounded list of the last `MAX_ENDED` (64) ended entries, so a disarm still
 //! reports its hits. The development-mode state clears the registry at every mode transition, under its write lock
-//! ([`crate::devmode::DevMode`]), and a restart starts empty. Session stop (the console's `D/stop`) does not reach the
-//! card yet.
+//! ([`crate::devmode::DevMode`]), and a restart starts empty. Session stop (the console's `D/stop`) sends this card a
+//! `dev.faults.disarm` for each of the session's faults it may still hold.
 //!
 //! **Firing** ([`FaultRegistry::fire`], `dev-failpoints` only): a site names its failpoint; the first live entry for
 //! it (in key order) whose trigger fires counts a hit and returns its action. Every live entry for the point that is
@@ -430,8 +430,8 @@ fn disarm_checked(
 
 /// The agent's supervisor-channel end to nv-stx-storage for fault messages (S2.13 PR-3; `dev-failpoints` only): one
 /// fresh session per request, `nv_stx_mgmt_api::scc::relay_fault` (Hello, the checked HelloAck, this session's
-/// `dev.faults.v1`, `audit`, the request, its `FaultResult`). [`crate::mgmt::kms_relay::SupervisorScc`] implements it
-/// over storage's supervisor socket; tests use a double.
+/// `dev.faults.v1`, `audit`, the request, its `FaultResult`). [`crate::mgmt::cluster_session::SupervisorStorageScc`],
+/// the agent's one storage launch-token handle, implements it over storage's supervisor socket; tests use a double.
 #[cfg(feature = "dev-failpoints")]
 pub(crate) trait StorageFaults: Send + Sync {
     /// Relays `request` after `audit` returned `true`.

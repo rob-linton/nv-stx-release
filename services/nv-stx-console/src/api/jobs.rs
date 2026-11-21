@@ -12,7 +12,7 @@
 //!   action is `ERR_UNSUPPORTED`. No `action` is `stage` (a core upgrade is always asked for by name). A
 //!   `core_upgrade` of a cached artifact of another kind, a plugin-installation action of a cached artifact that is not
 //!   a `plugin` or `provider` (a `core` above all), or a `service_upgrade` of a cached artifact that is not a
-//!   `native-dependency`, is `MGT_FIELD_INVALID` with nothing recorded and nothing sent (INV-CON-31, SEAM-17 §3.14.2,
+//!   `native-dependency`, `data-service` or `third-party-runtime`, is `MGT_FIELD_INVALID` with nothing recorded and nothing sent (INV-CON-31, SEAM-17 §3.14.2,
 //!   §3.12; [`action_for`]). A replay
 //!   by the same administrator with the same body answers the same job; another body under the key is
 //!   `ERR_IDEMPOTENCY_KEY_REUSED`.
@@ -60,7 +60,9 @@
 //! `rollout.group_size` (SEAM-23 §3.18.1 `RolloutPolicy`): below 1 is `MGT_FIELD_INVALID`, and so is any value above 1
 //! for a `core_upgrade` job (it affects active roles: rejected, never reduced, INV-CON-27). A `stage` job takes 1 only
 //! (one card per job; a larger group is `ERR_UNSUPPORTED`, never accepted and ignored). Nothing about it is recorded.
-//! A `core_upgrade` job records `offline_safety: not_applicable` (§3.18.3: the console has no cluster association).
+//! A `core_upgrade` job, and a `service_upgrade` job of a `data-service` (it activates a role; OQ-D0-17) or of a
+//! `third-party-runtime` (it restarts a TiKV or PD member; OQ-D0-17 (B) slice 4), records `offline_safety:
+//! not_applicable` (§3.18.3: the console has no cluster association); each takes `group_size` 1 only.
 //!
 //! Fail-closed create (the XO's rules of 9 November 2026), in order:
 //! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and again here): else
@@ -212,6 +214,17 @@ struct RolloutBody {
 
 /// `offline_safety` of a job whose action affects active roles on a console with no cluster association (§3.18.3).
 const OFFLINE_SAFETY_NOT_APPLICABLE: &str = "not_applicable";
+
+/// SEAM-23 INV-CON-27: whether `action` on an artifact of `kind` affects active roles: a core upgrade, a
+/// `data-service` service upgrade, which activates the storage role's release (SEAM-19 INV-DEP-21; OQ-D0-17), and a
+/// `third-party-runtime` service upgrade, which restarts one TiKV or PD metadata member (OQ-D0-17 (B) slice 4). A
+/// native-dependency is only installed, never activated, so it affects none.
+fn affects_active_roles(action: &str, kind: Option<&str>) -> bool {
+    action == CORE_UPGRADE
+        || (action == SERVICE_UPGRADE
+            && (kind == Some(ArtifactKind::DataService.as_str())
+                || kind == Some(ArtifactKind::ThirdPartyRuntime.as_str())))
+}
 /// The exclusion reasons (SEAM-23 INV-CON-45): the card checks' codes, by name.
 const EXCLUDED_TARGET_INELIGIBLE: &str = "target_ineligible";
 const EXCLUDED_ACTION_NOT_DELEGATED: &str = "action_not_delegated";
@@ -400,7 +413,8 @@ const MAX_REVISION_BYTES: usize = 128;
 /// INV-MGT-16): the requested `action` (absent: `stage`, as before; a core upgrade is always asked for by name)
 /// against the cached artifact's `kind` (`None` when the digest is not cached).
 /// - `core_upgrade` takes only a `core` artifact, a plugin-installation action (`install`, `update`, `set_state`)
-///   only a `plugin` or `provider` one, and `service_upgrade` only a `native-dependency` one: `MGT_FIELD_INVALID`
+///   only a `plugin` or `provider` one, and `service_upgrade` only a `native-dependency` or `data-service` one (the
+///   kinds the card serves there): `MGT_FIELD_INVALID`
 ///   (SEAM-17 §3.15's refusal of a non-core `artifact_kind`, §3.14.2's of a non-installable one, §3.12's of a kind
 ///   `S/service-upgrades` does not serve), checked before any other rule so the reason is the kind.
 /// - Any other action is `ERR_UNSUPPORTED`.
@@ -421,10 +435,11 @@ pub(crate) fn action_for(
             CORE_UPGRADE
         }
         Some(a) if a == SERVICE_UPGRADE => {
-            // SEAM-23 INV-CON-31: only a native dependency goes through S/service-upgrades (an uncached digest is
-            // recorded failed later, as for core_upgrade)
-            let native = super::rollout::service_upgrade::KIND.as_str();
-            if kind.is_some_and(|k| k != native) {
+            // SEAM-23 INV-CON-31: only a kind the card serves on S/service-upgrades goes through it (native-dependency,
+            // data-service, third-party-runtime; OQ-D0-17). An uncached digest is recorded failed later, as for
+            // core_upgrade
+            let served = super::rollout::service_upgrade::KINDS;
+            if kind.is_some_and(|k| !served.iter().any(|s| s.as_str() == k)) {
                 return Err(mgt::MGT_FIELD_INVALID);
             }
             SERVICE_UPGRADE
@@ -1243,7 +1258,7 @@ fn build(
     if let Some(n) = req.rollout.as_ref().and_then(|r| r.group_size) {
         // SEAM-23 INV-CON-27: an action that affects active roles runs one card at a time; a larger group is
         // rejected, never reduced
-        if n == 0 || (n > 1 && action == CORE_UPGRADE) {
+        if n == 0 || (n > 1 && affects_active_roles(action, kind.as_deref())) {
             tracing::info!(
                 f.group_size = n,
                 f.action = action,
@@ -1252,7 +1267,7 @@ fn build(
             return Err(Refusal::field(
                 "rollout.group_size",
                 "/rollout/group_size",
-                "at least 1; exactly 1 for an action that affects active roles (core_upgrade)",
+                "at least 1; exactly 1 for an action that affects active roles (core_upgrade, a data-service service_upgrade)",
             ));
         }
         // one card per job: a stage group size above 1 is refused, never accepted and ignored
@@ -1395,6 +1410,7 @@ fn build(
         Ok(_) => ("created", RolloutState::Desired, None),
         Err(code) => ("failed", RolloutState::Failed, Some(code_name(*code))),
     };
+    let active_roles = affects_active_roles(action, kind.as_deref());
     let job = DeploymentJob {
         id: dj.clone(),
         artifact: req.artifact.clone(),
@@ -1418,9 +1434,10 @@ fn build(
         excluded_total: recorded_total(&excluded, excluded_total),
         target_warnings_total: recorded_total(&target_warnings, target_warnings_total),
         excluded,
-        // SEAM-23 INV-CON-27: a core upgrade affects active roles; with no cluster association (this console has
-        // none, §3.18.3) the offline-safety check is NotApplicable and recorded as such, never treated as Safe
-        offline_safety: (action == CORE_UPGRADE).then(|| OFFLINE_SAFETY_NOT_APPLICABLE.to_owned()),
+        // SEAM-23 INV-CON-27: a core upgrade or a data-service activation affects active roles; with no cluster
+        // association (this console has none, §3.18.3) the offline-safety check is NotApplicable and recorded as
+        // such, never treated as Safe
+        offline_safety: active_roles.then(|| OFFLINE_SAFETY_NOT_APPLICABLE.to_owned()),
         target_warnings,
         // set by D/deployments only (super::dev::create_deployment), after these same rules
         dev_session: None,

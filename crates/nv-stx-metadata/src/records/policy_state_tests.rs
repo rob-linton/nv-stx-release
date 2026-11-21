@@ -55,6 +55,7 @@ fn record() -> BucketRecord {
         state: BucketState::Active as i32,
         context: ctx(BUCKET, 5, 2, PROFILE).to_cbe_vec(),
         folders_ever: false,
+        require_whole_sha256: false,
         provider_attachment: Vec::new(),
     }
 }
