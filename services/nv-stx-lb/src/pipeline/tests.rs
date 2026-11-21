@@ -12326,8 +12326,27 @@ fn d503_run(
     hint: Option<nv_stx_types::topology::InstanceRef>,
     gets: usize,
 ) -> D503Run {
+    d503_run_with(tag, d, live, places, mark, hint, gets, 2, |sc| sc)
+}
+
+/// [`d503_run`] on a pool of `targets` nodes, the live session's script changed by `tweak` (S4.32 S3).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the harness's inputs, each its own"
+)]
+fn d503_run_with(
+    tag: &str,
+    d: Arc<Double>,
+    live: nv_stx_types::topology::InstanceRef,
+    places: Vec<(usize, D503Place)>,
+    mark: Vec<(usize, bool)>,
+    hint: Option<nv_stx_types::topology::InstanceRef>,
+    gets: usize,
+    targets: usize,
+    tweak: impl FnOnce(Script) -> Script,
+) -> D503Run {
     let (c, storage) = case(tag);
-    let sc = get_serving_script(&storage, &d);
+    let sc = tweak(get_serving_script(&storage, &d));
     let slot = super::holder_hint::slot(
         &NamespaceScope {
             tenant: TenantId::from_bytes(T).unwrap(),
@@ -12379,7 +12398,7 @@ fn d503_run(
                 .expect("harness: META");
             p.exec = super::exec::ExecPool::with_targets(members);
             let pool = p.exec.clone().expect("harness: an EXEC pool");
-            assert_eq!(pool.targets(), 2, "harness: two nodes");
+            assert_eq!(pool.targets(), targets, "harness: the pool's nodes");
             for (i, ended) in mark {
                 if ended {
                     pool.mark_lost(i);
@@ -12661,6 +12680,239 @@ fn d503_a_hint_fallback_is_the_requests_one_retry_and_no_get_repick_stacks_on_it
         }
         s => panic!("unexpected status {s}: {:?}", a.code.name()),
     }
+}
+
+/// S4.32 S3: a storage instance for the read-candidate walk's tests (not the golden plan's holder).
+fn s432_instance(b: u8) -> nv_stx_types::topology::InstanceRef {
+    nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([b; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(1).unwrap(),
+    }
+}
+
+/// S4.32 S3 ALLOW: a GET whose plan names three holders, the first with no live session (its storage refused the
+/// session at connect, so the lb has it marked lost, or the lb has no session of it at all), is served by the second.
+/// Nothing is sent to the first or the third, and the next GET's hint names the second (no second ResolveRead).
+/// PRESERVE: a first holder whose session is not yet known lost is still tried (a send failure is not walked): its
+/// Dispatch is lost before any answer and the GET answers today's 503, never the second holder's read.
+#[test]
+fn s432_s3_a_get_walks_past_a_dead_first_holder_to_the_second() {
+    let (h1, h2, h3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let plan = || Arc::new(world().serving_plan_holders(vec![h1, h2, h3]));
+    // the first holder refused at connect: its one place is marked lost (ended)
+    let run = d503_run_with(
+        "s432-walk-lost",
+        plan(),
+        h2,
+        vec![
+            (1, D503Place::Dead(h1)),
+            (0, D503Place::Live),
+            (2, D503Place::Dead(h3)),
+        ],
+        vec![(0, true)],
+        None,
+        2,
+        3,
+        |sc| sc,
+    );
+    d503_served(&run, "the first holder lost: served by the second");
+    assert_eq!(
+        run.dead_opens, 0,
+        "nothing sent to the first or third holder"
+    );
+    assert_eq!(
+        run.resolves, 1,
+        "the second GET takes the hint naming the second holder, with no ResolveRead"
+    );
+    // the first holder is no session of this lb at all
+    let run = d503_run_with(
+        "s432-walk-absent",
+        plan(),
+        h2,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(h3))],
+        Vec::new(),
+        None,
+        1,
+        2,
+        |sc| sc,
+    );
+    d503_served(&run, "the first holder absent: served by the second");
+    assert_eq!(run.dead_opens, 0, "nothing sent to the third holder");
+    // PRESERVE: the first holder's session is not yet marked: it is tried once, and its loss is the answer
+    let run = d503_run_with(
+        "s432-walk-unmarked",
+        plan(),
+        h2,
+        vec![(1, D503Place::Dead(h1)), (0, D503Place::Live)],
+        Vec::new(),
+        None,
+        1,
+        2,
+        |sc| sc,
+    );
+    let (a, written) = &run.answers[0];
+    assert_eq!(a.response.status, 503, "{:?}", a.code.name());
+    assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES)
+    );
+    assert_eq!(
+        run.dead_opens, 1,
+        "one Dispatch to the first holder, no walk after a send"
+    );
+}
+
+/// S4.32 S3 DENY: when no read candidate has a live session, a GET answers the 503 it answers today, with the same code
+/// and the same single attempt on page 0's first candidate as a plan naming that holder alone; never another node's
+/// read. And a plan whose candidates are no session of this lb at all answers today's `DEP_NOT_READY` 503.
+#[test]
+fn s432_s3_no_live_read_candidate_answers_todays_503() {
+    let (h1, h2, h3) = (
+        s432_instance(0xC1),
+        s432_instance(0xC2),
+        s432_instance(0xC3),
+    );
+    let other = d503_other_instance();
+    let all_lost = |tag: &str, holders: Vec<nv_stx_types::topology::InstanceRef>| {
+        d503_run_with(
+            tag,
+            Arc::new(world().serving_plan_holders(holders)),
+            other,
+            vec![
+                (1, D503Place::Dead(h1)),
+                (2, D503Place::Dead(h2)),
+                (3, D503Place::Dead(h3)),
+                (0, D503Place::Live),
+            ],
+            vec![(0, true), (1, true), (2, true)],
+            None,
+            1,
+            4,
+            |sc| sc,
+        )
+    };
+    let three = all_lost("s432-all-lost", vec![h1, h2, h3]);
+    let alone = all_lost("s432-all-lost-alone", vec![h1]);
+    let (a, written) = &three.answers[0];
+    assert_eq!(a.response.status, 503, "{:?}", a.code.name());
+    assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES)
+    );
+    let (b, _) = &alone.answers[0];
+    assert_eq!(
+        (a.response.status, a.code.name(), three.dead_opens),
+        (b.response.status, b.code.name(), alone.dead_opens),
+        "three dead holders answer as the first alone does today"
+    );
+    assert_eq!(
+        three.dead_opens, 1,
+        "page 0's first candidate once, never the others"
+    );
+    // no candidate is a session of this lb
+    let run = d503_run_with(
+        "s432-none-here",
+        Arc::new(world().serving_plan_holders(vec![h1, h2, h3])),
+        other,
+        vec![(1, D503Place::Dead(d503_holder())), (0, D503Place::Live)],
+        Vec::new(),
+        None,
+        1,
+        2,
+        |sc| sc,
+    );
+    let (a, written) = &run.answers[0];
+    assert_eq!(a.response.status, 503, "{:?}", a.code.name());
+    assert_eq!(a.code, nv_stx_errors::dep::DEP_NOT_READY);
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES)
+    );
+    assert_eq!(run.dead_opens, 0);
+}
+
+/// S4.32 S3 (nv-stx5 LOW-b, SEAM-07 INV-S3-19): the walk ends at the first response byte. The first holder sends the
+/// 200 head and part of the body, then its stream fails (`StreamEnd` short of the head's length): the connection is
+/// aborted short, and the second holder, with an unmarked session, is never sent anything (no holder is spliced in
+/// after the head).
+#[test]
+fn s432_s3_a_failure_after_the_head_never_moves_to_the_next_holder() {
+    use nv_stx_rpc::proto::exec as px;
+    use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
+    use prost::Message as _;
+    let (h1, h2) = (s432_instance(0xC1), s432_instance(0xC2));
+    let run = d503_run_with(
+        "s432-mid-stream",
+        Arc::new(world().serving_plan_holders(vec![h1, h2])),
+        h1,
+        vec![(0, D503Place::Live), (1, D503Place::Dead(h2))],
+        Vec::new(),
+        None,
+        1,
+        2,
+        |mut sc| {
+            let inner = sc.events.take().expect("harness: the GET's events");
+            sc.events = Some(Arc::new(move |m| {
+                // the five bytes go as two windows of three and one (the lb holds the newest window, so the second
+                // puts the head and the first on the connection); StreamEnd still says five
+                let window = |seq: u32, at: usize, len: usize| {
+                    let bytes = SERVED_BYTES[at..at + len].to_vec();
+                    px::StreamEvent {
+                        event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                            seq,
+                            logical_offset: at as u64,
+                            len: len as u32,
+                            crc32c: Crc32c.crc32c(&bytes),
+                            window: bytes,
+                        })),
+                    }
+                    .encode_to_vec()
+                };
+                inner(m)
+                    .into_iter()
+                    .flat_map(|bytes| {
+                        let e = px::StreamEvent::decode(bytes.as_slice())
+                            .expect("harness: a StreamEvent");
+                        match e.event {
+                            Some(px::stream_event::Event::WindowPosted(_)) => {
+                                vec![window(0, 0, 3), window(1, 3, 1)]
+                            }
+                            _ => vec![bytes],
+                        }
+                    })
+                    .collect()
+            }));
+            sc
+        },
+    );
+    let (a, written) = &run.answers[0];
+    assert_eq!(a.response.status, 200, "the head went out");
+    assert_ne!(
+        a.code.name(),
+        Some("OK"),
+        "the body stopped short: {:?}",
+        a.stage
+    );
+    assert!(!a.keep_alive, "the connection is aborted");
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES),
+        "the client never sees the whole body"
+    );
+    assert_eq!(
+        run.dead_opens, 0,
+        "the second holder is never sent anything after the head"
+    );
 }
 
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
