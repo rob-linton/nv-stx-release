@@ -367,19 +367,30 @@ pub fn verify_sealed_manifest(
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
 ) {
-    let checked = repository_object(key, bytes, scope, anchor, crypto).and_then(|(v, m)| {
-        let m = m.ok_or(ObjectRefused::KindMismatch)?;
-        let sha = |b: &[u8]| crypto.sha256(b);
-        // SEAM-24 INV-BAK-07: the manifest of the accepted attempt and no other (S4.18 T2-1d review HIGH)
-        if m.checkpoint_id.as_slice() != sealed.checkpoint.as_bytes().as_slice()
-            || crate::manifest::commitment(&crate::manifest::strip(&m), &sha)
-                != sealed.manifest_digest
-        {
-            return Err(ObjectRefused::NotSealed);
-        }
-        Ok(v)
-    });
+    let checked = sealed_manifest(key, bytes, scope, sealed, anchor, crypto).map(|(v, _)| v);
     tally(report, key, checked);
+}
+
+/// The checks of [`verify_sealed_manifest`], handing back the verified manifest body (the restore planner,
+/// [`crate::restore::check_plan`], reads its fields).
+pub(crate) fn sealed_manifest(
+    key: &str,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    sealed: &Sealed,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<(Verified, crate::wire::Manifest), ObjectRefused> {
+    let (v, m) = repository_object(key, bytes, scope, anchor, crypto)?;
+    let m = m.ok_or(ObjectRefused::KindMismatch)?;
+    let sha = |b: &[u8]| crypto.sha256(b);
+    // SEAM-24 INV-BAK-07: the manifest of the accepted attempt and no other (S4.18 T2-1d review HIGH)
+    if m.checkpoint_id.as_slice() != sealed.checkpoint.as_bytes().as_slice()
+        || crate::manifest::commitment(&crate::manifest::strip(&m), &sha) != sealed.manifest_digest
+    {
+        return Err(ObjectRefused::NotSealed);
+    }
+    Ok((v, m))
 }
 
 /// Adds one object's outcome to `report`.
@@ -400,7 +411,7 @@ fn tally(report: &mut RepositoryReport, key: &str, checked: Result<Verified, Obj
 }
 
 /// The checks of [`verify_repository_object`]; a manifest comes back with its decoded body.
-fn repository_object(
+pub(crate) fn repository_object(
     key: &str,
     bytes: &[u8],
     scope: &RepositoryScope,
@@ -448,12 +459,7 @@ pub fn verify_seal(
     crypto: &dyn TrailerCrypto,
 ) -> Option<Sealed> {
     report.objects = report.objects.saturating_add(1);
-    let refused = match key_kind(key) {
-        Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
-        Some(_) => Err(ObjectRefused::KindMismatch),
-        None => Err(ObjectRefused::UnknownKey),
-    };
-    match refused {
+    match seal(key, bytes, anchor, crypto) {
         Ok(sealed) => {
             report.verified = report.verified.saturating_add(1);
             report.signed = report.signed.saturating_add(1);
@@ -463,6 +469,20 @@ pub fn verify_seal(
             report.refused.push((key.to_owned(), r));
             None
         }
+    }
+}
+
+/// The checks of [`verify_seal`] as a result: what the seal under `key` accepted, or why it was refused.
+pub(crate) fn seal(
+    key: &str,
+    bytes: &[u8],
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<Sealed, ObjectRefused> {
+    match key_kind(key) {
+        Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
+        Some(_) => Err(ObjectRefused::KindMismatch),
+        None => Err(ObjectRefused::UnknownKey),
     }
 }
 
