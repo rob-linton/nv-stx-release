@@ -217,9 +217,12 @@ async fn stripe_shape<Sn: ReadSnapshot>(snap: &mut Sn, stripe: [u8; 16]) -> Opti
             return None;
         }
     };
-    // SEAM-04 INV-PF-04: SEAM-04's strict decoder (CRC, then every field rule), never a local re-parse. A sealed
-    // stripe's descriptor is v2: its shape is read as the reclaimer reads it, without the tag check that guards the
-    // read path (nothing here hands out bytes or acts on the answer)
+    // SEAM-04 INV-PF-04: SEAM-04's strict decoder (CRC, then every field rule), never a local re-parse; v1 or v2
+    // (nv-stx-6e's P9, as amended 22 Nov). SEAM-04 §3.12: a sealed stripe's v2 tag is deliberately UNCHECKED here, as
+    // the reclaimer's stripe_parity reads it: the tag guards the read path, which hands out bytes, and this census
+    // returns no payload and its count drives no action (P7). P9d: the decoded m and member list never leave this
+    // function's answer (k, m): no export, no log of the descriptor bytes, no reuse by repair or reclaim
+    // SEAM-03 INV-MD-02: the descriptor was read by a 0x25 point get under the ProtectionCensus scope (P8)
     let Ok((d, _tag)) =
         nv_stx_format::stripe::decode_stripe_descriptor_authenticated(body.record.as_bytes())
     else {

@@ -10,8 +10,9 @@ use std::sync::atomic::AtomicU32;
 
 use nv_stx_errors::NvStxError;
 use nv_stx_format::stripe::{
-    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, STRIPE_AUTH_TAG_LEN,
+    StripeAuthKey, StripeDescriptorV1, StripeFragment, StripeMember, encode_stripe_descriptor,
+    encode_stripe_descriptor_v2,
 };
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
 use nv_stx_metadata::authority::{
@@ -182,8 +183,26 @@ fn descriptor() -> Vec<u8> {
 
 /// A k = 2, m = 1 descriptor of `stripe_id` over [`STRIPE`]'s member records.
 fn descriptor_of(stripe_id: [u8; 16]) -> Vec<u8> {
+    encode_stripe_descriptor(&shape(stripe_id)).unwrap()
+}
+
+/// (P9c) The same stripe sealed: a v2 descriptor (an encrypted security domain's), its tag from a stand-in MAC.
+fn descriptor_v2_of(stripe_id: [u8; 16]) -> Vec<u8> {
+    let key = StripeAuthKey {
+        key_id: [0x4B; 16],
+        key_version: 1,
+    };
+    encode_stripe_descriptor_v2(&shape(stripe_id), key, |_| {
+        Ok::<_, ()>([0x7A; STRIPE_AUTH_TAG_LEN])
+    })
+    .unwrap()
+    .unwrap()
+}
+
+/// The k = 2, m = 1 shape of `stripe_id` over [`STRIPE`]'s member records.
+fn shape(stripe_id: [u8; 16]) -> StripeDescriptorV1 {
     const F: u64 = 4096;
-    let d = StripeDescriptorV1 {
+    StripeDescriptorV1 {
         k: 2,
         m: 1,
         coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
@@ -210,8 +229,7 @@ fn descriptor_of(stripe_id: [u8; 16]) -> Vec<u8> {
             })
             .collect(),
         group_sha256: [0x33; 32],
-    };
-    encode_stripe_descriptor(&d).unwrap()
+    }
 }
 
 /// The census's own snapshot double, over raw `(key, body)` rows.
@@ -495,6 +513,28 @@ async fn s432_s6r_ec_stripe_without_a_readable_descriptor_is_unknown() {
             .stripe_members([DEAD, LIVE, DEAD])
             .stripe_row(other),
     ] {
+        let c = count(&store).await;
+        assert_eq!((c.lost, c.unknown, c.safe), (0, 2, 1), "{c:?}");
+    }
+}
+
+/// (P9c, nv-stx-6e) A sealed stripe's v2 descriptor decodes (tag deliberately unchecked) and its dead data row is
+/// counted LOST, not UNKNOWN. DENY: the same v2 descriptor with one byte flipped (its CRC fails) and a v2 descriptor of
+/// another stripe under this stripe's key are UNKNOWN, never lost or safe.
+#[tokio::test]
+async fn s432_s6r_a_sealed_v2_descriptor_counts_and_a_bad_one_is_unknown() {
+    let v2 = descriptor_v2_of(STRIPE);
+    let store = Store::default()
+        .stripe_members([DEAD, LIVE, DEAD])
+        .stripe_row(v2.clone());
+    let c = count(&store).await;
+    assert_eq!((c.lost, c.unknown, c.safe), (1, 0, 1), "v2: {c:?}");
+    let mut flipped = v2;
+    flipped[40] ^= 0x01;
+    for bad in [flipped, descriptor_v2_of([0x5F; 16])] {
+        let store = Store::default()
+            .stripe_members([DEAD, LIVE, DEAD])
+            .stripe_row(bad);
         let c = count(&store).await;
         assert_eq!((c.lost, c.unknown, c.safe), (0, 2, 1), "{c:?}");
     }
