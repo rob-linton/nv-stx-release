@@ -13,8 +13,11 @@
 //! The provider's start: after `active` is journalled, the agent queues the helper's `UnitControl Start` of `nv-stx-provider@<instance>.socket` with `journal_seq` = that `active` record, and
 //! the run set (`super::providers`) adds the instance's supervisor, whose verified `nvpv/1` HELLO is the effective
 //! state (`running` or `unavailable`). The run set is recomputed after every `0x8032` append (the `activating` record,
-//! then the outcome). A Start the helper refused, or that never ran, is re-issued by the provider set while the
-//! instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the deciding
+//! then the outcome). A Start (or its preset drop-in) the helper settled as `DEP_HELPER_REFUSED`, without its result's
+//! `transient` mark, journals `failed{n + 1}` with that code and `ext.installation.failed` while the `active` record
+//! still decides ([`fail_start`]; fsp01 21 November 2026: `service_user_missing` left an `active` installation whose
+//! provider could never run); the operation stays `succeeded`. A Start the helper refused transiently, or that never
+//! ran, is re-issued by the provider set while the instance's socket is missing ([`starter`]; `super::providers::ProviderSet::restart_missing`), bound to the deciding
 //! active record and rate-limited. An instance whose current installation's latest record is desired disabled, failed,
 //! removed or revoked and whose socket unit still listens gets the helper's `UnitControl Stop` the same way, bound to that record
 //! ([`stopper`]; S2.2 task 5d-b, `super::providers::ProviderSet::stop_unwanted`). The deciding record is the current
@@ -3417,38 +3420,124 @@ fn run(p: &PackageHost, s: &Started) {
         other => other,
     };
     if let Some(active_seq) = finish(p, s, step) {
-        start_unit(p, &s.bound(active_seq), instance, s.artifact);
+        start_or_fail(p, s, instance, active_seq);
     }
     p.reconcile_providers();
 }
 
+/// The provider's start after `active{g}` at `active_seq` was journalled for `s` ([`start_unit`]), then, when the
+/// helper settled it with `DEP_HELPER_REFUSED` (not transient: fsp01 21 November 2026, `service_user_missing`, so no
+/// drop-in and no `ExecStart=`), [`fail_start`]: the installation must not read `active` while its provider can never
+/// run. A transient refusal, or no answer, leaves the record `active` for the provider set's re-issue ([`starter`]).
+fn start_or_fail(p: &PackageHost, s: &Started, instance: HostedInstance, active_seq: u64) {
+    if let (Step::Refused(code), true) = start_unit(p, &s.bound(active_seq), instance, s.artifact)
+        && code == name(dep::DEP_HELPER_REFUSED)
+    {
+        fail_start(p, s, instance, active_seq, &code);
+    }
+}
+
+/// Journals `failed{g}` for `s` with the helper's `code` and `ext.installation.failed`, in one batch, only while the
+/// `active{g}` record at `active_seq` is still the instance's deciding record and runs (active, desired enabled): a
+/// desired-state change, removal or newer installation since then decides instead, and nothing is written. The
+/// record keeps `active{g}`'s generation, artifact and desired state (the link `ActivateGeneration` switched stays on
+/// disk, so the next create still expects `g`); the operation keeps its terminal rev (the activation itself
+/// succeeded). The run set then drops the instance. Returns whether the record was journalled.
+fn fail_start(
+    p: &PackageHost,
+    s: &Started,
+    instance: HostedInstance,
+    active_seq: u64,
+    code: &str,
+) -> bool {
+    let done = p.install_txn(|t| {
+        let fold = provider_run::fold(t.journal.frames().iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let active = fold
+            .deciding(instance.as_str())
+            .filter(|(seq, r)| {
+                *seq == active_seq
+                    && r.installation_id == s.installation_id
+                    && provider_run::runs(r)
+            })
+            .map(|(_, r)| r.clone())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        // SEAM-19 INV-DEP-62: failed carries the registered code; nothing else of the record changes
+        let failed = InstallationRecord {
+            state: InstallationState::Failed,
+            dep_code: Some(code.to_owned()),
+            ..active
+        };
+        let batch = vec![
+            record_entry(&failed)?,
+            audit_entry(s, t.now_unix_ms, Change::Failed(code))?,
+        ];
+        // SEAM-19 INV-DEP-09: the record and its audit land together or not at all
+        t.journal
+            .append_batch(&batch)
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        Ok(())
+    });
+    match done {
+        Ok(()) => {
+            tracing::warn!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.instance = instance.as_str(),
+                f.journal_seq = active_seq,
+                f.dep_code = code,
+                "installations: the helper settled the provider start as refused; the installation is failed"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                f.installation_id = %s.installation_id.to_text(),
+                f.instance = instance.as_str(),
+                f.journal_seq = active_seq,
+                f.dep_code = code,
+                f.code = e.name().unwrap_or("?"),
+                "installations: the refused provider start was not journalled as failed"
+            );
+            false
+        }
+    }
+}
+
 /// The helper `UnitControl Start` of `instance`'s provider socket, authorized by the `active` record at `b.seq` (S2.2
-/// task 5d-b-1). The helper reads that record itself; its answer is logged and returned, and the effective state comes
-/// from the supervisor's HELLO, never from this answer.
+/// task 5d-b-1). The helper reads that record itself; its answer is logged and returned, with whether a refusal is the
+/// helper's settled one ([`ask_marked`]), and the effective state comes from the supervisor's HELLO, never from this
+/// answer.
 fn start_unit(
     p: &PackageHost,
     b: &Bound,
     instance: HostedInstance,
     artifact: ArtifactDigest,
-) -> Step {
+) -> (Step, bool) {
     // S1.4 (a), SEAM-19 §3.5: the service's preset drop-in, when the admitted preset budgets it, is in place before
     // the socket can activate the service; a drop-in not installed starts nothing
     let service = format!("nv-stx-provider@{}.service", instance.as_str());
     if let Some(action) = super::unit_requests::install_unit_action(&p.preset_dropins(), &service) {
-        let step = ask(p, b, action);
+        let (step, settled) = ask_marked(p, b, action);
         if step != Step::Executed {
             tracing::warn!(f.installation_id = %b.installation_id.to_text(), f.instance = instance.as_str(),
                 f.journal_seq = b.seq, outcome = ?step,
                 "plugin installation: the preset drop-in was not installed; the provider socket is not started");
-            return step;
+            return (step, settled);
         }
     }
     let unit = provider_run::provider_socket(instance);
     let Ok(unit) = unit.parse() else {
         tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");
-        return Step::Refused(name(err::ERR_INTERNAL));
+        return (Step::Refused(name(err::ERR_INTERNAL)), false);
     };
-    let step = ask(
+    let (step, settled) = ask_marked(
         p,
         b,
         HelperAction::UnitControl {
@@ -3474,7 +3563,7 @@ fn start_unit(
             "plugin installation: the provider socket did not start; the provider stays unavailable"
         ),
     }
-    step
+    (step, settled)
 }
 
 /// The [`Starter`](super::providers::Starter) the provider set re-issues a missing socket's Start through (S2.2 task
@@ -3525,7 +3614,8 @@ fn restart_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
         ))
     });
     match read {
-        Ok((b, artifact)) => start_unit(p, &b, instance, artifact),
+        // the re-issue keeps asking (rate-limited): it holds no create's actor for the failed record's audit
+        Ok((b, artifact)) => start_unit(p, &b, instance, artifact).0,
         Err(code) => {
             tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
                 "installations: the provider start is no longer owed; nothing queued");
@@ -3631,9 +3721,16 @@ fn stop_unit(p: &PackageHost, instance: HostedInstance, seq: u64) -> Step {
 /// helper queue at a time, for every producer that names the same queue directory. A failed submit is a refusal only
 /// when the request provably never reached the helper; otherwise the outcome is unknown.
 fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
+    ask_marked(p, s, action).0
+}
+
+/// [`ask`], and whether a refusal is the helper's settled answer: a result it wrote without the `transient` mark
+/// (`HelperResult::transient`), which asking again would only repeat. A refusal the agent decided (no request ID, a
+/// request that never reached the helper) or the helper marked transient is not settled.
+fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
-        return Step::Refused(name(err::ERR_INTERNAL));
+        return (Step::Refused(name(err::ERR_INTERNAL)), false);
     };
     let req = HelperRequest {
         request_id,
@@ -3643,15 +3740,24 @@ fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
         action,
     };
     let verb = req.action.verb();
-    match helper::submit(queue, results, &req, wait) {
-        Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
-        Ok(Some((Outcome::Refused, code, _))) => {
+    let step = match helper::submit_answer(queue, results, &req, wait) {
+        Ok(Some(helper::Answer {
+            outcome: Outcome::Executed,
+            ..
+        })) => Step::Executed,
+        Ok(Some(helper::Answer {
+            outcome: Outcome::Refused,
+            code,
+            transient,
+            ..
+        })) => {
             // the record carries a registered code only: the helper's, else its generic refusal
             let code = code
                 .filter(|c| registry::lookup_name(c).is_some())
                 .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
-            tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code, "installations: the helper refused");
-            Step::Refused(code)
+            tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code,
+                f.transient = transient, "installations: the helper refused");
+            return (Step::Refused(code), !transient);
         }
         Ok(None) => {
             tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id, "installations: no helper result in time; the outcome is unknown");
@@ -3675,7 +3781,8 @@ fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
                 Step::Unknown
             }
         }
-    }
+    };
+    (step, false)
 }
 
 /// Whether a failed [`helper::submit`] may have placed its request: only an error after the rename (the queue

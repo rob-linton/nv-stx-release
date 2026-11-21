@@ -1319,3 +1319,7 @@ mod tenant_user;
 // (S3.6 slice 3) One more S3 key of a user the create made, over the same store and the create's fixtures
 #[path = "tenant_user_credential_tests.rs"]
 mod tenant_user_credential;
+
+// (S3.6 slice 4) The revoke of a key of a user the create made, over the same store and the create's fixtures
+#[path = "tenant_user_credential_revoke_tests.rs"]
+mod tenant_user_credential_revoke;

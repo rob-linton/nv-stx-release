@@ -38,7 +38,7 @@ fn call(op: FolderOp, prefix: &str, port: u16, ca: PathBuf, credentials: PathBuf
         port,
         sni: NAME.to_owned(),
         ca,
-        credentials,
+        credentials: credentials.into(),
         bucket: "photos".to_owned(),
         prefix: prefix.to_owned(),
         op,

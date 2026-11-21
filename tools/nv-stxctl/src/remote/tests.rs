@@ -136,6 +136,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         port,
         ca_file: ca,
         token_file: None,
+        token_ssm: None,
         command: Command::HealthShow,
         output: Output::Table,
         wait: None,
