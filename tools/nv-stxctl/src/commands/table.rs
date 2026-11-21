@@ -4470,6 +4470,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.plugin_installations.create",
         "TenantInstallationCreated",
     ),
+    (
+        "tenants.plugin_installations.enable",
+        "TenantInstallationChanged",
+    ),
+    (
+        "tenants.plugin_installations.disable",
+        "TenantInstallationChanged",
+    ),
     ("tenants.plugin_installations.get", "TenantInstallationView"),
     (
         "tenants.plugin_installations.list",

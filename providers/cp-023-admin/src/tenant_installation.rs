@@ -15,9 +15,14 @@
 //! CP-019's 201 is answered as it is when it carries the installation's ETag and this tenant's T2 audit reference
 //! (INV-MGT-12, `check_tenant_route_audit`); a 201 without them, CP-019's ambiguous commit and an unanswered forward are
 //! `ERR_OUTCOME_UNKNOWN` reconciled by the key fingerprint; any other answer passes through.
+//!
+//! S2.7 task 3 lend: [`change`] serves the tenant root's `POST …/plugin-installations/{installation_id}/enable` and
+//! `/disable` the same way, over the chain `[tenant]` with the installation as path parameter `installation_id` (field
+//! 6), forwarding `metadata.tenant_plugin_installations.enable` or `.disable`; their success is 200.
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
+use nv_stx_types::id::InstallationId;
 
 use crate::security_profile::{
     Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown,
@@ -218,6 +223,153 @@ pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatc
     }
 }
 
+/// (S2.7 task 3 lend) The enable route's operation (SEAM-17 registry row).
+pub const ENABLE_OPERATION: &str = "tenants.plugin_installations.enable";
+/// (S2.7 task 3 lend) The disable route's operation (SEAM-17 registry row).
+pub const DISABLE_OPERATION: &str = "tenants.plugin_installations.disable";
+
+/// (S2.7 task 3 lend) The change routes' path parameter, as the agent names it in field 6.
+pub const INSTALLATION_ID: &str = "installation_id";
+
+/// Which of the two change routes a dispatch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Enable,
+    Disable,
+}
+
+impl Verb {
+    /// The inner operation CP-019 serves for CP-023.
+    #[must_use]
+    pub fn inner_operation(self) -> &'static str {
+        match self {
+            Self::Enable => "metadata.tenant_plugin_installations.enable",
+            Self::Disable => "metadata.tenant_plugin_installations.disable",
+        }
+    }
+}
+
+/// The installation a change request's field 6 names: exactly one entry, [`INSTALLATION_ID`], whose text parses to an
+/// `InstallationId` and is that ID's canonical text; `None` otherwise (never trusted as the agent checked it).
+fn installation_of(path_params: &[dispatch::PathParam]) -> Option<InstallationId> {
+    let [p] = path_params else { return None };
+    if p.name != INSTALLATION_ID {
+        return None;
+    }
+    let id = InstallationId::parse_text(&p.value).ok()?;
+    (id.to_text() == p.value).then_some(id)
+}
+
+/// (S2.7 task 3 lend) Handles one installation enable or disable, the way [`create`] handles a create: the chain is
+/// `[tenant]` and field 6 names the installation (a malformed or missing one is the concealed not-found), the caller a
+/// principal of that tenant (anyone else is the concealed not-found and nothing is forwarded), no `If-Match`; the inner
+/// `metadata.tenant_plugin_installations.enable` or `.disable` carries fields 4, 9 and 14, the installation's canonical
+/// field 6 and the body verbatim (storage refuses any body). CP-019's 200 is answered when it carries the
+/// installation's ETag and this tenant's T2 audit reference; a 2xx without them, or of another status, is outcome
+/// unknown; any other answer passes through.
+pub fn change(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+    verb: Verb,
+) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request refuses it first; never reached
+        return DispatchResponse {
+            status: 400,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+    };
+    let (Some(tenant), Some((principal, fp))) =
+        (target_of(&request.target_chain), caller_of(request))
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-15: the installation is looked up only under the chain's tenant; a malformed ID names none
+    let Some(install) = installation_of(&request.path_params) else {
+        tracing::info!(
+            ?verb,
+            "cp-023: installation change refused: field 6 names no well-formed installation"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    };
+    // SEAM-14 INV-AUZ-62: only a principal of this tenant can be its root; anyone else sees nothing there
+    let home = matches!(
+        principal.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == tenant
+    );
+    if !home {
+        tracing::info!(
+            ?verb,
+            "cp-023: installation change refused: the caller is not of the tenant"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    if request.if_match.is_some() {
+        return refuse(err::ERR_REVISION_CONFLICT, &id);
+    }
+    // The SEAM-16 §3.19.5 inner hop, as for create
+    let inner = DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: verb.inner_operation().to_owned(),
+        target_chain: request.target_chain.clone(),
+        path_params: vec![dispatch::PathParam {
+            name: INSTALLATION_ID.to_owned(),
+            value: install.to_text(),
+        }],
+        principal: request.principal.clone(),
+        if_match: None,
+        idempotency: request.idempotency.clone(),
+        body: request.body.clone(),
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) if !(200..300).contains(&r.status) => {
+            if outcome_unknown(&r) {
+                tracing::warn!(
+                    ?verb,
+                    "cp-023: CP-019's installation change outcome is unknown"
+                );
+                return unknown(&id, &fp);
+            }
+            r
+        }
+        Forwarded::Answered(r) => {
+            // SEAM-17 INV-MGT-12: the write's T2 event, in this tenant's administrative stream, committed with it, under
+            // the route's own success status
+            if r.status != 200
+                || r.etag_revision.is_none()
+                || dispatch::check_tenant_route_audit(&r, &tenant).is_err()
+            {
+                tracing::error!(
+                    ?verb,
+                    status = r.status,
+                    "cp-023: CP-019 answered success without the installation's ETag or this tenant's T2 audit reference"
+                );
+                return unknown(&id, &fp);
+            }
+            r
+        }
+        Forwarded::NotSent => {
+            tracing::warn!(
+                ?verb,
+                "cp-023: installation change not forwarded; nothing committed"
+            );
+            refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
+        }
+        Forwarded::Unknown => {
+            tracing::warn!(
+                ?verb,
+                "cp-023: installation change forwarded with no answer; outcome unknown"
+            );
+            unknown(&id, &fp)
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "tenant_installation_read_tests.rs"]
 mod read_tests;
@@ -374,6 +526,114 @@ mod tests {
         for bad in [audit_ref(OTHER, false), audit_ref(TENANT, true)] {
             let a = create(&request(Some(TENANT), TENANT), &created(bad));
             assert_ne!(a.status, 201);
+        }
+    }
+
+    /// The installation the change requests name, as text.
+    fn in_text() -> String {
+        InstallationId::from_bytes([0x42; 16]).unwrap().to_text()
+    }
+
+    fn param(name: &str, value: &str) -> dispatch::PathParam {
+        dispatch::PathParam {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    /// A change route's dispatch: the `[tenant]` chain, the installation as field 6, the change's operation, no body.
+    fn change_request(home: Option<[u8; 16]>, tenant: [u8; 16], verb: Verb) -> DispatchRequest {
+        let mut r = request(home, tenant);
+        r.path_params = vec![param(INSTALLATION_ID, &in_text())];
+        r.operation = match verb {
+            Verb::Enable => ENABLE_OPERATION,
+            Verb::Disable => DISABLE_OPERATION,
+        }
+        .into();
+        r.body = Vec::new();
+        r
+    }
+
+    fn changed(audit_ref: Vec<u8>) -> Fwd {
+        Fwd {
+            sent: RefCell::new(vec![]),
+            answer: DispatchResponse {
+                status: 200,
+                body: br#"{"installation_id":"in_x","generation":"2"}"#.to_vec(),
+                etag_revision: Some(2),
+                audit_ref,
+            },
+        }
+    }
+
+    /// S2.7 task 3 lend, ALLOW (tenancy): a principal of the tenant is forwarded once per change, with the inner
+    /// operation, the `[tenant]` chain, the installation's canonical field 6, no body, no If-Match and no authority;
+    /// CP-019's 200 with this tenant's T2 reference is answered as it is.
+    #[test]
+    fn s27ti_the_tenants_change_is_forwarded_and_answered() {
+        for verb in [Verb::Enable, Verb::Disable] {
+            let fwd = changed(audit_ref(TENANT, false));
+            let req = change_request(Some(TENANT), TENANT, verb);
+            let r = change(&req, &fwd, verb);
+            assert_eq!((r.status, r.etag_revision), (200, Some(2)), "{verb:?}");
+            let sent = fwd.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].operation, verb.inner_operation());
+            assert_eq!(sent[0].target_chain, req.target_chain);
+            assert_eq!(sent[0].path_params, [param(INSTALLATION_ID, &in_text())]);
+            assert!(sent[0].body.is_empty());
+            assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        }
+    }
+
+    /// S2.7 task 3 lend, DENY (tenancy): another tenant's principal and a system principal are the concealed 404 with
+    /// nothing forwarded; an If-Match is 412; a field 6 that names no well-formed installation (missing, another name,
+    /// another kind's ID, a non-canonical or unparseable text, two entries) is the concealed 404, forwarding nothing; a
+    /// 200 carrying another tenant's T2 reference or a T1 one, and a 201 (not the route's success), are not answered as
+    /// a success.
+    #[test]
+    fn s27ti_another_tenant_a_bad_id_or_a_foreign_answer_is_refused() {
+        for verb in [Verb::Enable, Verb::Disable] {
+            let fwd = changed(audit_ref(TENANT, false));
+            for home in [Some(OTHER), None] {
+                assert_eq!(
+                    change(&change_request(home, TENANT, verb), &fwd, verb).status,
+                    404
+                );
+            }
+            let mut r = change_request(Some(TENANT), TENANT, verb);
+            r.if_match = Some(1);
+            assert_eq!(change(&r, &fwd, verb).status, 412);
+            let upper = in_text().to_uppercase().replacen("IN_", "in_", 1);
+            assert_ne!(upper, in_text());
+            for params in [
+                vec![],
+                vec![param("plugin_binding_id", &in_text())],
+                vec![param(INSTALLATION_ID, &in_text().replacen("in_", "bd_", 1))],
+                vec![param(INSTALLATION_ID, "in_zzzzzzzzzzzzzzzzzzzzzzzzzz")],
+                vec![param(INSTALLATION_ID, &upper)],
+                vec![
+                    param(INSTALLATION_ID, &in_text()),
+                    param(INSTALLATION_ID, &in_text()),
+                ],
+            ] {
+                let mut r = change_request(Some(TENANT), TENANT, verb);
+                r.path_params = params;
+                assert_eq!(change(&r, &fwd, verb).status, 404, "{:?}", r.path_params);
+            }
+            assert!(fwd.sent.borrow().is_empty(), "{verb:?}");
+            for bad in [audit_ref(OTHER, false), audit_ref(TENANT, true)] {
+                let a = change(
+                    &change_request(Some(TENANT), TENANT, verb),
+                    &changed(bad),
+                    verb,
+                );
+                assert_ne!(a.status, 200, "{verb:?}");
+            }
+            let mut f = changed(audit_ref(TENANT, false));
+            f.answer.status = 201;
+            let a = change(&change_request(Some(TENANT), TENANT, verb), &f, verb);
+            assert!(!(200..300).contains(&a.status), "{verb:?}");
         }
     }
 }
