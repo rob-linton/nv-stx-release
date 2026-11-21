@@ -3779,7 +3779,8 @@ fn ask(p: &PackageHost, s: &Bound, action: HelperAction) -> Step {
 
 /// [`ask`], and whether a refusal is the helper's settled answer: a result it wrote without the `transient` mark
 /// (`HelperResult::transient`), which asking again would only repeat. A refusal the agent decided (no request ID, a
-/// request that never reached the helper) or the helper marked transient is not settled.
+/// request that never reached the helper, among them one whose helper start systemd refused: S4.22) or the helper
+/// marked transient is not settled.
 fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
@@ -3793,12 +3794,14 @@ fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) 
         action,
     };
     let verb = req.action.verb();
-    let step = match helper::submit_answer(queue, results, &req, wait) {
-        Ok(Some(helper::Answer {
+    let watched =
+        helper::submit_watched(queue, results, &req, wait, &mut || p.helper_start_refused());
+    let step = match watched {
+        Ok(helper::Waited::Answered(helper::Answer {
             outcome: Outcome::Executed,
             ..
         })) => Step::Executed,
-        Ok(Some(helper::Answer {
+        Ok(helper::Waited::Answered(helper::Answer {
             outcome: Outcome::Refused,
             code,
             transient,
@@ -3812,7 +3815,14 @@ fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) 
                 f.transient = transient, "installations: the helper refused");
             return (Step::Refused(code), !transient);
         }
-        Ok(None) => {
+        // S4.22 (row 43r8c R3): systemd refused the helper's start and the request, never taken, was withdrawn: a
+        // refusal at once (the agent's, so not settled), never an unknown outcome after the whole wait
+        Ok(helper::Waited::StartRefused(reason)) => {
+            tracing::error!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id,
+                reason = %reason, "installations: the helper's unit could not start; the request was withdrawn and is refused");
+            Step::Refused(name(dep::DEP_HELPER_REFUSED))
+        }
+        Ok(helper::Waited::NoResult) => {
             tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id, "installations: no helper result in time; the outcome is unknown");
             Step::Unknown
         }
@@ -3836,6 +3846,28 @@ fn ask_marked(p: &PackageHost, s: &Bound, action: HelperAction) -> (Step, bool) 
         }
     };
     (step, false)
+}
+
+/// The helper's systemd unit (`packaging/core/systemd/nv-stx-helper.service`), started per request by its `.path` unit.
+const HELPER_UNIT: &str = "nv-stx-helper.service";
+
+/// S4.22 (row 43r8c R3: systemd logged `start-limit-hit` and never drained the queue): why the helper's unit could not
+/// start, from `systemctl show`: `Some` when the unit is `failed` with a `Result` that says systemd never ran the
+/// helper (`start-limit-hit`, or `resources`: its process could not be set up), naming it; `None` for anything else,
+/// among them `failed` `exit-code` (the helper ran and exited 78 on a settled refusal, which the `.path` unit starts
+/// again for the next request), or when systemd cannot be asked (the wait then runs to its end, as before).
+/// [`helper::submit_watched`] asks it only while a request sits untaken past `START_GRACE`.
+pub(crate) fn helper_start_refused(src: &dyn crate::footprint::FootprintSources) -> Option<String> {
+    let out = src
+        .systemctl_show(HELPER_UNIT, &["ActiveState", "Result"])
+        .ok()?;
+    let prop = |k: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+    };
+    let result = prop("Result")?;
+    (prop("ActiveState") == Some("failed") && matches!(result, "start-limit-hit" | "resources"))
+        .then(|| format!("{HELPER_UNIT} could not start: ActiveState=failed Result={result}"))
 }
 
 /// Whether a failed [`helper::submit`] may have placed its request: only an error after the rename (the queue

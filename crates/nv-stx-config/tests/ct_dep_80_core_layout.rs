@@ -680,3 +680,44 @@ fn ct_dep_80_cp020_helper_account_line_is_its_account_in_no_group() {
     let e = parse_release_sysusers(b"u nvstx-cp023 - - - -\n", user, allowed).unwrap_err();
     assert_eq!((e.line, e.rule), (1, FragmentRule::UnknownAccount));
 }
+
+/// S4.22 (row 43r8c R3: systemd refused `nv-stx-helper.service` with `start-limit-hit` after four starts in four
+/// seconds, the queued `install_release` was never drained and the agent waited 300 s for nothing). The helper's
+/// oneshot, started per request by its `.path` unit, carries no start rate limit: `StartLimitIntervalSec=0` in
+/// `[Unit]`, once, and no other `StartLimit*` key in any section; it stays a `Type=oneshot` the `.path` unit triggers.
+#[test]
+fn s422_the_helper_unit_has_no_start_rate_limit() {
+    let unit = read_packaging("systemd/nv-stx-helper.service");
+    let mut section = String::new();
+    let mut keys = Vec::new();
+    for raw in unit.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s.to_owned();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            keys.push((section.clone(), k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    let limits: Vec<(&str, &str, &str)> = keys
+        .iter()
+        .filter(|(_, k, _)| k.starts_with("StartLimit"))
+        .map(|(s, k, v)| (s.as_str(), k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(limits, [("Unit", "StartLimitIntervalSec", "0")]);
+    assert!(
+        keys.iter()
+            .any(|(s, k, v)| s == "Service" && k == "Type" && v == "oneshot"),
+        "the helper stays a oneshot"
+    );
+    let path = read_packaging("systemd/nv-stx-helper.path");
+    assert!(
+        path.lines()
+            .any(|l| l.trim() == "Unit=nv-stx-helper.service"),
+        "the .path unit still triggers the helper"
+    );
+}
