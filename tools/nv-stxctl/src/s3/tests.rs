@@ -61,12 +61,19 @@ Signature=2ff84b608a41c053f7859356117ef18ab4327c422caaf86b82f845f1636f1fd4";
 
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// A fresh, empty directory: the pid and counter alone repeat under nextest (one process per test, the counter always
+/// 0) when the long-lived builder reuses a pid, so the name also carries a random OS-CSPRNG nonce, and a stale
+/// directory of the same name is removed first (`FileKeyStore::create` refuses an existing `keys/`; #3638's eviction).
 fn tmp(tag: &str) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce).unwrap();
+    let nonce = u64::from_le_bytes(nonce);
     let d = std::env::temp_dir().join(format!(
-        "nvstxctl-grant-{}-{tag}-{}",
+        "nvstxctl-grant-{}-{tag}-{}-{nonce:016x}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }

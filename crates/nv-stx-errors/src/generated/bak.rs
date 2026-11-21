@@ -13,6 +13,11 @@ pub const DOMAIN: u8 = 0x18;
 /// Ordinals reserved in this domain: never raised and never reused.
 pub const RESERVED: &[u16] = &[];
 
+/// The backup does not belong to this namespace. Kind `permission_denied`.
+///
+/// Source: \[ARCH\] exact namespace restore (MVP §6 L466, §14 L997); SEAM-24 §6.1 row 6 (permission_denied, no) and §3.14.3 V2; SEAM-20 §3.5 domain 0x18
+pub const BAK_SCOPE_MISMATCH: ErrorCode = ErrorCode::registered(DOMAIN, 6);
+
 /// The backup destination is not qualified for this cluster. Kind `unsupported_feature`.
 ///
 /// Source: \[PROPOSED\] SEAM-24 §6.1 row 16 (unsupported_feature, after_change) and §3.9.1 (DevelopmentLoopback is development mode only); SEAM-20 §3.5 domain 0x18
@@ -23,13 +28,30 @@ pub const BAK_DESTINATION_NOT_QUALIFIED: ErrorCode = ErrorCode::registered(DOMAI
 /// Source: \[ARCH\] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18
 pub const BAK_REPOSITORY_INTEGRITY: ErrorCode = ErrorCode::registered(DOMAIN, 17);
 
-/// A repository or export object uses a format, schema or capability this build does not support. Kind `unsupported_feature`.
+/// A repository, export or backup object uses a format, schema or capability this build does not support. Kind `unsupported_feature`.
 ///
-/// Source: \[PROPOSED\] SEAM-24 §6.1 row 18 (unsupported_feature, no) and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18
+/// Source: \[PROPOSED\] SEAM-24 §6.1 row 18 (unsupported_feature, no), §3.14.3 V4 and INV-BAK-09 (nothing unknown is read as a default); SEAM-20 §3.5 domain 0x18
 pub const BAK_SCHEMA_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 18);
 
+/// The restore cannot make this transition, or another restore of the namespace is open. Kind `state_conflict`.
+///
+/// Source: \[PROPOSED\] SEAM-24 §6.1 row 24 (state_conflict, no), §3.14.2 (at most one non-terminal restore per namespace; promotion forward-only); SEAM-20 §3.5 domain 0x18
+pub const BAK_RESTORE_STATE_CONFLICT: ErrorCode = ErrorCode::registered(DOMAIN, 24);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 3] = [
+pub(crate) static ENTRIES: [CodeEntry; 5] = [
+    CodeEntry::new(
+        BAK_SCOPE_MISMATCH,
+        "BAK_SCOPE_MISMATCH",
+        ErrorKind::PermissionDenied,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.scope_mismatch",
+        "The backup does not belong to this namespace.",
+        CodeStatus::Active,
+    ),
     CodeEntry::new(
         BAK_DESTINATION_NOT_QUALIFIED,
         "BAK_DESTINATION_NOT_QUALIFIED",
@@ -63,7 +85,19 @@ pub(crate) static ENTRIES: [CodeEntry; 3] = [
         Effect::None,
         &[],
         "bak.schema_unsupported",
-        "A repository or export object uses a format, schema or capability this build does not support.",
+        "A repository, export or backup object uses a format, schema or capability this build does not support.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        BAK_RESTORE_STATE_CONFLICT,
+        "BAK_RESTORE_STATE_CONFLICT",
+        ErrorKind::StateConflict,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "bak.restore_state_conflict",
+        "The restore cannot make this transition, or another restore of the namespace is open.",
         CodeStatus::Active,
     ),
 ];

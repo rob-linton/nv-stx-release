@@ -204,6 +204,10 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
+    // S4.18 T4 (nv-stx3's SEAM-17/18 ruling R7 of 21 November 2026; 148 is nv-stx3's #3413): POST
+    // /v1/namespaces/{namespace_id}/restores and POST .../restores/{restore_id}/abort (the routes land in T4-1c)
+    (149, "namespaces.restores.create"),
+    (150, "namespaces.restores.abort"),
     // S4.18 T5-1 (nv-stx3's SEAM-18 allocation, 21 November 2026): POST
     // /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export, the action of CP-019's bak.export.started record.
     // 148-150 are taken on open PR branches

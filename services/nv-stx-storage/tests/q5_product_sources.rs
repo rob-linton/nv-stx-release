@@ -28,8 +28,15 @@ const NEEDLES: [&str; 6] = [
 
 /// D9 pilot (MASTER_PLAN "INTEGRATE FIRST", with the stub digest and segment generation accepted): the PUT path is
 /// product code, and these files alone may name a write path. S6.27 R4: `drives.rs` is the PUT path's per-drive
-/// submission (its workers run the PUT's `write_records` batches).
-const PUT_PATH: [&str; 3] = ["exec/put.rs", "exec/route_put.rs", "drives.rs"];
+/// submission (its workers run the PUT's `write_records` batches). S4.32 slice S2: `exec/peer_stage.rs` is the C4 PEER
+/// target's write of a peer copy (a coordinator's records into this node's own allocation), reached only after its
+/// SEAM-14 `ReplicaWrite` token verified.
+const PUT_PATH: [&str; 4] = [
+    "exec/put.rs",
+    "exec/route_put.rs",
+    "drives.rs",
+    "exec/peer_stage.rs",
+];
 
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))

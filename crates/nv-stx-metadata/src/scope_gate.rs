@@ -93,6 +93,12 @@
 //! Destination `0x0E` rows (point get only), its actor's Idempotency `0x0B` rows and outbox partition 0 as the profile
 //! update reaches them. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
+//! (S4.18 T4-1b; SEAM-03 owner nv-stx5's ruling R4) [`ScopePurpose::RestoreAdmin`], CP-019's restore create and abort,
+//! has the ticket's shape with other kinds: its namespace's `0xB0` rows of kinds `0x06` RestoreRecord and `0x0D`
+//! RestoreHead (point get; insert-if-absent or compare-and-set at the revision read, never a plain put) and of kinds
+//! `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get only), its actor's Idempotency
+//! `0x0B` rows and outbox partition 0. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -298,6 +304,8 @@ use crate::authority::BACKUP_KIND_COVERAGE;
 use crate::authority::BACKUP_KIND_EXPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::BACKUP_KIND_RESTORE;
+use crate::authority::BACKUP_KIND_RESTORE_HEAD;
 use crate::authority::BACKUP_KIND_STATE;
 use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
@@ -404,6 +412,16 @@ fn namespace_admin(purpose: ScopePurpose) -> bool {
     )
 }
 
+/// (S4.18 T4-1b) Whether `purpose` writes its `0xB0` rows under the ticket rules: `BackupTicket` and `RestoreAdmin`.
+/// Each point-read `0xB0` row is remembered, and a write of one is insert-if-absent or a compare-and-set at the revision
+/// read, never a plain put; its idempotency record and outbox events are inserted ([`ScopeGate::put`]).
+fn ticketed(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin
+    )
+}
+
 /// Whether `purpose` runs the owner check's exact administrative reads: the [`namespace_admin`] purposes and
 /// `LimitsAdmin` (WP-D3-19 task 2). Only the first two may read a namespace's role bindings or put its NsPolicy stripes.
 fn owner_checked(purpose: ScopePurpose) -> bool {
@@ -455,6 +473,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::RestoreAdmin
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
@@ -948,7 +967,9 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.18 T2-1b) the namespace's own 0xB0 rows (kinds narrowed by `ScopeGate`), its
         // Destination 0x0E rows read only, the actor's idempotency record and outbox partition 0; no range read, no
         // delete
-        ScopePurpose::BackupTicket => matches!(
+        // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore create and abort have the ticket's family set; `ScopeGate`
+        // narrows the 0xB0 kinds to 0x06/0x0D (written) and 0x01/0x03/0x04 (read only)
+        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin => matches!(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
                 | (FAMILY_DESTINATION, Get)
@@ -1319,6 +1340,8 @@ impl ScopeGate {
                         ScopePurpose::BindingAdmin
                             | ScopePurpose::InstallationAdmin
                             | ScopePurpose::BackupTicket
+                            // (S4.18 T4-1b) a restore create's or abort's actor too
+                            | ScopePurpose::RestoreAdmin
                     ))
                     && !header.is_empty() =>
             {
@@ -1680,7 +1703,7 @@ impl ScopeGate {
     /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
     /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if self.purpose == ScopePurpose::BackupTicket {
+        if ticketed(self.purpose) {
             return self.ticket_key(family, key, false);
         }
         if self.purpose == ScopePurpose::BindingAdmin {
@@ -1771,11 +1794,21 @@ impl ScopeGate {
     /// Under `BackupTicket` (S4.18 T2-1b): `key` (of `family`, already checked to be this scope's) is one the scope may
     /// name, for a write when `write`: a `0xB0` row of kind `0x03`, `0x04`, `0x0B` or `0x0C` (and `0x01` read only); a
     /// `0x0E` row read only; an Idempotency `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    /// Under `RestoreAdmin` (S4.18 T4-1b) the same, with the `0xB0` kinds `0x06` and `0x0D` written and `0x01`, `0x03`
+    /// and `0x04` read only.
     fn ticket_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
+        let restore = self.purpose == ScopePurpose::RestoreAdmin;
         let ok = match family {
+            // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore's own kinds; the policy, the state (latest accepted) and
+            // the checkpoint (the same-cluster cross-check) read only
+            FAMILY_BACKUP_RECORD if restore => match tail.first().copied() {
+                Some(BACKUP_KIND_RESTORE | BACKUP_KIND_RESTORE_HEAD) => true,
+                Some(BACKUP_KIND_POLICY | BACKUP_KIND_STATE | BACKUP_KIND_CHECKPOINT) => !write,
+                _ => false,
+            },
             // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's own kinds, with the key-dependency 0x0B kind the acceptance
             // alone writes (SEAM-24 INV-BAK-28; owner ruling of 17 November 2026) under the coverage 0x0C rules; the
             // policy and destination read only
@@ -2532,8 +2565,9 @@ impl ScopeGate {
             self.bindings.push((key.to_vec(), seen));
             return;
         }
-        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base
-        if self.purpose == ScopePurpose::BackupTicket && R::FAMILY == FAMILY_BACKUP_RECORD {
+        // (S4.18 T2-1b) a BackupTicket gate remembers each 0xB0 row it point-read: a write's only base; (S4.18 T4-1b)
+        // and a RestoreAdmin gate
+        if ticketed(self.purpose) && R::FAMILY == FAMILY_BACKUP_RECORD {
             self.ticket_rows.retain(|(k, _)| k.as_slice() != key);
             self.ticket_rows
                 .push((key.to_vec(), got.map(|v| v.revision)));
@@ -2885,8 +2919,9 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S4.18 T2-1b) the ticket's rows are written only for what this transaction expects (insert
-        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted
-        if self.purpose == ScopePurpose::BackupTicket {
+        // if absent or compare-and-set, never a plain put); its idempotency record and outbox events are inserted;
+        // (S4.18 T4-1b) a restore's rows under the same rule
+        if ticketed(self.purpose) {
             self.ticket_key(R::FAMILY, key, true)?;
             let ok = match R::FAMILY {
                 FAMILY_BACKUP_RECORD | FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
@@ -3283,6 +3318,8 @@ impl ScopeGate {
             | ScopePurpose::KeyRewrapAdmin
             // (S4.18 T2-1b) the ticket and acceptance commits are self-marked
             | ScopePurpose::BackupTicket
+            // (S4.18 T4-1b) as the restore create and abort are
+            | ScopePurpose::RestoreAdmin
             | ScopePurpose::LimitsAdmin
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin

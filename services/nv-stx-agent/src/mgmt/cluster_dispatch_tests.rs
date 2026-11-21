@@ -2409,6 +2409,74 @@ fn s418_t21d3b_the_backup_202_names_the_checkpoint_in_location() {
     );
 }
 
+/// S4.18 T4-1c (the verify binding, condition 3, extended to the restore routes). ALLOW: inside each restore route its
+/// own inner operation only, relayed under origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed):
+/// another restore route's inner operation, the backup open inside the restore create, and each restore inner
+/// operation inside the backup create.
+#[test]
+fn s418_t41_a_restore_inner_operation_is_relayed_only_inside_its_own_route() {
+    let create = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_CREATE);
+    let get = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_GET);
+    let abort = row_as(ProviderRole::Backup, dispatch::OPERATION_RESTORES_ABORT);
+    let backups = row_as(ProviderRole::Backup, dispatch::OPERATION_BACKUPS_CREATE);
+    for (row, op) in [
+        (create, dispatch::OPERATION_RESTORE_CREATE),
+        (get, dispatch::OPERATION_RESTORE_GET),
+        (abort, dispatch::OPERATION_RESTORE_ABORT),
+    ] {
+        let nested = metadata_of(&outer_for(row), op);
+        let (r, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            nested.encode_to_vec(),
+            stored(),
+        );
+        assert!(r.is_ok(), "{op}: {r:?}");
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Ok(_))]
+            ),
+            "{op}"
+        );
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, bytes, origin)] = f.as_slice() else {
+            panic!("{op}: {}", f.len())
+        };
+        assert_eq!(bytes, &nested.encode_to_vec(), "{op}");
+        assert_eq!(
+            (origin.provider_code, origin.provider.as_str()),
+            (0x0101, "cp-005")
+        );
+    }
+    for (row, op) in [
+        (create, dispatch::OPERATION_RESTORE_ABORT),
+        (create, dispatch::OPERATION_RESTORE_GET),
+        (create, dispatch::OPERATION_BACKUP_OPEN),
+        (get, dispatch::OPERATION_RESTORE_CREATE),
+        (abort, dispatch::OPERATION_RESTORE_CREATE),
+        (abort, dispatch::OPERATION_RESTORE_GET),
+        (backups, dispatch::OPERATION_RESTORE_CREATE),
+        (backups, dispatch::OPERATION_RESTORE_ABORT),
+    ] {
+        let (_, h, s) = run_nested(
+            row,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer_for(row), op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{} / {op}",
+            row.operation.0
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
 /// S4.18 T5-1 (the backup routes' binding, extended to the export routes). ALLOW: inside the export the one
 /// `metadata.backup.export`, inside the export get the one `metadata.backup.export_get`, each relayed byte for byte
 /// under origin `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): the other export route's inner
@@ -2475,6 +2543,116 @@ fn s418_t51_an_inner_export_operation_is_relayed_only_inside_its_own_route() {
             row.operation.0
         );
         assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+}
+
+/// S4.18 T4-1c. ALLOW: the restore create's 202 is answered with `Location` = the request path + `/` + the planned
+/// restore's ID; the get and abort carry `{restore_id}` as field 6. DENY: a 202 naming no restore is outcome unknown
+/// (the key fingerprint), never a 202 without its `Location`; a body over the row's 1024 bytes is 413 before any
+/// dispatch; a `{restore_id}` text that is no `RestoreId` is the concealed not-found before any dispatch.
+#[test]
+fn s418_t41_the_restore_202_names_the_restore_in_location() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/restores";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let rd = nv_stx_types::id::RestoreId::from_bytes([0xD1; 16])
+        .unwrap()
+        .to_text();
+    let run = |answer: String, body: &[u8]| {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(DispatchResponse {
+                status: 202,
+                body: answer.into_bytes(),
+                etag_revision: None,
+                audit_ref: vec![0xA5; 40],
+            }),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            s as Arc<dyn StorageScc>,
+        );
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body,
+                query: None,
+            },
+            &rid(),
+        );
+        (r, *h.calls.lock().unwrap())
+    };
+    let body = br#"{"policy_id":"bp_01h00000000000000000000036"}"#;
+    let answer = format!(r#"{{"restore_id":"{rd}","state":"planned"}}"#);
+    match run(answer.clone(), body) {
+        (Ok(Routed::Located(202, b, location)), 1) => {
+            assert_eq!(b, answer.into_bytes());
+            assert_eq!(location, format!("{path}/{rd}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        run(r#"{"state":"planned"}"#.into(), body).0,
+        Err(Refused::Unknown(_))
+    ));
+    // nv-stx3's condition (a): over the row's bound is refused before anything is dispatched
+    let big = vec![b' '; dispatch::RESTORE_CREATE_MAX_BODY_BYTES + 1];
+    let (r, calls) = run(String::new(), &big);
+    assert_eq!(r.err(), Some(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413)));
+    assert_eq!(calls, 0);
+    for (method, tail) in [("GET", ""), ("POST", "/abort")] {
+        let good = format!("{path}/{rd}{tail}");
+        let (g, gp) = nv_stx_mgmt_api::route::resolve(method, &good).unwrap();
+        let o = outer_request(
+            &session(),
+            &RouteInput {
+                row: g,
+                path: &good,
+                params: &gp,
+                if_match: Ok(None),
+                idempotency_key: Ok((method == "POST").then_some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(o.path_param("restore_id"), Some(rd.as_str()), "{method}");
+        let bad = format!("{path}/rd_x{tail}");
+        let (g, gp) = nv_stx_mgmt_api::route::resolve(method, &bad).unwrap();
+        let refused = outer_request(
+            &session(),
+            &RouteInput {
+                row: g,
+                path: &bad,
+                params: &gp,
+                if_match: Ok(None),
+                idempotency_key: Ok((method == "POST").then_some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+            0,
+        );
+        assert_eq!(
+            refused.err(),
+            Some(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)),
+            "{method}"
+        );
     }
 }
 

@@ -626,6 +626,7 @@ impl ClusterDispatch {
 /// outcome unknown, reconciled by the key fingerprint (SEAM-20 INV-ERR-13), never a 202 without its `Location`.
 /// (S4.18 T5-1) The `POST N/backups/{checkpoint_id}/export` 202 the same way: the opened export's URL,
 /// `…/backups/{checkpoint_id}/exports/{export_id}`, from the request's own path and the answer's `ExportId`.
+/// (S4.18 T4-1c) The same for `POST N/restores`: its 202 names the `RestoreId`, the `Location` the restore's URL.
 fn located(
     input: &RouteInput<'_>,
     outer: &DispatchRequest,
@@ -636,6 +637,10 @@ fn located(
         checkpoint_id: String,
     }
     #[derive(serde::Deserialize)]
+    struct Planned {
+        restore_id: String,
+    }
+    #[derive(serde::Deserialize)]
     struct ExportOpened {
         export_id: String,
     }
@@ -643,6 +648,7 @@ fn located(
     match routed {
         Routed::Ok(202, body, _)
             if operation == dispatch::OPERATION_BACKUPS_CREATE
+                || operation == dispatch::OPERATION_RESTORES_CREATE
                 || operation == dispatch::OPERATION_BACKUPS_EXPORT =>
         {
             let path = input.path.trim_end_matches('/');
@@ -651,6 +657,12 @@ fn located(
                     .ok()
                     .and_then(|o| nv_stx_types::id::CheckpointId::parse_text(&o.checkpoint_id).ok())
                     .map(|ck| format!("{path}/{}", ck.to_text()))
+            } else if operation == dispatch::OPERATION_RESTORES_CREATE {
+                serde_json::from_slice::<Planned>(&body).ok().and_then(|p| {
+                    nv_stx_types::id::RestoreId::parse_text(&p.restore_id)
+                        .ok()
+                        .map(|r| format!("{path}/{}", r.to_text()))
+                })
             } else {
                 let xp = serde_json::from_slice::<ExportOpened>(&body)
                     .ok()
@@ -665,7 +677,7 @@ fn located(
                 None => {
                     tracing::error!(
                         operation,
-                        "cluster dispatch: a backup 202 naming no checkpoint or export; answered outcome unknown"
+                        "cluster dispatch: a create 202 naming no resource; answered outcome unknown"
                     );
                     match outer
                         .idempotency
@@ -1280,6 +1292,14 @@ fn tenant_target(
             let c = nv_stx_types::id::CheckpointId::parse_text(c)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("checkpoint_id", c.to_text())))
+        }
+        // (S4.18 T4-1c) the restore GET's and abort's `{restore_id}` rides as field 6 the same way: a text that is no
+        // RestoreId is the concealed not-found, a restore of another namespace is the handler's
+        [("namespace_id", ns), ("restore_id", r)] => {
+            let chain = namespace_chain(ns)?;
+            let r = nv_stx_types::id::RestoreId::parse_text(r)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("restore_id", r.to_text())))
         }
         // (S4.18 T5-1) the export GET rides `{checkpoint_id}` and `{export_id}` as field 6, in that order, the same way:
         // a text that is no CheckpointId or ExportId is the concealed not-found here, an export of another namespace or
