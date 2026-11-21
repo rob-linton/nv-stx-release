@@ -1011,13 +1011,18 @@ fn concurrent_creates_of_one_name_commit_once() {
 /// (S4.19 metering-on follow-up) Stores bucket `b`'s UsageDelta `0x64` row of commit `[c; 16]` in namespace `ns`
 /// (tenant 1), holding `delta`, as a metered growth writes it; read back through CP-019's own decoder.
 pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
+    plant_delta_at(mem, ns, b, commit(c), delta);
+}
+
+/// [`plant_delta`] keyed by any CommitId (M32: a backlog past one read needs more than 256 distinct keys).
+pub(crate) fn plant_delta_at(mem: &Mem, ns: u8, b: u8, c: CommitId, delta: i64) {
     use nv_stx_metadata::authority::UsageDeltaKey;
     use nv_stx_metadata::records::usage_delta::UsageDelta;
     let s = scope(ns, OWNER, None);
     let key = UsageDeltaKey {
         bucket: bucket(b),
         dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        commit: commit(c),
+        commit: c,
     }
     .encode(&s)
     .unwrap();
@@ -1025,7 +1030,7 @@ pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
         dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
-        commit_id: commit(c).as_bytes().to_vec(),
+        commit_id: c.as_bytes().to_vec(),
         delta,
     };
     let mut bytes = Vec::new();

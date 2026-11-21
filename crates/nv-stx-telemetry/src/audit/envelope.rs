@@ -354,6 +354,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_ACCEPTED, &LEAF),
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
+        (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -491,6 +492,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointAccepted(_) => kinds::BAK_CHECKPOINT_ACCEPTED,
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
+        Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1576,6 +1578,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::BakCheckpointAbandoned(m) => {
             checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
+        }
+        Details::BakCheckpointOpened(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the key's 8-byte fingerprint, never the key
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;

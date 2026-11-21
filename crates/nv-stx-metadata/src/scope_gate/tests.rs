@@ -212,6 +212,17 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (B5-18 M1) the namespace audit sealer's scope always carries its paired operation, as `for_audit_seal` builds it
+    if purpose == ScopePurpose::NamespaceAuditSeal {
+        return MetadataScope::for_test_paired(
+            purpose,
+            Some(crate::authority::OP_AUDIT_SEAL),
+            tenant(),
+            ns(n),
+            nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
     // builds it
     if purpose == ScopePurpose::TenantInventoryRead {
@@ -1716,6 +1727,7 @@ every_purpose! {
     LimitsAdmin,
     Management,
     MeteringReconcile,
+    NamespaceAuditSeal,
     NamespaceAuthzRead,
     NamespaceProfileAdmin,
     ObjectIo,
@@ -2233,6 +2245,10 @@ mod limits_scan;
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
+
+// (B5-18 M1) the NamespaceAuditSeal scope (purpose 33): its table, exact keys, bounded ranges and operation pairing
+#[path = "tests_namespace_audit_seal.rs"]
+mod namespace_audit_seal;
 
 // (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
 #[path = "tests_feed_audit.rs"]

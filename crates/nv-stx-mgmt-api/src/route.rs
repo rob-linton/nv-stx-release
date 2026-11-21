@@ -471,6 +471,66 @@ mod tests {
         assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies").is_none());
     }
 
+    /// S4.18 T2-1d-3b: `POST N/backups` (keyed, audited as 118) and `GET N/backups/{checkpoint_id}` (a read: no key, no
+    /// audit) are CP-005's (`backup`), at cluster authority only; each binds its own inner metadata operation and the
+    /// other's is refused inside it.
+    #[test]
+    fn the_backups_rows_are_cluster_backup_dispatches() {
+        use crate::discovery::ProviderRole;
+        let ns = "ns_01h00000000000000000000000";
+        let create_path = format!("/v1/namespaces/{ns}/backups");
+        let (c, ps) = resolve("POST", &create_path).unwrap();
+        assert_eq!(c.operation.0, crate::dispatch::OPERATION_BACKUPS_CREATE);
+        assert_eq!(ps, vec![("namespace_id", ns)]);
+        let ck = "ck_01h00000000000000000000000";
+        let get_path = format!("/v1/namespaces/{ns}/backups/{ck}");
+        let (g, ps) = resolve("GET", &get_path).unwrap();
+        assert_eq!(g.operation.0, crate::dispatch::OPERATION_BACKUPS_GET);
+        assert_eq!(ps, vec![("namespace_id", ns), ("checkpoint_id", ck)]);
+        for r in [c, g] {
+            assert_eq!(
+                r.class,
+                RouteClass::ProductDispatch {
+                    role: ProviderRole::Backup
+                }
+            );
+            assert_eq!(
+                r.authorities,
+                AuthoritySet {
+                    node: false,
+                    cluster: true
+                }
+            );
+            assert_eq!(r.revision, RevisionRule::None);
+        }
+        assert_eq!(c.idempotency, IdempotencyRule::Required);
+        assert_eq!(c.audit_code, Some(118));
+        assert_eq!(c.body, BodyKind::Json { max_bytes: 512 });
+        assert_eq!(g.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(g.audit_code, None);
+        assert_eq!(g.body, BodyKind::None);
+        assert!(resolve("PUT", &format!("/v1/namespaces/{ns}/backups/{ck}")).is_none());
+        use crate::dispatch::{
+            OPERATION_BACKUP_GET, OPERATION_BACKUP_OPEN, OPERATION_BACKUP_POLICY_GET,
+            OPERATION_BACKUPS_CREATE, OPERATION_BACKUPS_GET, inner_operation_allowed as ok,
+        };
+        // ALLOW: each route's own inner operation; an unbound one outside them
+        assert!(ok(OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_OPEN));
+        assert!(ok(OPERATION_BACKUPS_GET, OPERATION_BACKUP_GET));
+        assert!(ok(
+            "namespaces.backup_policies.create",
+            "metadata.backup_policy.create"
+        ));
+        // DENY: another route's inner operation, and a bound inner operation outside its route
+        assert!(!ok(OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_GET));
+        assert!(!ok(OPERATION_BACKUPS_GET, OPERATION_BACKUP_OPEN));
+        assert!(!ok(OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_POLICY_GET));
+        assert!(!ok(
+            "namespaces.backup_policies.create",
+            OPERATION_BACKUP_OPEN
+        ));
+    }
+
     /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
     /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
     /// audit code 99 (95-98 are taken or reserved on main and in #2458), and its operation is the one the agent lists `repository.get` under.

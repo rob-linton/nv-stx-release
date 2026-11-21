@@ -116,6 +116,40 @@ pub const OPERATION_REPOSITORY_GET: &str = "backup.repository.get";
 /// dispatch, and only there: storage's read-only, owner-checked answer naming the policy's `dest_id`, `repository_id`
 /// and public destination profile.
 pub const OPERATION_BACKUP_POLICY_GET: &str = "metadata.backup_policy.get";
+/// (S4.18 T2-1d-3b) `POST /v1/namespaces/{namespace_id}/backups`: an on-demand checkpoint of one policy.
+pub const OPERATION_BACKUPS_CREATE: &str = "namespaces.backups.create";
+/// (S4.18 T2-1d-3b) `GET /v1/namespaces/{namespace_id}/backups/{checkpoint_id}`: one checkpoint's state.
+pub const OPERATION_BACKUPS_GET: &str = "namespaces.backups.get";
+/// (S4.18 T2-1d-3b) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_BACKUPS_CREATE`] dispatch, and only there: storage's kernel opens the policy's checkpoint ticket.
+pub const OPERATION_BACKUP_OPEN: &str = "metadata.backup.open";
+/// (S4.18 T2-1d-3b) The one [`METHOD_METADATA_DISPATCH`] operation the agent relays inside an open
+/// [`OPERATION_BACKUPS_GET`] dispatch, and only there: storage's read-only, owner-checked checkpoint read.
+pub const OPERATION_BACKUP_GET: &str = "metadata.backup.get";
+
+/// The route operations whose open dispatch admits exactly one inner [`METHOD_METADATA_DISPATCH`] operation, and that
+/// inner operation, which is relayed inside no other dispatch (nv-stx's CP-005 verify-ids ruling, condition 3, for the
+/// verify, and S4.18 B5 for the policy get; S4.18 T2-1d-3b for the two backup routes).
+pub const BOUND_INNER_OPERATIONS: &[(&str, &str)] = &[
+    (OPERATION_BACKUP_POLICY_VERIFY, OPERATION_BACKUP_POLICY_GET),
+    (
+        OPERATION_BACKUP_POLICY_GET_ROUTE,
+        OPERATION_BACKUP_POLICY_GET,
+    ),
+    (OPERATION_BACKUPS_CREATE, OPERATION_BACKUP_OPEN),
+    (OPERATION_BACKUPS_GET, OPERATION_BACKUP_GET),
+];
+
+/// Whether a nested [`METHOD_METADATA_DISPATCH`] naming `inner` may be relayed inside an open dispatch of `outer`
+/// ([`BOUND_INNER_OPERATIONS`]): inside a bound route only its own inner operation; a bound inner operation inside no
+/// other route; every other pair is the allowlists' to judge.
+#[must_use]
+pub fn inner_operation_allowed(outer: &str, inner: &str) -> bool {
+    match BOUND_INNER_OPERATIONS.iter().find(|(o, _)| *o == outer) {
+        Some((_, own)) => *own == inner,
+        None => !BOUND_INNER_OPERATIONS.iter().any(|(_, i)| *i == inner),
+    }
+}
 /// The longest repository-relative key a [`METHOD_REPOSITORY_GET`] request may name, in bytes.
 pub const REPOSITORY_GET_MAX_KEY_BYTES: usize = 512;
 /// The largest reply [`METHOD_REPOSITORY_GET`] carries whole: the `nvpv/1` default `max_body`, 256 KiB (no

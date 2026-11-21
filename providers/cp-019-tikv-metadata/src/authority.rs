@@ -6069,6 +6069,9 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)?;
         let r = outbox_after_range(&self.scope, partition, after)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) and the range itself, before the store: under the namespace audit sealer's scope
+        // both bounds lie inside one partition under its own header (nv-stx5's condition); every other purpose as before
+        self.gate.scan_range::<OutboxEvent>(&r)?;
         let run = self.outbox_scan(r.start.clone(), r.end, limit).await?;
         // SEAM-03 INV-MD-31: outbox retention (§3.12): a run past `after + 1` with nothing retained at or below `after` is a trimmed
         // prefix (MD_FEED_GAP); with an older event still retained it is a hole, and `check_outbox_run` refuses it
@@ -6214,6 +6217,8 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH)?;
         let r = audit_batch_range(&self.scope, stream_kind, partition)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) under the namespace audit sealer's scope, one (T1, partition) of its own 0x90 rows
+        self.gate.scan_range::<AuditBatchBody>(&r)?;
         let mut pairs = self
             .txn
             .scan_reverse(r.start..r.end, 1)
