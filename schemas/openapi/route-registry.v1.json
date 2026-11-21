@@ -24,6 +24,7 @@
     "ingress_group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
     "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+    "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
   },
@@ -2658,6 +2659,88 @@
       }
     },
     {
+      "operation": "namespaces.restores.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 149,
+      "request_schema": "RestoreCreate",
+      "response_schema": "RestoreCreated",
+      "openapi": {
+        "summary": "Plan a restore of one of the namespace's sealed Full checkpoints into the same namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.14.3 V1/V2/V4, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a policy of another namespace, an unknown policy and a latest selector with no accepted checkpoint are the same 404, and nothing is read or written. The body names the policy, the selector (latest or seq), the target mode (replace or rollback), scope namespace and the operator's trust anchor (base64 DER P-256 SubjectPublicKeyInfo; never trust-on-first-use); at_or_before and allow_unsealed true are not served. Storage reads exactly three objects of the policy's own repository (the seal, the manifest it seals and the repository descriptor), the kernel checks the plan, and one transaction writes the restore planned or failed (the failure's registered code) with its T1 audit row and idempotency record. A read the repository could not answer writes nothing (503). Another non-terminal restore of the namespace refuses the request (409 BAK_RESTORE_STATE_CONFLICT). Idempotency-Key is required; a replay answers the first 202, another body under the same key is 409",
+        "success": {
+          "status": 202,
+          "description": "The restore is planned or failed: its ID and state",
+          "headers": [
+            { "name": "Location", "description": "the restore's URL, `/v1/namespaces/{namespace_id}/restores/{restore_id}`" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "One restore of the namespace as the kernel holds it (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. Read-only, not audited. The trust anchor is shown only as its SHA-256 fingerprint",
+        "success": { "status": 200, "description": "The restore's state, source, mode, plan digest, failure and dependencies" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.restores.abort",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/restores/{restore_id}/abort",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.restores.abort" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B22",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 150,
+      "response_schema": "RestoreView",
+      "openapi": {
+        "summary": "Abort a planned restore of the namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.abort). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves the restore to aborted, frees the namespace's restore slot and writes its T1 audit row and idempotency record; a restore already failed, aborted or completed is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 200",
+        "success": { "status": 200, "description": "The restore, aborted" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 501, 503]
+      }
+    },
+    {
       "operation": "tenants.limits.get",
       "method": "GET",
       "path_template": "/v1/tenants/{tenant_id}/limits",
@@ -3853,7 +3936,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 149,
+      "audit_code": 153,
       "response_schema": "KeyChanged",
       "openapi": {
         "summary": "Rotate a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0220 RotateKey, §3.7 \"Generate / Rotate\"; SEAM-17 §3.21.3 N/keys/{key_id}/rotate): the lineage's next version becomes Active and the previous one DecryptOnly. No body is read. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
@@ -3878,7 +3961,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 150,
+      "audit_code": 154,
       "request_schema": "KeyRevoke",
       "response_schema": "KeyChanged",
       "openapi": {

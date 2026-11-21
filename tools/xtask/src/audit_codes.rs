@@ -204,10 +204,14 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 3: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials, the next free code (none on main or
     // open PR branches above 146, re-scan of 20 November 2026)
     (147, "tenants.users.s3_credentials.create"),
-    // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 is taken on an open PR branch
-    // (PR/s36-user-s3-credential-revoke), none above it on main or the 300 newest PR branches (scan of 21 November 2026)
-    (149, "namespaces.keys.rotate"),
-    (150, "namespaces.keys.revoke"),
+    // S4.18 T4 (nv-stx3's SEAM-17/18 ruling R7 of 21 November 2026; 148 is nv-stx3's #3413): POST
+    // /v1/namespaces/{namespace_id}/restores and POST .../restores/{restore_id}/abort (the routes land in T4-1c)
+    (149, "namespaces.restores.create"),
+    (150, "namespaces.restores.abort"),
+    // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 (s36 revoke), 149/150
+    // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
+    (153, "namespaces.keys.rotate"),
+    (154, "namespaces.keys.revoke"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
