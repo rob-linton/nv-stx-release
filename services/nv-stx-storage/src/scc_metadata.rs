@@ -274,6 +274,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_NAMESPACE_LIMITS_UPDATE,
         ),
+        // S4.19 T3: the owner-only bucket ownership transfer within one namespace (purpose 40)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            bucket_ownership::OP_BUCKET_OWNERSHIP_TRANSFER,
+        ),
         // S4.19 slice (c): the namespace usage read (SEAM-21 owner ruling (B), 14 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1119,6 +1125,9 @@ pub(crate) struct ProductHandler {
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
     statement_digest: Option<[u8; 32]>,
+    /// (S4.19 T3) The exec host's effective metering switch ([`crate::exec::serve::ExecHost::metering`]); `None` (never
+    /// handed over) or `Enabled` refuses every bucket ownership transfer (fail closed).
+    metering: Option<nv_stx_kernel::resources::metering::Metering>,
     /// (S4.3 slices (a)+(b)) The exec server's key-rewrap step; `None` refuses every step `ERR_FEATURE_DISABLED`.
     rewrap: Option<Arc<dyn key_rewrap::KeyRewrap>>,
     /// (S4.18 T2-1d-3b) Where `metadata.backup.open` hands an opened ticket: the recovery session's attempts and its
@@ -1594,12 +1603,23 @@ impl ProductHandler {
             #[cfg(feature = "backup-loopback")]
             authz: None,
             statement_digest: None,
+            metering: None,
             rewrap: None,
             backups: None,
             kms_minter: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
             sealer: None,
         }
+    }
+
+    /// (S4.19 T3) The exec host's effective metering switch, read by the bucket ownership transfer.
+    #[must_use]
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = Some(metering);
+        self
     }
 
     /// (S4.18 T2-1d-3b) This handler handing the tickets `metadata.backup.open` opens to `starter`.
@@ -2083,6 +2103,9 @@ impl MetadataHandler for ProductHandler {
                 self.limits_get(&id, request)
             }
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
+            bucket_ownership::OP_BUCKET_OWNERSHIP_TRANSFER => {
+                self.bucket_ownership_transfer(&id, request)
+            }
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
             // S4.19 T3 user grant: admitted for CP-023 only (`allowed`); CP-019 decides the caller
@@ -2394,6 +2417,8 @@ mod role_binding;
 pub(crate) mod key_rewrap;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.19 T3: the bucket ownership transfer
+mod bucket_ownership;
 // S4.19 task 1: the tenant root's own tenant, get and list
 mod tenants;
 // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list

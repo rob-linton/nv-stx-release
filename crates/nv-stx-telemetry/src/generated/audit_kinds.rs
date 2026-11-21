@@ -151,6 +151,9 @@ pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 /// `mgt.system.role_binding_created` (owner SEAM-17).
 pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
+/// `mgt.bucket.ownership_transferred` (owner SEAM-14).
+pub const MGT_BUCKET_OWNERSHIP_TRANSFERRED: u32 = 0x0007_001A;
+
 /// `adm.budget_grant.issued` (owner SEAM-21).
 pub const ADM_BUDGET_GRANT_ISSUED: u32 = 0x0007_001B;
 
@@ -864,6 +867,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#MgtSystemRoleBindingCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_BUCKET_OWNERSHIP_TRANSFERRED,
+        name: "mgt.bucket.ownership_transferred",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtBucketOwnershipTransferred",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
     },
     KindRow {
         code: ADM_BUDGET_GRANT_ISSUED,

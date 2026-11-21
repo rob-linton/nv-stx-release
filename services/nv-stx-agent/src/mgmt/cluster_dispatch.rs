@@ -1166,6 +1166,10 @@ fn system_grant_target(
     }])
 }
 
+/// (S4.19 T3, XO ruling (a)) The bucket ownership transfer's operation: its `[namespace_id, bucket_id]` row keeps the
+/// namespace's chain with `{bucket_id}` as field 6, where every other bucket row's chain ends in the bucket.
+const OP_BUCKET_OWNERSHIP_TRANSFER: &str = "namespaces.buckets.ownership.transfer";
+
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6; S4.3: the rewrap row's
 /// `key_id`, field 6).
@@ -1333,6 +1337,17 @@ fn tenant_target(
             let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S4.19 T3, XO ruling (a) of 19 November 2026) the bucket ownership transfer keeps the namespace's chain and
+        // its `{bucket_id}` rides as field 6, which CP-019 resolves under the namespace (another namespace's bucket is
+        // its same not-found); a malformed ID is the concealed not-found; moving it onto the Bucket chain is deferred
+        [("namespace_id", ns), ("bucket_id", bk)]
+            if input.row.operation.0 == OP_BUCKET_OWNERSHIP_TRANSFER =>
+        {
+            let chain = namespace_chain(ns)?;
+            let bk = BucketId::parse_text(bk)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", bk.to_text())))
         }
         // (S4.3 slices (a)+(b)) the rewrap row's `{key_id}` rides as field 6, as the policy ID does: a text that is no
         // KeyId is the concealed not-found here, and a key of another namespace is CP-019's

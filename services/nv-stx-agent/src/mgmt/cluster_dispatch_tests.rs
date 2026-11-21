@@ -3747,6 +3747,59 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }
 
+/// S4.19 T3: the bucket ownership row's outer dispatch. ALLOW: the chain is the namespace's `[tenant, namespace]` with
+/// the session's home tenant, `bucket_id` rides as field 6 in its canonical text, If-Match `"r1"` is revision 1 and the
+/// key is bound. DENY, nothing built: a `bucket_id` that names no BucketId is the concealed not-found; a missing key is
+/// `ERR_IDEMPOTENCY_KEY_REQUIRED`.
+#[test]
+fn s419_t3_the_ownership_dispatch_carries_the_bucket_as_field_6() {
+    let bucket = nv_stx_types::id::BucketId::from_bytes([0x3B; 16])
+        .unwrap()
+        .to_text();
+    let path: &'static str = Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/buckets/{bucket}/ownership")
+            .into_boxed_str(),
+    );
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let p: &'static [(&'static str, &'static str)] = Box::leak(p.into_boxed_slice());
+    assert_eq!(row.operation.0, "namespaces.buckets.ownership.transfer");
+    let body = br#"{"new_owner_principal_id":"pr_01h0000000000000000000005b"}"#;
+    let input = |key: Option<&'static str>,
+                 path: &'static str,
+                 p: &'static [(&'static str, &'static str)]| RouteInput {
+        row,
+        path,
+        params: p,
+        if_match: Ok(Some("\"r1\"")),
+        idempotency_key: Ok(key),
+        body,
+        query: None,
+    };
+    let o = outer_request(&session(), &input(Some(KEY), path, p), &rid(), 0).unwrap();
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(o.path_param("bucket_id"), Some(bucket.as_str()));
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(o.if_match, Some(1));
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.body, body.to_vec());
+    assert!(dispatch::check_request(&o).is_ok());
+    assert_eq!(
+        outer_request(&session(), &input(None, path, p), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let bad_path = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_NOPE/ownership";
+    let bad_p: &'static [(&'static str, &'static str)] = Box::leak(
+        nv_stx_mgmt_api::route::resolve("POST", bad_path)
+            .unwrap()
+            .1
+            .into_boxed_slice(),
+    );
+    assert_eq!(
+        outer_request(&session(), &input(Some(KEY), bad_path, bad_p), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
 /// (S4.19 T3 user grant; nv-stx7's ruling 2) ALLOW: `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits` for the
 /// session's home tenant builds the chain `[tenant]` and carries the user as field 6 (`user_id`, canonical text), with
 /// If-Match and field 9. DENY, nothing dispatched: another tenant's path, an unparseable tenant and an unparseable user

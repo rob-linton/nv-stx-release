@@ -316,6 +316,7 @@ message AuditDetails {
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    MgtBucketOwnershipTransferred mgt_bucket_ownership_transferred = 458778;  // 0x0007001A, SEAM-14 (S4.19 T3)
     AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
     AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
     AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
@@ -743,6 +744,16 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// mgt.bucket.ownership_transferred (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
+// within one namespace, committed by CP-019 in the transfer's own transaction (T1). IDs only: never a bucket name, a
+// key or a policy; the actor is the event's actor.
+message MgtBucketOwnershipTransferred {
+  MgtCommon common = 1;                         // required
+  bytes bucket_id = 2;                          // 16 B, required: the bucket
+  bytes from_principal_id = 3;                  // 16 B, required: the owner before the transfer
+  bytes to_principal_id = 4;                    // 16 B, required: the owner after it
 }
 
 // mgt.namespace.key_rewrap_step (S4.3 slices (a)+(b)): the admit of one key-rewrap step, committed by CP-019 in the

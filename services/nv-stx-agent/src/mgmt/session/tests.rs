@@ -1186,6 +1186,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backups",
         // S4.18 T5-1: the namespace export (Backup)
         "POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export",
+        // S4.19 T3: the owner-only bucket ownership transfer (CP-023)
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         // S2.9 G3: the binding config options query (ProductAdmin, non-mutating)
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries",
