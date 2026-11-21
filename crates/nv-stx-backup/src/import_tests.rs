@@ -187,13 +187,13 @@ fn ct_bak_30_deny_a_mapping_for_a_bucket_the_package_does_not_hold() {
 fn ct_bak_30_checks_run_in_table_order() {
     // every check fails: I1 is reported; with I1 fixed, I2; and so on
     let mut f = fx();
-    f.destination.namespace = f.source.namespace;
+    f.destination.state = NamespaceState::Deleting;
     f.manifest_verified = false;
     f.source.trust_class = TrustClass::ConfidentialNamespace;
     f.import_authorized = false;
     f.mapping.clear();
     assert_eq!(refused(&f).0, ImportCheck::I1);
-    f.destination.namespace = id(3);
+    f.destination.state = NamespaceState::Active;
     assert_eq!(refused(&f).0, ImportCheck::I2);
     f.manifest_verified = true;
     assert_eq!(refused(&f).0, ImportCheck::I3);
@@ -201,4 +201,17 @@ fn ct_bak_30_checks_run_in_table_order() {
     assert_eq!(refused(&f).0, ImportCheck::I4);
     f.import_authorized = true;
     assert_eq!(refused(&f).0, ImportCheck::I5);
+}
+
+#[test]
+fn ct_bak_30_an_unverified_package_names_no_source_so_i2_refuses_it() {
+    // nv-stx7's SEAM-14 condition 5: header data is never authority; an unverified package that would name the
+    // destination itself is refused at I2 (integrity), never judged by what its unverified header says
+    let mut f = fx();
+    f.source.namespace = f.destination.namespace;
+    f.manifest_verified = false;
+    assert_eq!(refused(&f), (ImportCheck::I2, "BAK_REPOSITORY_INTEGRITY"));
+    // verified, the same package is the destination's own source: I1
+    f.manifest_verified = true;
+    assert_eq!(refused(&f), (ImportCheck::I1, "BAK_IMPORT_NOT_ADMITTED"));
 }

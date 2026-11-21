@@ -117,7 +117,7 @@ pub struct BucketMapping {
 pub struct ImportFacts<'a> {
     /// The destination namespace.
     pub destination: ImportDestination,
-    /// The source, from the verified header.
+    /// The source, from the verified header; read only when `manifest_verified` (an unverified package names none).
     pub source: ImportSource,
     /// `verify_manifest` under the operator-supplied anchor succeeded (I2).
     pub manifest_verified: bool,
@@ -148,9 +148,12 @@ pub fn admit(f: &ImportFacts<'_>) -> Result<(), ImportRefusal> {
     use ImportCode as C;
     let d = &f.destination;
     let s = &f.source;
-    // SEAM-24 INV-BAK-19 I1: restore is the same-namespace path; an import never lands in its own source
+    // SEAM-24 INV-BAK-19 I1: restore is the same-namespace path; an import never lands in its own source. The source is
+    // the verified header's only: an unverified package names no source (header data is never authority, nv-stx7's
+    // SEAM-14 condition 5), so its I1 is the destination's state alone and I2 refuses it
+    let own_source = f.manifest_verified && d.tenant == s.tenant && d.namespace == s.namespace;
     refuse(
-        d.state == NamespaceState::Active && !(d.tenant == s.tenant && d.namespace == s.namespace),
+        d.state == NamespaceState::Active && !own_source,
         I1,
         C::ImportNotAdmitted,
     )?;
