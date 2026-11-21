@@ -9,6 +9,11 @@ x-nv-stx-seam-version = "1.0"
 #   repository object's digest, header CRC, field rules or signed trailer do not verify (S4.18 task 3; the
 #   `nv_stx_backup::container` codec); CP-005's verify job, restore and import raise it from the same function later.
 #   Effect `none`: verification reads and writes nothing.
+# - Ordinals 6 BAK_SCOPE_MISMATCH, 18 BAK_SCHEMA_UNSUPPORTED and 24 BAK_RESTORE_STATE_CONFLICT (S4.18 T4-1; nv-stx's
+#   SEAM-20 ruling R6 of 21 November 2026): the restore plan's V2 and V4 refusals (`nv_stx_backup::restore::PlanCode`)
+#   and the one-open-restore and abort transitions of CP-019's restore transactions. Retry `no`, no per-code HTTP
+#   override (409 is `state_conflict`'s own). BAK_SCOPE_MISMATCH is uniform: its message never says whether the
+#   tenant, namespace or repository differed.
 # Every other ordinal stays open until its first raiser registers it at its own §6.1 position; ordinal 14 is the
 # retired BAK_RPO_LAG_EXCEEDED and is never registered. Messages name no tenant, namespace, repository or object key.
 # Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates
@@ -16,6 +21,21 @@ x-nv-stx-seam-version = "1.0"
 
 domain = 0x18
 prefix = "BAK"
+
+# - Ordinal 6, BAK_SCOPE_MISMATCH, the sixth §6.1 code: a restore plan's V2 refusal (S4.18 T4-1, SEAM-24 §3.14.3): a
+#   repository object of another tenant, namespace or repository. Uniform, no disclosure.
+[[code]]
+name           = "BAK_SCOPE_MISMATCH"
+ordinal        = 6
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.scope_mismatch"
+message        = "The backup does not belong to this namespace."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] exact namespace restore (MVP §6 L466, §14 L997); SEAM-24 §6.1 row 6 (permission_denied, no) and §3.14.3 V2; SEAM-20 §3.5 domain 0x18"
 
 # - Ordinal 16, BAK_DESTINATION_NOT_QUALIFIED, the sixteenth §6.1 code: nv-stx-storage raises it when the backup-policy
 #   create names a destination its profile does not admit here, a `DevelopmentLoopback` while storage's own local
@@ -45,3 +65,34 @@ message        = "A repository object failed verification: its signature, digest
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 18, BAK_SCHEMA_UNSUPPORTED, the eighteenth §6.1 code: a restore plan's V4 refusal (S4.18 T4-1, SEAM-24
+#   §3.14.3): an unknown required format, schema, capability or family, or a feature this release does not restore
+#   (an incremental chain, an encrypted backup, a key dependency); each item is listed in the restore's dependencies.
+[[code]]
+name           = "BAK_SCHEMA_UNSUPPORTED"
+ordinal        = 18
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.schema_unsupported"
+message        = "The backup uses a format, schema or capability this release does not restore."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] unknown required capability is rejected (MVP §4 L339); SEAM-24 §6.1 row 18 (unsupported_feature, no) and §3.14.3 V4; SEAM-20 §3.5 domain 0x18"
+
+# - Ordinal 24, BAK_RESTORE_STATE_CONFLICT, the twenty-fourth §6.1 code: a restore create while another restore of the
+#   namespace is not terminal, or an abort of a restore that is over (S4.18 T4-1, SEAM-24 §3.14.2, INV-BAK-12).
+[[code]]
+name           = "BAK_RESTORE_STATE_CONFLICT"
+ordinal        = 24
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.restore_state_conflict"
+message        = "The restore cannot make this transition, or another restore of the namespace is open."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 24 (state_conflict, no), §3.14.2 (at most one non-terminal restore per namespace; promotion forward-only); SEAM-20 §3.5 domain 0x18"

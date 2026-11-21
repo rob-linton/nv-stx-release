@@ -2722,6 +2722,42 @@
           "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
         }
       },
+      "PluginBindingConfigOptionsQuery": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config-options/{field_id}/queries (S2.9 G3, API-B29; SEAM-17 §3.16.7 bounds, as nv_stx_extension::rpc::callback::OptionsQuery builds them): every member is optional and an empty body is {}. draft maps field IDs (1-128 bytes, no control character) to draft values, at most 16 KiB of field IDs and compact JSON text in all; only the options callback's declared dependencies are sent to it (the admitted descriptor profile declares none yet). search is at most 128 characters with no control character; cursor is a next_cursor an earlier page answered (1-512 printable ASCII bytes); page_size is 1-200, default 100. Anything else, or an unknown member, is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "draft": { "type": "object" },
+          "search": { "type": "string", "maxLength": 128 },
+          "cursor": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[ -~]+$" },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 }
+        }
+      },
+      "PluginBindingConfigOptionsPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One page of a plugin binding field's dynamic choices (S2.9 G3, API-B29; SEAM-17 §3.16.7, PCFG §3 L72), as the pinned release's options callback answered it and the broker accepted it: options in the callback's order, at most the query's page_size, each value distinct (value and label 1-256 bytes without control characters; available says whether the caller may choose it now, and reason, at most 256 bytes, why not, present only when stated); next_cursor the cursor of the next page, null on the last; options_revision the option set's revision as a JSON decimal string, present only when the callback stated one",
+        "required": ["options", "next_cursor"],
+        "properties": {
+          "options": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label", "available"],
+              "properties": {
+                "value": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "available": { "type": "boolean" },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+              }
+            }
+          },
+          "next_cursor": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+          "options_revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "PluginBindingView": {
         "type": "object",
         "additionalProperties": false,
@@ -3533,6 +3569,81 @@
           "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
           "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "accepted_commit_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "RestoreCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/restores (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): the backup policy of this namespace whose checkpoint is restored; selector {\"latest\": {}} (the latest accepted checkpoint) or {\"seq\": \"N\"} (decimal string, >= 1); target_mode replace or rollback; scope namespace (the only scope served); the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material); allow_unsealed false or absent (true is not served). At most 1024 bytes; unknown members are refused",
+        "required": ["policy_id", "selector", "target_mode", "scope", "trust_anchor"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "selector": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "latest": { "type": "object", "additionalProperties": false, "properties": {} },
+              "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+            }
+          },
+          "target_mode": { "type": "string", "enum": ["replace", "rollback"] },
+          "scope": { "type": "string", "enum": ["namespace"] },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" },
+          "allow_unsealed": { "type": "boolean" }
+        }
+      },
+      "RestoreCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A restore just planned (S4.18 T4-1, API-B22; SEAM-24 §3.14.2): its ID and state, planned or failed (a failed plan's code is in the restore's view)",
+        "required": ["restore_id", "state"],
+        "properties": {
+          "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["planned", "failed"] }
+        }
+      },
+      "RestoreView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "required": ["restore_id", "state", "source", "mode", "dependencies", "trust_anchor_fingerprint"],
+        "properties": {
+          "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["planning", "planned", "validated", "staging", "staged", "verified", "promoting", "completed", "failed", "aborted"] },
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["policy_id", "seq"],
+            "properties": {
+              "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+              "seq": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+              "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+              "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          },
+          "mode": { "type": "string", "enum": ["replace", "rollback"] },
+          "plan_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "failure": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {
+              "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
+            }
+          },
+          "dependencies": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["missing_plugins", "missing_keys", "unsupported_schemas"],
+            "properties": {
+              "missing_plugins": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "missing_keys": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "unsupported_schemas": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } }
+            }
+          },
+          "trust_anchor_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
         }
       },
       "BackupPolicyVerify": {
