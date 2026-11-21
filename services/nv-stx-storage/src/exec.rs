@@ -257,6 +257,10 @@ pub(crate) mod ec;
 // S4.32 slice S2: the SEAM-08 C4 PEER target (StageProtected / AbandonStage / StageStatus into this node's allocation)
 #[cfg(feature = "data-path")]
 pub(crate) mod peer_stage;
+// S4.32 slice S4: the SEAM-08 C4 PEER coordinator (StageProtected client, receipt check, AbandonStage, one re-place,
+// slot deadline and per-peer breaker); a callable API, no product write path uses it yet (S5 does)
+#[cfg(feature = "data-path")]
+pub(crate) mod peer_client;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;
