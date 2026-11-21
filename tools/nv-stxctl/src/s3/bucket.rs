@@ -16,6 +16,20 @@
 //! | `object-lock put <b> [--mode M --days N\|--years N]` | `PUT /b?object-lock` | an `ObjectLockConfiguration` (XML) | nothing on `200` |
 //! | `limits get <b>` | `GET /b?x-nv-stx-limits` | none | the document's generation and the limits view |
 //! | `limits put <b> --file F --if-match G` | `PUT /b?x-nv-stx-limits`, `If-Match: "lim-G"` | F's bytes (JSON) | the new generation |
+//! | `limits apply <b> --file F [--dry-run]` | `GET`, then at most one `PUT /b?x-nv-stx-limits` | F's bytes (JSON) | a declarative result |
+//!
+//! `limits apply` (S2.19 plan slice 13, plan §2 rule 9; [`limits_apply`]) is the declarative form, on
+//! `crate::remote::declarative`'s pieces. The file is the change `limits put` sends (`{"set": [...], "unset": [...]}`,
+//! nv-stx-admission's request form), so "equal" means the change would leave the bucket's configured terms as they are:
+//! the view's `source: "bucket"` entries, by dimension, are the stored document; the file's change applied to them is the
+//! wanted one, and the two are compared as canonical JSON (each term has one spelling, SEAM-21 INV-ADM-16). Equal:
+//! `{"changed":false,"generation":"<g>"}`, exit 0, and no `PUT` is sent. Otherwise one signed `PUT` of the file's exact
+//! bytes with `If-Match: "lim-<generation read>"`; a stale generation is CP-021's 412, exit 6. A change this reading
+//! cannot apply (an unknown member, a dimension twice, an empty change) is never called equal: it is sent, and CP-021
+//! judges it. `--dry-run` sends nothing after the read: CP-021 has no limits validate operation (only
+//! GetBucketLimits and PutBucketLimits classify), so the result is the RFC 6902 patch between the configured terms
+//! with `"validated_by":"none"`. CP-021 reads no `Idempotency-Key`, so this verb sends none and takes no
+//! `--idempotency-key`: the `If-Match` generation is what makes a re-run safe.
 //!
 //! Every verb also takes `--endpoint HOST:PORT --sni NAME --ca CA.pem --credentials FILE [--output json]`, with
 //! `grant`'s transport, TLS, credentials-file and signing rules ([`super`]): the secret is read only from the 0600 file,
@@ -72,6 +86,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl s3 bucket list <connection>\n  
      nv-stxctl s3 bucket object-lock put <bucket> [--mode <GOVERNANCE|COMPLIANCE> --days <1..36500> | --years <1..100>] <connection>\n       \
      nv-stxctl s3 bucket limits get <bucket> <connection>\n       \
      nv-stxctl s3 bucket limits put <bucket> --file <limits.json> --if-match <generation> <connection>\n       \
+     nv-stxctl s3 bucket limits apply <bucket> --file <limits.json> [--dry-run] <connection>   (reads first, writes only a \
+     change under If-Match = the generation read; --dry-run: the RFC 6902 diff, no write, validated_by none; no \
+     Idempotency-Key: CP-021 reads none)\n       \
      <connection>: --endpoint <host>:<port> --sni <name> --ca <ca.pem> --credentials <file> [--output json]\n       \
      (a policy file holds 1 to 20480 bytes, a limits file 1 to 4096; --credentials: a 0600 file of access_key_id= and \
      secret_access_key= lines)";
@@ -169,6 +186,9 @@ pub(crate) enum BucketOp {
     LimitsGet,
     /// PutBucketLimits: the change file and the generation `If-Match` names.
     LimitsPut { file: PathBuf, if_match: u64 },
+    /// (S2.19 slice 13) GetBucketLimits, then PutBucketLimits only for a change, under the generation read
+    /// ([`limits_apply`]); `dry_run` sends no `PUT`.
+    LimitsApply { file: PathBuf, dry_run: bool },
 }
 
 impl BucketOp {
@@ -187,6 +207,7 @@ impl BucketOp {
             Self::ObjectLockPut { .. } => "bucket object-lock put",
             Self::LimitsGet => "bucket limits get",
             Self::LimitsPut { .. } => "bucket limits put",
+            Self::LimitsApply { .. } => "bucket limits apply",
         }
     }
 
@@ -199,6 +220,7 @@ impl BucketOp {
                 | Self::VersioningGet
                 | Self::ObjectLockGet
                 | Self::LimitsGet
+                | Self::LimitsApply { dry_run: true, .. }
         )
     }
 
@@ -249,6 +271,7 @@ enum Verb {
     ObjectLockPut,
     LimitsGet,
     LimitsPut,
+    LimitsApply,
 }
 
 impl Verb {
@@ -266,6 +289,7 @@ impl Verb {
             Self::ObjectLockPut => "bucket object-lock put",
             Self::LimitsGet => "bucket limits get",
             Self::LimitsPut => "bucket limits put",
+            Self::LimitsApply => "bucket limits apply",
         }
     }
 
@@ -276,6 +300,7 @@ impl Verb {
             Self::VersioningPut => &["--status"],
             Self::ObjectLockPut => &["--mode", "--days", "--years"],
             Self::LimitsPut => &["--file", "--if-match"],
+            Self::LimitsApply => &["--file"],
             _ => &[],
         }
     }
@@ -284,6 +309,7 @@ impl Verb {
     fn switches(self) -> &'static [&'static str] {
         match self {
             Self::Create => &["--object-lock"],
+            Self::LimitsApply => &["--dry-run"],
             _ => &[],
         }
     }
@@ -327,10 +353,11 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<BucketCall, String> {
         ["s3", "bucket", "object-lock", "put", rest @ ..] => (Verb::ObjectLockPut, rest),
         ["s3", "bucket", "limits", "get", rest @ ..] => (Verb::LimitsGet, rest),
         ["s3", "bucket", "limits", "put", rest @ ..] => (Verb::LimitsPut, rest),
+        ["s3", "bucket", "limits", "apply", rest @ ..] => (Verb::LimitsApply, rest),
         _ => {
             return Err(
                 "s3 bucket takes list, create, delete, policy get|put|delete, versioning get|put, \
-                 object-lock get|put or limits get|put"
+                 object-lock get|put or limits get|put|apply"
                     .to_owned(),
             );
         }
@@ -454,6 +481,10 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<BucketCall, String> {
                 )
             })?,
         },
+        Verb::LimitsApply => BucketOp::LimitsApply {
+            file: PathBuf::from(get("--file")?),
+            dry_run: has("--dry-run"),
+        },
     };
     let json = match find("--output") {
         None | Some("table") => false,
@@ -532,7 +563,9 @@ pub(crate) fn object_lock_body(retention: Option<Retention>) -> Vec<u8> {
 pub(crate) fn body_of(op: &BucketOp) -> Result<Vec<u8>, String> {
     Ok(match op {
         BucketOp::PolicyPut { file } => read_body_file(file, POLICY_MAX)?,
-        BucketOp::LimitsPut { file, .. } => read_body_file(file, LIMITS_MAX)?,
+        BucketOp::LimitsPut { file, .. } | BucketOp::LimitsApply { file, .. } => {
+            read_body_file(file, LIMITS_MAX)?
+        }
         BucketOp::VersioningPut { status } => versioning_body(*status),
         BucketOp::ObjectLockPut { retention } => object_lock_body(*retention),
         _ => Vec::new(),
@@ -557,7 +590,10 @@ fn shape(op: &BucketOp) -> (&'static str, Option<&'static str>, &'static str) {
         BucketOp::VersioningPut { .. } => ("PUT", Some("versioning"), XML),
         BucketOp::ObjectLockGet => ("GET", Some("object-lock"), XML),
         BucketOp::ObjectLockPut { .. } => ("PUT", Some("object-lock"), XML),
-        BucketOp::LimitsGet => ("GET", Some("x-nv-stx-limits"), JSON),
+        // `limits apply` sends its GET and PUT as `LimitsGet` and `LimitsPut` calls ([`limits_apply`])
+        BucketOp::LimitsGet | BucketOp::LimitsApply { .. } => {
+            ("GET", Some("x-nv-stx-limits"), JSON)
+        }
         BucketOp::LimitsPut { .. } => ("PUT", Some("x-nv-stx-limits"), JSON),
     }
 }
@@ -1009,6 +1045,211 @@ fn print(o: &Outcome, json: bool, out: &mut impl Write) {
     }
 }
 
+/// The `x-amz-date` of a request signed now.
+fn now_amz_date() -> String {
+    // SigV4's `x-amz-date` is the client's own wall clock by definition (the server bounds the skew); it decides
+    // nothing here, so it is not SEAM-06 trusted time (as `grant`)
+    #[allow(clippy::disallowed_methods)]
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    amz_date(now)
+}
+
+/// The bucket's configured terms a GetBucketLimits view describes: `{<dimension>: <terms>}` for each entry whose
+/// `source` is `"bucket"` (an entry at its registry default is not in the document); `None` for a view not of that form.
+pub(crate) fn configured_terms(view: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    for d in view.get("dimensions")?.as_array()? {
+        let name = d.get("dimension")?.as_str()?;
+        match d.get("source")?.as_str()? {
+            "bucket" => {
+                m.insert(name.to_owned(), d.get("terms")?.clone());
+            }
+            "default" => {}
+            _ => return None,
+        }
+    }
+    Some(serde_json::Value::Object(m))
+}
+
+/// The configured terms after `change` (nv-stx-admission's request form: `unset` dimensions removed, then each `set`
+/// entry's `ceiling`, `guaranteed` and `burst` stored under its `dimension`), or `None` when this reading cannot apply
+/// it: an unknown member, an entry not of that form, a dimension named twice, or nothing to change (CP-021 refuses a
+/// no-op). `None` is never equal: the change is sent and CP-021 judges it.
+pub(crate) fn after_change(
+    current: &serde_json::Value,
+    change: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let o = change.as_object()?;
+    if o.keys().any(|k| k != "set" && k != "unset") {
+        return None;
+    }
+    let list = |k: &str| match o.get(k) {
+        None => Some(Vec::new()),
+        Some(v) => v.as_array().cloned(),
+    };
+    let (set, unset) = (list("set")?, list("unset")?);
+    if set.is_empty() && unset.is_empty() {
+        return None;
+    }
+    let mut m = current.as_object()?.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for n in &unset {
+        let n = n.as_str()?;
+        if !seen.insert(n.to_owned()) {
+            return None;
+        }
+        m.remove(n);
+    }
+    for e in &set {
+        let mut terms = e.as_object()?.clone();
+        let name = terms.remove("dimension")?.as_str()?.to_owned();
+        let keys: Vec<&str> = terms.keys().map(String::as_str).collect();
+        if keys != ["burst", "ceiling", "guaranteed"] || !seen.insert(name.clone()) {
+            return None;
+        }
+        m.insert(name, serde_json::Value::Object(terms));
+    }
+    Some(serde_json::Value::Object(m))
+}
+
+/// One signed request of `c` over a new verified connection; a failure is reported and its exit returned.
+fn limits_exchange(
+    c: &BucketCall,
+    (cfg, creds): (&rustls::ClientConfig, &Credentials),
+    body: &[u8],
+    err: &mut impl Write,
+) -> Result<Answer, u8> {
+    let req = request(c, creds, &now_amz_date(), body);
+    exchange_capped(&c.host, c.port, &c.sni, cfg.clone(), &req, RESPONSE_MAX).map_err(|f| {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(
+            err,
+            "nv-stxctl: {}: {}:{}: {what}: {}",
+            c.op.label(),
+            c.host,
+            c.port,
+            f.msg
+        );
+        transport_exit(&f, c.op.mutation())
+    })
+}
+
+/// `limits apply` (module documentation): the read, the canonical comparison, then at most one conditional write.
+fn limits_apply(
+    c: &BucketCall,
+    (cfg, creds): (&rustls::ClientConfig, &Credentials),
+    body: &[u8],
+    dry_run: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    use crate::remote::declarative::{
+        VALIDATED_BY_NONE, compare, dry_run_line, patch_text, unchanged_line,
+    };
+    let label = c.op.label();
+    let Some(change) = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .filter(serde_json::Value::is_object)
+    else {
+        let _ = writeln!(err, "nv-stxctl: {label}: the file is not one JSON object");
+        return EXIT_USAGE;
+    };
+    let get = BucketCall {
+        op: BucketOp::LimitsGet,
+        ..c.clone()
+    };
+    let answer = match limits_exchange(&get, (cfg, creds), &[], err) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    let (generation, view) = match classify(&get, &answer) {
+        Ok(Outcome::Limits {
+            generation,
+            document,
+        }) => (generation, document),
+        Ok(_) => return EXIT_INTERNAL,
+        Err((code, line)) => {
+            // a refused read (403 for anyone but the owner) exits by it; nothing was written
+            let _ = writeln!(err, "nv-stxctl: {}: {line}", get.op.label());
+            return code;
+        }
+    };
+    let Some(current) = serde_json::from_slice::<serde_json::Value>(&view)
+        .ok()
+        .as_ref()
+        .and_then(configured_terms)
+    else {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: {label}: HTTP 200 is not a limits view with its dimensions"
+        );
+        return EXIT_INTERNAL;
+    };
+    let (changed, patch) = match after_change(&current, &change) {
+        Some(wanted) => {
+            let (changed, patch) = compare(&current, &wanted, &[]);
+            (changed, Some(patch))
+        }
+        None => (true, None),
+    };
+    let (g, tag) = (generation.to_string(), format!("lim-{generation}"));
+    if dry_run {
+        // CP-021 has no limits validate operation: a client diff only, nothing sent after the read
+        let _ = writeln!(
+            out,
+            "{}",
+            dry_run_line(
+                (changed, &g, &tag),
+                (&patch_text(patch.as_deref()), "[]"),
+                "none",
+                &serde_json::Value::from(VALIDATED_BY_NONE).to_string(),
+            )
+        );
+        return 0;
+    }
+    if !changed {
+        let _ = writeln!(out, "{}", unchanged_line(&g));
+        return 0;
+    }
+    let BucketOp::LimitsApply { file, .. } = &c.op else {
+        return EXIT_INTERNAL;
+    };
+    let put = BucketCall {
+        op: BucketOp::LimitsPut {
+            file: file.clone(),
+            if_match: generation,
+        },
+        ..c.clone()
+    };
+    // one write, whatever it answers: never a retry, a re-read or a send at another generation
+    let answer = match limits_exchange(&put, (cfg, creds), body, err) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    match classify(&put, &answer) {
+        Ok(Outcome::LimitsWritten { generation: next }) => {
+            let _ = writeln!(
+                out,
+                "{{\"changed\":true,\"if_match\":{},\"unverifiable\":[],\"generation\":\"{next}\"}}",
+                serde_json::Value::from(tag)
+            );
+            0
+        }
+        Ok(_) => EXIT_INTERNAL,
+        Err((code, line)) => {
+            // a stale generation is CP-021's 412: exit 6
+            let _ = writeln!(err, "nv-stxctl: {}: {line}", put.op.label());
+            code
+        }
+    }
+}
+
 /// Runs `c`, the credentials file's owner checked by `owned`.
 pub(crate) fn run(
     c: &BucketCall,
@@ -1039,13 +1280,11 @@ pub(crate) fn run(
             return EXIT_USAGE;
         }
     };
-    // SigV4's `x-amz-date` is the client's own wall clock by definition (the server bounds the skew); it decides
-    // nothing here, so it is not SEAM-06 trusted time (as `grant`)
-    #[allow(clippy::disallowed_methods)]
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let req = request(c, &creds, &amz_date(now), &body);
+    // S2.19 slice 13: the declarative apply signs a read and at most one write
+    if let BucketOp::LimitsApply { dry_run, .. } = &c.op {
+        return limits_apply(c, (&cfg, &creds), &body, *dry_run, out, err);
+    }
+    let req = request(c, &creds, &now_amz_date(), &body);
     drop(creds);
     let cap = if c.op == BucketOp::List {
         LIST_RESPONSE_MAX
