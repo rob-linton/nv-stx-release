@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on its own streams
 
+mod clockstep;
 mod config;
 mod health;
 mod pki;
@@ -35,7 +36,9 @@ const USAGE: &str = "usage:
                   [--no-cert-allowed-cn] [--tikv-status on]   (default: the SEAM-13 0.10 listener rule;
                   the two flags undo it, for qualification runs only)
   tikv-pd-fit authority <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
-                  (D36 S2-min-a T2: CP-019 TikvAuthority scenarios over run-scoped mTLS)";
+                  (D36 S2-min-a T2: CP-019 TikvAuthority scenarios over run-scoped mTLS)
+  tikv-pd-fit clockstep <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
+                  (WP-M0-11 task 4a: PD restarted inside its TSO save window, wall clock behind its saved TSO)";
 
 /// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
 /// (the full mount gate, never `/`).
@@ -99,6 +102,8 @@ fn main() -> ExitCode {
         Some("authority") if args.len() >= 4 => {
             mode(&args).and_then(|m| cmd_authority(Path::new(&args[1]), &args[2], &args[3], m))
         }
+        Some("clockstep") if args.len() >= 4 => mode(&args)
+            .and_then(|m| clockstep::cmd_clockstep(Path::new(&args[1]), &args[2], &args[3], m)),
         _ => Err(USAGE.to_string()),
     };
     match r {
@@ -342,6 +347,14 @@ impl Spawned {
             out.push((name.to_string(), t.elapsed().as_secs_f64()));
         }
         out
+    }
+
+    /// SIGKILL every child now, with no grace (a crash, not a stop), and wait for each. `clockstep` only.
+    fn kill_now(&mut self) {
+        while let Some((_, mut c)) = self.0.pop() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
