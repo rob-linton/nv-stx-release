@@ -17,6 +17,12 @@
 //!   only, never called server-validated. A refused document exits by its problem.
 //! - **Modes.** This runs under `--output agent` (the default) and for every `--dry-run`. `--output json|table` without
 //!   `--dry-run` keep the single `PUT` they always sent, so their bytes stay what callers read.
+//!
+//! The pieces every declarative document shares (S2.19 slice 13): the canonical comparison ([`compare`]), the RFC 6902
+//! patch ([`diff`]), the write's key ([`write_key`]) and the result lines ([`unchanged_line`], [`dry_run_line`],
+//! [`written_line`]). `trust apply` ([`trust`]) and `console devices desired-state apply`
+//! (`crate::console::devices_desired`) are built on them. A document whose server has no validate route answers a dry
+//! run with [`VALIDATED_BY_NONE`]: a client diff only, never called server-validated.
 
 use std::io::Write;
 use std::path::Path;
@@ -146,15 +152,82 @@ pub(crate) fn plan(view: &ObservabilityConfigView, file: &[u8]) -> Option<Plan> 
     };
     let (wanted, unverifiable) = comparable(&doc);
     let current = stored.unwrap_or(Value::Null);
-    let patch = diff(&current, &wanted);
-    // equal only when proven: something stored, no difference, nothing the read could not show
-    let changed = current.is_null() || !patch.is_empty() || !unverifiable.is_empty();
+    let (changed, patch) = compare(&current, &wanted, &unverifiable);
     Some(Plan {
         generation,
         changed,
         patch: Some(patch),
         unverifiable,
     })
+}
+
+/// The canonical comparison of the stored document `current` (`null` while nothing is stored) with the file's
+/// comparable `wanted`: whether a write is needed, and the RFC 6902 patch from one to the other. `serde_json` values
+/// compare objects member by member whatever their order, so member order and whitespace never count. Equal only when
+/// proven: something stored, no difference, and nothing the read could not show (`unverifiable` empty).
+pub(crate) fn compare(
+    current: &Value,
+    wanted: &Value,
+    unverifiable: &[String],
+) -> (bool, Vec<Value>) {
+    let patch = diff(current, wanted);
+    let changed = current.is_null() || !patch.is_empty() || !unverifiable.is_empty();
+    (changed, patch)
+}
+
+/// The `validation` text of a dry run whose server has no validate route (`validated_by` `none`): a client diff only.
+pub(crate) const VALIDATED_BY_NONE: &str =
+    "this document has no server validate route: a client diff only, not server-validated";
+
+/// The result when the stored document equals the file's: `{"changed":false,"generation":"<g>"}`; nothing was sent.
+pub(crate) fn unchanged_line(generation: &str) -> String {
+    format!(
+        "{{\"changed\":false,\"generation\":{}}}",
+        Value::from(generation)
+    )
+}
+
+/// A patch as JSON text, `null` when the file was not JSON (the server judges it).
+pub(crate) fn patch_text(patch: Option<&[Value]>) -> String {
+    patch.map_or_else(
+        || "null".to_owned(),
+        |d| Value::from(d.to_vec()).to_string(),
+    )
+}
+
+/// A dry run's result: nothing was written. `validation` is a JSON value text (the server's answer spliced, or a
+/// string saying why there is none).
+pub(crate) fn dry_run_line(
+    (changed, generation, if_match): (bool, &str, &str),
+    (patch, unverifiable): (&str, &str),
+    validated_by: &str,
+    validation: &str,
+) -> String {
+    format!(
+        "{{\"dry_run\":true,\"changed\":{changed},\"generation\":{},\"if_match\":{},\"diff\":{patch},\
+         \"unverifiable\":{unverifiable},\"validated_by\":{},\"validation\":{validation}}}",
+        Value::from(generation),
+        Value::from(if_match),
+        Value::from(validated_by),
+    )
+}
+
+/// A write's result: `If-Match` sent, the unverifiable paths and the server's answer spliced byte for byte.
+pub(crate) fn written_line(if_match: &str, unverifiable: &str, body: &[u8]) -> String {
+    format!(
+        "{{\"changed\":true,\"if_match\":{},\"unverifiable\":{unverifiable},\"response\":{}}}",
+        Value::from(if_match),
+        spliced(body)
+    )
+}
+
+/// The write's `Idempotency-Key`, per SEAM-17 §3.24.1: the caller's (already validated), else one from the OS CSPRNG
+/// ([`idem::generate`]); a failed source is an error, and nothing is sent.
+///
+/// # Errors
+/// The random source failed.
+pub(crate) fn write_key(key: Option<&str>) -> Result<String, String> {
+    key.map_or_else(idem::generate, |k| Ok(k.to_owned()))
 }
 
 /// `body` as a JSON value text: spliced when it is one well-formed JSON text, else a JSON string.
@@ -227,10 +300,7 @@ pub(super) fn observability_apply(
         return EXIT_INTERNAL;
     };
     let tag = if_match.unwrap_or(p.generation);
-    let patch = p
-        .patch
-        .as_ref()
-        .map_or_else(|| "null".to_owned(), |d| Value::from(d.clone()).to_string());
+    let patch = patch_text(p.patch.as_deref());
     let unverifiable = Value::from(p.unverifiable.clone()).to_string();
     if dry_run {
         return dry_run_validate(
@@ -244,15 +314,11 @@ pub(super) fn observability_apply(
         );
     }
     if !p.changed {
-        let _ = writeln!(
-            out,
-            "{{\"changed\":false,\"generation\":\"{}\"}}",
-            p.generation
-        );
+        let _ = writeln!(out, "{}", unchanged_line(&p.generation.to_string()));
         return 0;
     }
     // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
-    let key = match key.map_or_else(idem::generate, |k| Ok(k.to_owned())) {
+    let key = match write_key(key) {
         Ok(k) => k,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -267,17 +333,33 @@ pub(super) fn observability_apply(
             return EXIT_USAGE;
         }
     };
-    match exchange(r, pin, &[head.as_bytes(), &payload]) {
+    write_once(
+        (r, pin),
+        (&head, &payload),
+        (&tag.to_string(), &unverifiable),
+        &replay,
+        out,
+        err,
+    )
+}
+
+/// The one write of a node document (`head` then `payload`, on its own verified connection), never retried: a 2xx
+/// prints [`written_line`]; a refusal prints its problem and exits by it (a stale generation is the node's 412, exit 6,
+/// SEAM-20 §3.26); a lost answer is 12. Every failure ends with `replay`, the line naming the key that replays it.
+fn write_once(
+    (r, pin): (&Remote, MgmtPin),
+    (head, payload): (&str, &[u8]),
+    (tag, unverifiable): (&str, &str),
+    replay: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match exchange(r, pin, &[head.as_bytes(), payload]) {
         Ok((status, body)) if (200..300).contains(&status) => {
-            let _ = writeln!(
-                out,
-                "{{\"changed\":true,\"if_match\":\"{tag}\",\"unverifiable\":{unverifiable},\"response\":{}}}",
-                spliced(&body)
-            );
+            let _ = writeln!(out, "{}", written_line(tag, unverifiable, &body));
             0
         }
         Ok((status, body)) => {
-            // a stale generation is the node's 412: exit 6 by its problem (SEAM-20 §3.26)
             print_body(r, &body, out);
             let _ = writeln!(err, "HTTP {status}");
             let _ = writeln!(err, "{replay}");
@@ -326,12 +408,18 @@ fn dry_run_validate(
     };
     let _ = writeln!(
         out,
-        "{{\"dry_run\":true,\"changed\":{},\"generation\":\"{}\",\"if_match\":\"{tag}\",\"diff\":{patch},\
-         \"unverifiable\":{unverifiable},\"validated_by\":\"{validated_by}\",\"validation\":{validation}}}",
-        p.changed, p.generation
+        "{}",
+        dry_run_line(
+            (p.changed, &p.generation.to_string(), &tag.to_string()),
+            (patch, unverifiable),
+            validated_by,
+            &validation,
+        )
     );
     0
 }
+
+pub(super) mod trust;
 
 #[cfg(test)]
 mod tests;
