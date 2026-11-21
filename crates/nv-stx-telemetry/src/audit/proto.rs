@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65543, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458781, 458783, 458784, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65541, 65542, 65543, 131073, 131074, 131075, 131076, 196613, 196615, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 458777, 458779, 458781, 458783, 458784, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 589827, 589828, 589829, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -693,6 +693,15 @@ pub mod audit_details {
         /// 0x00090002 `bak.destination.granted` (SEAM-24; S4.18 B4).
         #[prost(message, tag = "589826")]
         BakDestinationGranted(super::BakDestinationGranted),
+        /// 0x00090003 `bak.checkpoint.accepted` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589827")]
+        BakCheckpointAccepted(super::BakCheckpointAccepted),
+        /// 0x00090004 `bak.checkpoint.rejected` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589828")]
+        BakCheckpointRejected(super::BakCheckpointRejected),
+        /// 0x00090005 `bak.checkpoint.abandoned` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589829")]
+        BakCheckpointAbandoned(super::BakCheckpointAbandoned),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -705,6 +714,15 @@ pub mod audit_details {
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
+        #[prost(message, tag = "458779")]
+        AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
+        /// 0x00010005 `auz.system_read.allowed` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65541")]
+        AuzSystemReadAllowed(super::AuzSystemReadAllowed),
+        /// 0x00010006 `auz.system_read.denied` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65542")]
+        AuzSystemReadDenied(super::AuzSystemReadDenied),
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
@@ -1053,6 +1071,81 @@ pub struct BakDestinationGranted {
     pub policy_id: Vec<u8>,
 }
 
+/// `BakCheckpointAccepted` (SEAM-24 §3.8 A-commit step 1; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint accepted by
+/// CP-019 in the acceptance transaction (T1). Identifiers and numbers only: never a path, name, key or address.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAccepted {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// The SEAM-24 checkpoint kind code: 1 Full, 2 Incremental; 0 invalid.
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    /// The barrier's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub barrier_ts: u64,
+    /// 32 B: the barrier vector digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub vector_digest: Vec<u8>,
+    /// 32 B: the manifest commitment.
+    #[prost(bytes = "vec", tag = "7")]
+    pub manifest_digest: Vec<u8>,
+    /// The repository bytes written.
+    #[prost(uint64, tag = "8")]
+    pub bytes: u64,
+    /// The lag at acceptance, PD TSO physical milliseconds.
+    #[prost(uint64, tag = "9")]
+    pub lag_ms: u64,
+}
+
+/// `BakCheckpointRejected` (SEAM-24 §3.8; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint proposal rejected by CP-019 in
+/// the transaction that records `Checkpoint{Rejected, code}` (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointRejected {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
+/// `BakCheckpointAbandoned` (SEAM-24 §3.3; S4.18 T2-1b; nv-stx3's R35 ruling): an open ticket abandoned, in the
+/// transaction that records the old ticket `Abandoned` (T1). The same fields as [`BakCheckpointRejected`].
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAbandoned {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -1330,6 +1423,59 @@ pub struct MgtAccountChanged {
     /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
     #[prost(uint32, tag = "3")]
     pub role_set: u32,
+}
+
+/// `AuzSystemReadAllowed` (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 November 2026): a system-role caller's
+/// tenant read, recorded by the agent on its J1 node stream before the 200. The actor is the caller with its session;
+/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`; S4.19 T1 slice 6: 129
+/// `tenants.namespaces.list`, 130 `namespaces.get`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadAllowed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the System-scope RoleBinding that granted the read, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_id: Vec<u8>,
+    /// `tenants.get`, `tenants.namespaces.list` and `namespaces.get`: 16 B, the target tenant, never all zero;
+    /// `tenants.list`: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub tenant_id: Vec<u8>,
+    /// `tenants.list` and `tenants.namespaces.list`: the rows answered (0-256); absent on the gets.
+    #[prost(uint32, optional, tag = "4")]
+    pub returned: Option<u32>,
+    /// (S4.19 T1 slice 6) `namespaces.get`: 16 B, the namespace read, never all zero; empty (absent) on every other
+    /// route, so a tenant read's record is byte-identical to slice 5's.
+    #[prost(bytes = "vec", tag = "5")]
+    pub namespace_id: Vec<u8>,
+}
+
+/// `AuzSystemReadDenial`: why a system caller's read was refused (internal only; the client sees `AUZ_DENIED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuzSystemReadDenial {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Storage's evaluate answered `CONCEALED`: no Active binding grants the read.
+    NoGrant = 1,
+    /// The principal moved again after the session was re-resolved.
+    StaleSession = 2,
+    /// A restricted session never reaches a product row.
+    RestrictedSession = 3,
+    /// A session that is not the cluster's (a node-only caller).
+    OtherAudience = 4,
+}
+
+/// `AuzSystemReadDenied` (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny; the
+/// outcome is denied with the client's code, the reason here internal only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadDenied {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// [`AuzSystemReadDenial`], required (never 0).
+    #[prost(enumeration = "AuzSystemReadDenial", tag = "2")]
+    pub reason: i32,
 }
 
 /// `LocalOnlyTransport`.
@@ -2065,6 +2211,28 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+}
+
+/// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
+/// BudgetGrant, on the infrastructure T2 stream, committed in the issuing transaction of a namespace limits PUT. Ids
+/// only: never a limit value or an amount.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdmBudgetGrantIssued {
+    /// 16 bytes, the grant's `TenantId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes, the grant's `NamespaceId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes, the `GrantId`; required.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
+    /// The issued grant's generation; at least 1.
+    #[prost(uint64, tag = "4")]
+    pub grant_generation: u64,
+    /// 16 bytes, the PUT's `PrincipalId`; required.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

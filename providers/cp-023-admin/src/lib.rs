@@ -20,16 +20,24 @@ pub mod ingress_groups;
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;
+/// S4.19 task 1 slice 2: a namespace's bucket reads (`namespaces.buckets.get`, `.list`), decided by CP-019.
+pub mod namespace_buckets;
 pub mod plugin_binding;
 pub mod provider;
 pub mod role_bindings;
 pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
+/// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
+pub mod tenant_create;
 pub mod tenant_installation;
+/// S4.19 task 1 slice 4: a tenant's namespaces (`tenants.namespaces.list`, `namespaces.get`), decided by CP-019.
+pub mod tenant_namespaces;
+/// S4.19 task 1 slice 3: the tenant user reads (`tenants.users.get`, `.list`), decided by CP-019.
+pub mod tenant_user_reads;
 /// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
 pub mod tenant_users;
-/// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
+/// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
 pub mod tenants;
 pub mod time_policy;
 

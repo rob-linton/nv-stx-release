@@ -325,7 +325,7 @@ async fn register(
     let v = val(&body);
     let dz = v["device_authorization_id"].as_str().unwrap().to_owned();
     let device_code = v["device_code"].as_str().unwrap().to_owned();
-    let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+    let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
     let (st, body) = ask
         .ask(post(
             &format!("{auths}/{dz}/approve"),

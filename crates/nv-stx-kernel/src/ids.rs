@@ -325,6 +325,44 @@ let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
 /// let _ = ids::mint::<Lb, PrincipalKind>(&mut E);
 /// ```
 ///
+/// (S4.19 T3) DENY: nor a BudgetGrant's `GrantId` 0x00B1, which only this marker draws (the lb and the agent are
+/// refused):
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Lb};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Lb, GrantKind>(&mut E);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Agent};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Agent, GrantKind>(&mut E);
+/// ```
+///
+/// ALLOW, the twin: this marker draws it.
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Storage, GrantKind>(&mut E).is_ok());
+/// ```
+///
 /// (S4.21 5b-2, XO ruling (b) of 17 November 2026) ALLOW: the storage marker mints an lb's SEAM-18 `ProducerId`
 /// (0x00A0) and its TelemetryAssignment record's `ShardId` (0x00A2) for C2 `OwnMeterProducer`:
 ///
@@ -463,6 +501,10 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// relayed request). §3.2's BAK range row says "Management host / kernel" and 0x0049's "Extension host"; the rows
 /// naming storage's kernel are owed in the same docs PR.
 ///
+/// (S4.19, WP-D3-19 task 3, pilot allocation) And 0x00B1 `GrantId`, which nv-stx-storage mints for a BudgetGrant
+/// issue (SEAM-21 §3.8.2; never taken from the request, and the grant's fence never goes in the ID); its §3.2 cell
+/// says "Admission", and the row naming the storage kernel is owed in the same docs PR.
+///
 /// (S2.7 task 3 slice 1, pilot allocation) And 0x0043 `BindingId`, which nv-stx-storage mints for a plugin-binding
 /// create, inside the CP-019 transaction that writes the `0x80` binding (never taken from the request; a replay answers
 /// the stored ID); its §3.2 cell says EXT, and the row naming the storage kernel is owed in the same docs PR.
@@ -478,12 +520,17 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// the cluster TelemetryAssignment `0x11` record's shard when that record is created (CP-019 records them and mints
 /// nothing). §3.2's TEL range row names the management authority; the SEAM-01/02 rows naming storage's kernel are owed
 /// in the same docs PR.
+/// (S4.18 T2-1b, pilot allocation, nv-stx's SEAM-02 ruling of 16 November 2026) And 0x0082 `CheckpointId` and 0x0086
+/// `BackupAttemptId`, a checkpoint ticket's `ck` and `bt`, which the storage kernel alone issues
+/// ([`crate::protection::recovery::mint_ticket_ids`]); CP-005 only echoes them. The BAK range row's cell says
+/// "Management host / kernel"; the row naming storage's kernel is owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::JobKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DestinationGrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReservationKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::GrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::EcGroupKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DescriptorKind as IdKind>::KIND_CODE,
@@ -495,6 +542,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ProducerKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::CheckpointKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::BackupAttemptKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -517,6 +566,11 @@ impl IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
+// SEAM-02 INV-DM-32: (S4.19 T3, pilot) a BudgetGrant's GrantId 0x00B1, the storage marker only
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::GrantKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::GrantKind {}
 #[cfg(feature = "object")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReceiptKind {}
 #[cfg(feature = "object")]
@@ -561,6 +615,14 @@ impl IssuedBy<Storage> for nv_stx_types::id::ProducerKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::CheckpointKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::BackupAttemptKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -836,13 +898,15 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4 and S4.21 5b-2: exactly the sixteen pilot kinds beyond them
+        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4, S4.18 T2-1b, S4.19 T3 and S4.21 5b-2: exactly the nineteen
+        // pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
             admits::<nv_stx_types::id::JobKind>(),
             admits::<nv_stx_types::id::DestinationGrantKind>(),
             admits::<nv_stx_types::id::ReservationKind>(),
+            admits::<nv_stx_types::id::GrantKind>(),
             admits::<nv_stx_types::id::ReceiptKind>(),
             admits::<nv_stx_types::id::EcGroupKind>(),
             admits::<nv_stx_types::id::DescriptorKind>(),
@@ -854,14 +918,16 @@ mod tests {
             admits::<nv_stx_types::id::InstallationKind>(),
             admits::<nv_stx_types::id::ProducerKind>(),
             admits::<nv_stx_types::id::ShardKind>(),
+            admits::<nv_stx_types::id::CheckpointKind>(),
+            admits::<nv_stx_types::id::BackupAttemptKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
         assert_eq!(
             pilot,
             [
-                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
+                0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
             ]
             .into()
         );
@@ -969,13 +1035,46 @@ mod tests {
             mint::<Storage, nv_stx_types::id::ProducerKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
+        // S4.18 T2-1b: a checkpoint ticket's ck and bt
+        let ck = mint::<Storage, nv_stx_types::id::CheckpointKind>(&mut e).unwrap();
+        assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
+        let bt = mint::<Storage, nv_stx_types::id::BackupAttemptKind>(&mut e).unwrap();
+        assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
-                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
+                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
+                0x0080, 0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2, 0x0082, 0x0086,
             ]
         );
+    }
+
+    /// ALLOW (S4.19 T3, pilot): the storage marker mints a BudgetGrant's `GrantId`, kind 0x00B1, text `qg_...`,
+    /// non-zero, and two draws differ (the grant's fence is a body field, never part of the ID).
+    #[cfg(feature = "object")]
+    #[test]
+    fn the_storage_marker_mints_a_grant_id_of_kind_0x00b1() {
+        use nv_stx_types::id::{GrantId, GrantKind};
+        let mut e = Counter(0);
+        let g: GrantId = mint::<Storage, GrantKind>(&mut e).unwrap();
+        let g2: GrantId = mint::<Storage, GrantKind>(&mut e).unwrap();
+        assert_eq!(<GrantKind as IdKind>::KIND_CODE, 0x00B1);
+        assert_ne!(g.as_bytes(), &[0u8; 16]);
+        assert_ne!(g.as_bytes(), g2.as_bytes());
+        assert!(g.to_text().starts_with("qg_"), "{}", g.to_text());
+        assert!(STORAGE_PILOT_ISSUED.contains(&0x00B1));
+    }
+
+    /// DENY (S4.19 T3): 0x00B1 is not kernel-issued and no always-compiled issuer (lb, agent, kms) admits it; the
+    /// type-level half is the `compile_fail` example on [`Storage`] (`mint::<Lb, GrantKind>`).
+    #[test]
+    fn no_kernel_issued_path_or_other_issuer_mints_a_grant_id() {
+        let code = <nv_stx_types::id::GrantKind as IdKind>::KIND_CODE;
+        assert!(!KERNEL_ISSUED.contains(&code), "0x00B1 is in KERNEL_ISSUED");
+        assert!(!seam_kernel_issued().contains(&code));
+        for (pkg, kinds) in ISSUED_BY {
+            assert!(!kinds.contains(&code), "{pkg} admits GrantId 0x00B1");
+        }
     }
 
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.

@@ -297,6 +297,38 @@ details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
 
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) A system-role caller's tenant read
+# on agent.mgmt.cluster (SEAM-14 §3.22: `tenants.get` / `tenants.list` through an Active System-scope
+# `system.super-admin` or `system.read-only` binding), recorded by the serving agent on its J1 node stream through its
+# audit-only journal door, never from the metadata read path. `action` = the route's MGT audit_code (127 `tenants.get`,
+# 128 `tenants.list`); actor the caller's principal with its session; outcome succeeded. The allowed record is durable
+# before the 200, or the read is refused (fail closed). Details: the granting binding, the get's target tenant, the
+# list's count returned. Tenant-scope callers are not recorded here. (S4.19 T1 slice 6) Also the namespace reads
+# `tenants.namespaces.list` (129: the tenant and the count) and `namespaces.get` (130: the owner tenant and the
+# namespace, in the optional details field 5); same kind codes.
+[[kind]]
+code           = 0x00010005
+name           = "auz.system_read.allowed"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadAllowed"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); ADMIN §2 L80-L83 (the super administrator and the system read-only role); SEAM-14 §3.22 (the super administrator's tenant answer); SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
+# (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot) The same routes refused to a system
+# caller with the system deny (403 AUZ_DENIED): no granting binding (none, revoked, expired, not yet active, another
+# system role), a second stale answer, a restricted session, or a session of another audience. Outcome denied with the
+# code the client got; the details carry the real reason, which the client never sees (internal only). Written before
+# the answer; a failed write is logged and the deny is still answered.
+[[kind]]
+code           = 0x00010006
+name           = "auz.system_read.denied"
+stream         = "node"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#AuzSystemReadDenied"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit); SEAM-14 §3.22; SEAM-18 §3.7 J1 (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot)"
+
 # S3.6 slice 2 (EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026, nv-stx3's SEAM-18 allocation of the same
 # day): `POST /v1/tenants/{tenant_id}/users` (cluster authority, MGT audit_code 146) created a tenant user and its first
 # S3 credential. Written by CP-019 as the `audit.required` outbox event of the create's own transaction (T1, outbox
@@ -1651,6 +1683,42 @@ details_schema = "audit-event.v1.proto#BakDestinationGranted"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.destination.granted)"
 
+# S4.18 T2-1b (SEAM-24 §3.8 A-commit step 1; nv-stx3's R35 ruling): a checkpoint accepted, written by CP-019 in the
+# acceptance transaction that records Checkpoint{Accepted} and BackupState.accepted. Details the checkpoint, the
+# policy, its seq and kind, the barrier's TSO and vector digest, the manifest digest, the bytes written and the lag at
+# acceptance; identifiers and numbers only, never a path, name, key or address.
+[[kind]]
+code           = 0x00090003
+name           = "bak.checkpoint.accepted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointAccepted"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.8 (checkpoint acceptance); MVP §16 L1091"
+
+# S4.18 T2-1b (SEAM-24 §3.8; nv-stx3's R35 ruling): a checkpoint proposal rejected, written by CP-019 in the transaction
+# that records Checkpoint{Rejected, code}; pins, lease and frontier unchanged. Details the checkpoint, the policy, its
+# seq, the attempt and the SEAM-20 code; identifiers and numbers only.
+[[kind]]
+code           = 0x00090004
+name           = "bak.checkpoint.rejected"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointRejected"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.8 (checkpoint rejection); SEAM-24 §3.3 (checkpoint states); MVP §16 L1091"
+
+# S4.18 T2-1b (SEAM-24 §3.3; nv-stx3's R35 ruling): an open checkpoint ticket abandoned, written by CP-019 in the
+# transaction that records the old ticket Abandoned. The same details as bak.checkpoint.rejected.
+[[kind]]
+code           = 0x00090005
+name           = "bak.checkpoint.abandoned"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakCheckpointAbandoned"
+owner_seam     = "SEAM-24"
+arch_source    = "SEAM-24 §3.3 (checkpoint states); SEAM-24 §3.19 (bak.checkpoint.abandoned); MVP §16 L1091"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),
@@ -1700,3 +1768,20 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#TopMembershipChanged"
 owner_seam     = "SEAM-11"
 arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (top.membership.changed, infrastructure, A1); SEAM-11 membership (S6.23 design rev 2 §3 M6)"
+
+# (S4.19 budget grants; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): the infrastructure authority
+# issued a namespace's BudgetGrant (SEAM-21 §3.8.2) at its next grant generation. Written by CP-019 in the issuing
+# infrastructure transaction of a namespace limits PUT, on the infrastructure T2 stream (families 0x12/0x13, partition
+# 0, as `top.membership.changed`), so the grant and its record commit together or not at all. Envelope at system scope
+# (no tenant or namespace outside `details`, SEAM-18 0.16); actor the PUT's principal; target the grant; action = MGT
+# audit code 122 (a non-route sub-step of `metadata.namespace_limits.update`), origin ROUTE. Details ids only: the
+# tenant, the namespace, the grant, its generation and the actor; never a limit value or amount. Code 0x0007001B:
+# 0x00070019 is S4.2-C's (`system grant`) and 0x0007001A S4.19's bucket ownership transfer.
+[[kind]]
+code           = 0x0007001B
+name           = "adm.budget_grant.issued"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AdmBudgetGrantIssued"
+owner_seam     = "SEAM-21"
+arch_source    = "MVP §6 L458 (infrastructure allocates fenced namespace budgets); ADMIN §3 L106 (every administrative mutation is audited); SEAM-21 §3.8.2"

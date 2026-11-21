@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 # the object engine's kernel half; since WP-D0-15 task 5 also the placement guard (`placement`, SEAM-11 §3.20), whose
 # argument types are nv-stx-topology's, so a core-only build (no `object`) never gains that edge
-object = ["dep:nv-stx-topology"]
+object = ["dep:nv-stx-topology", "dep:nv-stx-backup"]
 keys = []
 # the host-memory buffer broker (`resources::buffers`, WP-D0-13 S1.2): the kernel crate nv-stx-kernel-buffers,
 # re-exported. Its only first-party dependent is this crate (SEAM-01 §3.5, 0.69; dependency-policy.toml
@@ -48,7 +48,11 @@ outbox-scan-mint = []
 # KMS slice 2e (ii-a1) (SEAM-03 owner nv-stx5's ruling of 13 November 2026): `authority::mint_namespace_profile_grant`,
 # the sealed grant one forwarded NamespaceSecurityProfile `0xC0` update writes under. Granted to nv-stx-storage alone in
 # SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses every other enabler
-# (INV-WS-09)
+# (INV-WS-09). It also gates `authority::mint_limits_admin_grant` (WP-D3-19 task 2) and (S4.19 T1 slice 3, SEAM-03
+# owner nv-stx5's yes of 18 November 2026, purpose 42, C5) `authority::mint_tenant_inventory_read_grant`, the sealed
+# read-only grant one forwarded `metadata.tenant_users.*` read takes its tenant's 0x01 and tenant-homed 0x04 rows under
+# and (S4.19 T1 slice 5, purpose 44) `authority::mint_system_inventory_read_grant`, the sealed read-only grant one
+# forwarded `metadata.system_tenants.*` read takes the System TenantNameIndex 0x02 and the TenantRecord 0x01 rows under
 namespace-profile-mint = []
 # S2.7 task 3 (SEAM-02 owner nv-stx's ruling of 14 November 2026): `authority::mint_bucket_binding_grant`, the sealed
 # grant one forwarded `metadata.plugin_bindings.*` dispatch writes its bucket's PluginBinding `0x80` rows under. Granted
@@ -107,6 +111,9 @@ nv-stx-kernel-buffers = { workspace = true, optional = true }
 # feature `object`: the SEAM-11 §3.20 PlacementGuard trait and its argument types (L3 -> L2, downward; OD-TOP-05
 # interim (a) homes them in the contract crate)
 nv-stx-topology = { workspace = true, optional = true }
+# feature `object` (S4.18 T2-1b, SEAM-24 §3.8): `protection::recovery` runs the pure checkpoint acceptance
+# `nv_stx_backup::proposal::validate` (L3 -> L2, downward; no I/O, no crypto)
+nv-stx-backup = { workspace = true, optional = true }
 # feature `capabilities`: the token minter `nv_stx_auth::capability::mint` (L3 -> L2, downward) and decision acceptance
 nv-stx-auth = { workspace = true, optional = true }
 # one `tracing::warn!` per refused issuance, naming the rule (SEAM-14 §3.15 "Issuer"), and (P5-3d-3a, SEAM-01 0.78) the

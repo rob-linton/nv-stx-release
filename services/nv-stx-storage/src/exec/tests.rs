@@ -2832,6 +2832,7 @@ fn part_with(n: u8, token: &str, declared_len: Option<u64>, grant: u64) -> proto
             declared_len,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         }),
     )
 }
@@ -2849,6 +2850,7 @@ fn upload_with(n: u8, token: &str, op: u32, grant: u64) -> proto::Envelope {
             op,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         }),
     )
 }
@@ -2911,6 +2913,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
             op,
             generation: raw(GEN).to_vec(),
             checksum_alg: 0,
+            lock_token: Vec::new(),
         })
     };
     let part = px::target_identity::Kind::Part(px::PartTarget {
@@ -2921,6 +2924,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
         checksum_alg: 0,
+        lock_token: Vec::new(),
     });
     let cases = [
         (
@@ -3067,6 +3071,7 @@ fn complete_target() -> px::target_identity::Kind {
         continued: false,
         expected_head: None,
         if_none_match_any: false,
+        lock_token: Vec::new(),
     })
 }
 
@@ -3170,6 +3175,7 @@ fn deny_pilot_complete_with_a_token_or_claim_of_another_operation_or_kind() {
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
         checksum_alg: 0,
+        lock_token: Vec::new(),
     });
     let cases = [
         (
@@ -6771,6 +6777,271 @@ mod put_lock {
             None
         );
     }
+}
+
+// =====================================================================================================================
+// S5.12 step 2b: the holder's multipart Create, UploadPart and Complete under its lock (SEAM-06 §3.9; SEAM-08 co-owner
+// ruling, 20 November 2026: UploadTarget.lock_token 7, PartTarget 8, CompleteTarget 10), fingerprint first, as the PUT
+// (`put_lock`). The tokens are the oracle's (`d91_dispatch_admission_ref.py`): A's Create, UploadPart and Complete
+// tokens whose io names `lock_token_fp(put-lock-token)`, and the same operations' tokens with no io
+// =====================================================================================================================
+
+mod multipart_lock {
+    use super::*;
+
+    /// A multipart step.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Create,
+        Part,
+        Complete,
+    }
+
+    const STEPS: [Step; 3] = [Step::Create, Step::Part, Step::Complete];
+
+    impl Step {
+        /// The oracle's token for this step whose io names the holder's fingerprint.
+        fn io_fp(self) -> &'static str {
+            match self {
+                Step::Create => "token-create-stage-a-io-fp",
+                Step::Part => "token-part-stage-a-io-fp",
+                Step::Complete => "token-complete-publish-a-io-fp",
+            }
+        }
+
+        /// The oracle's token for this step with no io.
+        fn plain(self) -> &'static str {
+            match self {
+                Step::Create => "token-create-stage-a",
+                Step::Part => "token-part-stage-a",
+                Step::Complete => "token-complete-publish-a",
+            }
+        }
+    }
+
+    /// The step in namespace A presenting the oracle's `token`, with `lock_token` in its target's `lock_token`.
+    fn locked(fx: &mut Fx, step: Step, token: &str, lock_token: Vec<u8>) -> proto::Envelope {
+        let g = reserve_write(fx, A, 1);
+        let mut env = match step {
+            Step::Create => upload_with(A, token, px::UPLOAD_OP_CREATE, g),
+            Step::Part => part_with(A, token, Some(3), g),
+            Step::Complete => complete_with(A, token, g),
+        };
+        let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("the step builders build a Dispatch")
+        };
+        match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(px::target_identity::Kind::Upload(t)) => t.lock_token = lock_token,
+            Some(px::target_identity::Kind::Part(t)) => t.lock_token = lock_token,
+            Some(px::target_identity::Kind::Complete(t)) => t.lock_token = lock_token,
+            _ => unreachable!("a multipart target"),
+        }
+        env
+    }
+
+    /// Admits the step on a fresh session; returns the result, the debug events, and whether the request's write
+    /// grant was still unspent afterwards.
+    fn try_admit(
+        step: Step,
+        token: &str,
+        lock_token: Vec<u8>,
+    ) -> (Result<Admission, Refused>, String, bool) {
+        let mut fx = Fx::std();
+        let env = locked(&mut fx, step, token, lock_token);
+        let at = fx.at(1);
+        let (r, events) = captured(|| fx.admit(&env, at));
+        let grant = match env.body.as_ref() {
+            Some(Body::Dispatch(d)) => match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+                Some(px::credit_ref::Kind::GrantId(g)) => *g,
+                _ => unreachable!("the step spends a grant"),
+            },
+            _ => unreachable!("the step builders build a Dispatch"),
+        };
+        let what = GrantFor {
+            scope: ns(A),
+            class: CreditClass::Write,
+            request_id: raw(REQUEST),
+            route_attempt: 1,
+        };
+        let unspent = r.is_err()
+            && fx.s.dedupe_len() == 0
+            && fx
+                .credits
+                .redeem(fx.s.session.unwrap(), grant, what, at)
+                .is_ok();
+        (r, events, unspent)
+    }
+
+    #[track_caller]
+    fn deny_lock(r: Result<Admission, Refused>) -> Refused {
+        deny(
+            r,
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+        )
+    }
+
+    /// ALLOW: the holder's Create, part and Complete (its token under its own io fingerprint) are each admitted with
+    /// the fingerprint proof and no writer yet (the handler opens the proof, `SessionExec::open_writer`, as a PUT's).
+    /// PRESERVE: each step with no token and a token with no io carries no proof (the token-less step, unchanged).
+    #[test]
+    fn allow_the_holders_create_part_and_complete_and_preserve_token_less_steps() {
+        for step in STEPS {
+            let (r, _, _) = try_admit(step, step.io_fp(), v("put-lock-token"));
+            let a = admitted(r);
+            assert!(a.lock.is_some(), "{step:?}: the proof");
+            assert!(a.writer.is_none(), "{step:?}: opened only by the handler");
+            let (r, _, _) = try_admit(step, step.plain(), Vec::new());
+            let a = admitted(r);
+            assert!(
+                a.lock.is_none() && a.writer.is_none(),
+                "{step:?}: token-less"
+            );
+        }
+    }
+
+    /// DENY, each step, as the PUT (`put_lock`): another principal's token (`put-lock-token-other`) under the holder's
+    /// io fingerprint is `LK_TOKEN_INVALID` (`fp_mismatch`), and a token with no io fingerprint (`missing_fp`) is the
+    /// same bytes; each is refused at b2, before the dedupe and the grant, with nothing opened (no `LockFpMatched`
+    /// exists), and the log names only the case (SEAM-06 INV-LK-40).
+    #[test]
+    fn deny_another_token_or_a_token_without_an_io_fingerprint() {
+        let put_mismatch = super::put_lock_try_admit_mismatch();
+        for step in STEPS {
+            let (r, events, unspent) = try_admit(step, step.io_fp(), v("put-lock-token-other"));
+            let mismatch = wire(&deny_lock(r));
+            assert_eq!(mismatch, put_mismatch, "{step:?}: the PUT's refusal");
+            assert!(unspent, "{step:?}: refused before the dedupe and the grant");
+            assert!(
+                events.contains("case=\"fp_mismatch\""),
+                "{step:?}: {events}"
+            );
+            let other = v("put-lock-token-other");
+            let hex: String = other[..8].iter().map(|b| format!("{b:02x}")).collect();
+            assert!(!events.contains(&hex), "{step:?}: no token bytes: {events}");
+            let (r, events, unspent) = try_admit(step, step.plain(), v("put-lock-token"));
+            assert_eq!(wire(&deny_lock(r)), mismatch, "{step:?}");
+            assert!(unspent, "{step:?}");
+            assert!(events.contains("case=\"missing_fp\""), "{step:?}: {events}");
+        }
+    }
+
+    /// OLD PEER, at admission (the XO's required case): the lb sent the holder's token and its capability's io names
+    /// its fingerprint, but the token was dropped on the way (a storage decoding the targets as they were before
+    /// SEAM-08's fields 7, 8 and 10 skips them: `nv-stx-rpc` `multipart_target_lock_token_both_halves`), so the target
+    /// arrives with none. Each step is refused `LK_TOKEN_INVALID` (`unexpected_fp`), the mismatch's bytes, before the
+    /// dedupe and the grant: never run token-less. (An older storage runs this same `match_put_lock` with an empty
+    /// token for every non-PUT target, so it refuses the same way; object-io's
+    /// `old_peer_storage_dropping_the_holders_token_never_creates_stages_or_completes` is the layer below.)
+    #[test]
+    fn old_peer_a_dropped_lock_token_is_refused_at_admission_never_run_token_less() {
+        let put_mismatch = super::put_lock_try_admit_mismatch();
+        for step in STEPS {
+            let (r, events, unspent) = try_admit(step, step.io_fp(), Vec::new());
+            assert_eq!(wire(&deny_lock(r)), put_mismatch, "{step:?}");
+            assert!(unspent, "{step:?}");
+            assert!(
+                events.contains("case=\"unexpected_fp\""),
+                "{step:?}: {events}"
+            );
+        }
+    }
+
+    /// DENY (the SEAM-08 co-owner's condition 3): a wrong-length token on each step (1, 209 and 211 bytes) is refused
+    /// exactly as a PUT's: the same `ExecError::Length { field: "target.lock_token" }` from the same structural check
+    /// (`nv_stx_rpc::exec::validate_envelope`), so the same PROTOCOL_VIOLATION, before admission. An Abort presenting a
+    /// token is refused there too (`Inconsistent`). PRESERVE: exactly 210 bytes passes the check on every step.
+    #[test]
+    fn deny_a_wrong_length_token_as_the_put_refuses_it() {
+        let put_env = |len: usize| {
+            let mut fx = Fx::std();
+            let g = reserve_write(&mut fx, A, 1);
+            let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+            let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+                unreachable!("put() builds a Dispatch")
+            };
+            let Some(px::target_identity::Kind::Put(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+            else {
+                unreachable!("put() targets a PUT")
+            };
+            t.lock_token = vec![0x3C; len];
+            env
+        };
+        for len in [
+            1,
+            nv_stx_rpc::exec::LOCK_TOKEN_LEN - 1,
+            nv_stx_rpc::exec::LOCK_TOKEN_LEN + 1,
+        ] {
+            let put_err = validate_envelope(&put_env(len), negotiated_admit()).unwrap_err();
+            assert_eq!(
+                put_err,
+                nv_stx_rpc::exec::ExecError::Length {
+                    field: "target.lock_token"
+                }
+            );
+            for step in STEPS {
+                let mut fx = Fx::std();
+                let env = locked(&mut fx, step, step.io_fp(), vec![0x3C; len]);
+                let e = validate_envelope(&env, negotiated_admit()).unwrap_err();
+                assert_eq!(e, put_err, "{step:?}, {len} bytes");
+                assert_eq!(e.status(), put_err.status(), "{step:?}");
+                assert_eq!(e.status(), RpcStatus::ProtocolViolation, "{step:?}");
+            }
+        }
+        for step in STEPS {
+            let mut fx = Fx::std();
+            let env = locked(
+                &mut fx,
+                step,
+                step.io_fp(),
+                vec![0x3C; nv_stx_rpc::exec::LOCK_TOKEN_LEN],
+            );
+            assert!(
+                validate_envelope(&env, negotiated_admit()).is_ok(),
+                "PRESERVE {step:?}: 210 bytes"
+            );
+        }
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = upload_with(A, "token-abort-stage-a", px::UPLOAD_OP_ABORT, g);
+        if let Some(Body::Dispatch(d)) = env.body.as_mut()
+            && let Some(px::target_identity::Kind::Upload(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+        {
+            t.lock_token = v("put-lock-token");
+        }
+        assert_eq!(
+            validate_envelope(&env, negotiated_admit())
+                .map_err(nv_stx_rpc::exec::ExecError::name)
+                .err(),
+            Some("Inconsistent"),
+            "an Abort names no token"
+        );
+    }
+}
+
+/// The PUT's fingerprint-mismatch refusal (`put_lock::deny_a_token_the_io_fingerprint_does_not_name_before_any_open`)
+/// as wire bytes: the refusal every multipart step's lock-token failure must equal (S5.12 step 2b).
+fn put_lock_try_admit_mismatch() -> Vec<u8> {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a-io-fp", GEN, Some(3), g);
+    if let Some(Body::Dispatch(d)) = env.body.as_mut()
+        && let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        t.lock_token = v("put-lock-token-other");
+    }
+    let at = fx.at(1);
+    let refused = deny(
+        fx.admit(&env, at),
+        AdmitCheck::LockToken,
+        RpcStatus::Failed,
+        nv_stx_errors::lk::LK_TOKEN_INVALID,
+    );
+    wire(&refused)
 }
 
 /// S3.5 slice 3b-ii tripwire (replaces slice 2's, the SEAM-03 owner's condition of 14 Nov 2026). object-io writes

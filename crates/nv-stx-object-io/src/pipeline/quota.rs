@@ -146,11 +146,7 @@ fn escrow_error(e: EscrowRefusal) -> NvStxError {
 /// The shard key of `bucket`.
 #[must_use]
 pub fn shard_key(bucket: BucketId) -> UsageCounterShardKey {
-    UsageCounterShardKey {
-        bucket,
-        dimension: DIMENSION,
-        shard: SHARD,
-    }
+    UsageCounterShardKey::bucket(bucket, DIMENSION, SHARD)
 }
 
 /// The keys a publication carrying `q` locks ahead (just before its outbox head, SEAM-03 OD-MD-06): the shard and,
@@ -164,10 +160,7 @@ pub fn ahead_keys(
         QuotaMode::Reserved {
             reservation: Some(reservation),
             ..
-        } => Some(QuotaReservationKey {
-            bucket,
-            reservation,
-        }),
+        } => Some(QuotaReservationKey::bucket(bucket, reservation)),
         _ => None,
     };
     (shard_key(bucket), r)
@@ -354,11 +347,7 @@ pub fn metered_shard(commit: CommitId) -> u16 {
 /// a UsageDelta row instead ([`delta_key`]), so no publication locks a shard ahead for it.
 #[must_use]
 pub fn metered_key(bucket: BucketId, commit: CommitId) -> UsageCounterShardKey {
-    UsageCounterShardKey {
-        bucket,
-        dimension: DIMENSION,
-        shard: metered_shard(commit),
-    }
+    UsageCounterShardKey::bucket(bucket, DIMENSION, metered_shard(commit))
 }
 
 fn metered_body(
@@ -420,11 +409,7 @@ async fn decrement_unlimited<T: GuardedTxn + Send>(
     amount: u64,
 ) -> Result<Decrement, NvStxError> {
     let keys: Vec<UsageCounterShardKey> = (0..METERED_SHARDS)
-        .map(|shard| UsageCounterShardKey {
-            bucket,
-            dimension: DIMENSION,
-            shard,
-        })
+        .map(|shard| UsageCounterShardKey::bucket(bucket, DIMENSION, shard))
         .collect();
     // SEAM-21 INV-ADM-03: every shard the sum depends on is read locked (by key, absent ones too) and the shards
     // written below are written at those revisions, so no concurrent decrement passes the same sum check
@@ -754,10 +739,7 @@ async fn reserve_stage<T: GuardedTxn>(
             .saturating_add(RESERVATION_GRACE_MS),
     };
     txn.put_if_revision(
-        &QuotaReservationKey {
-            bucket,
-            reservation: req.reservation,
-        },
+        &QuotaReservationKey::bucket(bucket, req.reservation),
         &record,
         None,
     )?;
@@ -904,10 +886,7 @@ async fn release_stage<Md: MetadataAuthority>(
         {
             return Ok(None);
         }
-        let key = QuotaReservationKey {
-            bucket,
-            reservation: req.reservation,
-        };
+        let key = QuotaReservationKey::bucket(bucket, req.reservation);
         let Some(record) = txn.get_for_update::<QuotaReservation>(&key).await? else {
             return Ok(Some((marker.is_some(), None)));
         };
@@ -1009,6 +988,11 @@ async fn release_expired<Md: MetadataAuthority>(
     key: QuotaReservationKey,
     commit_id: CommitId,
 ) -> Result<Option<u64>, NvStxError> {
+    // (S4.19 T3) the sweep ranges bucket-scope reservations only (lead byte 0x04), so every key names a bucket; any
+    // other scope is refused before a transaction (fail closed: never released against a bucket shard)
+    let Some(bucket) = key.bucket_id() else {
+        return Err(refuse(err::ERR_INTERNAL));
+    };
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -1024,21 +1008,16 @@ async fn release_expired<Md: MetadataAuthority>(
         }
         let amount = record.record.entries.iter().map(|e| e.amount).sum::<u64>();
         let shard = txn
-            .get_for_update::<UsageCounterShard>(&shard_key(key.bucket))
+            .get_for_update::<UsageCounterShard>(&shard_key(bucket))
             .await?;
-        write_released(&mut txn, key.bucket, shard.as_ref(), amount)?;
+        write_released(&mut txn, bucket, shard.as_ref(), amount)?;
         txn.delete::<QuotaReservation>(&key)?;
         Ok(Some(amount))
     }
     .await;
     match staged {
         Ok(Some(amount)) => {
-            commit_placed(
-                txn,
-                MarkerPut::standalone,
-                standalone(key.bucket, commit_id),
-            )
-            .await?;
+            commit_placed(txn, MarkerPut::standalone, standalone(bucket, commit_id)).await?;
             Ok(Some(amount))
         }
         Ok(None) => {

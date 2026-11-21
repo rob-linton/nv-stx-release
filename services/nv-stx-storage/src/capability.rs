@@ -15,7 +15,8 @@
 //!     `discovery::admitted_artifact` then builds the `AdmittedArtifact` from it alone (condition 8), under the
 //!     native-dependency store's `nvidia-shim` root, and its source is activated. Any refusal, a missing or malformed
 //!     document included, is [`Held::Unavailable`] with one `warn!` naming why: 503 at the agent, never absent and never
-//!     a default path (R34 (3), R32a rule 2).
+//!     a default path (R34 (3), R32a rule 2). The document's `rdma_claims` (S4.13 task 5) become the source's SEAM-26
+//!     ownership claims on this node: CP-015 reports them per device and opens a device context only on one.
 //! - **Without CP-015** (the generic build): the explicit absent answer directly; no CP-015 code is linked.
 //! - **Unknown is not absent.** A configured source that failed is [`Held::Unavailable`]: storage sends nothing for the
 //!   query and closes the session, so the agent answers 503, never absent (R32a rule 2).
@@ -92,11 +93,11 @@ pub(crate) fn at_activation(
             .and_then(|text| agent_account_uid(&text, ids.euid))
     });
     match source(
+        node,
         selected,
         cfg.generation,
         cfg.admitted_native.as_deref(),
-        ids,
-        agent_uid,
+        DocOwner { ids, agent_uid },
         mode,
         &root,
     ) {
@@ -179,19 +180,27 @@ pub(crate) fn document_trusted(
     Ok(())
 }
 
+/// The two process-identity inputs of the admitted-native document's owner check (R-S413-2b condition 6): this
+/// process's ids (or why they are unreadable) and the `nvstx-agent` account's uid (`None`: root only).
+#[cfg(feature = "provider-cp-015")]
+pub(crate) struct DocOwner {
+    pub(crate) ids: Result<nv_stx_net::proc_ids::ProcessIds, nv_stx_net::proc_ids::ProcIdsError>,
+    pub(crate) agent_uid: Option<u32>,
+}
+
 /// The discovery source of the selected shim release `selected`, for storage's configuration generation
 /// `generation`, from the admitted-native document at `doc` (module docs): the document's trust, shape, selection
-/// and generation, then CP-015's admission under `shim_root` in `mode`.
+/// and generation, then CP-015's admission under `shim_root` in `mode`; the document's RDMA claims on `node`.
 ///
 /// # Errors
 /// Why nothing is admitted (a stable reason for the warn).
 #[cfg(feature = "provider-cp-015")]
 pub(crate) fn source(
+    node: nv_stx_types::id::NodeId,
     selected: nv_stx_types::ArtifactDigest,
     generation: u64,
     doc: Option<&std::path::Path>,
-    ids: Result<nv_stx_net::proc_ids::ProcessIds, nv_stx_net::proc_ids::ProcIdsError>,
-    agent_uid: Option<u32>,
+    owner: DocOwner,
     mode: nv_stx_cp_015_nvidia_transport::discovery::NodeMode,
     shim_root: &std::path::Path,
 ) -> Result<nv_stx_cp_015_nvidia_transport::discovery::ShimSource, &'static str> {
@@ -223,8 +232,8 @@ pub(crate) fn source(
     if !meta.is_file() {
         return Err("document_not_a_regular_file");
     }
-    let ids = ids.map_err(|_| "process_ids_unreadable")?;
-    document_trusted(meta.permissions().mode(), meta.uid(), ids, agent_uid)?;
+    let ids = owner.ids.map_err(|_| "process_ids_unreadable")?;
+    document_trusted(meta.permissions().mode(), meta.uid(), ids, owner.agent_uid)?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(an::MAX_BYTES)
         .unwrap_or(u64::MAX)
@@ -240,9 +249,15 @@ pub(crate) fn source(
     if doc.config_generation != generation {
         return Err("document_for_another_config_generation");
     }
+    let claims = doc
+        .rdma_owner_refs(node)
+        .map_err(|_| "document_malformed")?;
     let artifact =
         discovery::admitted_artifact(&doc, mode, shim_root).map_err(discovery::Refusal::as_str)?;
-    Ok(discovery::shim_source(artifact))
+    Ok(discovery::ShimSource {
+        claims,
+        ..discovery::shim_source(artifact)
+    })
 }
 
 /// The held answer of the generic build: no CP-015, so the explicit absent answer, decided at start; nothing is read.

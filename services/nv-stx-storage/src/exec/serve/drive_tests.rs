@@ -97,6 +97,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         metering_event_id: None,
         gate: None,
         job: None,
+        backup: None,
         versioning: None,
         retention: Default::default(),
         writer: None,
@@ -1226,19 +1227,18 @@ async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_reco
         // several passes: the first sights each orphan (its clock starts), later ones may take it
         let mut unlinked = 0;
         for _ in 0..4 {
-            let run = reclaim
-                .run_once(&md, &*set, |ctx, cap| {
-                    pools
-                        .iter()
-                        .filter_map(|p| {
-                            Some((
-                                super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
-                                super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
-                            ))
-                        })
-                        .collect()
-                })
-                .await;
+            let run = Box::pin(reclaim.run_once(&md, &*set, |ctx, cap| {
+                pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                        ))
+                    })
+                    .collect()
+            }))
+            .await;
             unlinked += run.unlinked_segments;
         }
         let on: Vec<RecordId> = set
