@@ -26,8 +26,8 @@ pub const STATE_WORDS: [&str; 6] = [
     "retired",
 ];
 
-/// The delegated rights' wire words: one closed snake_case word, never parameterised.
-pub const RIGHTS_WORDS: [&str; 3] = ["observe", "use", "own"];
+/// The delegated rights' wire words: one closed snake_case word, never parameterised (`allocate` carries no quota).
+pub const RIGHTS_WORDS: [&str; 4] = ["observe", "use", "allocate", "own"];
 
 /// The name of a well-known owner id, from SEAM-26 §3.4's catalogue: "nv-stx" for 1, "operator-manual" for 2,
 /// "platform-os" for 3, otherwise none.
@@ -84,7 +84,8 @@ pub struct OwnerView {
 /// One resource's ownership record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipRecordView {
-    /// The resource kind's name (`clock-servo`, `storage-controller`, `writable-disk`).
+    /// The resource kind's name (`clock-servo`, `network-function`, `queue-allocation`, `storage-controller`,
+    /// `writable-disk`).
     pub kind: String,
     /// The resource within its kind (`system`, `nvme1n1`).
     pub resource: String,

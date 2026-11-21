@@ -638,6 +638,71 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A bucket's version counts.",
     ),
+    // S4.19 task 1 (WP-D3-19): the read-only inventories, cluster authority only
+    cluster(
+        "tenant.show",
+        &["tenant", "show"],
+        &[R("tenants.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "One tenant.",
+    ),
+    cluster(
+        "tenant.list",
+        &["tenant", "list"],
+        &[R("tenants.list")],
+        &[CLUSTER],
+        "The tenants the caller may read.",
+    ),
+    cluster(
+        "namespace.show",
+        &["namespace", "show"],
+        &[R("namespaces.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "One namespace of the caller's tenant.",
+    ),
+    cluster(
+        "namespace.list",
+        &["namespace", "list"],
+        &[R("tenants.namespaces.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's namespaces.",
+    ),
+    cluster(
+        "bucket.show",
+        &["bucket", "show"],
+        &[R("namespaces.buckets.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+        ],
+        "One bucket of a namespace of the caller's tenant.",
+    ),
+    cluster(
+        "bucket.list",
+        &["bucket", "list"],
+        &[R("namespaces.buckets.list")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's buckets.",
+    ),
+    cluster(
+        "user.show",
+        &["user", "show"],
+        &[R("tenants.users.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+        ],
+        "One user of a tenant.",
+    ),
+    cluster(
+        "user.list",
+        &["user", "list"],
+        &[R("tenants.users.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's users.",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -718,6 +783,55 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A staged artifact's identity and configuration descriptor.",
     ),
     node(
+        "plugins.staged.delete",
+        &["plugins", "staged", "delete"],
+        &[R("system.plugin_packages.staged.delete")],
+        &[Arg::pos("digest"), KEY],
+        "Deletes a staged artifact no installation references.",
+    ),
+    node(
+        "plugins.installations.show",
+        &["plugins", "installations", "show"],
+        &[R("system.plugin_installations.get")],
+        &[Arg::pos("installation_id")],
+        "One plugin or provider installation, with its revision as the ETag.",
+    ),
+    node(
+        "plugins.installations.set-state",
+        &["plugins", "installations", "set-state"],
+        &[R("system.plugin_installations.update")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::req("--desired", "desired_state"),
+            Arg::req("--if-match", "installation_revision"),
+            KEY,
+        ],
+        "Records an installation's desired state, enabled or disabled, at the revision installations show reports.",
+    ),
+    node(
+        "plugins.installations.remove",
+        &["plugins", "installations", "remove"],
+        &[R("system.plugin_installations.delete")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::opt("--teardown", "teardown"),
+            KEY,
+        ],
+        "Removes an installation; its running provider drains (the default) or is cancelled.",
+    ),
+    node(
+        "plugins.installations.revoke",
+        &["plugins", "installations", "revoke"],
+        &[R("system.plugin_installations.revoke")],
+        &[
+            Arg::pos("installation_id"),
+            Arg::req("--reason", "text"),
+            Arg::opt("--mode", "teardown"),
+            KEY,
+        ],
+        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled.",
+    ),
+    node(
         "plugins.install",
         &["plugins", "install"],
         &[R("system.plugin_installations.create")],
@@ -778,6 +892,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         ),
     ]),
     node(
+        "service-upgrades.list",
+        &["service-upgrades", "list"],
+        &[R("system.service_upgrades.list")],
+        &[],
+        "Lists the node's service upgrades (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "service-upgrades.show",
+        &["service-upgrades", "show"],
+        &[R("system.service_upgrades.get")],
+        &[Arg::pos("upgrade_id")],
+        "One service upgrade's view: its state and, once failed, its failure.",
+    ),
+    node(
+        "service-upgrades.cancel",
+        &["service-upgrades", "cancel"],
+        &[R("system.service_upgrades.cancel")],
+        &[Arg::pos("upgrade_id"), KEY],
+        "Cancels a service upgrade (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "upgrades.list",
+        &["upgrades", "list"],
+        &[R("system.upgrades.list")],
+        &[],
+        "Lists the node's core upgrades (a reserved row, stage M1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
         "upgrades.plan",
         &["upgrades", "plan"],
         &[R("system.upgrades.create")],
@@ -802,9 +947,38 @@ pub(crate) const COMMANDS: &[Command] = &[
         "upgrades.show",
         &["upgrades", "show"],
         &[R("system.upgrades.get")],
-        &[Arg::pos("upgrade_id")],
-        "One core upgrade.",
-    ),
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+        ],
+        "One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["upgrades", "show", "op_00000000000000000000000001"],
+        &[
+            "upgrades",
+            "show",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "the view; with --wait, completed"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            13,
+            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+             limit",
+        ),
+        (
+            17,
+            "--wait: still in progress at the limit; the upgrade continues on the node and result is the last view",
+        ),
+    ]),
     node(
         "console.bindings.show",
         &["console", "bindings", "show"],
@@ -823,7 +997,8 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--groups", "channel_groups"),
             KEY,
         ],
-        "Registers the card with a console; the 202 names the user code and the card's fingerprint.",
+        "Registers the card with a console; the 202 names the user code, the card's fingerprint and its request nonce \
+         digest (request_nonce_sha256), the approval's inputs.",
     ),
     node(
         "login",
@@ -926,6 +1101,45 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("namespaces.observability.metrics.get")],
         &[CLUSTER, Arg::req("--namespace", "namespace_id")],
         "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
+    ),
+    // S2.19 slice 11: the namespace's security profile and role bindings, cluster authority only (CP-023 judges each)
+    cluster(
+        "namespace.security-profile.set",
+        &["namespace", "security-profile", "set"],
+        &[R("namespaces.security_profile.update")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "profile_revision"),
+            KEY,
+        ],
+        "Replaces a namespace's encryption and compression defaults with the file's document, at the profile's revision.",
+    ),
+    cluster(
+        "namespace.role-bindings.grant",
+        &["namespace", "role-bindings", "grant"],
+        &[R("namespaces.role_bindings.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--principal", "principal_id"),
+            Arg::req("--role", "namespace_role"),
+            KEY,
+        ],
+        "Grants a principal a built-in namespace role (the tenant root only).",
+    ),
+    cluster(
+        "namespace.role-bindings.revoke",
+        &["namespace", "role-bindings", "revoke"],
+        &[R("namespaces.role_bindings.revoke")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::pos("role_binding_id"),
+            KEY,
+        ],
+        "Revokes one of a namespace's role bindings (the tenant root only).",
     ),
     node(
         "logout",
@@ -1209,6 +1423,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::switch("--apply"), TOKEN, OUTPUT, SOCKET],
         "Plans, or with --apply runs, the in-place host-journal rebuild.",
     ),
+    local(
+        RecoveryLocal,
+        "recovery.control-state.create",
+        &["recovery", "control-state", "create"],
+        &[R("recovery.control_state.create")],
+        &[TOKEN, SOCKET],
+        "Creates the recovery control state (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
     // --- S3-served admin operations (SigV4 to the lb) ---
     s3(
         "grant.create",
@@ -1459,10 +1682,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[
             Arg::pos("user_code"),
             Arg::req("--fingerprint", "fingerprint"),
+            Arg::req("--request-nonce-sha256", "hex64"),
             Arg::opt("--actions", "action_names"),
             Arg::opt("--reason", "text"),
         ],
-        "Approves the pending authorization under a user code, for the card with that fingerprint.",
+        "Approves the pending authorization under a user code, for the card with that fingerprint and request nonce \
+         digest (both from the card's `console register` answer).",
     ),
     console(
         "console.authorizations.deny",
@@ -2491,6 +2716,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a plugin installation ID (in_…)",
         "in_00000000000000000000000001",
     ),
+    v(
+        "installation_revision",
+        "an installation's revision, the ETag installations show reports, a decimal",
+        "2",
+    ),
     v("instance", "a provider instance name (cp-NNN)", "cp-023"),
     v(
         "job_id",
@@ -2517,6 +2747,11 @@ pub(crate) const VALUES: &[Value] = &[
         "namespace_id",
         "a namespace ID (ns_…)",
         "ns_00000000000000000000000001",
+    ),
+    v(
+        "namespace_role",
+        "a built-in namespace role: namespace.admin or namespace.key-admin",
+        "namespace.admin",
     ),
     v(
         "new_file",
@@ -2595,11 +2830,21 @@ pub(crate) const VALUES: &[Value] = &[
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(
+        "profile_revision",
+        "a namespace security profile's revision (its ETag r<n> without the r), a decimal, at least 1",
+        "2",
+    ),
+    v(
         "request_id",
         "a request ID (rq_ and 26 of [0-9a-z])",
         "rq_0123456789abcdefghijklmnop",
     ),
     v("revision", "a console revision, 3 or r3", "3"),
+    v(
+        "role_binding_id",
+        "a role binding ID (rb_…)",
+        "rb_00000000000000000000000001",
+    ),
     v("run_seconds", "whole seconds, 1..=1800", "15"),
     v("s3_endpoint", "<host>:<port>", "s3.example:9443"),
     v("scenario", "a scenario code/name", "mgt/login"),
@@ -2665,6 +2910,7 @@ pub(crate) const VALUES: &[Value] = &[
         "a tenant ID (tn_…)",
         "tn_00000000000000000000000001",
     ),
+    v("teardown", "drain (the default) or cancel", "cancel"),
     v(
         "test_endpoint",
         "an external test endpoint a session may reach (a URL or host:port)",
@@ -2843,6 +3089,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.backup_policies.get", "BackupPolicyView"),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
+    ("namespaces.buckets.integrity.get", "BucketIntegrityView"),
+    ("namespaces.buckets.integrity.update", "BucketIntegrityView"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
     ("namespaces.keys.list", "KeyList"),
     ("namespaces.keys.get", "KeyDetail"),
@@ -2857,8 +3105,23 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.plugin_installations.create",
         "TenantInstallationCreated",
     ),
+    ("tenants.plugin_installations.get", "TenantInstallationView"),
+    (
+        "tenants.plugin_installations.list",
+        "TenantInstallationList",
+    ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.get", "TenantView"),
+    ("tenants.list", "TenantList"),
+    ("namespaces.buckets.get", "BucketView"),
+    ("namespaces.buckets.list", "BucketList"),
+    ("tenants.users.get", "UserView"),
+    ("tenants.users.list", "UserList"),
+    ("tenants.namespaces.list", "NamespaceList"),
+    ("namespaces.get", "NamespaceView"),
     ("tenants.users.create", "TenantUserCreated"),
+    ("tenants.users.limits.get", "UserLimitsView"),
+    ("tenants.users.limits.update", "UserLimitsWritten"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

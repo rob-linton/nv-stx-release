@@ -1568,6 +1568,7 @@ fn unversioned_bucket(mem: &Mem, ctx: &RequestContext) {
                 context: super::bucket_ctx(BUCKET).to_cbe_vec(),
                 provider_attachment: Vec::new(),
                 folders_ever: false,
+                require_whole_sha256: false,
             },
         )
         .unwrap();

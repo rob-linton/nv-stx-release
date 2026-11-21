@@ -863,6 +863,27 @@ fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
             .is_some_and(|o| !o.state.is_terminal())
 }
 
+/// Another installation of `artifact` than `except` whose latest record is [`install_pending`] (the SEAM-19 ruling of
+/// 21 November 2026, (β): a plugin removal waits for it), if any.
+fn pending_sibling(
+    records: &[(usize, InstallationRecord)],
+    frames: &[Frame],
+    artifact: &[u8; 32],
+    except: InstallationId,
+) -> Option<InstallationId> {
+    let mut latest: Vec<&InstallationRecord> = Vec::new();
+    for (_, r) in records {
+        latest.retain(|l| l.installation_id != r.installation_id);
+        latest.push(r);
+    }
+    latest
+        .into_iter()
+        .find(|r| {
+            r.installation_id != except && r.artifact == *artifact && install_pending(frames, r)
+        })
+        .map(|r| r.installation_id)
+}
+
 /// The generation of a plugin installation's record (key 4): a plugin is never activated, so it has no generation
 /// chain; every plugin installation is generation 1, and its create expects 0 (S2.7 3e B1).
 const PLUGIN_GENERATION: u64 = 1;
@@ -2391,7 +2412,10 @@ fn removal_op<'o>(
 ///    A4: a provider session up from its release is drained or cancelled after the commit), or (S2.7 3e removal) a
 ///    plugin installation's `installed`, with nothing pending (for a plugin, its create's operation settled: never
 ///    [`install_pending`]); else `EXT_INSTALLATION_ACTIVE`. A plugin has no provider session: no drain operation and
-///    no handoff, its teardown recorded as given;
+///    no handoff, its teardown recorded as given. A plugin installation while another installation of its release is
+///    [`install_pending`] (running, or `awaiting_reconciliation` until the start-time reconcile) is
+///    `ERR_FAILED_PREREQUISITE`, retry once it settles, nothing journalled (the SEAM-19 ruling of 21 November 2026,
+///    (β));
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
 ///    equal to the audit details'; a revoked installation's key 7 floor kept), for a drain of a running provider its
 ///    `plugin_installation` operation (`running`, no key: the removal's key is in its record), and
@@ -2511,6 +2535,22 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
             "installations: removal refused, the installation is not removable"
         );
         return Err(ext::EXT_INSTALLATION_ACTIVE);
+    }
+    // Rule (SEAM-19 ruling of 21 Nov 2026, nv-stx3, (β)): no plugin removal while another installation of the same
+    // release is install-pending, so every installation of the digest is settled when "last live" is counted (a
+    // pending one's InstallRelease runs before the withdrawal and journals no record of its own, which the helper's
+    // check could not see). After a restart awaiting_reconciliation is pending until the reconcile settles it. Retry
+    // once it settles (ERR_FAILED_PREREQUISITE, retry after_change); nothing journalled, nothing queued
+    if latest.instance.is_plugin()
+        && let Some(sibling) = pending_sibling(&records, frames, &latest.artifact, a.id)
+    {
+        tracing::info!(
+            f.installation_id = %a.id.to_text(),
+            f.pending_installation_id = %sibling.to_text(),
+            "installations: removal refused, another installation of the same release is install-pending; retry once \
+             it settles"
+        );
+        return Err(err::ERR_FAILED_PREREQUISITE);
     }
     let node = t
         .journal

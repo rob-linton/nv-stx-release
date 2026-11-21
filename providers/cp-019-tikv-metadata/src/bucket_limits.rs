@@ -264,11 +264,7 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     ceiling: Option<LimitValue>,
 ) -> Result<(), MdError> {
     let dimension = DimensionCode::LOGICAL_TOTAL_BYTES.0;
-    let key = |shard: u16| UsageCounterShardKey {
-        bucket,
-        dimension,
-        shard,
-    };
+    let key = |shard: u16| UsageCounterShardKey::bucket(bucket, dimension, shard);
     let rows = txn
         .scan(
             &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),

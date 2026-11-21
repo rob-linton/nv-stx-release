@@ -135,6 +135,24 @@ mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// S4.18 T2-0: the `nv-stx.recovery.v1` host session to CP-005 (SEAM-24 §3.6), started by every build's start; the
+// kernel's BuildCheckpoint caller and the session's state reader arrive with T2-1
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the kernel's BuildCheckpoint caller arrives with S4.18 T2-1"
+    )
+)]
+mod recovery_host;
+// S4.18 T2-1c-1: storage's recovery host methods (0x0219 PutRepositoryObject); the session takes them with T2-1c-2's
+// OpenCheckpoint, which fills the open attempts they write for
+#[cfg(feature = "data-path")]
+#[allow(
+    dead_code,
+    reason = "wired into the recovery session with OpenCheckpoint (S4.18 T2-1c-2)"
+)]
+mod recovery_methods;
 // OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
 // and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
 // extension host's worker pool later

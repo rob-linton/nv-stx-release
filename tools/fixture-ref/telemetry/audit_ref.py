@@ -458,6 +458,26 @@ def superseded_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+K_BUDGET_GRANT_ISSUED = 0x0007001B  # S4.19 T3: adm.budget_grant.issued
+
+
+def budget_grant_rules(ev):
+    """adm.budget_grant.issued (S4.19 T3; nv-stx3's ruling of 18 November 2026): the infrastructure T2 stream at system
+    scope, partition 0, and a system-scope target, so no tenant or namespace appears outside details (SEAM-18 0.16);
+    the actor is the PUT's principal, the one details.actor names."""
+    system = lambda s: s is not None and s.get("kind", 0) == 1  # noqa: E731
+    st = ev.get("stream", {})
+    need(system(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 2, "stream.stream_kind")
+    need(st.get("partition", b"") == b"\x00\x00", "stream.partition")
+    need(system(ev.get("target", {}).get("scope")), "target.scope")
+    g = ev.get("details", {}).get("adm_budget_grant_issued")
+    if g is None:
+        raise Reject("Missing(details)")
+    a = ev.get("actor", {})
+    need("principal" in a and a["principal"].get("principal_id", b"") == g.get("actor", b""), "details.actor")
+
+
 K_HOOK_DENIED, HOOK_DENIED_ACTION = 0x00080015, 132  # ext.hook.denied (S3.7 task 4b; nv-stx3, 18 November 2026)
 
 
@@ -493,6 +513,9 @@ def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
         superseded_rules(ev)
+        return
+    if ev.get("kind_code") == K_BUDGET_GRANT_ISSUED:
+        budget_grant_rules(ev)
         return
     if ev.get("kind_code") == K_HOOK_DENIED:
         hook_denied_rules(ev)
@@ -565,6 +588,25 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("secret_generation", 0) >= 1, "details.secret_generation")
+    elif name == "auz_system_read_allowed":
+        # S4.19 T1 slice 5: the granting binding by its 16-byte ID; a get names its tenant and no count, a list no
+        # tenant and its count (0-256)
+        # S4.19 T1 slice 6: each route's shape by the operation the record names: the namespace list names its tenant
+        # and its count, the namespace get its tenant and its namespace; any other operation is refused
+        common_ok(m.get("common"))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        shape = {"tenants.get": (True, False, False), "tenants.list": (False, True, False),
+                 "tenants.namespaces.list": (True, True, False), "namespaces.get": (True, False, True)}
+        op = m["common"].get("operation_name", "")
+        need(op in shape, "details.common.operation_name")
+        tenant, counted, namespace = shape[op]
+        t, n, ns = m.get("tenant_id", b""), m.get("returned"), m.get("namespace_id", b"")
+        need((id16(t) if tenant else t == b"") and ((n is not None and n <= 256) if counted else n is None),
+             "details.tenant_id")
+        need(id16(ns) if namespace else ns == b"", "details.namespace_id")
+    elif name == "auz_system_read_denied":
+        common_ok(m.get("common"))
+        need(m.get("reason", 0) in (1, 2, 3, 4), "details.reason")
     elif name == "mgt_local_only_refused":
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
@@ -703,11 +745,35 @@ def validate_member(name, m):
         need(id16(m.get("egress_grant", b"")), "details.egress_grant")
         need(m.get("destination_kind", 0) in (1,), "details.destination_kind")
         need(id16(m.get("policy_id", b"")), "details.policy_id")
+    elif name == "bak_checkpoint_accepted":
+        # S4.18 T2-1b (nv-stx3's R35 ruling): identifiers and numbers only; the SEAM-24 kind code 1 Full, 2 Incremental
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(m.get("barrier_ts", 0) >= 1, "details.barrier_ts")
+        need(len(m.get("vector_digest", b"")) == 32, "details.vector_digest")
+        need(len(m.get("manifest_digest", b"")) == 32, "details.manifest_digest")
+    elif name in ("bak_checkpoint_rejected", "bak_checkpoint_abandoned"):
+        # S4.18 T2-1b (R35): the checkpoint, the policy, seq and attempt >= 1, a SEAM-20 code name
+        need(id16(m.get("checkpoint_id", b"")), "details.checkpoint_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(m.get("attempt", 0) >= 1, "details.attempt")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
         # fingerprint, never the key; no limit values
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_bucket_integrity_updated":
+        # q143 PR 3: the bucket policy generation read (>= 1) and the one after (+1, or equal when nothing changed),
+        # and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t in (f, f + 1), "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_devmode_test_clock_frontier_discarded":
         # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
@@ -807,6 +873,13 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "adm_budget_grant_issued":
+        # S4.19 T3 (nv-stx3's ruling of 18 November 2026): ids only, each a 16-byte SEAM-02 id never all zero, and a
+        # generation of at least 1; never a limit value or an amount
+        for f in ("tenant_id", "namespace_id", "grant_id"):
+            need(id16(m.get(f, b"")), f"details.{f}")
+        need(m.get("grant_generation", 0) >= 1, "details.grant_generation")
+        need(id16(m.get("actor", b"")), "details.actor")
     elif name == "top_membership_changed":
         # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
         # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
@@ -1252,15 +1325,29 @@ K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
 # §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
 K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
+# S4.18 T2-1b (nv-stx3's R35 ruling): the checkpoint state transaction's T1 records, by the storage kernel (a system
+# actor); action = the nvpv/1 recovery-family method that caused it (nv_stx_backup::recovery_family: 0x0217
+# ProposeCheckpoint for accepted and rejected, 0x0218 AbandonCheckpoint for abandoned), as rpc.request.rejected names
+# its nvrpc/1 method
+K_BAK_CK_ACCEPTED, K_BAK_CK_REJECTED, K_BAK_CK_ABANDONED = 0x00090003, 0x00090004, 0x00090005
+PROPOSE_CHECKPOINT, ABANDON_CHECKPOINT = 0x0217, 0x0218
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 125 (SEAM-17 MGT
+# audit_code)
+K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 125
 # WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# S4.19 T1 slice 5: a system-role caller's tenant reads, J1 node stream, actions 127 tenants.get and 128 tenants.list
+K_AUZ_SYSTEM_READ_ALLOWED, K_AUZ_SYSTEM_READ_DENIED = 0x00010005, 0x00010006
+TENANTS_GET, TENANTS_LIST = 127, 128
+# S4.19 T1 slice 6: the namespace reads, actions 129 tenants.namespaces.list and 130 namespaces.get
+TENANTS_NAMESPACES_LIST, NAMESPACES_GET = 129, 130
 # test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
 # discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
 K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
@@ -1271,6 +1358,11 @@ K_TEST_CLOCK_SCRIPT_SET, DEV_SESSIONS_CARDS_TEST_CLOCK_SET = 0x00070022, 143
 # infrastructure stream), action 144 system.time_policy.update (nv-stx3's ruling, 20 November 2026)
 K_TIME_POLICY_UPDATED, SYSTEM_TIME_POLICY_UPDATE = 0x00030007, 144
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026, code first under pilot): adm.budget_grant.issued, written by
+# CP-019 on the infrastructure T2 stream in a namespace limits PUT's issuing transaction; MGT audit code 122, a
+# non-route sub-step of metadata.namespace_limits.update (K_BUDGET_GRANT_ISSUED is with its kind rules, above)
+BUDGET_GRANT_ISSUE = 122
+BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 GrantId (0x00B1)
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
@@ -1683,6 +1775,20 @@ def goldens():
     ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
     ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
     g["top-membership-changed-self-added"] = ev
+    # S4.19 T3: adm.budget_grant.issued, CP-019 issuing a namespace's BudgetGrant at generation 3 in a namespace limits
+    # PUT's infrastructure transaction: the infrastructure T2 stream (system scope, partition 0; no tenant or namespace
+    # outside details), the PUT's principal as the actor, the grant as the target, action 122; details ids only
+    ev = base(177, K_BUDGET_GRANT_ISSUED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "budget_grant",
+                      "resource_id": BUDGET_GRANT},
+              action=BUDGET_GRANT_ISSUE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"adm_budget_grant_issued": {"tenant_id": TENANT, "namespace_id": NAMESPACE,
+                                                 "grant_id": BUDGET_GRANT,
+                                                 "grant_generation": 3, "actor": PRINCIPAL}}
+    g["kind-adm-budget-grant-issued"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2201,6 +2307,31 @@ def goldens():
                   action=BACKUP_POLICY_CREATE, request_id=REQ, trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
+    # S4.18 T2-1b (nv-stx3's R35 ruling): CP-019's checkpoint state transaction for the policy above, each a T1 record
+    # in outbox partition 0 of the namespace's stream; the storage kernel is the actor, the checkpoint the target. An
+    # accepted Full checkpoint (seq 1), a rejected proposal (seq 2, attempt 1) and an abandoned ticket (seq 2, attempt 2)
+    checkpoint_id = bytes.fromhex("636b0000000000000000000000000081")
+    for n, kind, action, outcome, member, details in (
+            (86, K_BAK_CK_ACCEPTED, PROPOSE_CHECKPOINT, {"succeeded": {}}, "bak_checkpoint_accepted", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 1, "kind": 1,
+                "barrier_ts": 0x0663_2B1C_0004_0001, "vector_digest": bytes(range(0x40, 0x60)),
+                "manifest_digest": bytes(range(0x60, 0x80)), "bytes": 1_048_576, "lag_ms": 1250}),
+            (87, K_BAK_CK_REJECTED, PROPOSE_CHECKPOINT, {"denied": {"reason": "BAK_PROPOSAL_STALE"}},
+             "bak_checkpoint_rejected", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 2, "attempt": 1,
+                "code": "BAK_PROPOSAL_STALE"}),
+            (88, K_BAK_CK_ABANDONED, ABANDON_CHECKPOINT, {"succeeded": {}}, "bak_checkpoint_abandoned", {
+                "checkpoint_id": checkpoint_id, "policy_id": policy_id, "seq": 2, "attempt": 2,
+                "code": "BAK_SNAPSHOT_FENCED"})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(profile_ns), "resource_kind": "backup_checkpoint",
+                          "resource_id": checkpoint_id},
+                  action=action, outcome=outcome, request_id=b"", trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)
@@ -2213,6 +2344,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # q143 PR 3: CP-019 sets a bucket's "requires whole SHA-256" setting, its policy generation 1 -> 2, its T1 record the
+    # write transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket
+    ev = base(84, K_BUCKET_INTEGRITY_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_INTEGRITY_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_integrity_updated": {
+        "common": common("namespaces.buckets.integrity.update", origin=2), "from_generation": 1,
+        "to_generation": 2, "require_whole_sha256": True, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-bucket-integrity-updated"] = ev
     # S4.2-B: CP-019 commits a tenant's limits generation 2 for a super administrator's PATCH
     # /v1/tenants/{tenant_id}/limits, its T2 record appended in the generation transaction (the tenant's stream,
     # partition 0); actor the dispatch's principal, target the tenant, action 100, the generations in field 16 and the
@@ -2243,6 +2387,39 @@ def goldens():
         ev["details"] = {"mgt_system_role_binding_created": {
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
+        g[name] = ev
+    # S4.19 T1 slice 5: a system-role caller's tenant get and list on agent.mgmt.cluster, recorded by the agent on its
+    # J1 node stream before the answer: the caller (with its session) as the actor, action the route's MGT audit_code
+    # (127 tenants.get, 128 tenants.list); allowed with the granting binding and the get's tenant or the list's count,
+    # denied with the client's code and the real reason (internal only)
+    for n, name, action, target, details in (
+            (89, "kind-auz-system-read-allowed-get", TENANTS_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.get", origin=2), "binding_id": eid(189),
+                                          "tenant_id": REQ2}}),
+            (90, "kind-auz-system-read-allowed-list", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_allowed": {"common": common("tenants.list", origin=2), "binding_id": eid(190),
+                                          "returned": 0}}),
+            (91, "kind-auz-system-read-denied", TENANTS_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant"},
+             {"auz_system_read_denied": {"common": common("tenants.list", origin=2), "reason": 1}}),
+            # S4.19 T1 slice 6: the namespace list of one tenant (its tenant and its count) and the namespace get (the
+            # namespace's owner tenant and the namespace, in the one optional field 5 the tenant reads never carry)
+            (92, "kind-auz-system-read-allowed-namespaces-list", TENANTS_NAMESPACES_LIST,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "tenant", "resource_id": REQ2},
+             {"auz_system_read_allowed": {"common": common("tenants.namespaces.list", origin=2),
+                                          "binding_id": eid(192), "tenant_id": REQ2, "returned": 1}}),
+            (93, "kind-auz-system-read-allowed-namespace-get", NAMESPACES_GET,
+             {"scope": dict(NODE_SCOPE), "resource_kind": "namespace", "resource_id": NAMESPACE},
+             {"auz_system_read_allowed": {"common": common("namespaces.get", origin=2), "binding_id": eid(193),
+                                          "tenant_id": REQ2, "namespace_id": NAMESPACE}})):
+        kind = K_AUZ_SYSTEM_READ_DENIED if "denied" in name else K_AUZ_SYSTEM_READ_ALLOWED
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=REQ, claim_class=3, target=target, details=details,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}})
+        if kind == K_AUZ_SYSTEM_READ_DENIED:
+            ev["outcome"] = {"denied": {"reason": "AUZ_DENIED"}}
         g[name] = ev
     # test-clock slice (a): CP-019 discards the test-clock TimeFrontier at generation 7 for a production re-entry, its
     # T2 record appended in the discard's transaction (the infrastructure stream, partition 0); actor the system
@@ -2792,6 +2969,27 @@ def refusals(g):
     mutate("refuse-bak-destination-kind-unspecified", "kind-bak-destination-granted",
            "Invalid(details.destination_kind)",
            lambda e: e["details"]["bak_destination_granted"].update(destination_kind=0))
+    # S4.18 T2-1b (R35): a checkpoint record with a zero id, kind 0, barrier 0, a 31-byte vector digest, attempt 0, a
+    # lowercase code, seq 0 or a zero policy (each pinned by name in ct_tel_60_bak_checkpoint_details)
+    cka, ckr, ckb = "bak_checkpoint_accepted", "bak_checkpoint_rejected", "bak_checkpoint_abandoned"
+    mutate("refuse-bak-checkpoint-accepted-zero-id", "kind-bak-checkpoint-accepted", "Invalid(details.checkpoint_id)",
+           lambda e: e["details"][cka].update(checkpoint_id=bytes(16)))
+    mutate("refuse-bak-checkpoint-accepted-kind-0", "kind-bak-checkpoint-accepted", "Invalid(details.kind)",
+           lambda e: e["details"][cka].update(kind=0))
+    mutate("refuse-bak-checkpoint-accepted-barrier-0", "kind-bak-checkpoint-accepted", "Invalid(details.barrier_ts)",
+           lambda e: e["details"][cka].update(barrier_ts=0))
+    mutate("refuse-bak-checkpoint-accepted-short-vector-digest", "kind-bak-checkpoint-accepted",
+           "Invalid(details.vector_digest)",
+           lambda e: e["details"][cka].update(vector_digest=e["details"][cka]["vector_digest"][:31]))
+    mutate("refuse-bak-checkpoint-rejected-attempt-0", "kind-bak-checkpoint-rejected", "Invalid(details.attempt)",
+           lambda e: e["details"][ckr].update(attempt=0))
+    mutate("refuse-bak-checkpoint-rejected-lowercase-code", "kind-bak-checkpoint-rejected", "Invalid(details.code)",
+           lambda e: e["details"][ckr].update(code=e["details"][ckr]["code"].lower()))
+    mutate("refuse-bak-checkpoint-abandoned-seq-0", "kind-bak-checkpoint-abandoned", "Invalid(details.seq)",
+           lambda e: e["details"][ckb].update(seq=0))
+    mutate("refuse-bak-checkpoint-abandoned-zero-policy", "kind-bak-checkpoint-abandoned",
+           "Invalid(details.policy_id)",
+           lambda e: e["details"][ckb].update(policy_id=bytes(16)))
     # WP-D3-19 task 2: a limits record skipping a generation, or carrying anything but the key's 8-byte fingerprint
     nsl = "mgt_namespace_limits_updated"
     mutate("refuse-namespace-limits-skipped-generation", "kind-mgt-namespace-limits-updated",
@@ -2799,6 +2997,17 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # q143 PR 3: a bucket-integrity record skipping a generation, reading generation 0, or carrying anything but the
+    # key's 8-byte fingerprint
+    bil = "mgt_bucket_integrity_updated"
+    mutate("refuse-bucket-integrity-skipped-generation", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][bil].update(to_generation=3))
+    mutate("refuse-bucket-integrity-generation-0", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.from_generation)",
+           lambda e: e["details"][bil].update(from_generation=0, to_generation=0))
+    mutate("refuse-bucket-integrity-key-not-fingerprint", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][bil].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S4.2-C: a System grant record naming no principal or role, or a first grant carrying an expiry
     srb = "mgt_system_role_binding_created"
     mutate("refuse-system-role-binding-no-principal", "kind-mgt-system-role-binding-created",
@@ -2807,6 +3016,46 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S4.19 T1 slice 5: a system read record naming no binding, a get with a count or no tenant, a list with a tenant,
+    # no count or a count past the cap, a denial with no reason or an unknown one
+    sra, srd = "auz_system_read_allowed", "auz_system_read_denied"
+    mutate("refuse-system-read-no-binding", "kind-auz-system-read-allowed-get",
+           "Invalid(details.binding_id)", lambda e: e["details"][sra].update(binding_id=bytes(16)))
+    mutate("refuse-system-read-get-with-count", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-get-no-tenant", "kind-auz-system-read-allowed-get",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=b""))
+    mutate("refuse-system-read-list-with-tenant", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(tenant_id=REQ2))
+    mutate("refuse-system-read-list-no-count", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-list-past-cap", "kind-auz-system-read-allowed-list",
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=257))
+    mutate("refuse-system-read-denied-no-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=0))
+    mutate("refuse-system-read-denied-unknown-reason", "kind-auz-system-read-denied",
+           "Invalid(details.reason)", lambda e: e["details"][srd].update(reason=5))
+    # S4.19 T1 slice 6: a namespace get without its namespace, its tenant or with a count; a namespace list without its
+    # tenant, without its count or naming a namespace; a tenant get naming a namespace; an operation of no system read
+    nsl, nsg = "kind-auz-system-read-allowed-namespaces-list", "kind-auz-system-read-allowed-namespace-get"
+    mutate("refuse-system-read-namespace-get-no-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].pop("namespace_id"))
+    mutate("refuse-system-read-namespace-get-zero-namespace", nsg,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=bytes(16)))
+    mutate("refuse-system-read-namespace-get-no-tenant", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespace-get-with-count", nsg,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].update(returned=1))
+    mutate("refuse-system-read-namespaces-list-no-tenant", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("tenant_id"))
+    mutate("refuse-system-read-namespaces-list-no-count", nsl,
+           "Invalid(details.tenant_id)", lambda e: e["details"][sra].pop("returned"))
+    mutate("refuse-system-read-namespaces-list-with-namespace", nsl,
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-tenant-get-with-namespace", "kind-auz-system-read-allowed-get",
+           "Invalid(details.namespace_id)", lambda e: e["details"][sra].update(namespace_id=NAMESPACE))
+    mutate("refuse-system-read-unknown-operation", nsg, "Invalid(details.common.operation_name)",
+           lambda e: e["details"][sra]["common"].update(operation_name="namespaces.list"))
     # test-clock slice (a): a discard record naming generation 0 or no node
     tcf = "mgt_devmode_test_clock_frontier_discarded"
     mutate("refuse-test-clock-frontier-discarded-generation-zero", "kind-mgt-devmode-test-clock-frontier-discarded",
@@ -3470,6 +3719,34 @@ def refusals(g):
            lambda e: mfd(e).update(release_tso=0))
     mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
            lambda e: mfd(e).pop("released_by"))
+    # S4.19 T3 (nv-stx3's ruling of 18 November 2026): adm.budget_grant.issued names ids only, each 16 bytes and never
+    # all zero, and a generation of at least 1; its envelope is the system-scope infrastructure T2 stream, partition 0,
+    # with a system-scope target (no tenant or namespace outside details) and the actor details.actor names
+    bg, bgd = "kind-adm-budget-grant-issued", lambda e: e["details"]["adm_budget_grant_issued"]
+    mutate("refuse-budget-grant-tenant-short", bg, "Invalid(details.tenant_id)",
+           lambda e: bgd(e).update(tenant_id=bytes([1] * 15)))
+    mutate("refuse-budget-grant-namespace-zero", bg, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(16)))
+    mutate("refuse-budget-grant-no-grant-id", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).pop("grant_id"))
+    mutate("refuse-budget-grant-grant-id-long", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).update(grant_id=BUDGET_GRANT + b"\x01"))
+    mutate("refuse-budget-grant-generation-zero", bg, "Invalid(details.grant_generation)",
+           lambda e: bgd(e).update(grant_generation=0))
+    mutate("refuse-budget-grant-actor-short", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=PRINCIPAL[:15]))
+    mutate("refuse-budget-grant-actor-not-the-principal", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=ACCOUNT))
+    mutate("refuse-budget-grant-namespace-stream", bg, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope={"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}))
+    mutate("refuse-budget-grant-tenant-target", bg, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope={"kind": 3, "tenant_id": TENANT}))
+    mutate("refuse-budget-grant-s1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=3, partition=b""))
+    mutate("refuse-budget-grant-partition-1", bg, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x01"))
+    mutate("refuse-budget-grant-on-j1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=4, partition=b""))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

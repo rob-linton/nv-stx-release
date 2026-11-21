@@ -82,12 +82,14 @@ fn owner_ok(principal: &PrincipalContext, scope: &NamespaceScope) -> bool {
     if matches!(principal.authority, AuthorityScope::Node(_)) {
         return false;
     }
-    // nv-stx7's R1 (SEAM-14): the verified owner only; never a node, a provider's service identity or an extension job
+    // nv-stx7's R1 (SEAM-14): the verified owner only; never a node, a provider's service identity or an extension job.
+    // SEAM-14 INV-AUZ-13: (S4.18 T2-1c, nv-stx7 condition: write-only) nor a backup writer: its context never reads
     if matches!(
         principal.kind,
         PrincipalKind::NodeMaintenance
             | PrincipalKind::ServiceIdentity
             | PrincipalKind::ExtensionJob
+            | PrincipalKind::BackupWriter
     ) {
         return false;
     }

@@ -278,6 +278,14 @@ def render():
                                            io=io_fields(PUT_LOCK_FP, version=2)).hex(),
         "token-put-stage-a-io-trailing=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
                                                  io=io_fields(PUT_LOCK_FP) + u8(0)).hex(),
+        # S5.12 step 2b: A's multipart Create, UploadPart (ObjectStage) and Complete (ObjectPublish) tokens whose io names
+        # the holder's lock-token fingerprint, as the PUT's (SEAM-08 UploadTarget 7, PartTarget 8, CompleteTarget 10)
+        "token-create-stage-a-io-fp=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                              op=OP_CREATE_MPU, io=io_fields(PUT_LOCK_FP)).hex(),
+        "token-part-stage-a-io-fp=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                            op=OP_UPLOAD_PART, io=io_fields(PUT_LOCK_FP)).hex(),
+        "token-complete-publish-a-io-fp=" + token(kind="ObjectPublish", ops=OPS["PUBLISH"], op=OP_COMPLETE_MPU,
+                                                  io=io_fields(PUT_LOCK_FP)).hex(),
     ]
     return "\n".join(lines) + "\n"
 

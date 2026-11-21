@@ -51,13 +51,18 @@
 //!      `TEL_AUDIT_RESERVE_FULL`, writes nothing), then the outcome's `0x0B` record naming the event's head seq.
 //!
 //!   All of it commits together or none of it does (SEAM-17 INV-MGT-12).
-//! - **Configured only (SEAM-21 owner ruling, 13 November 2026).** Nothing else is written: no tenant envelope or
-//!   namespace grant (BudgetGrant `0x0A`, task 3), no `limits.changed` event, and nothing admits against the document.
+//! - **Enforced first (S4.19 T3, SEAM-21 §3.8.3).** [`put_namespace_limits`] issues the namespace's BudgetGrant in its
+//!   own transaction, installs it in the document's own transaction (#3002 M1: the install commits only with the
+//!   document, so enforcement never exceeds it), then accepts it ([`crate::budget_grant`]). A tenant's document is
+//!   still configured only (no envelope refresh), and nothing charges a namespace's shards yet, so `/limits` reports
+//!   `apply_state` `pending`.
 
 use std::collections::BTreeMap;
 
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{AdminRole, LimitsTarget, ParentCeilings, ScopePatchRefusal};
+use nv_stx_admission::scope::{
+    AdminRole, ApplyState, LimitsTarget, ParentCeilings, ScopePatchRefusal,
+};
 use nv_stx_admission::{DimensionCode, DimensionRegistry, LimitTerms};
 use nv_stx_errors::{ErrorCode, NvStxError, adm, auz, err, md};
 use nv_stx_metadata::admin_audit::{T2_PARTITION, is_tenant_limits_admin};
@@ -86,13 +91,19 @@ use crate::namespace_profile::{ProfileAudit, ProfileIdempotency, owner_check, ow
 use crate::system_authz::{SystemAuthzFacts, facts_digest};
 
 /// A tenant's or namespace's limits as stored: the configured document's generation (0: no document, ETag
-/// `"lim-0"`) and its configured terms (an absent dimension takes its SEAM-21 registry default).
+/// `"lim-0"`) and its configured terms (an absent dimension takes its SEAM-21 registry default), and (S4.19 T3,
+/// SEAM-21 §3.8.3) the enforced generation and the apply state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeLimits {
     /// The document's `configured_generation`, 0 when the scope has no document.
     pub generation: u64,
     /// The configured terms by dimension.
     pub configured: BTreeMap<DimensionCode, LimitTerms>,
+    /// A namespace's enforced generation: its Active NamespaceGrant instance's `grant_generation`, read in the same
+    /// transaction; `None` with no instance, and always for a tenant (its envelope is infrastructure, not read here).
+    pub enforced_generation: Option<u64>,
+    /// [`ApplyState::Pending`] in this release: nothing charges a namespace's shards yet.
+    pub apply_state: ApplyState,
 }
 
 /// A namespace limits change's outcome: the new generation (its ETag is `"lim-<generation>"`) and where its T1 audit
@@ -143,17 +154,18 @@ fn target_key(scope: &MetadataScope) -> Result<LimitsConfigKey, MdError> {
     }
 }
 
-fn limits_of(doc: Option<&LimitsConfigDocument>) -> Result<ScopeLimits, MdError> {
-    match doc {
-        None => Ok(ScopeLimits {
-            generation: 0,
-            configured: BTreeMap::new(),
-        }),
-        Some(d) => Ok(ScopeLimits {
-            generation: d.configured_generation,
-            configured: configured_of_entries(&d.entries)?,
-        }),
-    }
+pub(crate) fn limits_of(doc: Option<&LimitsConfigDocument>) -> Result<ScopeLimits, MdError> {
+    let (generation, configured) = match doc {
+        None => (0, BTreeMap::new()),
+        Some(d) => (d.configured_generation, configured_of_entries(&d.entries)?),
+    };
+    Ok(ScopeLimits {
+        generation,
+        configured,
+        enforced_generation: None,
+        // SEAM-21 OD-ADM-10: (§3.8.3, S4.19 T3) never `applied` while nothing charges the namespace's shards
+        apply_state: ApplyState::Pending,
+    })
 }
 
 /// The registered refusal of a well-formed tenant or namespace change.
@@ -205,7 +217,19 @@ where
     let out = match owner_check_as(&mut txn, scope, actor, principal_state_generation).await {
         Err(e) => Err(e),
         Ok(()) => match txn.get::<LimitsConfigDocument>(&key).await {
-            Ok(v) => limits_of(v.as_ref().map(|v| &v.record)),
+            Ok(v) => match limits_of(v.as_ref().map(|v| &v.record)) {
+                // SEAM-21 OD-ADM-10: (§3.8.3, S4.19 T3) a namespace's enforced generation, in the same transaction
+                Ok(mut l) if scope.limits_namespace().is_some() => {
+                    match crate::budget_grant::enforced_generation(&mut txn).await {
+                        Ok(g) => {
+                            l.enforced_generation = g;
+                            Ok(l)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                other => other,
+            },
             Err(e) => Err(e),
         },
     };
@@ -214,19 +238,45 @@ where
     out
 }
 
-async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
+/// What a namespace limits change's checks found before anything is written: the stage of the doc write, and (S4.19
+/// T3) the enforced-first apply's read-only PRE transaction, which runs the same checks first.
+pub(crate) enum Prepared {
+    /// A committed request under the same key and digest: its stored outcome (nothing is to be written).
+    Replay(NamespaceLimitsWritten),
+    /// A fresh change that passed every check.
+    Fresh {
+        /// The target document's key.
+        key: LimitsConfigKey,
+        /// The stored document's revision (`None`: no document).
+        current_revision: Option<u64>,
+        /// The stored generation (0: no document).
+        stored: u64,
+        /// The candidate generation, `stored + 1`.
+        next: u64,
+        /// The candidate configured terms: the stored ones with the change applied.
+        configured: BTreeMap<DimensionCode, LimitTerms>,
+    },
+}
+
+fn idem_record_key(idem: &ProfileIdempotency) -> IdempotencyRecordKey {
+    IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    }
+}
+
+/// The checks of a namespace limits change, in order, inside `txn` (module docs "Namespace writes"): the owner check,
+/// the idempotency record, `If-Match`, then SEAM-21 §3.5 against the tenant's document as `txn` reads it. Writes
+/// nothing.
+pub(crate) async fn prepare<T: BucketAdminTxn>(
     txn: &mut T,
     req: &PutScopeLimitsRequest<'_>,
-    audit: F,
-) -> Result<NamespaceLimitsWritten, MdError> {
+) -> Result<Prepared, MdError> {
     let scope = req.scope;
     let idem = req.idem;
     // SEAM-14 INV-AUZ-62: the owner check runs first, in this transaction (module docs "Who may set")
     owner_check(txn, scope, idem).await?;
-    let idem_key = IdempotencyRecordKey {
-        actor_id: *idem.actor.as_bytes(),
-        idem_key: idem_key_of(&idem.key_fingerprint),
-    };
+    let idem_key = idem_record_key(idem);
     // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything
     // else is read or written
     if let Some(prior) = txn.get::<IdempotencyRecord>(&idem_key).await? {
@@ -241,7 +291,7 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
         ) else {
             return Err(integrity("idempotency record names no outcome"));
         };
-        return Ok(NamespaceLimitsWritten {
+        return Ok(Prepared::Replay(NamespaceLimitsWritten {
             generation,
             audit: OutboxPosition {
                 partition,
@@ -249,7 +299,7 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
             },
             audit_event_id,
             replayed: true,
-        });
+        }));
     }
     let key = target_key(scope)?;
     // read for update, so two writes from one generation conflict instead of both advancing it
@@ -284,6 +334,39 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
     let next = stored
         .checked_add(1)
         .ok_or_else(|| integrity("the limits generation is exhausted"))?;
+    Ok(Prepared::Fresh {
+        key,
+        current_revision: current.map(|v| v.revision),
+        stored,
+        next,
+        configured,
+    })
+}
+
+/// The doc write with step 3's install of `install`'s grant (module docs of [`crate::budget_grant`]) in the same
+/// transaction, queued only once the doc write's own checks pass (a replay or a refusal reads no instance or shard).
+async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
+    txn: &mut T,
+    req: &PutScopeLimitsRequest<'_>,
+    audit: F,
+    install: Option<(
+        &crate::budget_grant::Issued,
+        &crate::budget_grant::InstallEvent,
+    )>,
+) -> Result<NamespaceLimitsWritten, MdError> {
+    let (key, current_revision, stored, next, configured) = match prepare(txn, req).await? {
+        Prepared::Replay(w) => return Ok(w),
+        Prepared::Fresh {
+            key,
+            current_revision,
+            stored,
+            next,
+            configured,
+        } => (key, current_revision, stored, next, configured),
+    };
+    let scope = req.scope;
+    let idem = req.idem;
+    let idem_key = idem_record_key(idem);
     let commit = scope
         .self_marked_commit()
         .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
@@ -296,14 +379,38 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
     };
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     doc.check()?;
-    // SEAM-21 INV-ADM-17 OD-ADM-10: (owner ruling, 13 November 2026) only the configured document is written; nothing
-    // admits against it until task 3's tenant envelope and namespace grant exist. Task 3's first apply treats a
-    // configured document with no enforced record as pending: it enforces it first, then stamps both generations
-    // equal, never reading the missing enforced record as stale or as "applied"
-    txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
+    // SEAM-21 INV-ADM-17: (§3.8.3, #3002 M1) step 3's install, in this transaction, once the doc write's checks
+    // passed; it writes one instance and one shard per granted `Max` dimension, at most the dimension registry's rows
+    // (the patch names each dimension once), so the transaction stays bounded
+    let changed = match install {
+        Some((issued, event)) => {
+            let namespace = scope
+                .limits_namespace()
+                .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+            crate::budget_grant::stage_install(txn, namespace, issued, event).await?
+        }
+        None => None,
+    };
+    // SEAM-21 INV-ADM-17: (S4.19 T3, §3.8.3 enforced-first; #3002 M1) `put_namespace_limits` has already issued the
+    // namespace's grant from these terms, and its install is queued in THIS transaction: the document, at the grant's
+    // `source_generation`, commits with the install or neither does (a lost `If-Match` installs nothing)
+    txn.put_if_revision(&key, &doc, current_revision)?;
     // SEAM-18 INV-TEL-02: the change's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
     let (draft, audit_event_id) = audit(stored, next)?;
-    let at = txn.emit(draft).await?;
+    let at = match changed {
+        None => txn.emit(draft).await?,
+        // SEAM-03 INV-MD-31: one partition's events of one transaction go through ONE `emit_all` (consecutive orders)
+        Some(changed) if changed.partition == draft.partition => txn
+            .emit_all(vec![changed, draft])
+            .await?
+            .pop()
+            .ok_or_else(|| integrity("outbox emit gave no position"))?,
+        // different partitions have different heads
+        Some(changed) => {
+            txn.emit(changed).await?;
+            txn.emit(draft).await?
+        }
+    };
     // SEAM-20 INV-ERR-24: the outcome's idempotency record, in the same transaction; insert-if-absent, so a concurrent
     // first request under the same key conflicts instead of overwriting
     txn.put_if_revision(
@@ -334,22 +441,38 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
     })
 }
 
-/// Applies a namespace limits change with its T1 audit row and idempotency record in one transaction, or answers the
-/// stored outcome of an earlier commit under the same key and digest (module docs).
+/// Applies a namespace limits change ENFORCED-FIRST (SEAM-21 §3.8.3; S4.19 T3, module docs of
+/// [`crate::budget_grant`]): a read-only PRE transaction runs the doc write's checks; then the namespace's BudgetGrant
+/// is issued (infrastructure, under `enforce`'s issue scope); then ONE namespace transaction installs it and writes
+/// the configured document with its T1 audit row and idempotency record (#3002 M1: enforcement never exceeds the
+/// document), or answers the stored outcome of an earlier commit under the same key and digest (a replay issues and
+/// installs nothing); then the grant is accepted (infrastructure, `enforce`'s accept scope).
 ///
 /// # Errors
-/// - `MD_SCOPE_VIOLATION`: not a self-marked `LimitsAdmin` scope whose actor is `idem.actor`, before anything is read.
-/// - `ERR_FEATURE_PLANNED`: a tenant target (ruling R(2)), before anything is read.
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `LimitsAdmin` scope whose actor is `idem.actor`, or `enforce`'s scopes
+///   are not this change's (module docs of [`crate::budget_grant`]), before anything is read.
+/// - `ERR_FEATURE_PLANNED`: a tenant target (ruling R(2)), before anything is read; a grant decrease or a grant not
+///   `Issued`/`Accepted`, nothing written.
 /// - `ADM_LIMIT_ENCODING_INVALID`: an empty change or one naming a dimension twice, before anything is read.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key fingerprint's record holds another binding digest.
-/// - `ERR_REVISION_CONFLICT`: `expected_generation` is not the stored generation (0 for no document).
-/// - `AUZ_DENIED`, `ADM_DIMENSION_UNSUPPORTED`, `ERR_UNSUPPORTED`, `ADM_PARENT_LIMIT`: SEAM-21 §3.5's refusals.
-/// - `ADM_DIMENSION_UNKNOWN` / `MD_VALUE_MALFORMED`: a stored document this binary cannot read.
-/// - the audit closure's refusal; `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the scope's `CommitId`, or the store's
-///   failure class. Every refusal writes nothing.
+/// - `ERR_REVISION_CONFLICT`: `expected_generation` is not the stored generation (0 for no document); after the
+///   issue, the install is not committed either (the grant stays `Issued`, never installed).
+/// - `AUZ_DENIED`, `ADM_DIMENSION_UNSUPPORTED`, `ERR_UNSUPPORTED`, `ADM_PARENT_LIMIT`: SEAM-21 §3.5's refusals;
+///   `ADM_PARENT_LIMIT` also for a grant that does not fit its tenant envelope (INV-ADM-04).
+/// - `MD_CONFLICT`: the owner rows moved between the PRE check and the issue, or a hot row (instance, shard, document)
+///   moved under the install-and-document transaction (retryable). A failed acceptance after that transaction committed
+///   is logged and answered as the committed change (the grant stays `Issued`).
+/// - `MD_BOUND_EXCEEDED`: the tenant holds more than `MAX_BUDGET_GRANT_SCAN` BudgetGrant rows.
+/// - `TEL_AUDIT_RESERVE_FULL`: the infrastructure audit stream is at a reserve floor; nothing issued.
+/// - `ADM_DIMENSION_UNKNOWN` / `MD_VALUE_MALFORMED`: a stored record this binary cannot read.
+/// - the audit closures' refusals; `MD_AMBIGUOUS_COMMIT` with a step's `CommitId`, or the store's failure class.
+///   A refusal in the PRE check or the issue writes nothing anywhere; a refusal after the issue leaves the committed
+///   steps (a retry under the same key finishes them as no-ops); a refusal of the install-and-document transaction
+///   (a conflict on a hot shard `0x61` included: `MD_CONFLICT`, retryable) commits neither.
 pub async fn put_namespace_limits<A, F>(
     authority: &A,
     req: &PutScopeLimitsRequest<'_>,
+    enforce: &crate::budget_grant::EnforceFirst<'_>,
     audit: F,
 ) -> Result<NamespaceLimitsWritten, MdError>
 where
@@ -371,22 +494,47 @@ where
         return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
     }
     req.patch.check().map_err(patch_error)?;
+    // SEAM-03 INV-MD-02: each step's scope is this change's, with its own CommitId, before anything is read
+    enforce.check(req.scope)?;
+    // SEAM-21 OD-ADM-10: §3.8.3 enforced-first, owner check -> issue -> install + configured document -> accept (owner
+    // rulings, nv-stx7; #3002 M1 order: nv-stx7, nv-stx8, nv-stx5, 18 Nov)
+    let issued = crate::budget_grant::issue_enforced_first(authority, req, enforce).await?;
+    let event = crate::budget_grant::InstallEvent {
+        event_id: enforce.limits_event_id,
+        time_ns: enforce.audit.occurred_ns,
+        commit_id: req.scope.self_marked_commit().copied(),
+        policy_generation: enforce.policy_generation,
+    };
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
-    match stage_put(&mut txn, req, audit).await {
+    let written = match stage_put(&mut txn, req, audit, issued.as_ref().map(|i| (i, &event))).await
+    {
         // the commit is self-marked (the scope's CommitId, recorded in the document): no marker row
-        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w),
-        // a replay wrote nothing: the transaction is let go
+        Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w)?,
+        // a replay wrote nothing (its install and acceptance are the first request's): the transaction is let go
         Ok(w) => {
             let _ = txn.rollback().await;
-            Ok(w)
+            return Ok(w);
         }
         Err(e) => {
             let _ = txn.rollback().await;
-            Err(e)
+            return Err(e);
         }
+    };
+    // the change is configured and enforced once step 3 committed: a lost acceptance leaves the grant `Issued` with its
+    // instance Active (the owed grant reconciler, MINOR-LOG), never a failed answer for a committed change
+    if let Some(issued) = &issued
+        && let Err(e) =
+            crate::budget_grant::accept_enforced_first(authority, req, enforce, issued).await
+    {
+        tracing::warn!(
+            code = %e.code(),
+            grant_generation = issued.generation,
+            "namespace limits: committed with its install; the grant's acceptance failed and stays Issued"
+        );
     }
+    Ok(written)
 }
 
 /// A tenant limits change's outcome: the new generation and where its T2 audit event sits; for a replay, the first

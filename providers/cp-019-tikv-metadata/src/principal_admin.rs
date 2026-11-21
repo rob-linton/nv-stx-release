@@ -29,10 +29,10 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, IdempotencyRecordKey, MarkerPut, MdError, MetadataAuthority,
-    MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft, OutboxPosition,
-    PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose, TxnOptions,
-    commit_placed,
+    AdminIdempotencyKey, AdminIdempotencyRecord, CommitOutcome, GuardedTxn, MarkerPut, MdError,
+    MetadataAuthority, MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft,
+    OutboxPosition, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
+    TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -281,9 +281,12 @@ fn replay_malformed(why: &'static str) -> MdError {
 ///    system-home `0x04` and the deciding System `0x06`, each read FOR UPDATE; an actor that is absent, not `Active`
 ///    or at another state generation, or a binding that is absent, not `Active`, another subject's, not System-scoped
 ///    or at another record revision (a revoke bumps it) is `AUZ_POLICY_CHANGED` with nothing written.
-/// 2. The actor's Idempotency `0x0B` record for the key fingerprint: present with the same binding digest, the first
-///    request's principal, credential and access key ID are answered (read back from its `0x45` and `0x08` rows) and
-///    nothing is written, with no secret; present with another digest, `ERR_IDEMPOTENCY_KEY_REUSED`.
+/// 2. The actor's AdminIdempotency `0x0B` record for the key fingerprint, under the grant's TENANT administrative
+///    header (owner `(tenant, 0)`; nv-stx's M1 ruling, the tenant limits write's key), so one key names one request
+///    across the tenant's namespaces: present with the same request digest ([`request_digest`]: the operation, the
+///    namespace and the binding digest) and operation, the first request's principal, credential and access key ID are
+///    answered (read back from its `0x45` and `0x08` rows) and nothing is written, with no secret; present with another
+///    digest or operation (another namespace, another body, another route), `ERR_IDEMPOTENCY_KEY_REUSED`.
 /// 3. ONE point read of the namespace's own NamespaceFence `0x0F` row under the scope (its key carries the grant's
 ///    tenant and namespace, and its value header the owning tenant): absent (no such namespace, or another tenant's) or
 ///    not `Active` is `ERR_CONCEALED_NOT_FOUND` with nothing written.
@@ -372,14 +375,19 @@ where
     // re-read in this transaction, locked: a revoke, disable or generation move since the decision is
     // AUZ_POLICY_CHANGED with nothing written, and one after these reads conflicts with the commit
     crate::ingress_groups::recheck_system_allow(txn, &allow, "tenant user create").await?;
-    let key = IdempotencyRecordKey {
+    // SEAM-03 INV-MD-02: (nv-stx's M1 ruling) the actor's AdminIdempotency 0x0B under the grant's TENANT header, as the
+    // tenant limits write keys its own: one key space per (tenant, actor), whichever namespace the request names
+    let key = AdminIdempotencyKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),
     };
-    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything
-    // of the request is read or written
-    if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
-        return replayed(txn, &prior.record, idem).await.map(|c| (c, None));
+    let digest = request_digest(idem, ns);
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request (another
+    // namespace, another operation, another body), before anything of the request is read or written
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        return replayed(txn, &prior.record.0, idem, &digest)
+            .await
+            .map(|c| (c, None));
     }
     // SEAM-03 INV-MD-02: (nv-stx's Q3) the one read of the namespace's own record, keyed from the grant's namespace under
     // its tenant: another tenant's namespace has no row under this key, so it answers exactly as an absent one
@@ -405,10 +413,10 @@ where
     // credential, never the secret (SEAM-14 INV-AUZ-42: no secret is stored for replay)
     txn.put_if_revision(
         &key,
-        &IdempotencyRecord {
+        &AdminIdempotencyRecord(IdempotencyRecord {
             actor_id: idem.actor.as_bytes().to_vec(),
             key_fingerprint: idem.key_fingerprint.to_vec(),
-            binding_digest: idem.binding_digest.to_vec(),
+            binding_digest: digest.to_vec(),
             operation: idem.operation.clone(),
             status: 201,
             etag_revision: None,
@@ -419,7 +427,7 @@ where
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: req.credential.as_bytes().to_vec(),
             answer: Vec::new(),
-        },
+        }),
         None,
     )?;
     Ok((
@@ -435,14 +443,48 @@ where
     ))
 }
 
+/// The label [`request_digest`] hashes first.
+const REQUEST_DIGEST_LABEL: &[u8] = b"nv-stx/tenant-user-create/request-digest/v1";
+
+/// (nv-stx's M1 ruling (3)) The request digest a tenant user create's `0x0B` record stores and a replay compares:
+/// SHA-256 over [`REQUEST_DIGEST_LABEL`], the operation (u32 length, then its bytes), the grant's tenant and namespace,
+/// and the dispatch's SEAM-20 §3.16 binding digest (the route's operation, target and JSON body). The operation and
+/// the namespace are folded in here from the route and the grant, never taken from the caller's digest alone, so the
+/// same key under another namespace, or under another operation sharing the tenant's `0x0B` space, never matches.
+fn request_digest(
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    ns: NamespaceScope,
+) -> [u8; 32] {
+    use aws_lc_rs::digest::{Context, SHA256};
+    let mut c = Context::new(&SHA256);
+    c.update(REQUEST_DIGEST_LABEL);
+    // an operation name is 1..=128 bytes (SEAM-17), so its length always fits
+    c.update(
+        &u32::try_from(idem.operation.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    c.update(idem.operation.as_bytes());
+    c.update(ns.tenant.as_bytes());
+    c.update(ns.namespace.as_bytes());
+    c.update(&idem.binding_digest);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(c.finish().as_ref());
+    out
+}
+
 /// A replay's answer: the first request's IDs, read back from its credential's `0x45` and `0x08` rows (the record
-/// names the credential), with nothing written and no secret.
+/// names the credential), with nothing written and no secret. A record of another request digest or operation is
+/// `ERR_IDEMPOTENCY_KEY_REUSED`.
 async fn replayed<T: GuardedTxn + Send>(
     txn: &mut T,
     r: &IdempotencyRecord,
     idem: &crate::namespace_profile::ProfileIdempotency,
+    digest: &[u8; 32],
 ) -> Result<TenantUserCreated, MdError> {
-    if r.binding_digest.as_slice() != idem.binding_digest {
+    // SEAM-20 INV-ERR-24: (nv-stx's M1 ruling (3)) another namespace, operation or body under the same key is a 409,
+    // never a replay of another request's answer
+    if r.binding_digest.as_slice() != digest.as_slice() || r.operation != idem.operation {
         return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
     }
     let (Ok(credential), Ok(audit_event_id), Ok(partition)) = (
