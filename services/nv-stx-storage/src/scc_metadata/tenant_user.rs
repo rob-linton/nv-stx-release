@@ -190,7 +190,21 @@ impl TenantUserEvent {
         ids: &CreatedIds<'_>,
     ) -> Result<(nv_stx_metadata::authority::OutboxEventDraft, [u8; 16]), nv_stx_errors::NvStxError>
     {
-        let data = nv_stx_telemetry::audit::encode(&self.event(ids)).map_err(|e| {
+        let event = self.event(ids);
+        self.draft_of(&event)
+    }
+
+    /// (S3.6 slice 3) The `audit.required` outbox draft carrying `event` (this create's, or the credential add's built
+    /// on it, `super::tenant_user_credential`), and its ID.
+    ///
+    /// # Errors
+    /// As [`Self::draft`].
+    pub(super) fn draft_of(
+        self,
+        event: &nv_stx_telemetry::audit::proto::AuditEvent,
+    ) -> Result<(nv_stx_metadata::authority::OutboxEventDraft, [u8; 16]), nv_stx_errors::NvStxError>
+    {
+        let data = nv_stx_telemetry::audit::encode(event).map_err(|e| {
             tracing::error!(
                 err.reason = e.reason(),
                 "SCC tenant user create: the audit event was refused by its codec; nothing commits"
@@ -215,7 +229,7 @@ impl TenantUserEvent {
 }
 
 /// The dispatch's deadline and the creation time, both read from one kernel clock reading.
-fn time_of(
+pub(super) fn time_of(
     deadline_unix_ms: u64,
     clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
 ) -> Result<(nv_stx_errors::Deadline, Option<u64>), ErrorCode> {
@@ -381,7 +395,11 @@ pub(crate) fn answer<D: SessionResolveDeps>(
         tracing::error!("SCC tenant user create: no AuditEventId or OutboxEventId drawn");
         return problem(err::ERR_INTERNAL, id);
     };
-    let scope = MetadataScope::for_tenant_user_create(grant);
+    // (S3.6 slice 3) the grant's op is checked at its consumption: a users-create grant only
+    let Ok(scope) = MetadataScope::for_tenant_user_create(grant) else {
+        tracing::error!("SCC tenant user create: the create grant is not a users-create grant");
+        return problem(err::ERR_INTERNAL, id);
+    };
     let occurred_unix_ns = crate::exec::audit_s1::wall_ns();
     let idem = ProfileIdempotency {
         actor: principal,
