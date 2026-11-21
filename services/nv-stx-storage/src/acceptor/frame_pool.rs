@@ -10,7 +10,7 @@
 //! the connection's own buffer as before.
 
 use std::sync::Mutex;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
 use nv_stx_rpc::frame::{DEFAULT_MAX_FRAME_BODY, HEADER_LEN};
 use prost::bytes::Bytes;
@@ -18,18 +18,56 @@ use prost::bytes::Bytes;
 /// The largest packet (header included) a pooled buffer takes.
 pub(super) const FRAME_LEN: usize = HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize;
 
-/// The idle buffers kept for reuse (32 MiB of them); a buffer returned beyond it is freed (after its wipe).
-const KEEP: usize = 512;
+/// The idle buffers kept for reuse; a buffer returned beyond it is freed (after its wipe).
+///
+/// s627lv storage-nozero (LAB-ONLY, never pushed): main keeps 512 (32 MiB). In s627ms's storage profile of the 64 MiB
+/// PUT c32 (i4i.16xlarge, W2012) 2.4 % of storage on-CPU was the zero-init of fresh buffers (`calloc`'s memset under
+/// [`take`]'s `vec![0u8; FRAME_LEN]`, inlined into `Conn::recv_into`): more frames are in flight than the free list
+/// keeps, so buffers are freed and new ones zeroed. This lab build keeps up to 4,096 (256 MiB) wiped buffers and
+/// reuses them instead. A reused buffer is all zero (the INV-TR-05 wipe in `Frame::drop`, unchanged), and only the
+/// bytes the packet wrote are ever handed on ([`freeze`]), so no byte that was not received reaches a record.
+const KEEP: usize = 4096;
+
+/// s627lv storage-nozero (LAB-ONLY): how many buffers [`take`] handed out, and how many of them were fresh (zeroed by
+/// the allocator) rather than reused; logged with the free path's count every [`LAB_LOG_EVERY_TAKES`] takes.
+static LAB_TAKES: AtomicU64 = AtomicU64::new(0);
+static LAB_FRESH: AtomicU64 = AtomicU64::new(0);
+static LAB_FREED: AtomicU64 = AtomicU64::new(0);
+/// s627lv storage-nozero (LAB-ONLY): one count line per this many takes (64 GiB of 64 KiB frames).
+const LAB_LOG_EVERY_TAKES: u64 = 1 << 20;
 
 static FREE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// A buffer of [`FRAME_LEN`] bytes for one packet: a reused one (all zero: wiped when its last frame dropped) or a new
 /// zeroed one.
 pub(super) fn take() -> Vec<u8> {
+    let takes = LAB_TAKES.fetch_add(1, Ordering::Relaxed) + 1;
+    if takes % LAB_LOG_EVERY_TAKES == 0 {
+        tracing::info!(
+            takes,
+            fresh = LAB_FRESH.load(Ordering::Relaxed),
+            freed = LAB_FREED.load(Ordering::Relaxed),
+            keep = KEEP,
+            "storage-nozero: frame pool counts"
+        );
+    }
     FREE.lock()
         .ok()
         .and_then(|mut f| f.pop())
-        .unwrap_or_else(|| vec![0u8; FRAME_LEN])
+        .unwrap_or_else(|| {
+            LAB_FRESH.fetch_add(1, Ordering::Relaxed);
+            vec![0u8; FRAME_LEN]
+        })
+}
+
+/// s627lv storage-nozero (LAB-ONLY, never pushed): the marker line the s627lv kit checks in this storage's log and
+/// binary, with the free list's bound.
+pub(crate) fn lab_marker() {
+    tracing::warn!(
+        build = "s627lv-sto-nozero",
+        frame_pool_keep = KEEP,
+        "storage-nozero: LAB-ONLY build: PUT receive buffers reused, not zeroed afresh"
+    );
 }
 
 /// Returns a buffer no packet was received into (a failed `recv`): it is still all zero.
@@ -46,6 +84,7 @@ fn keep(buf: Vec<u8>) {
         return;
     }
     // the free path: a buffer of another length, or one beyond KEEP, is freed here (wiped first by `Frame::drop`)
+    LAB_FREED.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     tests::note_freed(&buf);
     drop(buf);
@@ -222,6 +261,93 @@ pub(super) mod tests {
             assert!(b.iter().all(|&x| x == 0), "len {len}");
         }
         super::wipe(&mut []);
+    }
+
+    /// s627lv storage-nozero (LAB-ONLY): every byte a frame hands on was written by its packet. For packet lengths from
+    /// 1 to a full buffer, in fresh and reused buffers alike: the frame is exactly the `n` bytes the receive wrote (a
+    /// pattern no zeroed or stale byte matches), and the buffer's bytes past `n` (never handed on) are zero.
+    #[test]
+    fn s627lv_every_byte_a_frame_hands_on_was_written_by_its_packet() {
+        let lens = [
+            1usize,
+            2,
+            63,
+            64,
+            65,
+            4095,
+            4096,
+            4097,
+            65_535,
+            super::FRAME_LEN - 1,
+            super::FRAME_LEN,
+        ];
+        for round in 0..3u8 {
+            for (k, &n) in lens.iter().enumerate() {
+                let mut buf = super::take();
+                assert_eq!(buf.len(), super::FRAME_LEN);
+                assert!(
+                    buf.iter().all(|&x| x == 0),
+                    "round {round} len {n}: a taken buffer is all zero"
+                );
+                // the receive: the packet writes its n bytes, each one non-zero and position-dependent
+                let pat = |i: usize| (((i * 31) ^ k ^ usize::from(round)) % 251 + 1) as u8;
+                for (i, b) in buf[..n].iter_mut().enumerate() {
+                    *b = pat(i);
+                }
+                assert!(
+                    buf[n..].iter().all(|&x| x == 0),
+                    "past the packet nothing was written"
+                );
+                let frame = super::freeze(buf, n);
+                assert_eq!(
+                    frame.len(),
+                    n,
+                    "round {round}: the frame is the packet's length"
+                );
+                for (i, &b) in frame.iter().enumerate() {
+                    assert_eq!(
+                        b,
+                        pat(i),
+                        "round {round} len {n}: byte {i} handed on was not the packet's"
+                    );
+                }
+                drop(frame);
+            }
+        }
+    }
+
+    /// s627lv storage-nozero (LAB-ONLY): more frames live at once than main's 512 come back to the free list and are
+    /// reused, all zero, instead of being freed and zeroed afresh. Other tests share the list, so the check allows a
+    /// few to be taken by them.
+    #[test]
+    fn s627lv_more_than_512_dropped_frames_are_reused_all_zero() {
+        const N: usize = 1000;
+        let frames: Vec<_> = (0..N)
+            .map(|_| {
+                let mut b = super::take();
+                b[..100].fill(0x77);
+                super::freeze(b, 100)
+            })
+            .collect();
+        let ptrs: std::collections::HashSet<usize> =
+            frames.iter().map(|f| f.as_ptr() as usize).collect();
+        drop(frames);
+        let again: Vec<Vec<u8>> = (0..N).map(|_| super::take()).collect();
+        let reused = again
+            .iter()
+            .filter(|b| ptrs.contains(&(b.as_ptr() as usize)))
+            .count();
+        assert!(
+            again.iter().all(|b| b.iter().all(|&x| x == 0)),
+            "every taken buffer is all zero"
+        );
+        assert!(
+            reused >= N - 100,
+            "only {reused} of {N} dropped frames' buffers were reused"
+        );
+        for b in again {
+            super::give_back(b);
+        }
     }
 
     /// ALLOW (s627q C2): a buffer reused after a wipe carries the next packet exactly, its bytes and its length, and

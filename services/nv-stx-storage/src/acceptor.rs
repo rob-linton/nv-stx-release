@@ -5157,6 +5157,11 @@ pub(crate) mod product_tests;
 // S6.27 (`put_zero_copy`): each shared PUT window's frame in a receive buffer of its own (`StreamIo::recv_event_shared`)
 #[cfg(feature = "data-path")]
 mod frame_pool;
+/// s627lv storage-nozero (LAB-ONLY, never pushed): the build's marker line.
+#[cfg(feature = "data-path")]
+pub(crate) fn lab_nozero_marker() {
+    frame_pool::lab_marker();
+}
 
 // S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) over `tls.service` mTLS
 pub(crate) mod tcp;

@@ -257,6 +257,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
                 versioning = cfg.versioning,
                 "configuration valid"
             );
+            // s627lv storage-nozero (LAB-ONLY, never pushed): the marker the s627lv kit checks in the log and binary
+            #[cfg(feature = "data-path")]
+            acceptor::lab_nozero_marker();
             // S4.6 (Rob, q140): `[metadata] versioning`, set before the first request is served
             #[cfg(feature = "data-path")]
             exec::versioning::set_enabled(cfg.versioning);
