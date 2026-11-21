@@ -477,3 +477,170 @@ fn t52_the_package_root_is_the_loopback_destinations_export_root_only() {
     ));
     assert!(super::package::loopback_export(&remote, xp(), "manifest").is_none());
 }
+
+/// nv-stx5 (e), nv-stx7 conditions 6 and 7 and the M3 ruling's condition 5, through storage's real package read
+/// (`package::read`: CP-019's snapshot and owner check over the in-memory backup-read world, the kernel's acceptance and
+/// export mint) with a recording reader. ALLOW: this namespace's own development-loopback Destination reads the header
+/// and the manifest, each capped, and nothing else. DENY: a Destination that is not a development loopback (a remote
+/// nv-stx cluster: a cross-cluster source) and another namespace's Destination are concealed before anything is read.
+#[cfg(feature = "dev-gate")]
+mod package_read {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::{Arc, Mutex};
+
+    use nv_stx_backup::destination::DestinationProfile;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{
+        BUCKET, BUCKET_NAME, DEST, DEST_B, OWNER, PSG, fixture, ns_a, store,
+    };
+    use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
+    use nv_stx_types::context::RequestContext;
+    use nv_stx_types::id::{BucketId, EgressGrantId};
+    use nv_stx_types::name::ObjectKey;
+
+    use super::super::super::repository_get::{Deps, RepositoryRead};
+    use super::super::package;
+    use super::*;
+
+    const PREFIX: &str = "exports/a";
+
+    fn run<F: Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("an in-memory read waited"),
+        }
+    }
+
+    fn profile(loopback: bool) -> Vec<u8> {
+        let grant = EgressGrantId::from_bytes([0x49; 16]).unwrap();
+        let bucket = BucketName::new(BUCKET_NAME).unwrap();
+        nv_stx_backup::destination_codec::encode(&if loopback {
+            DestinationProfile::development_loopback_v1(grant, bucket, PREFIX)
+        } else {
+            DestinationProfile::nvstx_reference_v1(grant, bucket, PREFIX)
+        })
+    }
+
+    fn key(rel: &str) -> String {
+        format!(
+            "{}{rel}",
+            nv_stx_backup::export::export_root_in(PREFIX, xp())
+        )
+    }
+
+    /// A recording reader over the package's two stored containers.
+    #[derive(Default)]
+    struct Reader {
+        asked: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl RepositoryRead for Reader {
+        fn read(
+            &self,
+            ctx: Arc<RequestContext>,
+            bucket: BucketId,
+            k: ObjectKey,
+            max: usize,
+        ) -> Result<Vec<u8>, ErrorCode> {
+            // the kernel's context, for exactly this bucket and key
+            assert_eq!(ctx.bucket().map(|b| b.bucket), Some(bucket));
+            assert_eq!(bucket, BucketId::from_bytes([BUCKET; 16]).unwrap());
+            let k = String::from_utf8(k.as_bytes().to_vec()).unwrap();
+            self.asked.lock().unwrap().push((k.clone(), max));
+            Ok(k.into_bytes())
+        }
+    }
+
+    /// The owner's admission request in namespace A naming Destination `dest`.
+    fn input(dest: [u8; 16]) -> (AdmitInput, Deadline) {
+        let mut r = admit_request(&xp().to_text(), &[0x30, 0x01, 0x00]);
+        r.target_chain = vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: ns_a().tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: ns_a().namespace.as_bytes().to_vec(),
+            },
+        ];
+        r.principal = Some(dispatch::PrincipalContext {
+            principal_id: vec![OWNER; 16],
+            kind: dispatch::PrincipalKind::LocalUser as i32,
+            home_tenant_id: ns_a().tenant.as_bytes().to_vec(),
+            credential_id: vec![0x6c; 16],
+            credential_generation: 3,
+            authority: Some(dispatch::AuthorityScope {
+                kind: dispatch::AuthorityKind::Cluster as i32,
+                id: vec![0x0c; 16],
+            }),
+        });
+        r.principal_state_generation = PSG;
+        let mut body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        body["source"]["dest_id"] = dest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into();
+        r.body = body.to_string().into_bytes();
+        let deadline = deadline_of(r.deadline_unix_ms, clock(NOW, 0)).unwrap();
+        (admit_input(&r).unwrap(), deadline)
+    }
+
+    fn read(profile_a: Vec<u8>, dest: [u8; 16], reader: &Reader) -> PackageRead {
+        let m = store(profile_a, profile(true));
+        let fx = fixture(None, true);
+        let fx = &fx;
+        let local = crate::scc_metadata::tests::grant_local();
+        let deps = Deps {
+            store: &m,
+            stand_ins: &fx,
+            providers: None,
+            local: &local,
+            admission: Some(local.admission),
+            development: true,
+        };
+        let (input, deadline) = input(dest);
+        run(package::read(&deps, reader, &input, deadline))
+    }
+
+    #[test]
+    fn t52_allow_the_own_loopback_reads_the_header_and_the_manifest_only() {
+        let reader = Reader::default();
+        let got = read(profile(true), DEST, &reader);
+        assert_eq!(
+            got,
+            PackageRead::Read {
+                header: key("export").into_bytes(),
+                manifest: key("manifest").into_bytes(),
+            }
+        );
+        assert_eq!(
+            reader.asked.lock().unwrap().as_slice(),
+            &[
+                (key("export"), MAX_HEADER_BYTES),
+                (key("manifest"), MAX_MANIFEST_BYTES)
+            ]
+        );
+    }
+
+    #[test]
+    fn t52_deny_a_cross_cluster_or_foreign_source_is_concealed_before_any_read() {
+        for (name, profile_a, dest) in [
+            ("a remote nv-stx cluster Destination", profile(false), DEST),
+            ("another namespace's Destination", profile(true), DEST_B),
+        ] {
+            let reader = Reader::default();
+            assert_eq!(
+                read(profile_a, dest, &reader),
+                PackageRead::Concealed,
+                "{name}"
+            );
+            assert!(
+                reader.asked.lock().unwrap().is_empty(),
+                "{name}: the reader was called"
+            );
+        }
+    }
+}

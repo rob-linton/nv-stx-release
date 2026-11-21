@@ -14,9 +14,14 @@
 //! | I5 | the operator's bucket mapping covers every package bucket, once, onto existing destination buckets | `MGT_FIELD_INVALID` (`bucket_mapping`) |
 //!
 //! Not here, by design:
-//! - I4's source half (the export route was granted on the source) is carried by I2: storage signs an export manifest
-//!   only for an export it ran under `mgmt:namespaces.backups.export`, under its own leaf and domain tag (nv-stx5
-//!   ruling, 21 Nov 2026), so a verified manifest is that grant's evidence.
+//! - I4's source half (the export route was granted on the source) is not established here. The anchor is
+//!   operator-supplied (I2), so a verified manifest proves the package's integrity under the operator's chosen key, not
+//!   a source export grant (nv-stx7's SEAM-14 ruling on M3, 21 Nov 2026, option (c); co-signed by nv-stx5). Header
+//!   facts count only through the signed manifest's `header_sha256` binding, and even then as data under that key,
+//!   never as authority; they are read only by I1 and I3. I4's destination half (the caller holds the import action on
+//!   the destination namespace) is enforced by the owner check before any read. Until a pinned source anchor lands (the
+//!   dated follow-up, option (b)), the destination kernel admits a package only from its own namespace's
+//!   development-loopback Destination.
 //! - I6 (every object through IO `PublishImport` with PUT's final gates) is the publication path, per object, after
 //!   admission (SEAM-05 §3.4 L175-186; nv-stx's ruling: the ordinary PUT publication with new IDs and generations).
 //! - I7 (destination quota, SEAM-21 `ADM_*`) is a reservation, an effect: the kernel makes it after [`admit`] passes
