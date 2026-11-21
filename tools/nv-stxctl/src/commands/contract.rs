@@ -267,7 +267,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
     ),
-    allow(Registry),
     allow(
         Registry,
         "namespaces.backups.create",
