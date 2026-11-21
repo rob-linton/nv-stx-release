@@ -238,8 +238,8 @@ use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{
-    BucketId, ConsoleBindingId, InstallationId, NamespaceId, NodeId, OperationId, PackageUploadId,
-    PrincipalId, RoleBindingId, TenantId,
+    BindingId, BucketId, ConsoleBindingId, InstallationId, NamespaceId, NodeId, OperationId,
+    PackageUploadId, PrincipalId, RoleBindingId, TenantId,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -313,6 +313,12 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      namespace security-profile set --namespace <namespace_id> --file <profile.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 4096; key generated when absent)\n          \
      namespace role-bindings grant --namespace <namespace_id> --principal <principal_id> --role namespace.admin|namespace.key-admin [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
      namespace role-bindings revoke --namespace <namespace_id> <role_binding_id> [--idempotency-key <key>]   (--authority cluster; key generated when absent)\n          \
+     bucket plugin-bindings create --namespace <namespace_id> --bucket-id <bucket_id> --file <binding.json> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 8192; no If-Match: a create has no revision; key generated when absent)\n          \
+     bucket plugin-bindings show --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id>   (--authority cluster; the binding's desired and effective state at its generation)\n          \
+     bucket plugin-bindings enable --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> [--idempotency-key <key>]   (--authority cluster; no body; key generated when absent)\n          \
+     bucket plugin-bindings disable --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> [--teardown drain|cancel] [--idempotency-key <key>]   (--authority cluster; body {\"teardown\":…}, drain by default; key generated when absent)\n          \
+     bucket plugin-bindings config show --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id>   (--authority cluster; values, revision and schema_digest)\n          \
+     bucket plugin-bindings config set --namespace <namespace_id> --bucket-id <bucket_id> <plugin_binding_id> --file <config.json> --if-match <revision> [--idempotency-key <key>]   (--authority cluster; the file's exact bytes, at most 32768; <revision> is config show's revision, sent as \"r<revision>\"; key generated when absent)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -490,6 +496,30 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "namespace role-bindings revoke",
         "namespaces.role_bindings.revoke",
+    ),
+    (
+        "bucket plugin-bindings create",
+        "namespaces.buckets.plugin_bindings.create",
+    ),
+    (
+        "bucket plugin-bindings show",
+        "namespaces.buckets.plugin_bindings.get",
+    ),
+    (
+        "bucket plugin-bindings enable",
+        "namespaces.buckets.plugin_bindings.enable",
+    ),
+    (
+        "bucket plugin-bindings disable",
+        "namespaces.buckets.plugin_bindings.disable",
+    ),
+    (
+        "bucket plugin-bindings config show",
+        "namespaces.buckets.plugin_bindings.config.get",
+    ),
+    (
+        "bucket plugin-bindings config set",
+        "namespaces.buckets.plugin_bindings.config.update",
     ),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -847,6 +877,89 @@ pub(crate) enum Command {
         namespace: String,
         /// The canonical `rb_…` text.
         binding: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings create --namespace <ns_…> --bucket-id <bk_…> --file <binding.json>
+    /// [--idempotency-key <key>]` (S2.19 slice 15): `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings`
+    /// of the file's exact bytes (a `PluginBindingCreate`), keyed and with no `If-Match` (the row's revision rule is
+    /// `create`: the agent answers a sent tag 412), at cluster authority only (CP-023, then CP-019, judge the body).
+    PluginBindingCreate {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The `PluginBindingCreate` document, sent as it is.
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings show --namespace <ns_…> --bucket-id <bk_…> <bd_…>` (S2.19 slice 15): `GET
+    /// …/plugin-bindings/{plugin_binding_id}`, the binding's desired and effective state (ETag `"r<generation>"`), at
+    /// cluster authority only.
+    PluginBindingShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+    },
+    /// `bucket plugin-bindings enable --namespace <ns_…> --bucket-id <bk_…> <bd_…> [--idempotency-key <key>]` (S2.19
+    /// slice 15): `POST …/plugin-bindings/{plugin_binding_id}/enable` with no body and no `If-Match`, keyed, at cluster
+    /// authority only.
+    PluginBindingEnable {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings disable --namespace <ns_…> --bucket-id <bk_…> <bd_…> [--teardown drain|cancel]
+    /// [--idempotency-key <key>]` (S2.19 slice 15): `POST …/plugin-bindings/{plugin_binding_id}/disable` with the
+    /// `PluginBindingDisable` body `{"teardown": <word>}` (drain when absent), no `If-Match`, keyed, at cluster authority
+    /// only.
+    PluginBindingDisable {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// `drain` or `cancel`, the schema's two words.
+        teardown: &'static str,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `bucket plugin-bindings config show --namespace <ns_…> --bucket-id <bk_…> <bd_…>` (S2.19 slice 15): `GET
+    /// …/plugin-bindings/{plugin_binding_id}/config`, the binding's values, revision and schema digest, at cluster
+    /// authority only.
+    PluginBindingConfigShow {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+    },
+    /// `bucket plugin-bindings config set --namespace <ns_…> --bucket-id <bk_…> <bd_…> --file <config.json> --if-match
+    /// <revision> [--idempotency-key <key>]` (S2.19 slice 15): `PATCH …/plugin-bindings/{plugin_binding_id}/config` of
+    /// the file's exact bytes (a `PluginBindingConfigPatch`) under `If-Match: "r<revision>"`, keyed, at cluster
+    /// authority only.
+    PluginBindingConfigSet {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// The canonical `bk_…` text.
+        bucket_id: String,
+        /// The canonical `bd_…` text.
+        binding: String,
+        /// The patch document, sent as it is.
+        file: PathBuf,
+        /// The config's revision the caller read (`config show`'s `revision`), sent as its ETag `"r<revision>"`.
+        if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
@@ -2065,6 +2178,20 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             namespace, bucket_id, tenant,
         )),
         Command::Inventory(i) => Some(i.target()),
+        // S2.19 slice 15: each ID checked at parse, so the path is the row's template filled with canonical texts
+        Command::PluginBindingShow {
+            namespace,
+            bucket_id,
+            binding,
+        } => Some(plugin_binding_path(namespace, bucket_id, binding)),
+        Command::PluginBindingConfigShow {
+            namespace,
+            bucket_id,
+            binding,
+        } => Some(format!(
+            "{}/config",
+            plugin_binding_path(namespace, bucket_id, binding)
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -2092,6 +2219,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NsSecurityProfileSet { .. }
         | Command::NsRoleBindingGrant { .. }
         | Command::NsRoleBindingRevoke { .. }
+        | Command::PluginBindingCreate { .. }
+        | Command::PluginBindingEnable { .. }
+        | Command::PluginBindingDisable { .. }
+        | Command::PluginBindingConfigSet { .. }
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
@@ -2444,6 +2575,36 @@ fn ns_arg(verb: &str, v: Option<&str>) -> Result<String, String> {
         .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))
 }
 
+/// A `bucket plugin-bindings` verb's `--namespace` and `--bucket-id` (S2.19 slice 15): both required, each the
+/// canonical SEAM-02 text only (each goes into the request target as it is, never percent-encoded).
+fn pb_scope(
+    verb: &str,
+    namespace: Option<&str>,
+    bucket_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let (Some(n), Some(b)) = (namespace, bucket_id) else {
+        return Err(format!(
+            "bucket plugin-bindings {verb} needs --namespace <namespace_id> and --bucket-id <bucket_id>"
+        ));
+    };
+    NamespaceId::parse_text(n)
+        .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+    BucketId::parse_text(b).map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+    Ok((n.to_owned(), b.to_owned()))
+}
+
+/// A plugin binding ID argument (S2.19 slice 15): the canonical SEAM-02 `bd_…` text only ([`BindingId`]).
+fn plugin_binding_id(s: &str) -> Result<String, String> {
+    BindingId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a plugin binding ID (bd_…)"))
+}
+
+/// The `namespaces.buckets.plugin_bindings.get` path of checked IDs (S2.19 slice 15); the other binding rows extend it.
+fn plugin_binding_path(namespace: &str, bucket_id: &str, binding: &str) -> String {
+    format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings/{binding}")
+}
+
 /// The built-in namespace roles `namespace role-bindings grant` may name (SEAM-14 §3.9; CP-023's create body).
 pub(crate) const NS_ROLES: [&str; 2] = ["namespace.admin", "namespace.key-admin"];
 
@@ -2714,9 +2875,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if !set_state && desired.is_some() {
         return Err("--desired belongs to `plugins installations set-state` only".to_owned());
     }
-    if teardown.is_some() && !matches!(words.as_slice(), ["plugins", "installations", "remove", _])
+    // S2.19 slice 15: `bucket plugin-bindings disable` takes --teardown too (the PluginBindingDisable body's word)
+    let pb_disable = matches!(
+        words.as_slice(),
+        ["bucket", "plugin-bindings", "disable", _]
+    );
+    if teardown.is_some()
+        && !pb_disable
+        && !matches!(words.as_slice(), ["plugins", "installations", "remove", _])
     {
-        return Err("--teardown belongs to `plugins installations remove` only".to_owned());
+        return Err(
+            "--teardown belongs to `plugins installations remove` and `bucket plugin-bindings disable` only"
+                .to_owned(),
+        );
     }
     if (reason, revoke_mode) != (None, None)
         && !matches!(words.as_slice(), ["plugins", "installations", "revoke", _])
@@ -2737,6 +2908,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--principal and --role belong to `namespace role-bindings grant` only".to_owned(),
         );
     }
+    // S2.19 slice 15: the plugin binding writes; create and config set take --file, config set --if-match
+    let pb_create = matches!(words.as_slice(), ["bucket", "plugin-bindings", "create"]);
+    let pb_config_set = matches!(
+        words.as_slice(),
+        ["bucket", "plugin-bindings", "config", "set", _]
+    );
+    let pb_keyed = pb_create
+        || pb_config_set
+        || pb_disable
+        || matches!(words.as_slice(), ["bucket", "plugin-bindings", "enable", _]);
     let registering = matches!(words.as_slice(), ["console", "register"]);
     if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
         return Err(
@@ -2791,22 +2972,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     _
                 ]
         )
-        || ns_keyed;
+        || ns_keyed
+        || pb_keyed;
     // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
     let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
         && !calling
-        && ((file.is_some() && !validate && !ns_profile_set)
-            || (if_match.is_some() && !set_state && !ns_profile_set)
+        && ((file.is_some() && !validate && !ns_profile_set && !pb_create && !pb_config_set)
+            || (if_match.is_some() && !set_state && !ns_profile_set && !pb_config_set)
             || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
-             installations set-state` and `namespace security-profile set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate` and `namespace security-profile set`, and --idempotency-key to `trust update`, `system \
+             installations set-state`, `namespace security-profile set` and `bucket plugin-bindings config set` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set` and `bucket plugin-bindings create|config set`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
-             `plugins staged delete`, `plugins installations set-state|remove|revoke` and `namespace security-profile set|role-bindings grant|role-bindings revoke`"
+             `plugins staged delete`, `plugins installations set-state|remove|revoke`, `namespace security-profile set|role-bindings grant|role-bindings revoke` and `bucket plugin-bindings create|enable|disable|config set`"
                 .to_owned(),
         );
     }
@@ -3266,6 +3448,76 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .map_err(|_| format!("{id} is not a role binding ID (rb_…)"))?,
             key: valid_key(key)?,
         },
+        // S2.19 slice 15: a bucket's plugin bindings (cluster authority only, profile.rs)
+        (["bucket", "plugin-bindings", "create"], None) => {
+            let Some(file) = file else {
+                return Err("bucket plugin-bindings create needs --file <binding.json>".to_owned());
+            };
+            let (namespace, bucket_id) = pb_scope("create", namespace, bucket_id)?;
+            Command::PluginBindingCreate {
+                namespace,
+                bucket_id,
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
+            }
+        }
+        (
+            [
+                "bucket",
+                "plugin-bindings",
+                verb @ ("show" | "enable" | "disable"),
+                id,
+            ],
+            None,
+        ) => {
+            let (namespace, bucket_id) = pb_scope(verb, namespace, bucket_id)?;
+            let binding = plugin_binding_id(id)?;
+            match *verb {
+                "show" => Command::PluginBindingShow {
+                    namespace,
+                    bucket_id,
+                    binding,
+                },
+                "enable" => Command::PluginBindingEnable {
+                    namespace,
+                    bucket_id,
+                    binding,
+                    key: valid_key(key)?,
+                },
+                _ => Command::PluginBindingDisable {
+                    namespace,
+                    bucket_id,
+                    binding,
+                    teardown: teardown_word("--teardown", teardown)?,
+                    key: valid_key(key)?,
+                },
+            }
+        }
+        (["bucket", "plugin-bindings", "config", "show", id], None) => {
+            let (namespace, bucket_id) = pb_scope("config show", namespace, bucket_id)?;
+            Command::PluginBindingConfigShow {
+                namespace,
+                bucket_id,
+                binding: plugin_binding_id(id)?,
+            }
+        }
+        (["bucket", "plugin-bindings", "config", "set", id], None) => {
+            let (Some(file), Some(g)) = (file, if_match) else {
+                return Err(
+                    "bucket plugin-bindings config set needs --file <config.json> and --if-match <revision>"
+                        .to_owned(),
+                );
+            };
+            let (namespace, bucket_id) = pb_scope("config set", namespace, bucket_id)?;
+            Command::PluginBindingConfigSet {
+                namespace,
+                bucket_id,
+                binding: plugin_binding_id(id)?,
+                file: PathBuf::from(file),
+                if_match: revision_arg(g)?,
+                key: valid_key(key)?,
+            }
+        }
         (["plugins", "install", artifact], None) => {
             let artifact = nv_stx_types::ArtifactDigest::from_str(artifact)
                 .map_err(|_| {
@@ -3522,7 +3774,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             | Command::NsRoleBindingGrant { .. }
             | Command::NsRoleBindingRevoke { .. }
     );
-    if (tenant.is_some() || (namespace.is_some() && !racks_verb))
+    // S2.19 slice 15: the plugin binding verbs take --namespace and --bucket-id (the tenant is the caller's own)
+    let pb_verb = matches!(
+        command,
+        Command::PluginBindingCreate { .. }
+            | Command::PluginBindingShow { .. }
+            | Command::PluginBindingEnable { .. }
+            | Command::PluginBindingDisable { .. }
+            | Command::PluginBindingConfigShow { .. }
+            | Command::PluginBindingConfigSet { .. }
+    );
+    if (tenant.is_some() || (namespace.is_some() && !racks_verb && !pb_verb))
         && !matches!(
             command,
             Command::Search(_)
@@ -3533,8 +3795,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and the `tenant`, \
-             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics` and the \
-             `namespace` verbs, whose tenant is the caller's own)"
+             `namespace`, `bucket` and `user` show and list verbs only (--namespace also to `racks snapshot`, `racks watch`, `metrics`, the \
+             `namespace` verbs and the `bucket plugin-bindings` verbs, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
@@ -3561,6 +3823,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         );
     }
     if bucket_id.is_some()
+        && !pb_verb
         && !matches!(
             command,
             Command::IndexList { .. }
@@ -3569,7 +3832,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         )
     {
         return Err(
-            "--bucket-id belongs to `index list`, `bucket versions` and `bucket show` only"
+            "--bucket-id belongs to `index list`, `bucket versions`, `bucket show` and the `bucket plugin-bindings` \
+             verbs only"
                 .to_owned(),
         );
     }
@@ -5040,17 +5304,33 @@ pub(crate) fn run_paced(
         | Command::InstallationRevoke { key, .. }
         | Command::NsSecurityProfileSet { key, .. }
         | Command::NsRoleBindingGrant { key, .. }
-        | Command::NsRoleBindingRevoke { key, .. } => {
-            // S2.19 slice 11: the profile file's exact bytes, read (and held to the row's bound) before anything is sent
+        | Command::NsRoleBindingRevoke { key, .. }
+        | Command::PluginBindingCreate { key, .. }
+        | Command::PluginBindingEnable { key, .. }
+        | Command::PluginBindingDisable { key, .. }
+        | Command::PluginBindingConfigSet { key, .. } => {
+            // S2.19 slice 11: the profile file's exact bytes, read (and held to the row's bound) before anything is sent;
+            // S2.19 slice 15: so are a binding create's and a binding config patch's
             let file_body = match &command {
-                Command::NsSecurityProfileSet { file, .. } => match read_profile(file) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        let _ = writeln!(err, "nv-stxctl: {e}");
-                        return EXIT_USAGE;
-                    }
-                },
+                Command::NsSecurityProfileSet { file, .. } => Some(read_profile(file)),
+                Command::PluginBindingCreate { file, .. } => Some(read_bounded(
+                    file,
+                    PB_CREATE_MAX_BYTES,
+                    "plugin binding create",
+                )),
+                Command::PluginBindingConfigSet { file, .. } => Some(read_bounded(
+                    file,
+                    PB_CONFIG_MAX_BYTES,
+                    "plugin binding config",
+                )),
                 _ => None,
+            };
+            let file_body = match file_body.transpose() {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
             };
             let key = match key.clone().map_or_else(idem::generate, Ok) {
                 Ok(k) => k,
@@ -5437,15 +5717,35 @@ pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// holds the two equal).
 pub(crate) const NS_PROFILE_MAX_BYTES: usize = 4096;
 
+/// The largest `PluginBindingCreate` document the binding create route takes (its registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds the two equal).
+pub(crate) const PB_CREATE_MAX_BYTES: usize = 8192;
+
+/// The largest `PluginBindingConfigPatch` document the binding config route takes (its registry row's
+/// `BodyKind::Json { max_bytes }`; a test holds the two equal).
+pub(crate) const PB_CONFIG_MAX_BYTES: usize = 32768;
+
 /// `namespace security-profile set`'s file (S2.19 slice 11): its exact bytes, refused when unreadable or over
 /// [`NS_PROFILE_MAX_BYTES`] (the node would answer 413) so that nothing is sent.
 fn read_profile(file: &Path) -> Result<Vec<u8>, String> {
-    let b = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    if b.len() > NS_PROFILE_MAX_BYTES {
+    read_bounded(file, NS_PROFILE_MAX_BYTES, "security profile")
+}
+
+/// A file body's exact bytes (S2.19 slices 11 and 15), refused when unreadable or over `max` bytes, the `route`'s
+/// registry bound (the node would answer 413), so that nothing is sent. At most `max + 1` bytes are read.
+fn read_bounded(file: &Path, max: usize, route: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let cannot = |e: io::Error| format!("cannot read {}: {e}", file.display());
+    let mut b = Vec::new();
+    std::fs::File::open(file)
+        .map_err(cannot)?
+        .take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut b)
+        .map_err(cannot)?;
+    if b.len() > max {
         return Err(format!(
-            "{} is {} bytes; the security profile route takes at most {NS_PROFILE_MAX_BYTES}",
-            file.display(),
-            b.len()
+            "{} is over {max} bytes; the {route} route takes at most {max}",
+            file.display()
         ));
     }
     Ok(b)
@@ -5576,6 +5876,85 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
             None,
             Some(serde_json::to_vec(&serde_json::json!({"role_binding_id": binding})).ok()?),
             format!("namespace role-bindings revoke --namespace {namespace} {binding}"),
+        ),
+        // S2.19 slice 15: the IDs were checked at parse (canonical `ns_…`, `bk_…`, `bd_…`), the teardown is one of the
+        // schema's two words. Only the config PATCH carries an If-Match (its row is `if_match_required`); the create's
+        // row is `create`, whose agent answers any tag 412 (`cluster_dispatch.rs` `outer_request_acting`)
+        Command::PluginBindingCreate {
+            namespace,
+            bucket_id,
+            file,
+            ..
+        } => (
+            Method::Post,
+            format!("/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"),
+            None,
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "bucket plugin-bindings create --namespace {namespace} --bucket-id {bucket_id} --file {}",
+                file.display()
+            ),
+        ),
+        Command::PluginBindingEnable {
+            namespace,
+            bucket_id,
+            binding,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/enable",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            None,
+            // the row's body is `none`
+            None,
+            format!(
+                "bucket plugin-bindings enable --namespace {namespace} --bucket-id {bucket_id} {binding}"
+            ),
+        ),
+        Command::PluginBindingDisable {
+            namespace,
+            bucket_id,
+            binding,
+            teardown,
+            ..
+        } => (
+            Method::Post,
+            format!(
+                "{}/disable",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            None,
+            Some(serde_json::to_vec(&serde_json::json!({"teardown": teardown})).ok()?),
+            format!(
+                "bucket plugin-bindings disable --namespace {namespace} --bucket-id {bucket_id} {binding} --teardown {teardown}"
+            ),
+        ),
+        Command::PluginBindingConfigSet {
+            namespace,
+            bucket_id,
+            binding,
+            file,
+            if_match,
+            ..
+        } => (
+            Method::Patch,
+            format!(
+                "{}/config",
+                plugin_binding_path(namespace, bucket_id, binding)
+            ),
+            // SEAM-17 INV-MGT-11: the agent reads only the ETag form `"r<n>"` (`cluster_dispatch.rs` `revision_of`)
+            Some(
+                nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
+            ),
+            // the file's bytes, which the caller reads (read_bounded)
+            None,
+            format!(
+                "bucket plugin-bindings config set --namespace {namespace} --bucket-id {bucket_id} {binding} --file {} --if-match {if_match}",
+                file.display()
+            ),
         ),
         _ => return None,
     })

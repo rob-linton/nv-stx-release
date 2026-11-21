@@ -398,54 +398,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "namespaces.buckets.plugin_bindings.create",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding create, #2394, \
-         landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.enable",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding enable, \
-         #2685, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.disable",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding disable, \
-         #2685, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.config.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
-         read, #2711, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.config.update",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding config \
-         PATCH, #2711, landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.plugin_bindings.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding read, \
-         ADMIN §5 L167, landed after #2685)",
-    ),
-    allow(
-        Registry,
         "tenants.plugin_installations.create",
         ApiCallOnly,
         Some("a later slice"),
