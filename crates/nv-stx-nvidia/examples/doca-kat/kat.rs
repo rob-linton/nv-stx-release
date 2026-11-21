@@ -6,8 +6,16 @@
 //!   reference). The shim's matrix id 1 (`EC_MATRIX_CAUCHY_GF256`) is the same construction, P[i][j] = 1 / ((k + i)
 //!   XOR j) over GF(2^8)/0x11D (`native/nvidia-shim/src/codec_ec.cpp`), and each case's coefficient rows are checked
 //!   against it before the case is used; any other case (`non-mds-*`, the QR annex) is listed as skipped, never run.
-//!   Encode must reproduce `parity` byte for byte; recover rebuilds the first min(k, m) data fragments from the
-//!   others plus parity.
+//!   Encode must reproduce `parity` byte for byte. Recover runs independently of encode (row 50s09-r3): the fixture's
+//!   own parity is written into the parity blocks, and each erasure pattern of [`recover_patterns`] (with m >= 2: two
+//!   patterns of min(k, m) erased data blocks, and one single erasure that leaves the later parity blocks unused) is
+//!   rebuilt from the k blocks left.
+//! - Every destination (EC parity, rebuilt blocks, decompressed output, padding included) is poisoned before submit
+//!   ([`poison`]: every byte differs from its known answer), so a byte the device never wrote can never compare
+//!   equal (row 50s09-r2: a zero-filled destination "matched" an all-zero vector with 2 bytes never delivered).
+//!   Each outcome is classed ([`Outcome::class`]): `equal` (Completion::Ok, `bytes_out` the expected length, and every
+//!   destination byte equal), `wrong` (the device reported success, but a byte differs or was never written, or the
+//!   length is wrong), `refused`, or `no_data`.
 //! - LZ4: every `vector` of `schemas/records/fixtures/ext/cp-010/lz4-records.v1.txt` (block, frame-plain,
 //!   frame-checked; liblz4 1.10.0 `reference` and CP-010 `software`), plus one negative: each frame vector with its
 //!   end mark cut short. One `Codec::Lz4` task each; the outcome is recorded per vector (SEAM-10 OD-FFI-15: which forms
@@ -403,29 +411,111 @@ pub(crate) fn deflate_vectors(text: &str) -> Result<Vec<Lz4Vector>, String> {
     Ok(out)
 }
 
+/// [`Outcome::class`]: Completion::Ok, `bytes_out` equal to the expected length, and every byte of the poisoned
+/// destination equal to the known answer.
+pub(crate) const EQUAL: &str = "equal";
+/// The device reported success (Completion::Ok), but a destination byte differs from the known answer (or was never
+/// written: it still holds its poison), or `bytes_out` is not the expected length.
+pub(crate) const WRONG: &str = "wrong";
+/// Refused at submit, or a failed completion.
+pub(crate) const REFUSED: &str = "refused";
+/// No completion within the poll bound, or never run.
+pub(crate) const NO_DATA: &str = "no_data";
+
 /// One KAT outcome line (`kind` ec-encode, ec-recover, lz4 or deflate).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub(crate) struct Outcome {
     pub(crate) kind: &'static str,
     pub(crate) case: String,
     /// The task completed `Ok` with the expected `bytes_out` (QUIESCED).
     pub(crate) accepted: bool,
-    /// The output equals the known answer (only meaningful when accepted).
+    /// Accepted, and every byte of the poisoned destination equals the known answer (class `equal`).
     pub(crate) matches: bool,
+    /// [`EQUAL`], [`WRONG`], [`REFUSED`] or [`NO_DATA`].
+    pub(crate) class: &'static str,
+    /// Every destination byte was poisoned ([`poison`]) before submit: only then does `matches` prove delivery.
+    pub(crate) poisoned: bool,
+    /// The `bytes_out` of an `Ok` completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bytes_out: Option<u64>,
+    /// After an `Ok` completion: destination bytes that differ from the known answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) differing: Option<u64>,
+    /// After an `Ok` completion: destination bytes that still hold their poison (never written by the device).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) untouched: Option<u64>,
+    /// After an `Ok` completion: SHA-256 of the whole destination (padding included), for an off-card oracle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) got_sha256: Option<String>,
+    /// `ec-recover`: the erased (rebuilt) data block indexes, comma-separated, in the order of `got_hex`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) erased: Option<String>,
     /// The shim status of a refused or failed task, in its Debug spelling.
     pub(crate) status: Option<String>,
     /// For a failed completion: whether the memory was quiesced (false = quarantined).
     pub(crate) quiesced: Option<bool>,
     /// No completion for this task within the poll bound: NO DATA, never a refusal or a pass.
     pub(crate) no_data: bool,
-    /// EC encode accepted with a wrong parity: the device's parity fragments as hex, padding included (`:` between
-    /// fragments, each cut to [`GOT_HEX_CAP`] bytes), so the record shows which matrix layout the device applied (SEAM-10 S25).
+    /// Every EC task that completed `Ok` (row 50s09-r3; before, only a mismatching encode): the device's output blocks
+    /// as hex, padding included (`:` between blocks, each cut to [`GOT_HEX_CAP`] bytes): the parity of an encode (so
+    /// the record shows which matrix layout the device applied, SEAM-10 S25), the rebuilt data blocks of a recover, in
+    /// [`Outcome::erased`] order. An off-card oracle judges these bytes, never `matches` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) got_hex: Option<String>,
 }
 
 /// The most bytes of each parity fragment [`Outcome::got_hex`] carries (the CP-012 cases are at most a page).
 pub(crate) const GOT_HEX_CAP: usize = 4096;
+
+/// The poison of a destination that must receive `expected`: `b ^ 0xFF`, so every byte differs from its known answer
+/// and a byte the device never wrote can never read back as the answer, whatever the plaintext (all-zero included).
+pub(crate) fn poison(expected: &[u8]) -> Vec<u8> {
+    expected.iter().map(|b| b ^ 0xFF).collect()
+}
+
+/// The lower-case hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What a destination holds after an `Ok` completion, judged against its known answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    /// Same length as the known answer and every byte equal.
+    pub(crate) equal: bool,
+    /// Bytes that differ from the known answer (a length difference counts in full).
+    pub(crate) differing: u64,
+    /// Bytes that still hold their [`poison`]: never written by the device.
+    pub(crate) untouched: u64,
+    pub(crate) sha256: String,
+    /// The EC blocks as hex ([`Outcome::got_hex`]); none for decompress.
+    pub(crate) hex: Option<String>,
+}
+
+/// Judges `got`, read back from a destination poisoned with [`poison`] of `expected`.
+pub(crate) fn judge(expected: &[u8], got: &[u8]) -> Delivered {
+    let pairs = || expected.iter().zip(got);
+    let differing = pairs().filter(|(e, g)| e != g).count() + expected.len().abs_diff(got.len());
+    Delivered {
+        equal: differing == 0,
+        differing: differing as u64,
+        untouched: pairs().filter(|(e, g)| **g == **e ^ 0xFF).count() as u64,
+        sha256: sha256_hex(got),
+        hex: None,
+    }
+}
+
+/// `known` zero-padded to `bs` bytes: what an EC block must hold (GF(2^8) Reed-Solomon is byte-wise, so the parity
+/// and the rebuilt data of zero padding are zero).
+fn padded(known: &[u8], bs: usize) -> Vec<u8> {
+    let mut b = known.to_vec();
+    b.resize(bs, 0);
+    b
+}
 
 fn buf(len: usize) -> Result<Arc<dyn RegistrableMemory>, String> {
     OwnedBuffer::new(len.max(1))
@@ -475,44 +565,54 @@ fn wait(
     Ok(None)
 }
 
-fn outcome(
+/// The outcome of one task whose destination was poisoned before submit. `read` runs on any `Ok` completion and reads
+/// the destination back: `equal` needs Completion::Ok, `bytes_out == expect` and every byte equal; any other `Ok` is
+/// `wrong` (the device reported success with wrong, undelivered or short output).
+pub(crate) fn outcome(
     kind: &'static str,
     case: &str,
     c: Option<Completion>,
     expect: u64,
-    check: impl FnOnce() -> Result<bool, String>,
+    read: impl FnOnce() -> Result<Delivered, String>,
 ) -> Result<Outcome, String> {
-    let o = |accepted, matches, status, quiesced| Outcome {
+    let base = Outcome {
         kind,
         case: case.to_owned(),
-        accepted,
-        matches,
-        status,
-        quiesced,
-        no_data: false,
-        got_hex: None,
+        poisoned: true,
+        ..Outcome::default()
     };
     Ok(match c {
-        Some(Completion::Ok { bytes_out, .. }) if bytes_out == expect => {
-            o(true, check()?, None, None)
+        Some(Completion::Ok { bytes_out, .. }) => {
+            let d = read()?;
+            let accepted = bytes_out == expect;
+            let equal = accepted && d.equal;
+            Outcome {
+                accepted,
+                matches: equal,
+                class: if equal { EQUAL } else { WRONG },
+                status: (!accepted).then(|| format!("bytes_out {bytes_out} != {expect}")),
+                quiesced: (!accepted).then_some(true),
+                bytes_out: Some(bytes_out),
+                differing: Some(d.differing),
+                untouched: Some(d.untouched),
+                got_sha256: Some(d.sha256),
+                got_hex: d.hex,
+                ..base
+            }
         }
-        Some(Completion::Ok { bytes_out, .. }) => o(
-            false,
-            false,
-            Some(format!("bytes_out {bytes_out} != {expect}")),
-            Some(true),
-        ),
         Some(Completion::Failed {
             status, quiesced, ..
-        }) => o(false, false, Some(format!("{status:?}")), Some(quiesced)),
+        }) => Outcome {
+            class: REFUSED,
+            status: Some(format!("{status:?}")),
+            quiesced: Some(quiesced),
+            ..base
+        },
         None => Outcome {
+            class: NO_DATA,
             no_data: true,
-            ..o(
-                false,
-                false,
-                Some("no completion in the poll bound (NO DATA; stays pinned)".to_owned()),
-                None,
-            )
+            status: Some("no completion in the poll bound (NO DATA; stays pinned)".to_owned()),
+            ..base
         },
     })
 }
@@ -525,32 +625,75 @@ fn refused(kind: &'static str, case: &str, x: NativeError) -> Outcome {
     Outcome {
         kind,
         case: case.to_owned(),
-        accepted: false,
-        matches: false,
+        class: REFUSED,
+        poisoned: true,
         status: Some(status),
-        quiesced: None,
-        no_data: false,
-        got_hex: None,
+        ..Outcome::default()
     }
 }
 
-/// A vector that never ran because its fresh context could not be made: NO DATA, never a refusal or a pass.
+/// A vector that never ran (its child process could not be made or printed no outcome): NO DATA, never a refusal or
+/// a pass.
 pub(crate) fn unrun(kind: &'static str, case: &str, why: &str) -> Outcome {
     Outcome {
         kind,
         case: case.to_owned(),
-        accepted: false,
-        matches: false,
+        class: NO_DATA,
         status: Some(format!("not run: {why}")),
-        quiesced: None,
         no_data: true,
-        got_hex: None,
+        ..Outcome::default()
     }
+}
+
+/// The erasure patterns each EC case is recovered under: sets of erased data block indexes, ascending, none twice.
+/// The DOCA backend rebuilds j erased data blocks from parity blocks 0..j exactly (`doca_ec_plan.cpp`
+/// `recover_plan`), so a pattern names data blocks only: min(k, m) leading blocks, min(k, m) trailing blocks and,
+/// with m >= 2, the single middle block (parity 1..m then unused). Row 50s09-r2 recovered only at m = 1.
+pub(crate) fn recover_patterns(k: usize, m: usize) -> Vec<Vec<usize>> {
+    let er = k.min(m);
+    let mut cand = vec![(0..er).collect::<Vec<_>>(), (k - er..k).collect()];
+    if m >= 2 {
+        cand.push(vec![k / 2]);
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for p in cand {
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Reads `n` consecutive `bs`-byte blocks from `first` and judges them against `want` (each padded to `bs`); the
+/// hex of each block (cut to [`GOT_HEX_CAP`]) goes to [`Delivered::hex`].
+fn read_blocks(
+    r: &mut Region,
+    first: usize,
+    bs: usize,
+    want: &[&[u8]],
+) -> Result<Delivered, String> {
+    let mut got = vec![0u8; bs * want.len()];
+    r.read((first * bs) as u64, &mut got).map_err(e("read"))?;
+    let expected: Vec<u8> = want.iter().flat_map(|w| padded(w, bs)).collect();
+    let mut d = judge(&expected, &got);
+    d.hex = Some(
+        got.chunks(bs)
+            .map(|b| {
+                b[..bs.min(GOT_HEX_CAP)]
+                    .iter()
+                    .map(|x| format!("{x:02x}"))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
+    Ok(d)
 }
 
 /// EC encode and recover for every usable case. `granularity` is the engine's `block_size_multiple`: a fragment
 /// shorter than a multiple of it is zero-padded to one. GF(2^8) Reed-Solomon is byte-wise, so the padded parity is the
-/// known parity followed by zeros, and both halves are checked.
+/// known parity followed by zeros, and both halves are checked. Every output block is poisoned before submit, and
+/// every recover reads the fixture's parity, never the device's encode, so encode and recover are judged apart.
 pub(crate) fn run_ec(
     dev: &Arc<Device>,
     cases: &[EcCase],
@@ -566,15 +709,16 @@ pub(crate) fn run_ec(
         let (k, m) = (c.k as usize, c.m as usize);
         let len = c.data[0].len();
         let bs = len.div_ceil(g) * g;
-        // the known answer in the first `len` bytes, zeros in the padding
-        let known =
-            |got: &[u8], want: &[u8]| got[..len] == *want && got[len..].iter().all(|&b| b == 0);
-        let er = k.min(m); // data fragments 0..er are erased and rebuilt
-        // layout: data k, parity m, rebuilt er
-        let mut r = Region::register(dev, buf((k + m + er) * bs)?, Access::LOCAL_RW, OWNER)
+        let poisoned = |known: &[u8]| poison(&padded(known, bs));
+        // encode, layout: data k, parity m (poisoned)
+        let mut r = Region::register(dev, buf((k + m) * bs)?, Access::LOCAL_RW, OWNER)
             .map_err(e("region"))?;
         for (i, d) in c.data.iter().enumerate() {
             r.write((i * bs) as u64, d).map_err(e("write"))?;
+        }
+        for (i, p) in c.parity.iter().enumerate() {
+            r.write(((k + i) * bs) as u64, &poisoned(p))
+                .map_err(e("write"))?;
         }
         let at = |i: usize| r.range((i * bs) as u64, bs as u64);
         let data = (0..k)
@@ -585,9 +729,10 @@ pub(crate) fn run_ec(
             .map(at)
             .collect::<Result<Vec<_>, _>>()
             .map_err(e("range"))?;
+        let corr = 4 * n as u64;
         let sub = eng.submit(
             OWNER,
-            2 * n as u64,
+            corr,
             Op::EcEncode {
                 k: c.k,
                 m: c.m,
@@ -597,97 +742,114 @@ pub(crate) fn run_ec(
                 parity,
             },
         );
-        let mut enc = match sub {
+        res.push(match sub {
             Err(x) => refused("ec-encode", &c.name, x),
             Ok(_) => {
-                let done = wait(&mut eng, 2 * n as u64, rounds, late)?;
+                let done = wait(&mut eng, corr, rounds, late)?;
+                let want: Vec<&[u8]> = c.parity.iter().map(Vec::as_slice).collect();
                 outcome("ec-encode", &c.name, done, (m * bs) as u64, || {
-                    let mut got = vec![0u8; bs];
-                    for (i, p) in c.parity.iter().enumerate() {
-                        r.read(((k + i) * bs) as u64, &mut got).map_err(e("read"))?;
-                        if !known(&got, p) {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })?
-            }
-        };
-        if enc.accepted && !enc.matches {
-            // the device's parity, for an off-card oracle to test against candidate matrix layouts
-            let mut got = vec![0u8; bs];
-            let mut frags = Vec::with_capacity(m);
-            for i in 0..m {
-                r.read(((k + i) * bs) as u64, &mut got).map_err(e("read"))?;
-                frags.push(
-                    got[..bs.min(GOT_HEX_CAP)]
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                );
-            }
-            enc.got_hex = Some(frags.join(":"));
-        }
-        let encoded = enc.accepted && enc.matches;
-        res.push(enc);
-        if !encoded {
-            continue; // recover needs the known parity in place
-        }
-        // present: data er..k and parity 0..er (exactly k fragments); target: data 0..er
-        let present: u64 = (er..k).chain(k..k + er).fold(0, |b, i| b | (1 << i));
-        let target: u64 = (0..er).fold(0, |b, i| b | (1 << i));
-        let at = |i: usize| r.range((i * bs) as u64, bs as u64);
-        let available = (er..k)
-            .chain(k..k + er)
-            .map(at)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(e("range"))?;
-        let out = (k + m..k + m + er)
-            .map(at)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(e("range"))?;
-        let sub = eng.submit(
-            OWNER,
-            2 * n as u64 + 1,
-            Op::EcDecode {
-                k: c.k,
-                m: c.m,
-                block_size: bs as u32,
-                matrix: EC_MATRIX_CAUCHY_GF256,
-                present,
-                target,
-                available,
-                out,
-            },
-        );
-        res.push(match sub {
-            Err(x) => refused("ec-recover", &c.name, x),
-            Ok(_) => {
-                let done = wait(&mut eng, 2 * n as u64 + 1, rounds, late)?;
-                outcome("ec-recover", &c.name, done, (er * bs) as u64, || {
-                    let mut got = vec![0u8; bs];
-                    for (i, d) in c.data.iter().take(er).enumerate() {
-                        r.read(((k + m + i) * bs) as u64, &mut got)
-                            .map_err(e("read"))?;
-                        if !known(&got, d) {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
+                    read_blocks(&mut r, k, bs, &want)
                 })?
             }
         });
+        drop(r);
+        // recover, layout: data k (erased ones poisoned), parity m (the fixture's 0..j, the rest poisoned), out j
+        for (pi, erased) in recover_patterns(k, m).iter().enumerate() {
+            let j = erased.len();
+            let mut r = Region::register(dev, buf((k + m + j) * bs)?, Access::LOCAL_RW, OWNER)
+                .map_err(e("region"))?;
+            for (i, d) in c.data.iter().enumerate() {
+                let b = if erased.contains(&i) {
+                    poisoned(d)
+                } else {
+                    d.clone()
+                };
+                r.write((i * bs) as u64, &b).map_err(e("write"))?;
+            }
+            for (i, p) in c.parity.iter().enumerate() {
+                let b = if i < j { p.clone() } else { poisoned(p) };
+                r.write(((k + i) * bs) as u64, &b).map_err(e("write"))?;
+            }
+            for (t, &i) in erased.iter().enumerate() {
+                r.write(((k + m + t) * bs) as u64, &poisoned(&c.data[i]))
+                    .map_err(e("write"))?;
+            }
+            let kept: Vec<usize> = (0..k)
+                .filter(|i| !erased.contains(i))
+                .chain(k..k + j)
+                .collect();
+            let present: u64 = kept.iter().fold(0, |b, &i| b | (1 << i));
+            let target: u64 = erased.iter().fold(0, |b, &i| b | (1 << i));
+            let at = |i: usize| r.range((i * bs) as u64, bs as u64);
+            let available = kept
+                .iter()
+                .map(|&i| at(i))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(e("range"))?;
+            let out = (k + m..k + m + j)
+                .map(at)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(e("range"))?;
+            let corr = 4 * n as u64 + 1 + pi as u64;
+            let sub = eng.submit(
+                OWNER,
+                corr,
+                Op::EcDecode {
+                    k: c.k,
+                    m: c.m,
+                    block_size: bs as u32,
+                    matrix: EC_MATRIX_CAUCHY_GF256,
+                    present,
+                    target,
+                    available,
+                    out,
+                },
+            );
+            let mut o = match sub {
+                Err(x) => refused("ec-recover", &c.name, x),
+                Ok(_) => {
+                    let done = wait(&mut eng, corr, rounds, late)?;
+                    let want: Vec<&[u8]> = erased.iter().map(|&i| c.data[i].as_slice()).collect();
+                    outcome("ec-recover", &c.name, done, (j * bs) as u64, || {
+                        read_blocks(&mut r, k + m, bs, &want)
+                    })?
+                }
+            };
+            o.erased = Some(
+                erased
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            res.push(o);
+        }
     }
     Ok(res)
 }
 
-/// The run order of decompress vectors: every positive first, in file order, then the negatives, in file order,
-/// each of which `main` runs in a child process of its own (one context per process; a quarantined context is never
-/// destroyed). Row 50s09 (21 Nov 2026): on the card the first truncated
-/// negative completed `DeviceError`, the `Latch` fail-stop policy latched the whole context, and every later vector
-/// (65: 25 LZ4 frame and all 40 DEFLATE, those on a new engine) was refused `FailStopped` without running.
+/// The run order of decompress vectors: every positive first, in file order, then the negatives, in file order.
+/// Since row 50s09-r3 `main` runs every one of them in a child process of its own (one context per process; a
+/// quarantined context is never destroyed). Row 50s09 (21 Nov 2026): on the card the first truncated negative
+/// completed `DeviceError`, the `Latch` fail-stop policy latched the whole context, and every later vector (65: 25 LZ4
+/// frame and all 40 DEFLATE, those on a new engine) was refused `FailStopped` without running; row 50s09-r2: the first
+/// LZ4 frame positive did the same to the 35 positives after it.
 pub(crate) fn decompress_plan(vectors: &[Lz4Vector]) -> (Vec<Lz4Vector>, Vec<Lz4Vector>) {
     vectors.iter().cloned().partition(|v| !v.negative)
+}
+
+/// The LZ4 vectors of one `--lz4-form`: `block`, or `frame` (frame-plain and frame-checked); every vector without one.
+pub(crate) fn lz4_form_filter(
+    vectors: Vec<Lz4Vector>,
+    form: Option<&str>,
+) -> Result<Vec<Lz4Vector>, String> {
+    let keep: fn(&str) -> bool = match form {
+        None => |_| true,
+        Some("block") => |f| f == "block",
+        Some("frame") => |f| f.starts_with("frame"),
+        Some(x) => return Err(format!("--lz4-form {x:?} is block or frame")),
+    };
+    Ok(vectors.into_iter().filter(|v| keep(&v.form)).collect())
 }
 
 /// One LZ4 decompress task per vector.
@@ -726,6 +888,9 @@ fn run_decompress(
         let mut r =
             Region::register(dev, buf(sl + pl)?, Access::LOCAL_RW, OWNER).map_err(e("region"))?;
         r.write(0, &v.blob).map_err(e("write"))?;
+        // the destination poisoned: every byte differs from the plaintext's (row 50s09-r2's all-zero blind spot)
+        r.write(sl as u64, &poison(&v.plaintext))
+            .map_err(e("write"))?;
         let src = r.range(0, sl as u64).map_err(e("range"))?;
         let dst = r.range(sl as u64, pl as u64).map_err(e("range"))?;
         let sub = eng.submit(
@@ -745,7 +910,7 @@ fn run_decompress(
                 outcome(kind, &v.name, done, pl as u64, || {
                     let mut got = vec![0u8; pl];
                     r.read(sl as u64, &mut got).map_err(e("read"))?;
-                    Ok(got == v.plaintext)
+                    Ok(judge(&v.plaintext, &got))
                 })?
             }
         });
@@ -756,9 +921,11 @@ fn run_decompress(
 /// The run's verdict over every outcome.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Score {
-    /// EC tasks that completed but were refused, failed or gave a wrong answer.
+    /// EC tasks that completed but were refused, failed or gave a wrong answer (any class but `equal`).
     pub(crate) ec_failed: usize,
-    /// Accepted LZ4 tasks whose output is wrong: a positive that does not match, or a negative that decodes.
+    /// LZ4 tasks with wrong output: a positive of class `wrong`, or a negative of class `equal` (its plaintext came
+    /// out of a truncated input). A negative of class `wrong` (success reported on a truncated input) is counted in
+    /// [`class_counts`], not here: it is the OD-FFI-15 device finding, not a harness failure.
     pub(crate) lz4_wrong_output: usize,
     /// The same for DEFLATE.
     pub(crate) deflate_wrong_output: usize,
@@ -777,14 +944,33 @@ pub(crate) fn is_decompress(o: &Outcome) -> bool {
     o.kind == "lz4" || o.kind == "deflate"
 }
 
+/// The outcomes of `kind`, positives (`negative == false`) or negatives, counted by [`Outcome::class`].
+pub(crate) fn class_counts(
+    all: &[Outcome],
+    kind: &str,
+    negative: bool,
+) -> BTreeMap<&'static str, usize> {
+    let mut c: BTreeMap<&'static str, usize> = [EQUAL, WRONG, REFUSED, NO_DATA]
+        .into_iter()
+        .map(|k| (k, 0))
+        .collect();
+    for o in all
+        .iter()
+        .filter(|o| o.kind == kind && is_negative(o) == negative)
+    {
+        *c.entry(o.class).or_default() += 1;
+    }
+    c
+}
+
 pub(crate) fn score(all: &[Outcome], quarantined_bytes: u64) -> Score {
     let ec_failed = all
         .iter()
-        .filter(|o| !is_decompress(o) && !o.no_data && !(o.accepted && o.matches))
+        .filter(|o| !is_decompress(o) && !o.no_data && o.class != EQUAL)
         .count();
     let wrong = |kind: &str| {
         all.iter()
-            .filter(|o| o.kind == kind && o.accepted && (o.matches == is_negative(o)))
+            .filter(|o| o.kind == kind && o.class == if is_negative(o) { EQUAL } else { WRONG })
             .count()
     };
     let (lz4_wrong_output, deflate_wrong_output) = (wrong("lz4"), wrong("deflate"));
