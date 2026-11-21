@@ -254,6 +254,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
+        demote: None,
     }
 }
 
@@ -820,6 +821,7 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
             windowless: Some(w),
+            demote: Some(super::bench_ack::demote_hook(&ack)),
             create: true,
             ..product_join(&map)
         };
@@ -860,6 +862,130 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     let _ = renew_and_join(&yl, &yr, Some(&yj));
     assert!(barrier(&ya), "Y still refuses after X published");
+}
+
+/// S6.24 slice 2 (SEAM-05 owner, V2 (2)), over the real membership pass (`renew_and_join` -> the windowless pass and
+/// the demotion hook, wired as `exec::serve`'s `start_lease` wires it: `Join::demote`, the one source). X starts as
+/// its catalog's single holder and lifts a bucket changed to Enabled at run time. PRESERVE: X's own passes while alone
+/// keep the lift and never call the demotion. DENY: once Y joins the record, X's next pass puts the lifted bucket back
+/// on two-sync (listed again, not only refused by the lease) with one WARN, and no later change lifts until the next
+/// start. EXACTLY ONCE: each pass calls the demotion once (no second path), and later passes move nothing and log
+/// nothing.
+#[test]
+fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
+    use super::bench_ack::{BenchAck, OneSyncFallback, versioning_drain};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (x, y) = (id(0x51), id(0x52));
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let node = |me: NodeId, inst: u8| {
+        let ack = Arc::new(BenchAck::default());
+        let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+        ack.set_lease(Arc::clone(&lease));
+        let a = Arc::clone(&ack);
+        let weak = Arc::downgrade(&ack);
+        let w = Arc::new(super::membership::Windowless {
+            gate: super::membership::PeerGate::unread(),
+            flaggable: true,
+            settled: Arc::new(move || {
+                weak.upgrade()
+                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+            }),
+            list: super::membership::PendingList::default(),
+        });
+        // q162 C2: the listing port, as `start_lease` sets it
+        w.list.set_port(Arc::clone(&map) as Arc<dyn MembershipPort>);
+        ack.set_windowless(Arc::clone(&w));
+        let join = Join {
+            pending: Some(Arc::new(move || a.pending_all())),
+            windowless: Some(w),
+            demote: Some(super::bench_ack::demote_hook(&ack)),
+            create: true,
+            ..product_join(&map)
+        };
+        (ack, lease, join, Rows::default())
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x43; 16]).unwrap();
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(200));
+    let change = |ack: &Arc<BenchAck>| {
+        rt.block_on(versioning_drain(Some(ack), true, b, soon()))
+            .unwrap()
+            .expect("a change to hold")
+    };
+    // X: a single-holder start (its catalog's fallback), joined alone; its demotion hook counted
+    let (xa, xl, xj, xr) = node(x, 7);
+    let calls = Arc::new(AtomicU64::new(0));
+    let hook = xj.demote.clone().expect("the start's demotion hook");
+    let c = Arc::clone(&calls);
+    let xj = Join {
+        demote: Some(Arc::new(move |why: &str| {
+            c.fetch_add(1, Ordering::SeqCst);
+            hook(why);
+        })),
+        ..xj
+    };
+    let warns = |text: &str| {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("WARN ")
+                    && l.contains("S6.24: the Enabled buckets whose PUTs kept one-sync")
+            })
+            .count()
+    };
+    OneSyncFallback::default().apply(&xa);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.held_for_ack(), "X holds its lease");
+    // the bucket changed to Enabled at run time, its commit known: lifted
+    assert!(change(&xa).lift(Versioning::Enabled), "X alone: lifted");
+    assert!(!xa.two_sync_listed(b));
+    let t = xa
+        .admit(b, b"k")
+        .expect("X alone answers the lifted bucket one-sync");
+    xa.finish(&t);
+    // PRESERVE: X's pass while alone keeps the lift
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(!xa.two_sync_listed(b), "a lone pass demoted");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a lone pass called the demotion"
+    );
+    // Y joins; X's next pass reads the record that names Y
+    let (_ya, yl, yj, yr) = node(y, 8);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined(), "Y joined");
+    let ((), text) = super::tests::captured(|| {
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+    });
+    // DENY: the lifted bucket is listed two-sync again, once, and no later change lifts
+    assert!(xa.two_sync_listed(b), "still lifted after Y joined");
+    assert!(xa.admit(b, b"k").is_none());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one demotion call per pass"
+    );
+    assert_eq!(warns(&text), 1, "one demotion WARN: {text}");
+    // EXACTLY ONCE: later passes call the hook once each and move or log nothing
+    let ((), text) = super::tests::captured(|| {
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+    });
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "one demotion call per pass"
+    );
+    assert_eq!(warns(&text), 0, "a pass re-demoted: {text}");
+    assert!(xa.two_sync_listed(b));
+    assert!(
+        !change(&xa).lift(Versioning::Enabled),
+        "a lift after the membership grew"
+    );
 }
 
 /// A valid ResolveRead body for `key` of `bucket` (the context `meta_host::tests`' shape; only the bucket and key
@@ -942,6 +1068,7 @@ fn product_node_on(
     let join = Join {
         pending: Some(Arc::new(move || a.pending_all())),
         windowless: Some(w),
+        demote: Some(super::bench_ack::demote_hook(&ack)),
         create: true,
         ..product_join(map)
     };
@@ -1525,13 +1652,13 @@ fn q150_p3_2_the_release_after_floor_is_60_s_in_a_product_build() {
     }
 }
 
-/// q150 P3-2 (the SEAM-11 co-owner's condition 3): on a sole-member product node (one-sync for an Unversioned bucket)
-/// a PUT to an Enabled-versioning bucket is still two-sync, with one holder or two (`OneSyncFallback::of_membership`
-/// then the versioning rule; S6.24 R0 keeps Enabled off product). Product build only: a bed build answers a single
-/// holder's Enabled PUTs one-sync (S6.24 slice 1).
+/// q150 P3-2 (the SEAM-11 co-owner's condition 3) as S6.24 slice 2 changes it: on a sole-member product node (one-sync
+/// for an Unversioned bucket) a PUT to an Enabled-versioning bucket is one-sync only when the catalog names one holder
+/// (`OneSyncFallback::of_membership` then the versioning rule: slice 2 lifts a single holder's Enabled PUTs in every
+/// data-path build, its Completes two-sync); with two holders it stays two-sync.
 #[cfg(not(feature = "bed-config-source"))]
 #[test]
-fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
+fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_one_sync_only_on_one_holder() {
     use super::bench_ack::OneSyncFallback;
     use nv_stx_metadata::records::policy_state::Versioning;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1555,9 +1682,12 @@ fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
             }),
         );
         assert!(f.process.is_none());
-        assert!(
-            f.puts_only.is_empty(),
-            "{holders}: an Enabled bucket kept one-sync"
+        // S6.24 slice 2: one holder lifts an Enabled bucket's PUTs (its Completes two-sync); two keep it two-sync
+        let lifted = vec![bucket_of(0x0E)];
+        assert_eq!(
+            f.puts_only,
+            if holders == 1 { lifted } else { Vec::new() },
+            "{holders}: the Enabled bucket's PUT rule"
         );
         f.apply(&xa);
         let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
@@ -1569,9 +1699,10 @@ fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
             xa.admit(bucket_of(0x0B), b"k").is_some(),
             "{holders}: harness: the sole member answers an Unversioned PUT one-sync"
         );
-        assert!(
-            xa.admit(bucket_of(0x0E), b"k").is_none(),
-            "{holders}: an Enabled bucket's PUT answered one-sync on a sole-member node"
+        assert_eq!(
+            xa.admit(bucket_of(0x0E), b"k").is_some(),
+            holders == 1,
+            "{holders}: an Enabled bucket's PUT on a sole-member node is one-sync only on one catalog holder"
         );
     }
 }
