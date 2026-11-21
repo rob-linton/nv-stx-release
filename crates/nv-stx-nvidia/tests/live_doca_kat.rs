@@ -172,15 +172,21 @@ fn doca_kat_completion_matched_by_correlation() {
 
 /// An outcome: `flags` is (accepted, matches, no_data).
 fn out(kind: &'static str, case: &str, flags: (bool, bool, bool)) -> kat::Outcome {
+    let class = match flags {
+        (_, _, true) => kat::NO_DATA,
+        (true, true, _) => kat::EQUAL,
+        (true, false, _) => kat::WRONG,
+        _ => kat::REFUSED,
+    };
     kat::Outcome {
         kind,
         case: case.to_owned(),
         accepted: flags.0,
         matches: flags.1,
-        status: None,
-        quiesced: None,
+        class,
+        poisoned: true,
         no_data: flags.2,
-        got_hex: None,
+        ..kat::Outcome::default()
     }
 }
 
@@ -330,6 +336,145 @@ fn doca_kat_negatives_run_after_every_positive() {
     }
 }
 
+/// Row 50s09-r3: every destination is poisoned so that a byte the device never wrote can never compare equal. The
+/// poison differs from the known answer at every byte for every plaintext and EC block the kit uses, the all-zero
+/// `zeros-66000` included (row 50s09-r2's blind spot: a zero-filled destination "matched" it).
+#[test]
+fn doca_kat_poison_differs_at_every_byte() {
+    let mut known: Vec<Vec<u8>> = kat::lz4_vectors(&lz4_text())
+        .expect("lz4")
+        .into_iter()
+        .chain(kat::deflate_vectors(&deflate_text()).expect("deflate"))
+        .map(|v| v.plaintext)
+        .collect();
+    let (cases, _) = kat::ec_cases(&ec_text()).expect("ec");
+    for c in &cases {
+        known.extend(c.data.iter().chain(&c.parity).cloned());
+    }
+    known.push(vec![0; 4096]); // EC zero padding
+    assert!(
+        known
+            .iter()
+            .any(|p| p.len() > 1 && p.iter().all(|&b| b == 0)),
+        "an all-zero plaintext is in the set"
+    );
+    for p in &known {
+        let q = kat::poison(p);
+        assert_eq!(q.len(), p.len());
+        assert!(p.iter().zip(&q).all(|(a, b)| a != b));
+    }
+}
+
+/// The oracle's selftest discipline (row 50s09-r3): on an all-zero vector, a device that reports success but never
+/// delivers the last 2 bytes is `wrong`, with those 2 bytes counted as untouched; on a zero-filled destination (row
+/// 50s09-r2) the same delivery compared equal, which is why destinations are poisoned. A short `bytes_out` on `Ok` is
+/// `wrong` too, never `equal`; a failed completion is `refused`.
+#[test]
+fn doca_kat_oracle_catches_undelivered_bytes_on_all_zero_vector() {
+    let want = vec![0u8; 66_000];
+    let mut dst = kat::poison(&want);
+    dst[..want.len() - 2].fill(0); // delivered all but the last 2 bytes
+    let d = kat::judge(&want, &dst);
+    assert_eq!((d.equal, d.differing, d.untouched), (false, 2, 2));
+    let zero_filled = vec![0u8; want.len()];
+    assert!(
+        kat::judge(&want, &zero_filled).equal,
+        "the r2 blind spot the poison closes"
+    );
+    let ok = |bytes_out| Completion::Ok {
+        task: TaskId(1),
+        correlation: 1,
+        bytes_out,
+    };
+    let full = want.len() as u64;
+    let o = kat::outcome(
+        "deflate",
+        "level-0/zeros-66000/truncated-stream",
+        Some(ok(full)),
+        full,
+        || Ok(kat::judge(&want, &dst)),
+    )
+    .expect("outcome");
+    assert_eq!(
+        (o.class, o.accepted, o.matches, o.untouched),
+        (kat::WRONG, true, false, Some(2))
+    );
+    assert!(o.poisoned);
+    assert_eq!(
+        o.got_sha256.as_deref(),
+        Some(kat::sha256_hex(&dst).as_str())
+    );
+    let good = kat::outcome(
+        "deflate",
+        "level-0/zeros-66000/reference",
+        Some(ok(full)),
+        full,
+        || Ok(kat::judge(&want, &want)),
+    )
+    .expect("outcome");
+    assert_eq!((good.class, good.matches), (kat::EQUAL, true));
+    let short = kat::outcome("lz4", "block/x/reference", Some(ok(full - 2)), full, || {
+        Ok(kat::judge(&want, &want))
+    })
+    .expect("outcome");
+    assert_eq!(
+        (short.class, short.accepted, short.matches),
+        (kat::WRONG, false, false)
+    );
+    let failed = Completion::Failed {
+        task: TaskId(1),
+        correlation: 1,
+        status: ShimStatus::DeviceError,
+        quiesced: false,
+    };
+    let r = kat::outcome("lz4", "frame-plain/x/reference", Some(failed), full, || {
+        panic!("a failed completion is never read")
+    })
+    .expect("outcome");
+    assert_eq!((r.class, r.accepted), (kat::REFUSED, false));
+    // a negative that is `wrong` is the device finding, not wrong output; one that is `equal` is wrong output
+    let s = kat::score(std::slice::from_ref(&o), 0);
+    assert_eq!((s.deflate_wrong_output, s.exit), (0, 0));
+    let mut eq = o;
+    eq.class = kat::EQUAL;
+    assert_eq!(kat::score(&[eq], 0).exit, 1);
+    assert_eq!(
+        kat::score(&[short], 0).lz4_wrong_output,
+        1,
+        "a positive with a short bytes_out"
+    );
+}
+
+/// EC recovery (row 50s09-r3) runs at m >= 2 with at least two erasures and with a single erasure, and every pattern
+/// fits the DOCA backend's recover plan: j <= m erased data blocks, rebuilt from parity blocks 0..j.
+#[test]
+fn doca_kat_recover_patterns() {
+    assert_eq!(kat::recover_patterns(1, 1), vec![vec![0]]);
+    assert_eq!(kat::recover_patterns(2, 1), vec![vec![0], vec![1]]);
+    assert_eq!(
+        kat::recover_patterns(4, 2),
+        vec![vec![0, 1], vec![2, 3], vec![2]]
+    );
+    assert_eq!(
+        kat::recover_patterns(8, 3),
+        vec![vec![0, 1, 2], vec![5, 6, 7], vec![4]]
+    );
+    let (cases, _) = kat::ec_cases(&ec_text()).expect("ec");
+    let mut multi = 0;
+    for c in &cases {
+        let (k, m) = (c.k as usize, c.m as usize);
+        for p in kat::recover_patterns(k, m) {
+            assert!(
+                !p.is_empty() && p.len() <= m && p.iter().all(|&i| i < k),
+                "{p:?}"
+            );
+            assert!(p.windows(2).all(|w| w[0] < w[1]));
+            multi += usize::from(m >= 2 && p.len() >= 2);
+        }
+    }
+    assert!(multi >= 4, "recovers at m >= 2 with >= 2 erasures: {multi}");
+}
+
 fn load_null() -> NativeContext {
     use std::os::unix::fs::PermissionsExt;
     let built =
@@ -382,8 +527,23 @@ fn doca_kat_null_backend_positive_control() {
     let (cases, _) = kat::ec_cases(&ec_text()).expect("parse");
     let mut late = 0;
     let ec = kat::run_ec(&dev, &cases, seen.ec_granularity, 1000, &mut late).expect("run ec");
-    assert_eq!(ec.len(), 2 * cases.len());
-    assert!(ec.iter().all(|o| o.accepted && o.matches), "{ec:?}");
+    let recovers: usize = cases
+        .iter()
+        .map(|c| kat::recover_patterns(c.k as usize, c.m as usize).len())
+        .sum();
+    assert_eq!(ec.len(), cases.len() + recovers);
+    assert!(
+        ec.iter().all(|o| o.accepted
+            && o.matches
+            && o.class == kat::EQUAL
+            && o.poisoned
+            && o.got_hex.is_some()),
+        "{ec:?}"
+    );
+    assert!(
+        ec.iter()
+            .any(|o| o.kind == "ec-recover" && o.erased.as_deref() == Some("0,1,2"))
+    );
     let v = kat::lz4_vectors(&lz4_text()).expect("parse");
     let lz = kat::run_lz4(&dev, &v, 1000, &mut late).expect("run lz4");
     assert_eq!(late, 0);
