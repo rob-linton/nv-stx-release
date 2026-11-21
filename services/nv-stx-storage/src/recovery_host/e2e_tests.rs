@@ -14,7 +14,9 @@
 //! Flow: create → 202 `open` (the ticket recorded for the session; the build held by the test's starter) → GET `open`
 //! → the build released on the session → CP-005's builder: OpenCheckpoint, ReadSnapshot, the snapshot, inventory and
 //! manifest puts, ProposeCheckpoint → Accepted, sealed → GET `accepted` with the A-commit's digest and TSO → the seal
-//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it.
+//! `ckpt/<seq>.seal` reads back as the acceptance → the manifest `ckpt/<seq>-<ck>.mf` reads back as CP-005 sent it →
+//! (S4.18) the repository descriptor `repository` stored at activation, and the verify of the accepted seq (seal,
+//! sealed manifest, descriptor) under storage's leaf as the anchor passes with all three signed.
 //!
 //! S4.18 T2-1e-1b, the same flow over REAL CP-014 pools (`Pooled`): objects written through the PUT path onto six
 //! temp pools, their RecordDirectory rows (grouped, family `0xE7`) named by the snapshot, each record's image fetched
@@ -41,7 +43,7 @@ use nv_stx_backup::container::{self, ObjectKind};
 use nv_stx_backup::inventory::{self, Entry};
 use nv_stx_backup::proposal::CheckpointTicket;
 use nv_stx_backup::verify::{
-    RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
+    DESCRIPTOR_KEY, RepositoryReport, RepositoryScope, TrailerCrypto, TrustAnchor, data_record_key,
     inventory_part_key, manifest_key, seal_key, verify_repository_object, verify_seal,
     verify_sealed_manifest,
 };
@@ -268,7 +270,9 @@ fn get_view<S: EncodedStore>(ops: &Ops<S>, s: NamespaceScope, ck: &str) -> serde
 
 #[test]
 fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it_accepted() {
-    let (methods, _) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let (methods, leaf) = create_build_get("m3", Real::in_memory("t21d3b-m3"));
+    let s = *home_ctx().scope();
+    let ck = nv_stx_types::id::CheckpointId::from_bytes(rm::CK).unwrap();
     let w = &methods.writer;
     let binding = w.binding.lock().unwrap().clone().expect("a put");
 
@@ -303,6 +307,51 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
             .iter()
             .any(|(k, replayed)| k == rm::MF && !replayed)
     );
+
+    // 7. (S4.18) the repository's activation: the kernel stored the descriptor with the first acceptance; the verify
+    // of the accepted seq (the seal, the manifest it seals, the descriptor), with storage's leaf as the operator's
+    // anchor, reads all three objects ok, each signed
+    let descriptor = w
+        .read_stored(&binding, rm::DESCRIPTOR)
+        .unwrap()
+        .expect("the descriptor");
+    rm::verified_descriptor(&leaf, &descriptor, &binding);
+    let anchor =
+        TrustAnchor::from_spki_der(&nv_stx_identity::peer_binding::leaf_spki(&leaf).unwrap())
+            .unwrap();
+    let scope = RepositoryScope {
+        tenant: s.tenant,
+        namespace: s.namespace,
+        repository: nv_stx_types::Id128::from_bytes(rm::REPO).unwrap(),
+    };
+    let mut report = RepositoryReport::default();
+    let sealed =
+        verify_seal(&mut report, rm::SEAL, &seal, &anchor, &rm::Crypto).expect("the seal verifies");
+    assert_eq!(sealed.checkpoint, ck);
+    let mf_key = manifest_key(1, &sealed.checkpoint);
+    let mf = w
+        .read_stored(&binding, &mf_key)
+        .unwrap()
+        .expect("the manifest");
+    verify_sealed_manifest(
+        &mut report,
+        &mf_key,
+        &mf,
+        &scope,
+        &sealed,
+        &anchor,
+        &rm::Crypto,
+    );
+    verify_repository_object(
+        &mut report,
+        DESCRIPTOR_KEY,
+        &descriptor,
+        &scope,
+        &anchor,
+        &rm::Crypto,
+    );
+    assert!(report.passed(), "{report:?}");
+    assert_eq!((report.objects, report.verified, report.signed), (3, 3, 3));
 }
 
 /// The M3 flow over `port` (steps 1-4 of the module docs): storage's real host methods over it, CP-005's real provider
