@@ -1147,6 +1147,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+        // S4.18 T5-2: an import's read (CP-005)
+        "GET /v1/namespaces/{namespace_id}/imports/{import_id}",
         "GET /v1/namespaces/{namespace_id}/keys",
         "GET /v1/namespaces/{namespace_id}/keys/{key_id}",
         "GET /v1/namespaces/{namespace_id}/limits",
@@ -1185,6 +1187,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
+        // S4.18 T5-2: an import's admission (CP-005)
+        "POST /v1/namespaces/{namespace_id}/imports",
         "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
