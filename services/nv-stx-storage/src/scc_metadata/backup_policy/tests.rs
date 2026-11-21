@@ -1,5 +1,6 @@
 //! S4.18 B4: the backup-policy create's checks before CP-019, its records and its two T1 audit drafts.
 
+#[cfg(feature = "backup-loopback")]
 use std::sync::Arc;
 
 use super::*;
