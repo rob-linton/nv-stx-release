@@ -3,6 +3,10 @@
 //! - ALLOW: the exact request sequence and keys, every part within the bound and whole frames only (split, never
 //!   truncated), a proposal the pure acceptance function (`proposal::validate`, A1..A13) accepts against the stored
 //!   manifest, and the answer equal to the host's acceptance bytes; no `.seal` is ever put.
+//! - ALLOW (T2-1e-1b): the records the pages name (a top-level and a grouped row) are fetched in record-ID order, from
+//!   offset 0 in order, each chunk put as its derived `rec/` part; the inventory part holds their entries, and the
+//!   proposal's inventory and data commitments are the ones over those entries and parts.
+//! - DENY: a fetched image whose SHA-256 is not the one the last answer names abandons with no inventory or manifest.
 //! - DENY: a `ReadSnapshot` refusal abandons and answers that code; a put refusal abandons and proposes nothing; a single
 //!   frame over the bound is refused with nothing put; a proposal with no answer is `ERR_OUTCOME_UNKNOWN` and abandons
 //!   nothing; a non-`BuildCheckpoint` method or a malformed body calls no host method.
@@ -19,7 +23,7 @@ use nv_stx_backup::proposal::{
 use nv_stx_backup::receipt::{ReceiptMac, ReceiptScope, mac_input};
 use nv_stx_backup::snapshot::push_row;
 use nv_stx_backup::verify::{P256_SPKI_PREFIX, TrustAnchor, verify_object};
-use nv_stx_backup::wire::{Barrier, Encryption, Manifest};
+use nv_stx_backup::wire::{Barrier, Encryption, Manifest, SnapshotRecord};
 
 use super::*;
 
@@ -62,6 +66,8 @@ fn ticket() -> Ticket {
         expires_at_tso_ms: 0,
         profile_version: 0,
         provider_profile_generation: 0,
+        // a host before T2-1e-1b: the builder's own inline bound
+        object_max: 0,
     }
 }
 
@@ -87,6 +93,7 @@ fn page(frames: &[Vec<u8>], next: &[u8]) -> SnapshotPage {
         frames: frames.concat(),
         next_cursor: next.to_vec(),
         done: next.is_empty(),
+        records: Vec::new(),
     }
 }
 
@@ -122,6 +129,10 @@ enum Fault {
 /// signs a manifest with its own ES256 key (standing in for storage's service leaf) over the domain-tagged input.
 struct Host {
     pages: Vec<SnapshotPage>,
+    /// record_ref → (record ID, image) for `FetchRecords`.
+    images: Vec<(Vec<u8>, [u8; 16], Vec<u8>)>,
+    /// `FetchRecords` answers a wrong image digest.
+    bad_digest: bool,
     fault: Option<(u16, usize, Fault)>,
     calls: RefCell<Vec<(u16, Vec<u8>)>>,
     stored: RefCell<Vec<(String, Vec<u8>)>>,
@@ -135,6 +146,8 @@ impl Host {
     fn new(pages: Vec<SnapshotPage>) -> Self {
         Self {
             pages,
+            images: Vec::new(),
+            bad_digest: false,
             fault: None,
             calls: RefCell::default(),
             stored: RefCell::default(),
@@ -233,6 +246,32 @@ impl RecoveryCalls for Host {
                 .encode_to_vec();
                 *self.signed.borrow_mut() = Some((r.manifest_body, answer.clone()));
                 ok(answer)
+            }
+            FETCH_RECORDS => {
+                let r = FetchRecordsRequest::decode(body).unwrap();
+                assert_eq!(r.attempt, ATTEMPT.to_vec());
+                let (_, rid, image) = self
+                    .images
+                    .iter()
+                    .find(|(k, _, _)| *k == r.record_ref)
+                    .unwrap();
+                let from = usize::try_from(r.offset).unwrap();
+                let to = (from + r.max_len as usize).min(image.len());
+                let last = to == image.len();
+                let mut digest = sha256(image).to_vec();
+                if self.bad_digest {
+                    digest[0] ^= 1;
+                }
+                ok(FetchRecordsAnswer {
+                    record_id: rid.to_vec(),
+                    offset: r.offset,
+                    bytes: image[from..to].to_vec(),
+                    image_len: image.len() as u64,
+                    image_sha256: if last { digest } else { Vec::new() },
+                    representation: 0x0201,
+                    security_domain: vec![0x53; 16],
+                }
+                .encode_to_vec())
             }
             PROPOSE_CHECKPOINT => ok(ACCEPTANCE.to_vec()),
             ABANDON_CHECKPOINT => ok(Vec::new()),
@@ -373,6 +412,7 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
             stored_bytes: 0,
         },
         needed_keys: &[],
+        served: None,
         mac: &ToyMac,
         sha256: &sha256,
     };
@@ -534,17 +574,178 @@ fn deny_a_single_frame_over_the_bound_is_refused_with_nothing_put() {
     );
 }
 
+const RID_A: [u8; 16] = [0x0A; 16];
+const RID_B: [u8; 16] = [0x0B; 16];
+
+/// A page with a top-level `0x22` frame and a grouped (`0xE7`) one, naming record B (10 bytes) before record A (5,000
+/// bytes: two chunks at [`INLINE`]).
+fn host_with_records() -> Host {
+    let mut p = page(&[frame(0x22, 8, 1), frame(0xE7, 8, 2)], b"");
+    p.records = vec![
+        SnapshotRecord {
+            record_id: RID_B.to_vec(),
+            stored_length: 7,
+            record_ref: b"ref-b".to_vec(),
+        },
+        SnapshotRecord {
+            record_id: RID_A.to_vec(),
+            stored_length: 4_900,
+            record_ref: b"ref-a".to_vec(),
+        },
+    ];
+    let mut host = Host::new(vec![p]);
+    host.images = vec![
+        (
+            b"ref-a".to_vec(),
+            RID_A,
+            (0..5_000).map(|i| i as u8).collect(),
+        ),
+        (b"ref-b".to_vec(), RID_B, vec![0xEE; 10]),
+    ];
+    host
+}
+
+/// S4.18 T2-1e review H1: more records than one inventory part holds at the host's bound (here 4 KiB: about 52
+/// entries) are split into as many whole inventory parts as needed, all committed, instead of one oversized part the
+/// host refuses.
 #[test]
-fn deny_a_record_directory_row_is_planned_with_nothing_put() {
-    let host = Host::new(vec![page(&[frame(FAMILY_RECORD_DIRECTORY, 8, 1)], b"")]);
+fn allow_more_records_than_one_part_holds_split_into_inventory_parts_at_the_hosts_bound() {
+    let n: u8 = 120;
+    let mut p = page(&[frame(0x22, 8, 1)], b"");
+    let mut host_images = Vec::new();
+    for i in 0..n {
+        let r = format!("ref-{i:03}").into_bytes();
+        p.records.push(SnapshotRecord {
+            record_id: [i.wrapping_add(1); 16].to_vec(),
+            stored_length: 3,
+            record_ref: r.clone(),
+        });
+        host_images.push((r, [i.wrapping_add(1); 16], vec![i; 3]));
+    }
+    let mut host = Host::new(vec![p]);
+    host.images = host_images;
+    let r = dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE);
+    assert!(r.is_ok(), "{r:?}");
+    let stored = host.stored.borrow().clone();
+    let inv: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("inv/"))
+        .collect();
+    assert!(inv.len() >= 3, "{} inventory parts", inv.len());
+    let mut total = 0;
+    for (_, o) in &inv {
+        assert!(o.len() <= INLINE, "an inventory part over the host's bound");
+        let c = container::decode(o, &sha256).unwrap();
+        total += nv_stx_backup::inventory::decode_part(&c.body)
+            .unwrap()
+            .len();
+    }
+    assert_eq!(total, usize::from(n));
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert_eq!(p.inventory.records, u64::from(n));
+    assert_eq!(p.inventory.parts.len(), inv.len());
+}
+
+#[test]
+fn allow_named_records_are_fetched_in_order_and_put_as_their_rec_parts_then_committed() {
+    let host = host_with_records();
     assert_eq!(
         dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
-        Err("ERR_FEATURE_PLANNED")
+        Ok(ACCEPTANCE.to_vec())
     );
+    let chunk = (INLINE - container::HEADER_LEN_MIN - 32) as u64;
+    let fetched: Vec<(Vec<u8>, u64)> = host
+        .bodies(FETCH_RECORDS)
+        .iter()
+        .map(|b| {
+            let r = FetchRecordsRequest::decode(b.as_slice()).unwrap();
+            assert_eq!(u64::from(r.max_len), chunk);
+            (r.record_ref, r.offset)
+        })
+        .collect();
     assert_eq!(
-        host.methods(),
-        [OPEN_CHECKPOINT, READ_SNAPSHOT, ABANDON_CHECKPOINT]
+        fetched,
+        [
+            (b"ref-a".to_vec(), 0),
+            (b"ref-a".to_vec(), chunk),
+            (b"ref-b".to_vec(), 0)
+        ]
     );
+    let stored = host.stored.borrow().clone();
+    let rec: Vec<&(String, Vec<u8>)> = stored
+        .iter()
+        .filter(|(k, _)| k.starts_with("rec/"))
+        .collect();
+    let keys: Vec<&str> = rec.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            data_record_key(&RID_A, 0),
+            data_record_key(&RID_A, 1),
+            data_record_key(&RID_B, 0)
+        ]
+    );
+    // each part is a kind-6 object of sequence 0 whose bodies concatenate to the image
+    let image_a: Vec<u8> = rec[..2]
+        .iter()
+        .flat_map(|(_, o)| {
+            let c = container::decode(o, &sha256).unwrap();
+            assert_eq!(c.header.kind, ObjectKind::DataRecord);
+            assert_eq!(c.header.checkpoint_seq, 0);
+            c.body
+        })
+        .collect();
+    assert_eq!(image_a, host.images[0].2);
+    let entry = |rid, stored_len, image: &[u8]| Entry {
+        record_id: rid,
+        stored_len,
+        sha256: sha256(image),
+        representation: 0x0201,
+        security_domain: [0x53; 16],
+        op: OP_PRESENT,
+    };
+    let entries = [
+        entry(RID_A, 4_900, &host.images[0].2),
+        entry(RID_B, 7, &host.images[1].2),
+    ];
+    let (_, inv) = stored.iter().find(|(k, _)| k.starts_with("inv/")).unwrap();
+    let inv = container::decode(inv, &sha256).unwrap();
+    assert_eq!(inventory::decode_part(&inv.body).unwrap(), entries);
+    let p = Proposal::decode(host.bodies(PROPOSE_CHECKPOINT)[0].as_slice()).unwrap();
+    let p = CheckpointProposal::try_from(&p).unwrap();
+    assert_eq!(
+        p.inventory.merkle_root,
+        inventory::merkle_root(&entries, &sha256).unwrap()
+    );
+    assert_eq!((p.inventory.records, p.inventory.stored_bytes), (2, 4_907));
+    let objects: Vec<RecObject> = rec
+        .iter()
+        .map(|(k, o)| (k.clone(), sha256(o), o.len() as u64))
+        .collect();
+    assert_eq!(
+        p.data,
+        inventory::data_commitment(&objects, &sha256).unwrap()
+    );
+    assert!(p.segments.is_empty());
+}
+
+#[test]
+fn deny_an_image_digest_other_than_the_fetched_bytes_abandons_with_no_inventory_or_manifest() {
+    let mut host = host_with_records();
+    host.bad_digest = true;
+    assert_eq!(
+        dispatch(BUILD_CHECKPOINT, &build_body(), RELEASE, &host, INLINE),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    assert_eq!(host.methods().last(), Some(&ABANDON_CHECKPOINT));
+    assert!(
+        host.stored
+            .borrow()
+            .iter()
+            .all(|(k, _)| k.starts_with("rec/"))
+    );
+    assert!(host.bodies(PROPOSE_CHECKPOINT).is_empty());
 }
 
 #[test]
