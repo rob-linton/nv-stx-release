@@ -159,6 +159,18 @@ const S3_SNI: Arg = Arg::req("--sni", "sni");
 const S3_CA: Arg = Arg::req("--ca", "path");
 const S3_CREDENTIALS: Arg = Arg::req("--credentials", "secret_file");
 const READINESS: Op = R("discovery.readiness.get");
+/// S2.19 slice 9: `--wait[=<seconds>]` on an installation verb whose 2xx names its `plugin_installation` operation.
+const OP_WAIT: Arg = Arg::attached("--wait", "wait_seconds");
+/// The exits of an installation verb's `--wait` (S2.19 slice 9): `operations show --wait`'s, after the verb's 2xx.
+const OP_WAIT_EXITS: &[(u8, &str)] = &[
+    (0, "done; with --wait, its operation succeeded"),
+    (2, "--wait above 3600 s or below 1 s"),
+    (13, "--wait: its operation was cancelled"),
+    (
+        17,
+        "--wait: its operation still not terminal at the limit, or a poll got no answer; result is the last view",
+    ),
+];
 /// `login --username`'s three password sources, one example each (S2.19 slice 2: no default source).
 const LOGIN_EXAMPLES: &[&[&str]] = &[
     &[
@@ -886,15 +898,22 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.set-state",
         &["plugins", "installations", "set-state"],
-        &[R("system.plugin_installations.update")],
+        // S2.19 slice 9: operations.get (--wait's poll) first, so the result is the verb's own answer
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.update"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--desired", "desired_state"),
             Arg::req("--if-match", "installation_revision"),
             KEY,
+            OP_WAIT,
         ],
-        "Records an installation's desired state, enabled or disabled, at the revision installations show reports.",
-    ),
+        "Records an installation's desired state, enabled or disabled, at the revision installations show reports; \
+         --wait polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.installations.remove",
         &["plugins", "installations", "remove"],
@@ -909,27 +928,39 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "plugins.installations.revoke",
         &["plugins", "installations", "revoke"],
-        &[R("system.plugin_installations.revoke")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.revoke"),
+        ],
         &[
             Arg::pos("installation_id"),
             Arg::req("--reason", "text"),
             Arg::opt("--mode", "teardown"),
             KEY,
+            OP_WAIT,
         ],
-        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled.",
-    ),
+        "Revokes an installation with a reason; its running provider drains (the default) or is cancelled; --wait \
+         polls its operation until terminal (a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "plugins.install",
         &["plugins", "install"],
-        &[R("system.plugin_installations.create")],
+        &[
+            R("operations.get"),
+            R("system.plugin_installations.create"),
+        ],
         &[
             Arg::pos("digest"),
             Arg::req("--instance", "instance"),
             Arg::opt("--expected-generation", "generation"),
             KEY,
+            OP_WAIT,
         ],
-        "Installs a staged release as a provider instance (an operation to follow with operations show --wait).",
-    ),
+        "Installs a staged release as a provider instance (an operation to follow with operations show --wait, or \
+         --wait here, which polls it until terminal; a limit reached first exits 17).",
+    )
+    .exits(OP_WAIT_EXITS),
     node(
         "service-upgrades.plan",
         &["service-upgrades", "plan"],
