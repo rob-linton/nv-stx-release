@@ -38,6 +38,7 @@ use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemInventoryReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
+use nv_stx_types::context::TenantCreateGrant;
 use nv_stx_types::context::TenantInstallationGrant;
 use nv_stx_types::context::TenantInventoryReadGrant;
 use nv_stx_types::context::TenantUserCreateGrant;
@@ -534,6 +535,18 @@ pub enum ScopePurpose {
     /// append rows (`0x20` insert-if-absent, `0x21` compare-and-set, the `0x22` newest-batch range); every delete,
     /// overwrite, other family, other scope or tenant key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     SystemRoleBindingAdmin = 38,
+    /// (S3.6 slice 1a, EN-D2-07; XO SEAM-03 ruling of 19 November 2026: 51, 47-50 held by open branches and #3138's 48,
+    /// 52 reserved for slice 1b; the 14 November allocation of 24 named this purpose but was never coded) One forwarded
+    /// `metadata.tenant.create` under a kernel-minted [`TenantCreateGrant`] ([`MetadataScope::for_tenant_create`]):
+    /// administrative, the grant's NEW tenant as its tenant, self-marked, naming its actor and the tenant's root. It
+    /// reaches, each by its exact key: the actor's system-home Principal `0x04` (point get) and the System RoleBinding
+    /// `0x06` rows (point get, the one bounded range read) for the super-admin decision; the new tenant's TenantRecord
+    /// `0x01` and its root's Principal `0x04` under that tenant's header and the system TenantNameIndex `0x02` (point get,
+    /// insert-if-absent: CP-019's `insert_tenant`); its actor's AdminIdempotency `0x0B` rows under the System header
+    /// (point get, insert-if-absent); and the system's T2 append rows (`0x20` insert-if-absent, `0x21` compare-and-set,
+    /// the `0x22` newest-batch range). Every delete, overwrite, other family, other tenant or principal is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    TenantCreate = 51,
     /// (S4.19 T1 slice 5, `GET /v1/tenants[/{tenant_id}]` for a system caller; SEAM-03 owner nv-stx5, purpose 44; 43 is
     /// held by nv-stx6) One forwarded `metadata.system_tenants.get` / `.list` dispatch's read-only SYSTEM tenant
     /// inventory read under a kernel-minted [`SystemInventoryReadGrant`] ([`MetadataScope::for_system_inventory_read`]):
@@ -2528,6 +2541,60 @@ impl MetadataScope {
         Self {
             purpose: ScopePurpose::SystemRoleBindingAdmin,
             binding_subject: Some(subject),
+            profile_actor: Some(actor),
+            self_marked: Some(commit),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (S3.6 slice 1a) The `TenantCreate` scope of a kernel-minted [`TenantCreateGrant`] (consumed: one grant, one
+    /// dispatch): administrative, the grant's NEW tenant as its tenant (so `insert_tenant` and the tenant rows' key
+    /// encoders take it from the scope, never from a row), no namespace, `actor` (the dispatch's verified principal) as
+    /// the one actor whose system-home `0x04` and AdminIdempotency `0x0B` rows it reaches, the grant's root as the one
+    /// principal it creates (its `0x04` under the new tenant), `commit` its reconcile identity (self-marked: the
+    /// idempotency record names it), the grant's deadline. The store admits under it only what [`crate::scope_gate`]
+    /// lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant, whose IDs the kernel drew, and the
+    // dispatch's verified principal), never from a request field
+    pub fn for_tenant_create(
+        grant: TenantCreateGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        Self::tenant_create(
+            grant.tenant(),
+            grant.root(),
+            actor,
+            commit,
+            grant.deadline(),
+        )
+    }
+
+    /// (S3.6 slice 1a) A test `TenantCreate` scope that no kernel minted, as [`MetadataScope::for_tenant_create`] builds
+    /// one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_create(
+        tenant: TenantId,
+        root: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::tenant_create(tenant, root, actor, commit, deadline)
+    }
+
+    fn tenant_create(
+        tenant: TenantId,
+        root: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            tenant: Some(tenant),
+            purpose: ScopePurpose::TenantCreate,
+            binding_subject: Some(root),
             profile_actor: Some(actor),
             self_marked: Some(commit),
             ..Self::cluster_session_read(deadline)
@@ -4792,10 +4859,12 @@ impl RecordKey for TenantRecordKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
         // (P9 9b-3) or the bootstrap scope's latched tenant's, the tenant taken from the scope
+        // (S3.6 slice 1a) or the TenantCreate scope's own new tenant's, the tenant taken from the scope
         // (S4.19 T1 slice 5, purpose 44) or the system inventory read's, any tenant's 0x01 by its exact key (the read
         // reaches every tenant by design; its gate pins the key shape)
         if !profile_admin_of(scope, &self.tenant)
             && bootstrap_tenant(scope) != Some(&self.tenant)
+            && crate::admin_audit::created_tenant(scope) != Some(self.tenant)
             && !system_inventory_of(scope)
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
@@ -4932,10 +5001,13 @@ impl TenantNameIndexKey {
 
 impl RecordKey for TenantNameIndexKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row to write; (S4.19 T1
-        // slice 5, purpose 44) the system inventory read names one only as its list's resume bound (its gate admits no
-        // point read or write of the family)
-        if bootstrap_tenant(scope).is_none() && !system_inventory_of(scope) {
+        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope names a tenant-name row, and (S3.6 slice 1a) the
+        // TenantCreate scope; (S4.19 T1 slice 5, purpose 44) the system inventory read names one only as its list's
+        // resume bound (its gate admits no point read or write of the family); nothing else
+        if bootstrap_tenant(scope).is_none()
+            && crate::admin_audit::created_tenant(scope).is_none()
+            && !system_inventory_of(scope)
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
@@ -5177,6 +5249,12 @@ impl RecordKey for PrincipalKey {
             && crate::admin_audit::is_system_role_binding_admin(scope)
             && (scope.profile_actor() == Some(&self.principal)
                 || scope.binding_subject() == Some(&self.principal));
+        // SEAM-03 INV-MD-02: (S3.6 slice 1a) a TenantCreate scope names exactly two rows: its actor's at the system home
+        // (the super-admin decision) and its new root's under its new tenant (the root it inserts)
+        let tenant_create = crate::admin_audit::created_tenant(scope).is_some_and(|t| {
+            (self.home.is_none() && scope.profile_actor() == Some(&self.principal))
+                || (self.home == Some(t) && scope.binding_subject() == Some(&self.principal))
+        });
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
         if !own_actor
@@ -5191,6 +5269,7 @@ impl RecordKey for PrincipalKey {
             && !tenant_user_actor
             && !time_policy_principal
             && !system_grant
+            && !tenant_create
         {
             cluster_session_scope(scope)?;
         }
@@ -5979,6 +6058,11 @@ impl RecordKey for AdminIdempotencyKey {
                 crate::key::AdminScope::Tenant(*t.as_bytes())
             }
             None if crate::admin_audit::is_system_role_binding_admin(scope) && own_actor => {
+                crate::key::AdminScope::System
+            }
+            // (S3.6 slice 1a) the TenantCreate scope's own actor under the System header, never its new tenant's: a
+            // retried create (a new tenant drawn) finds the first one's record
+            Some(_) if crate::admin_audit::created_tenant(scope).is_some() && own_actor => {
                 crate::key::AdminScope::System
             }
             // SEAM-03 INV-MD-02: (S3.6 slice 2, nv-stx's M1 ruling (i)) a grant-built tenant-user PrincipalAdmin scope's
@@ -8240,7 +8324,9 @@ impl<R: Record> ScopedRange<R> {
             && (cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
                 || crate::admin_audit::is_tenant_limits_admin(scope)
                 // (S4.2-C) and the System grant's: its decision's and its first-grant check's one bounded range
-                || crate::admin_audit::is_system_role_binding_admin(scope))
+                || crate::admin_audit::is_system_role_binding_admin(scope)
+                // (S3.6 slice 1a) and the tenant create's: its super-admin decision's one bounded range
+                || crate::admin_audit::created_tenant(scope).is_some())
             && self.lead.is_none()
             && self.lead_byte.is_none();
         // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov) the one tenant administrative range: an

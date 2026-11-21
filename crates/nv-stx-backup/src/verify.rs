@@ -246,6 +246,38 @@ pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> Str
     )
 }
 
+/// The key of the repository descriptor (`NXBK` kind 1) under the repository root (SEAM-24 §3.10.1).
+pub const DESCRIPTOR_KEY: &str = "repository";
+
+/// The [`crate::wire::RepositoryDescriptor`] a kind-1 container of header `h` carries in `body`, when the body is its
+/// one canonical protobuf form, names the header's own tenant, namespace and repository, and this codec's `NXBK` major.
+///
+/// # Errors
+/// `ForeignScope` for a body naming another tenant, namespace or repository than the header; `Object(Container(
+/// BodyMismatch))` for a header of another kind, a body that is not one canonical descriptor, or another major.
+pub fn descriptor_body(
+    h: &container::ContainerHeader,
+    body: &[u8],
+) -> Result<crate::wire::RepositoryDescriptor, ObjectRefused> {
+    use prost::Message as _;
+    let mismatch = ObjectRefused::Object(Refused::Container(ContainerError::BodyMismatch));
+    if h.kind != ObjectKind::Repository {
+        return Err(mismatch);
+    }
+    let d = crate::wire::RepositoryDescriptor::decode(body).map_err(|_| mismatch.clone())?;
+    if d.encode_to_vec() != body || d.format_major != u32::from(container::FORMAT_MAJOR) {
+        return Err(mismatch);
+    }
+    // SEAM-24 INV-BAK-07: the descriptor binds the one repository of one namespace its header names
+    if d.tenant.as_slice() != h.tenant.as_bytes().as_slice()
+        || d.namespace.as_slice() != h.namespace.as_bytes().as_slice()
+        || d.repository.as_slice() != h.subject.as_bytes().as_slice()
+    {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    Ok(d)
+}
+
 /// (S4.18 T2-1e-2, the SEAM-24 owner's ruling of 17 November 2026) The key of envelope part `part` of `checkpoint` at
 /// `seq`: `env/<seq:016x>/<ck:032x>/<part:08x>.ev`, in the attempt's prefix.
 #[must_use]
@@ -469,6 +501,11 @@ fn repository_object(
     // SEAM-24 INV-BAK-07: one namespace per repository; an object of another scope is never part of it
     if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
         return Err(ObjectRefused::ForeignScope);
+    }
+    // SEAM-24 INV-BAK-07: (S4.18) a signed descriptor, as the storage kernel writes it, binds the same scope in its
+    // signed body; trailer bit 1 stays optional on kind 1 (container rules), so an unsigned one is not decoded here
+    if kind == ObjectKind::Repository && v.signed {
+        descriptor_body(&c.header, &c.body)?;
     }
     if kind != ObjectKind::Manifest {
         return Ok((v, None));

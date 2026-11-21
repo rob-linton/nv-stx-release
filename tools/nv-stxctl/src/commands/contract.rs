@@ -192,6 +192,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
     ),
+    // S3.6 slice 1a: the super administrator's tenant create, cluster authority only (421 on agent.mgmt), reachable
+    // through `api call --authority cluster` until a later slice adds its verb
+    allow(
+        Registry,
+        "tenants.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     // S3.6 slice 2: the tenant user's create, cluster authority only (421 on agent.mgmt), reachable through `api call
     // --authority cluster` until a later slice adds its verb (the secret is read from the answer, never an argument)
     allow(
@@ -245,6 +255,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.config_options.query",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.9 G3's binding config \
+         options query, landed after slice 1)",
     ),
     allow(
         Registry,

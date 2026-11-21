@@ -735,6 +735,9 @@ pub mod audit_details {
         /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
         #[prost(message, tag = "458783")]
         MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
+        /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
+        #[prost(message, tag = "458784")]
+        MgtTenantCreated(super::MgtTenantCreated),
         /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
         #[prost(message, tag = "458786")]
         MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
@@ -1321,6 +1324,22 @@ pub struct MgtSystemIngressGroupUpdated {
     /// Whether the group was created (`prior_revision == 0`).
     #[prost(bool, tag = "5")]
     pub created: bool,
+}
+
+/// `MgtTenantCreated` (S3.6 slice 1a, EN-D2-07): a tenant created by a super administrator, its three rows committed by
+/// CP-019 in the create's own transaction (the system's T2 stream). The tenant is the envelope's target; the actor is
+/// the creator. No tenant name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTenantCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the new TenantId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 B: its root PrincipalId, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub root_principal_id: Vec<u8>,
 }
 
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share

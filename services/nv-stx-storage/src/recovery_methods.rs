@@ -38,7 +38,10 @@
 //!   body is the one canonical protobuf form (the review's L5: what the commitment covers is the stored bytes, no
 //!   unknown field dropped). CP-019's acceptance transaction then runs the kernel's `accept_checkpoint` (A1..A13; A8
 //!   under the attempt's MAC, A9 on that readback). `Accepted` (or the commit's `Replayed`) is signed by storage's svc
-//!   leaf, the kernel stores that signed acceptance as the seal `ckpt/<seq>.seal` through the same writer (S4.18 T2-1d
+//!   leaf, (S4.18) the kernel stores the repository descriptor `repository` when the repository holds none (its first
+//!   accepted checkpoint is its activation; `NXBK` kind 1 signed by the same leaf, put if absent, a stored descriptor of
+//!   this repository is the answer and anything else `BAK_REPOSITORY_INTEGRITY`), then stores that signed acceptance as
+//!   the seal `ckpt/<seq>.seal` through the same writer (S4.18 T2-1d
 //!   M2; CP-005 never puts a seal; T2-1d-3a: as an `NXBK` kind-8 container, the acceptance its body and the leaf's
 //!   signature over the seal signing input its trailer), and only then answers the acceptance; a seal put that fails
 //!   answers its code and keeps the
@@ -54,6 +57,9 @@
 //!
 //! Rule (SEAM-16 body exception, recovery 0x0219, interim until SEAM-09 Backup purpose)
 
+/// S4.18 T6-1: `bak.destination.put` (test builds only).
+#[cfg(test)]
+pub(crate) mod failpoints;
 pub(crate) mod fetch;
 pub(crate) mod port;
 pub(crate) mod seal;
@@ -73,8 +79,8 @@ use nv_stx_backup::recovery_family::{
 };
 use nv_stx_backup::wire::{
     AbandonCheckpointRequest, Acceptance, FetchRecordsAnswer, FetchRecordsRequest, KeyDep,
-    OpenCheckpointRequest, Proposal, ReadSnapshotRequest, Receipt, SignManifestRequest,
-    SnapshotPage, SnapshotRecord, Ticket,
+    OpenCheckpointRequest, Proposal, ReadSnapshotRequest, Receipt, RepositoryDescriptor,
+    SignManifestRequest, SnapshotPage, SnapshotRecord, Ticket,
 };
 use nv_stx_cp_019_tikv_metadata::backup_accept::{
     CheckpointAccept, CheckpointAcceptance, ends_attempt,
@@ -226,6 +232,14 @@ pub(crate) trait CheckpointPort: RepositoryPut {
     /// # Errors
     /// The read's registered code.
     fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode>;
+    /// (S4.18) The Destination `b`'s repository is written to (the repository descriptor binds it).
+    ///
+    /// # Errors
+    /// The read's registered code.
+    fn destination(
+        &self,
+        b: &AttemptBinding,
+    ) -> Result<nv_stx_metadata::records::destination::Destination, ErrorCode>;
     /// CP-019's acceptance transaction of `p` under `k`.
     ///
     /// # Errors
@@ -379,6 +393,78 @@ fn seal_object(
         tracing::error!(attempt = ?b.attempt, error = ?e, "recovery: the seal container was refused");
         err::ERR_INTERNAL
     })
+}
+
+/// (S4.18) The repository descriptor of `b`'s repository (SEAM-24 §3.10.1 `repository`, written at activation): the
+/// `NXBK` kind-1 container of the ticket's tenant, namespace and repository, `checkpoint_seq` 0 (not applicable),
+/// explicit `none` encryption, whose body is the canonical [`RepositoryDescriptor`] binding them to `dest`, the writer's
+/// leaf and the `NXBK` major, and whose trailer is `sealer`'s signature over the container's signing input.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the binding holds no ticket, the leaf does not sign or the container refuses the object.
+fn descriptor_object(
+    b: &AttemptBinding,
+    sealer: &seal::BackupSealer,
+    dest: &nv_stx_metadata::records::destination::Destination,
+) -> Result<Vec<u8>, ErrorCode> {
+    let view = b.view.as_ref().ok_or(err::ERR_INTERNAL)?;
+    let subject = nv_stx_types::Id128::from_bytes(*view.repository.as_bytes())
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let scope = &b.ticket.scope;
+    let body = RepositoryDescriptor {
+        tenant: scope.tenant.as_bytes().to_vec(),
+        namespace: scope.namespace.as_bytes().to_vec(),
+        repository: view.repository.as_bytes().to_vec(),
+        destination: dest.dest_id.clone(),
+        destination_profile_sha256: sha256(&dest.backup_profile).to_vec(),
+        writer_spki_sha256: sealer.spki_sha256().to_vec(),
+        format_major: u32::from(container::FORMAT_MAJOR),
+    }
+    .encode_to_vec();
+    let header = container::ContainerHeader {
+        kind: ObjectKind::Repository,
+        flags: container::FLAG_SIGNED_TRAILER,
+        tenant: scope.tenant,
+        namespace: scope.namespace,
+        subject,
+        checkpoint_seq: 0,
+        // SEAM-24 INV-BAK-08: none is written explicitly, never implied
+        encryption_code: container::ENCRYPTION_NONE,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let trailer = sealer.sign_descriptor(&header, &body)?;
+    container::encode(
+        &container::Container {
+            header,
+            body,
+            trailer: Some(trailer),
+        },
+        &sha256,
+    )
+    .map_err(|e| {
+        tracing::error!(attempt = ?b.attempt, error = ?e, "recovery: the repository descriptor container was refused");
+        err::ERR_INTERNAL
+    })
+}
+
+/// (S4.18) Whether `stored` is `b`'s repository's descriptor: a signed `NXBK` kind-1 container whose header and body
+/// name the ticket's tenant, namespace and repository and this codec's major. Its writer leaf and Destination are the
+/// activation's and are not compared (a later leaf or profile never rewrites it); the operator's anchor decides the
+/// signature at verify time.
+fn is_own_descriptor(b: &AttemptBinding, stored: &[u8]) -> bool {
+    let Some(view) = b.view.as_ref() else {
+        return false;
+    };
+    let Ok(c) = container::decode(stored, &sha256) else {
+        return false;
+    };
+    let scope = &b.ticket.scope;
+    c.trailer.is_some()
+        && c.header.tenant == scope.tenant
+        && c.header.namespace == scope.namespace
+        && c.header.subject.as_bytes() == view.repository.as_bytes()
+        && nv_stx_backup::verify::descriptor_body(&c.header, &c.body).is_ok()
 }
 
 /// The body and acceptance of a stored seal container (`None` for anything else).
@@ -669,6 +755,9 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 .ok_or(err::ERR_CONCEALED_NOT_FOUND)?,
             KeyScope::Rec { record_id, part } => {
                 let b = held.ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                // (T6-1, cfg(test)) `bak.destination.put`, as on an attempt-scoped put below
+                #[cfg(test)]
+                failpoints::destination_put(b.attempt.as_bytes())?;
                 return self.put_rec(&b, &input, record_id, part);
             }
             // SEAM-24 INV-BAK-07: (T2-1e-2) an env/ part is in its attempt's prefix: another attempt's is concealed
@@ -676,9 +765,16 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
                 let b = held
                     .filter(|b| b.seq == seq && b.checkpoint == checkpoint)
                     .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+                // (T6-1, cfg(test)) `bak.destination.put`, as on an attempt-scoped put below
+                #[cfg(test)]
+                failpoints::destination_put(b.attempt.as_bytes())?;
                 return self.put_env(&b, &input);
             }
         };
+        // SEAM-24 INV-BAK-01: (T6-1, cfg(test)) a destination that fails or stalls the put, after the binding check and
+        // before anything is written (CT-BAK-06)
+        #[cfg(test)]
+        failpoints::destination_put(binding.attempt.as_bytes())?;
         Ok(self.writer.put(&binding, &input)?.encode_to_vec())
     }
 
@@ -943,6 +1039,8 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             accepted_commit_ts,
             ..Acceptance::default()
         })?;
+        // SEAM-24 INV-BAK-22: (S4.18) the repository's activation: its descriptor before its first seal, once
+        self.store_descriptor(&b, sealer)?;
         let answer = self.store_seal(&b, sealer, sealed)?;
         if let Ok(mut m) = self.answered.lock() {
             if m.len() >= REPLAY_KEPT {
@@ -994,6 +1092,54 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             }
             Err(code) => {
                 tracing::warn!(attempt = ?b.attempt, seq = b.seq, code = ?code, "recovery: the seal put failed; the attempt stays for the resend");
+                Err(code)
+            }
+        }
+    }
+
+    /// (S4.18) Puts `b`'s repository descriptor ([`descriptor_object`]) through the same writer and on the same
+    /// admission as the seal, when the repository holds none: the first accepted checkpoint is the repository's
+    /// activation. A descriptor of this repository already stored (a later acceptance, a resend, or a racing put: ECDSA
+    /// signs anew, so the bytes may differ) is the answer and nothing is written; anything else at the key is
+    /// `BAK_REPOSITORY_INTEGRITY`, never overwritten. A put that fails returns its code and keeps the attempt.
+    ///
+    /// # Errors
+    /// The read's or put's registered code; `BAK_REPOSITORY_INTEGRITY` for another object at `repository`.
+    fn store_descriptor(
+        &self,
+        b: &AttemptBinding,
+        sealer: &seal::BackupSealer,
+    ) -> Result<(), ErrorCode> {
+        let integrity = nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY;
+        let key = nv_stx_backup::verify::DESCRIPTOR_KEY;
+        let present = |stored: Option<Vec<u8>>| match stored {
+            Some(s) if is_own_descriptor(b, &s) => Ok(true),
+            Some(_) => {
+                tracing::error!(attempt = ?b.attempt, seq = b.seq, "recovery: another object is stored at the repository descriptor key; refused");
+                Err(integrity)
+            }
+            None => Ok(false),
+        };
+        // SEAM-24 INV-BAK-22: written once at activation; a present descriptor is never rewritten
+        if present(self.writer.read_stored(b, key)?)? {
+            return Ok(());
+        }
+        let dest = self.writer.destination(b)?;
+        let input = PutInput::descriptor(b, descriptor_object(b, sealer, &dest)?);
+        match self.writer.put(b, &input) {
+            Ok(_) => {
+                tracing::info!(attempt = ?b.attempt, seq = b.seq, "recovery: the repository descriptor is stored (activation)");
+                Ok(())
+            }
+            Err(code) if code == integrity => {
+                if present(self.writer.read_stored(b, key)?)? {
+                    Ok(())
+                } else {
+                    Err(code)
+                }
+            }
+            Err(code) => {
+                tracing::warn!(attempt = ?b.attempt, seq = b.seq, code = ?code, "recovery: the repository descriptor put failed; the attempt stays for the resend");
                 Err(code)
             }
         }
