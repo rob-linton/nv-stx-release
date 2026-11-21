@@ -161,10 +161,7 @@ impl MembershipPort for Store {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
-            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
-                &old,
-                victim.as_bytes(),
-            ),
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(&old, victim.as_bytes()),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -266,6 +263,7 @@ fn product_join(store: &Arc<Store>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }

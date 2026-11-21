@@ -3488,6 +3488,7 @@ pub(crate) async fn run(
     // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
+        // boxed: S3.6 slice 3's credential principal grew the scope past clippy's large_futures bound
         Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
@@ -3522,7 +3523,8 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             traced(
                 "s18_split_write_set_two_phase",
-                s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+                // boxed: with the T3 and S3.6 scope fields its future is past clippy's large_futures bound
+                Box::pin(s18_split_write_set_two_phase(auth, &a, bucket, p)).await,
             ),
         ));
     }
@@ -3605,7 +3607,8 @@ pub(crate) async fn run(
     #[cfg(feature = "bed-config-source")]
     out.push((
         "s32_bed_replay_reads",
-        // boxed (clippy large_futures, --all-features): 16680 bytes with #3237's cp-019 types
+        // boxed (clippy large_futures, --all-features): 16680 bytes with #3237's cp-019 types; (S3.6 slice 3) and the
+        // credential principal grew the scope past clippy's large_futures bound
         Box::pin(s32_bed_replay_reads(auth, raw, bucket, &g1)).await,
     ));
     // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction

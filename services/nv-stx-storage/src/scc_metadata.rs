@@ -357,6 +357,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_user::OP_TENANT_USER_CREATE,
         ),
+        // S3.6 slice 3 (nv-stx's SEAM-03 rulings Q1 and Q2', nv-stx7's SEAM-14 rulings Q1-Q5, 20 November 2026): one more
+        // S3 key of an existing tenant user; the kernel mints its evaluate read grant and its add grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE,
+        ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2076,6 +2083,18 @@ impl MetadataHandler for ProductHandler {
                 self.boot_epoch,
                 self.sealer.as_deref(),
             ),
+            // S3.6 slice 3: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            tenant_user_credential::OP_TENANT_USER_CREDENTIAL_CREATE => {
+                tenant_user_credential::answer(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                    self.boot_epoch,
+                    self.sealer.as_deref(),
+                )
+            }
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -2298,6 +2317,9 @@ mod bucket_integrity;
 // S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
 // `scc_session::evaluate_system_tests::tenant_user`)
 pub(crate) mod tenant_user;
+// S3.6 slice 3: one more S3 key of an existing tenant user (its end-to-end tests run over the same store,
+// `scc_session::evaluate_system_tests::tenant_user_credential`)
+pub(crate) mod tenant_user_credential;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard

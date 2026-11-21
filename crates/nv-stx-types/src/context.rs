@@ -3242,7 +3242,10 @@ impl core::fmt::Debug for SystemRoleBindingGrant {
 /// the tenant of the path and the namespace of the body (neither is
 /// authority by itself: CP-019 point-reads the namespace's own record in the write's transaction and refuses one that is
 /// not the tenant's), the dispatch's CommitId and a deadline no later than the dispatch's. One grant, one scope
-/// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`).
+/// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`). (S3.6 slice 3) It also carries its
+/// [`TenantUserGrantOp`]: the same grant type authorises `metadata.tenant_user.s3_credential.create` (one more S3
+/// credential of an existing user, `MetadataScope::for_tenant_user_s3_credential_create`), and each scope constructor
+/// refuses a grant of the other op.
 ///
 /// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`. Its `Debug` prints nothing
 /// but its name.
@@ -3272,8 +3275,26 @@ pub struct TenantUserCreateGrant {
     binding: crate::id::RoleBindingId,
     binding_revision: u64,
     commit: crate::id::CommitId,
+    op: TenantUserGrantOp,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+}
+
+/// (S3.6 slice 3; SEAM-03 owner nv-stx's ruling Q1 of 20 November 2026) Which one write a [`TenantUserCreateGrant`] was
+/// minted for. The kernel sets it from the allow's own action ([`TenantUserCreateGrant::mint`] for
+/// `mgmt:tenants.users.create`, [`TenantUserCreateGrant::mint_s3_credential`] for
+/// `mgmt:tenants.users.s3_credentials.create`), and the scope that consumes the grant checks it: a create-user grant is
+/// never consumed as an add-credential one, nor the reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantUserGrantOp {
+    /// `POST /v1/tenants/{tenant_id}/users`: a new principal and its first S3 credential.
+    CreateUser,
+    /// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`: one more S3 credential of the EXISTING principal
+    /// `user` (the route's path), nothing else of it.
+    AddS3Credential {
+        /// The principal the credential is added to.
+        user: crate::id::PrincipalId,
+    },
 }
 
 /// What a [`TenantUserCreateGrant`] names besides the allow it consumes: the path's tenant, the body's namespace and
@@ -3309,9 +3330,43 @@ impl TenantUserCreateGrant {
             binding: allow.binding,
             binding_revision: allow.binding_revision,
             commit: target.commit,
+            op: TenantUserGrantOp::CreateUser,
             minted_by,
             deadline,
         }
+    }
+
+    /// (S3.6 slice 3) The kernel's constructor of an add-credential grant: as [`TenantUserCreateGrant::mint`], for one
+    /// more S3 credential of the existing principal `user` (the route's path; CP-019 checks its membership in the
+    /// write's transaction). Its op is [`TenantUserGrantOp::AddS3Credential`].
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint_s3_credential(
+        _seal: &crate::MintToken,
+        allow: SystemWriteAllow,
+        target: TenantUserTarget,
+        user: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        // SEAM-14 INV-AUZ-30: the decision's values from the allow alone, as `mint`; the op names the path's user
+        Self {
+            tenant: target.tenant,
+            namespace: target.namespace,
+            actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
+            commit: target.commit,
+            op: TenantUserGrantOp::AddS3Credential { user },
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// (S3.6 slice 3) The one write the grant was minted for; its consumer checks it (SEAM-03 owner's ruling Q1).
+    pub fn op(&self) -> TenantUserGrantOp {
+        self.op
     }
 
     /// The tenant the principal is created in (the route's path).
