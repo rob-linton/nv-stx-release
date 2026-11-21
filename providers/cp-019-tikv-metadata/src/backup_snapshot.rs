@@ -343,6 +343,24 @@ async fn striped_record<P: PolicySnapshot>(
     Ok(found)
 }
 
+/// (S4.18 T5-1) Whether namespace `n` has any live RecordDirectory `0x22` row at `snap`'s timestamp. A namespace export
+/// reads inline, unencrypted namespaces only (XO R6), which e-2's narrowing of [`probe`] no longer enforces.
+pub(crate) async fn has_live_record<P: PolicySnapshot>(
+    snap: &mut P,
+    t: &TenantId,
+    n: &NamespaceId,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
+    let mut found = false;
+    each_live_record(snap, &h, deadline, |_| {
+        found = true;
+        Ok(false)
+    })
+    .await?;
+    Ok(found)
+}
+
 /// Calls `f` on each live (not `Retired`) RecordDirectory `0x22` row of namespace header `h`, top level then in object
 /// groups, until it returns `false`.
 async fn each_live_record<P, F>(

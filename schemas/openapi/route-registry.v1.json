@@ -25,6 +25,7 @@
     "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
     "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
+    "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
@@ -2765,6 +2766,63 @@
         "summary": "Abort a planned restore of the namespace (S4.18 T4-1; SEAM-24 §3.14.2, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.restore.abort). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a restore of another namespace and an unknown restore are the same 404. One transaction moves the restore to aborted, frees the namespace's restore slot and writes its T1 audit row and idempotency record; a restore already failed, aborted or completed is 409 BAK_RESTORE_STATE_CONFLICT and nothing is written. Idempotency-Key is required; a replay answers the first 200",
         "success": { "status": 200, "description": "The restore, aborted" },
         "problems": [400, 401, 403, 404, 409, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backups.export",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backups.export" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 151,
+      "request_schema": null,
+      "response_schema": "BackupExportOpened",
+      "openapi": {
+        "summary": "Export the namespace's current objects as a signed logical package (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). The checkpoint names the export's provenance: it must be an accepted checkpoint of this namespace. The package is read at a live snapshot under an export lease scoped to the namespace and written under <prefix>/nvstx-exp/v1/<export_id>/ of the checkpoint's policy destination: a header, one object per current object version (decoded payload frames and logical metadata only) and a signed manifest of digests, counts and Merkle root. Exports cover inline, unencrypted namespaces; others are refused (ERR_FEATURE_PLANNED, nothing written). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, a checkpoint of another namespace and an unknown checkpoint are the same 404; a checkpoint that is not accepted is 412 ERR_FAILED_PREREQUISITE. CP-005 forwards metadata.backup.export to storage, whose kernel records the export open with its T1 audit row and idempotency record in one transaction, then starts the export on CP-005's recovery session without waiting for it. Source retention and holds are untouched. Idempotency-Key is required; a replay answers the first 202",
+        "success": {
+          "status": 202,
+          "description": "The export is open and running: its ID, the provenance checkpoint, its snapshot timestamp and state open (or the replay of the same key)",
+          "headers": [
+            { "name": "Location", "description": "the export's URL, `/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}`" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 412, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backups.exports.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/backups/{checkpoint_id}/exports/{export_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backups.exports.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BackupExportView",
+      "openapi": {
+        "summary": "One export of the namespace as the kernel holds it (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.export_get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, an export of another namespace or checkpoint and an unknown export are the same 404. Read-only, not audited. state is open, completed (with the manifest digest and the object and byte counts) or failed (with the code that ended it)",
+        "success": { "status": 200, "description": "The export's state, provenance checkpoint, snapshot timestamp and package root" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
       }
     },
     {

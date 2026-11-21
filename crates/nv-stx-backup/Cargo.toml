@@ -18,10 +18,11 @@ nv-stx-format = { workspace = true }
 # S4.18 T2-1a: the `nv-stx.recovery.v1` bodies and the manifest body are proto3 (SEAM-24 §3.6 wire mapping, §3.11), as
 # nv-stx-metadata's and nv-stx-billing's (prost is [library]; pure serialization, no I/O).
 prost = { workspace = true }
-
-# Test-only: the container tests take SHA-256 from aws-lc-rs, the workspace crypto provider (SEAM-01 INV-WS-10). The
-# library takes the digest from the caller and has no crypto dependency, as nv-stx-format and nv-stx-metadata.
-[dev-dependencies]
+# S4.18 T5-1: `BakError` names the registered SEAM-24 §6.1 codes (L0 edge, SEAM-01 §3.3).
+nv-stx-errors = { workspace = true }
+# S4.18 T5-1: the export package codec (`export::verify_manifest`, the interface agreed with T5-2 import) verifies the
+# ES256 manifest signature and the digests itself, through aws-lc-rs, the workspace crypto provider ([library] class,
+# SEAM-01 INV-WS-10). The NXBK container and the backup verify path still take their crypto from the caller.
 aws-lc-rs = { workspace = true }
 
 [package.metadata.nv-stx]

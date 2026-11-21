@@ -3662,6 +3662,35 @@
           "accepted_commit_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "BackupExportOpened": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export answered (S4.18 T5-1, API-B21; SEAM-24 §3.16): the export's ID, the accepted checkpoint it names as provenance, the live snapshot's PD TSO as a decimal string and state open",
+        "required": ["export_id", "checkpoint_id", "snapshot_ts", "state"],
+        "properties": {
+          "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+          "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "state": { "type": "string", "enum": ["open"] }
+        }
+      },
+      "BackupExportView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One export as the kernel holds it (S4.18 T5-1, API-B21; SEAM-24 §3.16): its ID, its provenance checkpoint, the snapshot's PD TSO as a decimal string, the package root under the policy destination and state open, completed or failed. manifest_digest (the signed manifest's SHA-256, hex), objects and bytes (decimal strings) are present exactly when completed; code names the SEAM-20 code that ended a failed export",
+        "required": ["export_id", "checkpoint_id", "snapshot_ts", "export_root", "state"],
+        "properties": {
+          "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
+          "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "export_root": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "state": { "type": "string", "enum": ["open", "completed", "failed"] },
+          "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "objects": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
+        }
+      },
       "RestoreCreate": {
         "type": "object",
         "additionalProperties": false,
