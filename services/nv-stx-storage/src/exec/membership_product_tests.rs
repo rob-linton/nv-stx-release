@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::authority::membership_unblock::{
+    ListExpiryOutcome, ListExpiryStep, list_expiry_step,
+};
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome, release_allowed};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err};
@@ -37,6 +40,29 @@ pub(super) struct Map {
     puts: AtomicU64,
     rows: Mutex<std::collections::BTreeMap<[u8; 16], MemberLease>>,
     now_ms: AtomicU64,
+    /// q162 C2: `add_pending_bucket` calls, and an injected fault for them.
+    adds: AtomicU64,
+    add_fault: Mutex<Option<AddFault>>,
+    /// q162 C2: a put over another revision answers `MD_CONFLICT` (CP-019's CAS) instead of failing the harness.
+    cas: AtomicBool,
+    /// q163 = B: the LIST_EXPIRED records committed, in seq order.
+    expiries: Mutex<Vec<Expiry>>,
+    /// q163 = B: the next committed expiry answers an error (a crash after the commit: an unknown outcome).
+    expire_unknown: AtomicBool,
+}
+
+/// q163 = B: one LIST_EXPIRED record [`Map::expire_fenced_list`] committed: the victim, its buckets, `pending_all`.
+type Expiry = (NodeId, Vec<[u8; 16]>, bool);
+
+/// q162 C2: how [`Map::add_pending_bucket`] fails.
+#[derive(Clone, Copy, Debug)]
+enum AddFault {
+    /// Refused, nothing written (a store error).
+    Fail,
+    /// Committed, then answered an error (an unknown outcome).
+    Unknown,
+    /// Always `Changed` (a CAS lost every time).
+    Changed,
 }
 
 impl MembershipPort for Map {
@@ -51,6 +77,9 @@ impl MembershipPort for Map {
     ) -> Result<u64, NvStxError> {
         self.puts.fetch_add(1, Ordering::Relaxed);
         let mut r = self.record.lock().unwrap();
+        if self.cas.load(Ordering::SeqCst) && r.as_ref().map(|(_, rev)| *rev) != expected {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
+        }
         assert_eq!(r.as_ref().map(|(_, rev)| *rev), expected, "harness CAS");
         let rev = expected.unwrap_or(0) + 1;
         *r = Some((new.clone(), rev));
@@ -89,10 +118,7 @@ impl MembershipPort for Map {
             old.created_on_empty,
             now.lease.is_some(),
             false,
-            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
-                &old,
-                victim.as_bytes(),
-            ),
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(&old, victim.as_bytes()),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -113,6 +139,87 @@ impl MembershipPort for Map {
             audit_seq: 1,
         })
     }
+
+    // q163 = B: CP-019's `expire_fenced_list` rule over the in-memory record (the activity compare, then
+    // `list_expiry_step`); the list cleared and its one record committed together
+    fn expire_fenced_list(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ListExpiryOutcome, NvStxError> {
+        let now = self.activity(&[victim])?.1.remove(0);
+        if now.revisions() != seen.revisions() {
+            return Ok(ListExpiryOutcome::Changed);
+        }
+        let mut rec = self.record.lock().unwrap();
+        let step = list_expiry_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            victim.as_bytes(),
+            expected,
+        )?;
+        let (record, buckets, all) = match step {
+            ListExpiryStep::Changed => return Ok(ListExpiryOutcome::Changed),
+            ListExpiryStep::NotAllowed => return Ok(ListExpiryOutcome::NotAllowed),
+            ListExpiryStep::Expire {
+                record,
+                buckets,
+                all,
+            } => (record, buckets, all),
+        };
+        let cluster_epoch = record.cluster_epoch;
+        *rec = Some((record, expected + 1));
+        let mut audit = self.expiries.lock().unwrap();
+        audit.push((victim, buckets.clone(), all));
+        if self.expire_unknown.swap(false, Ordering::SeqCst) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        Ok(ListExpiryOutcome::Expired {
+            buckets,
+            all,
+            cluster_epoch,
+            audit_seq: u64::try_from(audit.len()).unwrap(),
+        })
+    }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        self.adds.fetch_add(1, Ordering::SeqCst);
+        let fault = *self.add_fault.lock().unwrap();
+        match fault {
+            Some(AddFault::Fail) => {
+                return Err(
+                    NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+                );
+            }
+            Some(AddFault::Changed) => {
+                return Ok(nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome::Changed);
+            }
+            Some(AddFault::Unknown) | None => {}
+        }
+        let mut rec = self.record.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        if matches!(fault, Some(AddFault::Unknown)) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        Ok(out)
+    }
 }
 
 fn declared(n: u8) -> Member {
@@ -122,6 +229,8 @@ fn declared(n: u8) -> Member {
         instance_generation: 0,
         protocol: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
         fenced_at_generation: 0,
     }
 }
@@ -142,6 +251,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }
@@ -701,11 +811,11 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
         let w = Arc::new(super::membership::Windowless {
             gate: super::membership::PeerGate::unread(),
             flaggable: true,
-            settled: Arc::new(move || {
-                weak.upgrade()
-                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-            }),
+            settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
+            list: super::membership::PendingList::default(),
         });
+        // q162 C2: the listing port, as `start_lease` sets it
+        w.list.set_port(Arc::clone(&map) as Arc<dyn MembershipPort>);
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
@@ -822,11 +932,11 @@ fn product_node_on(
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
         flaggable: one_sync,
-        settled: Arc::new(move || {
-            weak.upgrade()
-                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
-        }),
+        settled: Arc::new(move || weak.upgrade().is_some_and(|a| a.windowless_settled())),
+        list: super::membership::PendingList::default(),
     });
+    // q162 C2: the listing port, as `start_lease` sets it
+    w.list.set_port(Arc::clone(map) as Arc<dyn MembershipPort>);
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(&ack);
     let join = Join {
@@ -1297,7 +1407,7 @@ fn q150_p3_2_allow_a_released_or_removed_peer_makes_the_survivor_one_sync_from_i
 /// well past T (60 s) never release X: X stays Active and flagged, Y's barrier keeps refusing (retryable) at every
 /// pass, so Y never serves the key at its prior version, and an administrator's DELETE is refused while X is Active.
 /// ALLOW twin: a silent X whose entry declares no windowless acks (a reader-only node) is released at T and Y's
-/// barrier passes.
+/// barrier passes. q163: X is a pre-list member (protocol 2, floor 2, no list), where option A still holds.
 #[test]
 fn q162_a_deny_a_silent_flagged_member_is_never_released_and_the_newcomer_never_serves_its_prior_version()
  {
@@ -1319,6 +1429,23 @@ fn q162_a_deny_a_silent_flagged_member_is_never_released_and_the_newcomer_never_
         if x_one_sync {
             // the ack stays unpublished: X stops before it publishes
             let _ack = xa.admit(b, b"k").expect("X alone answers one-sync");
+            // q163 (C2 implements B instead of the A default, 20 Nov 2026): option A now holds where no list covers
+            // the acks, so X is set back to the pre-list shape a pre-C2 X writes (protocol 2, floor 2, no list). Its
+            // list-capable twin (released, only the listed bucket refused) is
+            // `q162_c2_after_a_release_the_newcomer_refuses_only_the_listed_bucket`.
+            let mut g = map.record.lock().unwrap();
+            let (mut rec, rev) = g.clone().unwrap();
+            rec.protocol_floor = 2;
+            for m in rec
+                .members
+                .iter_mut()
+                .filter(|m| m.node.as_slice() == x.as_bytes())
+            {
+                m.protocol = 2;
+                m.pending_buckets.clear();
+                m.pending_all = false;
+            }
+            *g = Some((rec, rev + 1));
         }
         let flagged = |map: &Map| {
             map.record
@@ -1526,4 +1653,1115 @@ fn q150_p3_2_a_lapsed_lease_is_two_sync_and_a_fenced_row_is_two_sync_for_good() 
             "a fenced lease answered one-sync again"
         );
     }
+}
+
+/// q162 C1, the per-bucket read gate (product build), from the record through `windowless_pass` to the three barriers
+/// (`meta_barrier` for a ResolveRead, `read_barrier` for a holder-hinted GET, `cross_node_barrier`):
+/// - (a) DENY: another flagged member that lists bucket B: this node refuses B.
+/// - (b) ALLOW: it serves bucket C, which no member lists.
+/// - (c) DENY (today's behaviour kept): a flagged member with an empty list, with `pending_all`, or below protocol 3
+///   blocks every bucket.
+/// - (d) DENY: a Fenced member's kept list keeps B refused (C served); a Fenced `pending_all` blocks every bucket.
+/// - ALLOW: no other listing member, or only this node's own list: Clear.
+#[test]
+fn skew_q162_c1_the_peer_gate_refuses_only_the_buckets_other_members_list() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use super::membership::{GateState, peer_buckets_of, peer_gate_of, windowless_pass};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_rpc::proto::exec as px;
+    use nv_stx_types::id::BucketId;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let map = Arc::new(Map::default());
+    let (x, y) = (id(0x51), id(0x52));
+    let (ack, lease, join) = product_node(&map, x, 8, true);
+    let gate = &join.windowless.as_ref().unwrap().gate;
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let (b, c) = (
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        BucketId::from_bytes([0x43; 16]).unwrap(),
+    );
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let served = |bucket: BucketId| {
+        [
+            rt.block_on(ack.meta_barrier(
+                m::RESOLVE_READ,
+                &resolve_read(bucket, b"k"),
+                Duration::from_millis(50),
+            )),
+            read_barrier(&ack, Some(&get), Some(bucket), &scope),
+            cross_node_barrier(&ack, &scope, bucket),
+        ]
+    };
+    let mine = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 8,
+        protocol: MEMBERSHIP_PROTOCOL,
+        ..declared(0x51)
+    };
+    let peer = |buckets: &[BucketId], protocol: u32, all: bool| Member {
+        state: MemberState::Active as i32,
+        instance_generation: 4,
+        protocol,
+        windowless_acks: true,
+        pending_buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
+        pending_all: all,
+        ..declared(0x52)
+    };
+    let rec = |members: Vec<Member>| ClusterMembership {
+        protocol_floor: 3,
+        ..record(members)
+    };
+    let apply = |r: &ClusterMembership| windowless_pass(&lease, &join, &(r.clone(), 9), true);
+    // (a) and (b)
+    let listing = rec(vec![mine.clone(), peer(&[b], 3, false)]);
+    assert_eq!(peer_gate_of(&listing, x), (GateState::Listed, vec![y]));
+    assert_eq!(
+        peer_buckets_of(&listing, x),
+        std::collections::BTreeSet::from([*b.as_bytes()])
+    );
+    apply(&listing);
+    assert_eq!(gate.state(), GateState::Listed);
+    assert_eq!(served(b), [false; 3], "(a) a listed bucket was served");
+    assert_eq!(served(c), [true; 3], "(b) an unlisted bucket was refused");
+    // (c) Blocked-all, as before q162 C
+    for (what, p) in [
+        ("an empty list", peer(&[], 3, false)),
+        ("pending_all", peer(&[], 3, true)),
+        ("protocol 2", peer(&[b], 2, false)),
+    ] {
+        let r = rec(vec![mine.clone(), p]);
+        assert_eq!(peer_gate_of(&r, x), (GateState::Blocked, vec![y]), "{what}");
+        apply(&r);
+        assert_eq!(
+            served(c),
+            [false; 3],
+            "(c) {what}: an unlisted bucket served"
+        );
+        assert_eq!(served(b), [false; 3], "(c) {what}");
+        apply(&listing);
+        assert_eq!(served(c), [true; 3]);
+    }
+    // (d) a released member keeps its list
+    let fenced = released_record(&listing, y.as_bytes(), 4).unwrap();
+    assert_eq!(
+        fenced.member(y.as_bytes()).unwrap().member_state(),
+        MemberState::Fenced
+    );
+    apply(&fenced);
+    assert_eq!(gate.state(), GateState::Listed);
+    assert_eq!(
+        served(b),
+        [false; 3],
+        "(d) a Fenced member's kept bucket served"
+    );
+    assert_eq!(served(c), [true; 3]);
+    let fenced_all = released_record(
+        &rec(vec![mine.clone(), peer(&[], 3, true)]),
+        y.as_bytes(),
+        4,
+    )
+    .unwrap();
+    apply(&fenced_all);
+    assert_eq!(gate.state(), GateState::Blocked);
+    assert_eq!(served(c), [false; 3], "(d) a Fenced pending_all");
+    // ALLOW: no other listing member; this node's own list never refuses its own reads
+    apply(&rec(vec![mine.clone()]));
+    assert_eq!(gate.state(), GateState::Clear);
+    assert_eq!(served(b), [true; 3]);
+    let own_list = Member {
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..mine.clone()
+    };
+    apply(&rec(vec![own_list]));
+    assert_eq!(gate.state(), GateState::Clear);
+    assert_eq!(served(b), [true; 3]);
+}
+
+// ---- q162 C2: list before the ack (SEAM-05 owner conditions 1-6, SEAM-11 co-owner conditions) ----
+
+/// q162 C2: a windowless product node over `map` with `ack`, its lease, gate and listing port set as `serve.rs` and
+/// `start_lease` set them.
+fn listing_node(
+    map: &Arc<Map>,
+    me: NodeId,
+    inst: u8,
+    ack: Arc<super::bench_ack::BenchAck>,
+) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
+    listing_node_hooked(map, me, inst, ack, None)
+}
+
+/// Run right after a `settled` read that answered true (a PUT admitted at that moment).
+type SettledHook = Arc<dyn Fn(&super::bench_ack::BenchAck) + Send + Sync>;
+
+/// [`listing_node`], with `hook` run right after each settled read that answered true.
+fn listing_node_hooked(
+    map: &Arc<Map>,
+    me: NodeId,
+    inst: u8,
+    ack: Arc<super::bench_ack::BenchAck>,
+    hook: Option<SettledHook>,
+) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
+    let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+    ack.set_lease(Arc::clone(&lease));
+    let weak = Arc::downgrade(&ack);
+    let w = Arc::new(super::membership::Windowless {
+        gate: super::membership::PeerGate::unread(),
+        flaggable: true,
+        settled: Arc::new(move || {
+            let Some(a) = weak.upgrade() else {
+                return false;
+            };
+            let ok = a.windowless_settled();
+            if let Some(h) = hook.as_ref().filter(|_| ok) {
+                h(&a);
+            }
+            ok
+        }),
+        list: super::membership::PendingList::default(),
+    });
+    w.list.set_port(Arc::clone(map) as Arc<dyn MembershipPort>);
+    ack.set_windowless(Arc::clone(&w));
+    let a = Arc::clone(&ack);
+    let join = Join {
+        pending: Some(Arc::new(move || a.pending_all())),
+        windowless: Some(w),
+        create: true,
+        ..product_join(map)
+    };
+    (ack, lease, join)
+}
+
+/// The own entry of `node` in `map`'s record.
+fn own_of(map: &Map, node: NodeId) -> Member {
+    let (r, _) = map.record.lock().unwrap().clone().unwrap();
+    r.member(node.as_bytes()).unwrap().clone()
+}
+
+/// q162 C2 (a), and the floor raise (L2). ALLOW: a lone product node at protocol 3 joins a record at floor 2 and raises
+/// it to 3 with its flag; its first one-sync PUT into bucket B lists B with one CAS that committed before the place is
+/// returned; a second PUT into B makes no CAS; the first into C makes one more; the list is sorted and the ticket holds.
+#[test]
+fn q162_c2_the_first_one_sync_put_in_a_bucket_lists_it_before_the_ack() {
+    use super::bench_ack::BenchAck;
+    let map = Arc::new(Map::default());
+    let x = id(0x51);
+    *map.record.lock().unwrap() = Some((
+        ClusterMembership {
+            protocol_floor: 2,
+            ..record(vec![declared(0x51)])
+        },
+        4,
+    ));
+    let (ack, lease, join) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&lease, &Rows::default(), Some(&join));
+    assert!(lease.held_for_ack());
+    let (r, _) = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        r.protocol_floor, 3,
+        "the lone protocol-3 joiner raised the floor"
+    );
+    assert!(own_of(&map, x).windowless_acks, "flagged, sole");
+    assert!(own_of(&map, x).pending_buckets.is_empty());
+    let (b, c) = (bucket_of(0x42), bucket_of(0x41));
+    let t1 = ack.admit(b, b"k1").expect("one-sync after the listing");
+    assert_eq!(map.adds.load(Ordering::SeqCst), 1, "one CAS before the ack");
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "listed (committed) before the place was returned"
+    );
+    assert!(t1.listed_still());
+    let t2 = ack.admit(b, b"k2").expect("one-sync");
+    assert_eq!(
+        map.adds.load(Ordering::SeqCst),
+        1,
+        "a listed bucket costs nothing"
+    );
+    let t3 = ack.admit(c, b"k3").expect("one-sync");
+    assert_eq!(map.adds.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![c.as_bytes().to_vec(), b.as_bytes().to_vec()]
+    );
+    assert!(t2.listed_still() && t3.listed_still());
+    assert_eq!(ack.unlisted_count(), 0);
+    for t in [t1, t2, t3] {
+        ack.finish(&t);
+    }
+}
+
+/// q162 C2 (b) DENY (the SEAM-05 owner's condition 3): a listing that fails (a store error), whose outcome is unknown
+/// (committed, answered an error), or that loses its CAS every time ([`super::membership::LIST_TRIES`] attempts) gives
+/// that PUT no one-sync place (it takes the full two-sync path), counted, its place released. The unknown outcome
+/// over-lists (safe). ALLOW: once the store answers, the next PUT lists (or finds the bucket listed) and is one-sync.
+#[test]
+fn q162_c2_a_failed_or_unknown_or_exhausted_listing_takes_two_sync() {
+    use super::bench_ack::BenchAck;
+    let map = Arc::new(Map::default());
+    let x = id(0x51);
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51)]), 4));
+    let (ack, lease, join) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&lease, &Rows::default(), Some(&join));
+    assert!(lease.held_for_ack());
+    let b = bucket_of(0x42);
+    for (n, fault) in [AddFault::Fail, AddFault::Changed, AddFault::Unknown]
+        .into_iter()
+        .enumerate()
+    {
+        *map.add_fault.lock().unwrap() = Some(fault);
+        let before = map.adds.load(Ordering::SeqCst);
+        assert!(ack.admit(b, b"k").is_none(), "{fault:?}: a one-sync place");
+        assert_eq!(ack.unlisted_count(), n as u64 + 1, "{fault:?}: counted");
+        assert_eq!(ack.pending_all(), 0, "{fault:?}: the place is released");
+        let tries = map.adds.load(Ordering::SeqCst) - before;
+        match fault {
+            AddFault::Changed => assert_eq!(tries, u64::from(super::membership::LIST_TRIES)),
+            _ => assert_eq!(tries, 1, "{fault:?}"),
+        }
+    }
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "the unknown outcome committed: over-listed"
+    );
+    *map.add_fault.lock().unwrap() = None;
+    let t = ack.admit(b, b"k").expect("one-sync once the store answers");
+    assert!(t.listed_still());
+    ack.finish(&t);
+}
+
+/// q162 C2 (c) RACE DENY (the SEAM-05 owner's condition 2): a PUT listed its bucket (its place returned), then before
+/// its ack the flag period ends: the flag cleared, the entry released (Fenced), or the entry at another generation.
+/// Its ticket no longer holds (the ack path then takes the full two-sync path, `route_put`/`serve` publish before the
+/// answer) and a new PUT gets no place until a pass loads the mirror again. ALLOW: an unchanged record keeps it.
+#[test]
+fn q162_c2_a_flag_clear_or_release_between_the_listing_and_the_ack_takes_two_sync() {
+    use super::bench_ack::BenchAck;
+    use super::membership::windowless_pass;
+    let x = id(0x51);
+    let b = bucket_of(0x42);
+    for what in ["flag cleared", "released", "another generation"] {
+        let map = Arc::new(Map::default());
+        *map.record.lock().unwrap() = Some((record(vec![declared(0x51)]), 4));
+        let (ack, lease, join) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+        let _ = renew_and_join(&lease, &Rows::default(), Some(&join));
+        let t = ack.admit(b, b"k").expect("listed");
+        let (rec, rev) = map.record.lock().unwrap().clone().unwrap();
+        // ALLOW: the same record again changes nothing
+        windowless_pass(&lease, &join, &(rec.clone(), rev), true);
+        assert!(t.listed_still(), "{what}: an unchanged record");
+        let mut moved = rec.clone();
+        let m = moved
+            .members
+            .iter_mut()
+            .find(|m| m.node.as_slice() == x.as_bytes())
+            .unwrap();
+        match what {
+            "flag cleared" => {
+                m.windowless_acks = false;
+                m.pending_buckets.clear();
+            }
+            "another generation" => m.instance_generation += 1,
+            _ => moved = released_record(&rec, x.as_bytes(), 1).unwrap(),
+        }
+        windowless_pass(&lease, &join, &(moved, rev + 1), true);
+        assert!(!t.listed_still(), "{what}: the ack would be one-sync");
+        assert!(
+            ack.admit(b, b"k2").is_none(),
+            "{what}: a new one-sync place"
+        );
+        ack.finish(&t);
+    }
+}
+
+/// q162 C2 (d), end to end through `renew_and_join` and the barriers (`meta_barrier`, `read_barrier`,
+/// `cross_node_barrier`), and (g). X starts alone, lists bucket B before its one-sync ack and stops with the PUT
+/// unpublished; Y joins beside it and, after T (60 s of TiKV time) with X silent, releases X. DENY: Y refuses B, before
+/// and after the release (X's Fenced entry keeps its list), and an administrator's remove of the Fenced, listing X is
+/// refused (`StillListed`). ALLOW: Y serves bucket C, which X never listed, right after the release.
+#[test]
+fn q162_c2_after_a_release_the_newcomer_refuses_only_the_listed_bucket() {
+    use super::bench_ack::{BenchAck, cross_node_barrier, read_barrier};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::records::cluster_membership::{AdminStep, removed_record};
+    use nv_stx_rpc::proto::exec as px;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let (x, y) = (id(0x51), id(0x52));
+    let (b, c) = (bucket_of(0x42), bucket_of(0x43));
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let (xa, xl, xj) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
+    let _held = xa
+        .admit(b, b"k")
+        .expect("X alone lists B and answers one-sync");
+    assert_eq!(own_of(&map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    // X stops: its lease row is never renewed again
+    stale_row(&map, x);
+    let (ya, yl, yj) = listing_node(&map, y, 8, Arc::new(BenchAck::default()));
+    let yj = Join {
+        release_after: Duration::from_millis(super::membership::RELEASE_AFTER_MIN_MS),
+        ..yj
+    };
+    let yr = GenRows::at(1);
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let served = |bucket: nv_stx_types::id::BucketId| {
+        [
+            rt.block_on(ya.meta_barrier(
+                m::RESOLVE_READ,
+                &resolve_read(bucket, b"k"),
+                Duration::from_millis(50),
+            )),
+            read_barrier(&ya, Some(&get), Some(bucket), &scope),
+            cross_node_barrier(&ya, &scope, bucket),
+        ]
+    };
+    map.now_ms.store(0, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined());
+    assert!(
+        ya.admit(c, b"y").is_none(),
+        "Y beside a flagged X: two-sync"
+    );
+    assert_eq!(served(b), [false; 3], "DENY before the release: B served");
+    assert_eq!(served(c), [true; 3], "ALLOW before the release: C refused");
+    // T passes with X silent: Y releases it, then its next pass reads the Fenced entry
+    map.now_ms.store(
+        super::membership::RELEASE_AFTER_MIN_MS + 1,
+        Ordering::SeqCst,
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert_eq!(yl.releases().0, 1, "Y released X");
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    let fenced = own_of(&map, x);
+    assert_eq!(fenced.member_state(), MemberState::Fenced);
+    assert_eq!(
+        fenced.pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "the release keeps X's list"
+    );
+    assert_eq!(
+        served(b),
+        [false; 3],
+        "DENY after the release: B served (a stale read)"
+    );
+    assert_eq!(served(c), [true; 3], "ALLOW after the release: C refused");
+    // (g) the default dead-disk policy: the listing Fenced X is never removed
+    let (r, _) = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        removed_record(Some(&r), x.as_bytes()),
+        AdminStep::StillListed
+    );
+}
+
+/// q162 C2 (e) (the SEAM-11 co-owner's condition 3): a renew-time write racing an add keeps the bucket. X joined and its
+/// pass read the record at revision R; X's PUT then lists B (R + 1); the Active CAS over R is refused (`MD_CONFLICT`,
+/// nothing written); the next pass, over R + 1, writes Active and the entry still lists B.
+#[test]
+fn q162_c2_a_renew_racing_an_add_keeps_the_bucket() {
+    use super::bench_ack::BenchAck;
+    use super::membership::{activate, windowless_pass};
+    let map = Arc::new(Map::default());
+    map.cas.store(true, Ordering::SeqCst);
+    let x = id(0x51);
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51)]), 4));
+    let (ack, lease, join) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+    let rows = Rows::default();
+    // the pass by hand, stopped before its Active CAS: renew, join, read, gate and mirror
+    let _ = lease.renew_once(&rows);
+    join_once(&join, x, lease.generation(), &Boottime).unwrap();
+    lease.note_joined();
+    let stale = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(own_of(&map, x).member_state(), MemberState::Joining);
+    windowless_pass(&lease, &join, &stale, true);
+    let b = bucket_of(0x42);
+    let t = ack.admit(b, b"k").expect("listed");
+    let puts = map.puts.load(Ordering::SeqCst);
+    activate(&lease, &join, Some(&stale));
+    let (now, rev) = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(rev, stale.1 + 1, "the stale Active CAS wrote nothing");
+    assert_eq!(map.puts.load(Ordering::SeqCst), puts + 1, "it was tried");
+    assert_eq!(
+        now.member(x.as_bytes()).unwrap().pending_buckets,
+        vec![b.as_bytes().to_vec()]
+    );
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    let own = own_of(&map, x);
+    assert_eq!(own.member_state(), MemberState::Active);
+    assert_eq!(
+        own.pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "the renew kept B"
+    );
+    assert!(t.listed_still());
+    ack.finish(&t);
+}
+
+/// q162 C2 (f) (the SEAM-05 owner's condition 4; the SEAM-11 co-owner's start shrink). X restarts over its own entry
+/// that lists B from its last process. DENY: while its start replay is pending, and while an answered PUT holds a
+/// place, the list is kept (and B costs no CAS: the mirror is loaded from the record, never assumed empty). ALLOW: once
+/// settled, one pass rewrites the list to empty with the flag kept; an ack listed before that takes two-sync; the next
+/// PUT into B lists it again; a later pass never shrinks again (once per start).
+#[test]
+fn q162_c2_the_start_shrink_waits_for_the_replay_and_every_place() {
+    use super::bench_ack::object_meta_gate;
+    let map = Arc::new(Map::default());
+    let x = id(0x51);
+    let b = bucket_of(0x42);
+    let earlier = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 3,
+        protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..declared(0x51)
+    };
+    *map.record.lock().unwrap() = Some((record(vec![earlier]), 4));
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let (ack, lease, join) = listing_node(&map, x, 9, ack);
+    let rows = GenRows::at(5);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    let own = own_of(&map, x);
+    assert_eq!(own.instance_generation, 5);
+    assert!(own.windowless_acks, "the flag kept across the restart");
+    assert_eq!(
+        own.pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "the join carried the list"
+    );
+    assert!(ack.replay_pending());
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        own_of(&map, x).pending_buckets.len(),
+        1,
+        "DENY: shrunk with the replay pending"
+    );
+    let t = ack.admit(b, b"k").expect("listed from the loaded mirror");
+    assert_eq!(
+        map.adds.load(Ordering::SeqCst),
+        0,
+        "no CAS: the mirror was loaded"
+    );
+    ack.mark_replayed();
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        own_of(&map, x).pending_buckets.len(),
+        1,
+        "DENY: shrunk under an answered PUT"
+    );
+    assert!(t.listed_still(), "an unsettled pass leaves the period");
+    ack.finish(&t);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    let own = own_of(&map, x);
+    assert!(
+        own.pending_buckets.is_empty() && !own.pending_all,
+        "ALLOW: settled, emptied"
+    );
+    assert!(own.windowless_acks, "the flag kept");
+    assert!(!t.listed_still(), "a listing from before the shrink");
+    let t2 = ack.admit(b, b"k2").expect("listed again");
+    assert_eq!(map.adds.load(Ordering::SeqCst), 1);
+    assert_eq!(own_of(&map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    ack.finish(&t2);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "once per start"
+    );
+}
+
+/// q163 review M1 (XO 20 Nov 2026, DENY): X restarts over its entry that lists B; its start replay gives up on the
+/// earlier process's answered PUT into B and keeps it unpublished for a later start (`GivenUp`), then finishes. The
+/// start shrink must keep B listed while that kept ack exists (its only copy is on X). X then lists bucket C for a new
+/// one-sync PUT and goes silent; Y releases the listing X after T (q163) and must still refuse B, the kept ack's bucket.
+/// With `settled` blind to `GivenUp` the shrink empties the list, the release leaves only C listed, and Y serves B at
+/// its prior version.
+#[test]
+fn q163_m1_a_kept_given_up_ack_keeps_its_bucket_listed_through_the_shrink_and_the_release() {
+    use super::bench_ack::{BenchAck, cross_node_barrier, object_meta_gate};
+    let (x, y) = (id(0x51), id(0x52));
+    let (b, c) = (bucket_of(0x42), bucket_of(0x43));
+    let map = Arc::new(Map::default());
+    let earlier = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 3,
+        protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..declared(0x51)
+    };
+    *map.record.lock().unwrap() = Some((record(vec![earlier, declared(0x52)]), 4));
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    // the start replay gave up on the earlier process's answered PUT into B: kept for a later start
+    let given = Arc::new(super::bench_replay::GivenUp::default());
+    given.note(
+        b,
+        &nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap(),
+        nv_stx_types::id::CommitId::from_bytes([0xC9; 16]).unwrap(),
+        nv_stx_types::id::InternalGenerationId::from_bytes([0x07; 16]).unwrap(),
+        None,
+    );
+    ack.set_given_up(Arc::clone(&given));
+    let (xa, xl, xj) = listing_node(&map, x, 9, ack);
+    let xr = GenRows::at(5);
+    map.now_ms.store(0, Ordering::SeqCst);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    xa.mark_replayed();
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "DENY: the shrink emptied the list under a kept GivenUp ack"
+    );
+    let _held = xa.admit(c, b"k2").expect("X lists C and answers one-sync");
+    assert!(
+        own_of(&map, x)
+            .pending_buckets
+            .contains(&c.as_bytes().to_vec())
+    );
+    // X stops: its lease row is never renewed again; Y joins and releases the listing X after T
+    stale_row(&map, x);
+    let (ya, yl, yj) = listing_node(&map, y, 8, Arc::new(BenchAck::default()));
+    let yj = Join {
+        release_after: Duration::from_millis(super::membership::RELEASE_AFTER_MIN_MS),
+        ..yj
+    };
+    let yr = GenRows::at(1);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    map.now_ms.store(
+        super::membership::RELEASE_AFTER_MIN_MS + 1,
+        Ordering::SeqCst,
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert_eq!(yl.releases().0, 1, "harness: Y released the listing X");
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    assert!(
+        !cross_node_barrier(&ya, &scope, b),
+        "DENY after the release: Y serves B, where X keeps an unpublished ack"
+    );
+    assert!(
+        !cross_node_barrier(&ya, &scope, c),
+        "DENY after the release: C stays listed"
+    );
+}
+
+/// q162 C2 review H1 (RACE DENY, the SEAM-05 owner's condition 4): X restarts over its entry that lists B, settles, and
+/// its shrink pass reads `settled` a second time (after emptying its mirror); right after that read, before the shrink's
+/// CAS, a PUT into B is admitted. CP-019 answers `Listed` over the same revision the shrink then commits over, so that
+/// answer is no proof: the PUT takes two-sync, and the shrink empties the list. ALLOW: the next PUT into B lists it with
+/// a committed add and is one-sync.
+#[test]
+fn q162_c2_a_put_admitted_inside_the_shrink_window_takes_two_sync() {
+    use super::bench_ack::{Ticket, object_meta_gate};
+    let map = Arc::new(Map::default());
+    map.cas.store(true, Ordering::SeqCst);
+    let x = id(0x51);
+    let b = bucket_of(0x42);
+    let earlier = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 3,
+        protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..declared(0x51)
+    };
+    *map.record.lock().unwrap() = Some((record(vec![earlier]), 4));
+    // armed with 2: the PUT is admitted right after the armed pass's second true settled read (the shrink's, after
+    // `empty`)
+    let armed = Arc::new(AtomicU64::new(0));
+    let got: Arc<Mutex<Vec<Option<Ticket>>>> = Arc::default();
+    let hook: SettledHook = {
+        let (armed, got) = (Arc::clone(&armed), Arc::clone(&got));
+        Arc::new(move |a| {
+            if armed.load(Ordering::SeqCst) > 0 && armed.fetch_sub(1, Ordering::SeqCst) == 1 {
+                got.lock().unwrap().push(a.admit(b, b"race"));
+            }
+        })
+    };
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let (ack, lease, join) = listing_node_hooked(&map, x, 9, ack, Some(hook));
+    let rows = GenRows::at(5);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        own_of(&map, x).pending_buckets.len(),
+        1,
+        "the join carried the list"
+    );
+    ack.mark_replayed();
+    armed.store(2, Ordering::SeqCst);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        0,
+        "the shrink read settled twice"
+    );
+    let raced = got
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("a PUT admitted inside the shrink window");
+    let own = own_of(&map, x);
+    assert!(
+        own.pending_buckets.is_empty() && !own.pending_all,
+        "the shrink committed over the revision the PUT's Listed answer was read at"
+    );
+    assert!(
+        raced.is_none(),
+        "DENY: a one-sync place in B, which the record no longer lists"
+    );
+    assert_eq!(ack.unlisted_count(), 1, "counted as an unlisted two-sync");
+    assert_eq!(ack.pending_all(), 0, "its place released");
+    // ALLOW: after the shrink, B is listed by a committed add before the next one-sync ack
+    let adds = map.adds.load(Ordering::SeqCst);
+    let t = ack.admit(b, b"k2").expect("listed again, one-sync");
+    assert_eq!(map.adds.load(Ordering::SeqCst), adds + 1);
+    assert_eq!(own_of(&map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    assert!(t.listed_still());
+    ack.finish(&t);
+}
+
+/// q162 C2 (h) (C1 review M1): leaving `Listed` swaps the state and keeps the set, so a reader never sees `Listed` with a
+/// set that lacks a bucket the record lists. A reader thread checks `serves(A)` while the gate flips between
+/// `Listed{A}` and `Blocked`/`Unread` (never Clear): it must never answer true.
+#[test]
+fn q162_c2_the_gate_never_shows_listed_without_its_set() {
+    use super::membership::{GateState, PeerGate};
+    use std::collections::BTreeSet;
+    let gate = Arc::new(PeerGate::unread());
+    let a = [0x42u8; 16];
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (gate, stop) = (Arc::clone(&gate), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut served = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                served += u64::from(gate.serves(&a));
+            }
+            served
+        })
+    };
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        gate.set_listed(GateState::Listed, &[], BTreeSet::from([a]));
+        gate.set(GateState::Blocked, &[]);
+        gate.set_listed(GateState::Listed, &[], BTreeSet::from([a]));
+        gate.set(GateState::Unread, &[]);
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(
+        reader.join().unwrap(),
+        0,
+        "A served while the record listed it"
+    );
+    // the deterministic half: after Listed{A} -> Blocked -> Listed{B}, A is served (the new set) and B is not
+    gate.set_listed(GateState::Listed, &[], BTreeSet::from([[0x43; 16]]));
+    assert!(gate.serves(&a) && !gate.serves(&[0x43; 16]));
+}
+
+/// q162 C2 (i) (L2, the SEAM-11 co-owner's mixed-version condition). DENY: beside an old member at protocol 2 that may
+/// hold an ack (here flagged, the old sole node), a protocol-3 node's join keeps the floor at 2, so no list can be written
+/// (CP-019's rule refuses any add under it), the old node's empty-list flag keeps the newcomer Blocked on every bucket,
+/// and the newcomer makes no listing (it is not sole: two-sync). ALLOW (pure): the floor rises once every member that may
+/// hold an ack runs 3; a Declared-seeded member keeps it.
+#[test]
+fn q162_c2_a_protocol_2_member_keeps_the_floor_and_no_list_is_written() {
+    use super::bench_ack::BenchAck;
+    use super::membership::{GateState, raise_floor};
+    let map = Arc::new(Map::default());
+    let (x, y) = (id(0x51), id(0x52));
+    let old = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 2,
+        protocol: 2,
+        windowless_acks: true,
+        ..declared(0x52)
+    };
+    *map.record.lock().unwrap() = Some((
+        ClusterMembership {
+            protocol_floor: 2,
+            ..record(vec![declared(0x51), old.clone()])
+        },
+        4,
+    ));
+    let (xa, xl, xj) = listing_node(&map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
+    assert!(xl.joined());
+    let (r, rev) = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        r.protocol_floor, 2,
+        "kept below 3 beside a protocol-2 member"
+    );
+    assert!(!r.member(x.as_bytes()).unwrap().windowless_acks);
+    assert!(
+        xa.admit(bucket_of(0x42), b"k").is_none(),
+        "not sole: two-sync"
+    );
+    assert_eq!(map.adds.load(Ordering::SeqCst), 0, "no listing tried");
+    assert_eq!(
+        xj.windowless.as_ref().unwrap().gate.state(),
+        GateState::Blocked
+    );
+    assert!(
+        map.add_pending_bucket(y, bucket_of(0x42), rev).is_err(),
+        "an add under floor 2 is refused"
+    );
+    assert!(r.members.iter().all(|m| !m.lists_pending()));
+    // the pure raise rule
+    let mut two = ClusterMembership {
+        protocol_floor: 2,
+        ..record(vec![
+            Member {
+                protocol: 3,
+                ..old.clone()
+            },
+            Member::seeded([0x53; 16]),
+        ])
+    };
+    raise_floor(&mut two);
+    assert_eq!(
+        two.protocol_floor, 2,
+        "a Declared-seeded member keeps the floor"
+    );
+    two.members.pop();
+    raise_floor(&mut two);
+    assert_eq!(two.protocol_floor, 3);
+}
+
+// ---- q163 = B: a dead member's listed buckets serve again after the unblock timeout, audited ----
+
+/// q163 = B: X starts alone, lists bucket 0x42 before its one-sync ack and stops with the PUT unpublished; Y joins
+/// beside it with the product's unblock timeout (24 h), releases X after T (60 s of TiKV time) and goes Active, and
+/// its next pass (at the answered TiKV time) first observes X's Fenced, listing entry. Answers Y's node, lease, join
+/// and lease port, and that time.
+fn y_beside_a_released_listing_x(
+    map: &Arc<Map>,
+) -> (
+    Arc<super::bench_ack::BenchAck>,
+    Arc<WriterLease>,
+    Join,
+    GenRows,
+    u64,
+) {
+    use super::bench_ack::BenchAck;
+    let (x, y) = (id(0x51), id(0x52));
+    let b = bucket_of(0x42);
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let (xa, xl, xj) = listing_node(map, x, 7, Arc::new(BenchAck::default()));
+    let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
+    let held = xa
+        .admit(b, b"k")
+        .expect("X alone lists B and answers one-sync");
+    drop(held);
+    assert_eq!(own_of(map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    stale_row(map, x);
+    let (ya, yl, yj) = listing_node(map, y, 8, Arc::new(BenchAck::default()));
+    let yj = Join {
+        release_after: Duration::from_millis(super::membership::RELEASE_AFTER_MIN_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
+        ..yj
+    };
+    let yr = GenRows::at(1);
+    map.now_ms.store(0, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined());
+    let t = super::membership::RELEASE_AFTER_MIN_MS + 1;
+    map.now_ms.store(t, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert_eq!(yl.releases().0, 1, "harness: Y released X");
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.active(), "harness: Y is Active beside the Fenced X");
+    assert_eq!(own_of(map, x).member_state(), MemberState::Fenced);
+    (ya, yl, yj, yr, t)
+}
+
+/// The q163 WARN lines among captured `events`.
+fn unblock_warns(events: &str) -> Vec<&str> {
+    events
+        .lines()
+        .filter(|l| l.starts_with("WARN ") && l.contains("q163: a released member stayed absent"))
+        .collect()
+}
+
+/// q163 = B, the operator's ruling, end to end through `renew_and_join` and the barriers (`meta_barrier`,
+/// `read_barrier`, `cross_node_barrier`). DENY: until X has been silent for the unblock timeout (24 h, the product
+/// default) after Y first saw its Fenced, listing entry, bucket B stays refused at all three barriers (retryable), up to
+/// 1 ms before it, and an administrator's remove of X is still refused (`StillListed`); no record, no WARN. ALLOW: at the
+/// timeout Y expires X's list: exactly ONE LIST_EXPIRED record (naming B, not `pending_all`) and exactly ONE WARN naming
+/// X, B in hex, `pending_all` false and the key range "the whole bucket"; X stays Fenced with its list empty; from the
+/// next pass B serves at all three barriers, and the remove is allowed. Later passes write and warn nothing more.
+#[test]
+fn q163_b_a_dead_members_buckets_serve_again_after_the_timeout_with_one_record_and_one_warn() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::records::cluster_membership::{AdminStep, removed_record};
+    use nv_stx_rpc::proto::exec as px;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let map = Arc::new(Map::default());
+    let (ya, yl, yj, yr, seen_at) = y_beside_a_released_listing_x(&map);
+    let (x, b, c) = (id(0x51), bucket_of(0x42), bucket_of(0x43));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let served = |bucket: nv_stx_types::id::BucketId| {
+        [
+            rt.block_on(ya.meta_barrier(
+                m::RESOLVE_READ,
+                &resolve_read(bucket, b"k"),
+                Duration::from_millis(50),
+            )),
+            read_barrier(&ya, Some(&get), Some(bucket), &scope),
+            cross_node_barrier(&ya, &scope, bucket),
+        ]
+    };
+    let timeout = super::membership::DEFAULT_UNBLOCK_AFTER_MS;
+    assert_eq!(timeout, 86_400_000, "the product default is 24 h");
+    let removal = || {
+        let (r, _) = map.record.lock().unwrap().clone().unwrap();
+        removed_record(Some(&r), x.as_bytes())
+    };
+    // DENY: before the timeout
+    let (_, events) = super::tests::captured(|| {
+        for at in [seen_at + 1, seen_at + timeout / 2, seen_at + timeout - 1] {
+            map.now_ms.store(at, Ordering::SeqCst);
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+            assert_eq!(
+                served(b),
+                [false; 3],
+                "DENY at {at}: B served before the timeout"
+            );
+            assert_eq!(served(c), [true; 3], "C refused at {at}");
+        }
+    });
+    assert_eq!(yl.unblocks().0, 0);
+    assert!(
+        map.expiries.lock().unwrap().is_empty(),
+        "a record before the timeout"
+    );
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert_eq!(
+        removal(),
+        AdminStep::StillListed,
+        "Remove before the timeout"
+    );
+    // ALLOW: at the timeout, then two more passes
+    let (_, events) = super::tests::captured(|| {
+        map.now_ms.store(seen_at + timeout, Ordering::SeqCst);
+        let _ = renew_and_join(&yl, &yr, Some(&yj));
+        for _ in 0..2 {
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+        }
+    });
+    assert_eq!(
+        *map.expiries.lock().unwrap(),
+        vec![(x, vec![*b.as_bytes()], false)],
+        "exactly one record, naming B"
+    );
+    let (n, report) = yl.unblocks();
+    assert_eq!(n, 1);
+    let report = report.unwrap();
+    assert_eq!(
+        (
+            report.victim,
+            report.buckets.clone(),
+            report.all,
+            report.audit_seq
+        ),
+        (x, vec![*b.as_bytes()], false, 1)
+    );
+    let warns = unblock_warns(&events);
+    assert_eq!(warns.len(), 1, "exactly one WARN: {events}");
+    let hex_b: String = b.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+    for want in [
+        hex_b.as_str(),
+        "key_range=\"the whole bucket\"",
+        "pending_all=false",
+        "audit_status=\"LIST_EXPIRED\"",
+        x.to_text().as_str(),
+    ] {
+        assert!(warns[0].contains(want), "{want} missing: {}", warns[0]);
+    }
+    let fenced = own_of(&map, x);
+    assert_eq!(fenced.member_state(), MemberState::Fenced);
+    assert!(!fenced.lists_pending(), "the list expired");
+    assert_eq!(served(b), [true; 3], "ALLOW after the timeout: B refused");
+    assert_eq!(served(c), [true; 3]);
+    assert!(
+        matches!(removal(), AdminStep::Write(_)),
+        "Remove after the expiry"
+    );
+}
+
+/// q163 = B: a member that returns before the timeout resolves as before and no loss is recorded. X's new process
+/// (lease generation 2: a new lease row, as its rejoin writes; its start replay settled) rejoins Joining over its Fenced
+/// entry beside Y, so the same pass demotes it and clears its flag and list itself, and B serves on Y. Y's later passes,
+/// long past the timeout, find no Fenced listing member: no LIST_EXPIRED record, no WARN, no report.
+#[test]
+fn q163_b_a_member_that_returns_before_the_timeout_resolves_with_no_loss_record() {
+    use super::bench_ack::{BenchAck, cross_node_barrier};
+    let map = Arc::new(Map::default());
+    let (ya, yl, yj, yr, seen_at) = y_beside_a_released_listing_x(&map);
+    let (x, b) = (id(0x51), bucket_of(0x42));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let timeout = super::membership::DEFAULT_UNBLOCK_AFTER_MS;
+    map.now_ms.store(seen_at + timeout / 2, Ordering::SeqCst);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    // X returns: its rejoin's new lease row, then its join over the Fenced entry carries the list
+    map.rows.lock().unwrap().insert(
+        *x.as_bytes(),
+        MemberLease {
+            node: x.as_bytes().to_vec(),
+            instance: vec![9; 16],
+            generation: 2,
+            renew_seq: 0,
+            ttl_ms: 20_000,
+            renew_ms: 5_000,
+            fenced_at_generation: 0,
+        },
+    );
+    let (_xa, xl, xj) = listing_node(&map, x, 9, Arc::new(BenchAck::default()));
+    // its start replay left nothing pending: it may rejoin over its Fenced entry (as `serve.rs` sets it)
+    xl.allow_rejoin(super::bench_replay::FinalCounts::default());
+    let xr = GenRows::at(2);
+    let (renewal, events) = super::tests::captured(|| renew_and_join(&xl, &xr, Some(&xj)));
+    let back = own_of(&map, x);
+    assert_eq!(
+        back.member_state(),
+        MemberState::Joining,
+        "X's return did not join: {renewal:?} joined={} {events}",
+        xl.joined()
+    );
+    // X's start settled (nothing pending), and it joined beside Y: the same pass demotes it and clears its own flag
+    // and list (its own CAS), so the list is resolved by the member itself
+    let resolved = back;
+    assert!(
+        !resolved.windowless_acks && !resolved.lists_pending(),
+        "{resolved:?}"
+    );
+    // long past the timeout: Y finds nothing to expire
+    let (_, events) = super::tests::captured(|| {
+        for at in [seen_at + timeout, seen_at + 2 * timeout] {
+            map.now_ms.store(at, Ordering::SeqCst);
+            let _ = renew_and_join(&yl, &yr, Some(&yj));
+        }
+    });
+    assert!(map.expiries.lock().unwrap().is_empty(), "a loss record");
+    assert_eq!(yl.unblocks().0, 0);
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert!(
+        cross_node_barrier(&ya, &scope, b),
+        "B refused after X resolved"
+    );
+}
+
+/// q163 = B, idempotence. A record with X Fenced and listing B, Y and W Active, X silent. Y's expiry commits but its
+/// answer is lost (a crash after the commit): one record, and Y reports nothing (no WARN: the durable record is the
+/// report). Y's retry (its next pass, fresh read) finds no listing member; Y's retry over the revision it read is
+/// `Changed`; W, a second member observing the same silence over the old revision, gets `Changed`, and over the new
+/// one finds nothing: no duplicate record, no WARN, and the record ends exactly as one clean expiry leaves it.
+#[test]
+fn q163_b_a_crash_during_the_expiry_or_a_second_member_writes_no_duplicate() {
+    use nv_stx_metadata::records::cluster_membership::expired_list_record;
+    let (x, y, w) = (id(0x51), id(0x52), id(0x53));
+    let b = bucket_of(0x42);
+    let member = |n: u8, s: MemberState| Member {
+        node: vec![n; 16],
+        state: s as i32,
+        instance_generation: 1,
+        protocol: MEMBERSHIP_PROTOCOL,
+        fenced_at_generation: u64::from(s == MemberState::Fenced),
+        windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
+    };
+    let listed = record(vec![
+        Member {
+            windowless_acks: true,
+            pending_buckets: vec![b.as_bytes().to_vec()],
+            ..member(0x51, MemberState::Fenced)
+        },
+        member(0x52, MemberState::Active),
+        member(0x53, MemberState::Active),
+    ]);
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((listed.clone(), 9));
+    stale_row(&map, x);
+    let node = |n: NodeId, inst: u8| {
+        Arc::new(WriterLease::new(true, n, [inst; 16], 20_000, 5_000).require_join())
+    };
+    let (yl, wl) = (node(y, 8), node(w, 9));
+    let j = Join {
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
+        ..product_join(&map)
+    };
+    let stored = map.read().unwrap().unwrap();
+    // both observe the silence from 0; at the timeout Y commits and loses the answer
+    map.now_ms.store(0, Ordering::SeqCst);
+    super::membership::unblock_pass(&yl, &j, &stored);
+    super::membership::unblock_pass(&wl, &j, &stored);
+    map.now_ms.store(
+        super::membership::DEFAULT_UNBLOCK_AFTER_MS,
+        Ordering::SeqCst,
+    );
+    map.expire_unknown.store(true, Ordering::SeqCst);
+    let (_, events) = super::tests::captured(|| {
+        super::membership::unblock_pass(&yl, &j, &stored);
+        // Y's retry over the revision it read, and W over the same old read: Changed
+        super::membership::unblock_pass(&yl, &j, &stored);
+        super::membership::unblock_pass(&wl, &j, &stored);
+        // both over a fresh read: nothing lists any more
+        let fresh = map.read().unwrap().unwrap();
+        super::membership::unblock_pass(&yl, &j, &fresh);
+        super::membership::unblock_pass(&wl, &j, &fresh);
+    });
+    assert_eq!(
+        *map.expiries.lock().unwrap(),
+        vec![(x, vec![*b.as_bytes()], false)],
+        "exactly one record"
+    );
+    assert_eq!((yl.unblocks().0, wl.unblocks().0), (0, 0));
+    assert!(unblock_warns(&events).is_empty(), "{events}");
+    assert_eq!(
+        map.read().unwrap().unwrap(),
+        (expired_list_record(&listed, x.as_bytes()).unwrap(), 10),
+        "the record ends as one clean expiry leaves it"
+    );
 }

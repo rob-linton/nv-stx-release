@@ -1597,7 +1597,7 @@ fn a_production_build_refuses_producer_fields_and_accepts_append() {
 }
 
 /// SEAM-25 owner ruling B2 (INV-BIL-30): a production build has no producer assignment input, so the `metering` table's
-/// producer fields are unknown keys and nothing is ever counted there.
+/// producer fields are unknown keys (S4.21 5b-2b: its producer comes only from storage's `OwnMeterProducer` answer).
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_refuses_the_metering_table() {
@@ -2455,10 +2455,19 @@ fn s117_authz_is_refused_without_cp018_linked() {
     assert!(parse_mapped(&file(values("no-authz-ok"), ROLE)).is_ok());
 }
 
-/// S5.8 slice 4: `[readiness]` with `[net.management]` (and an optional `net.listeners.lb_readiness.port`).
+/// S5.8 slice 6: the ingress group [`with_readiness`] configures.
+const READINESS_IG: &str = "ig_0123456789abcdefghjkmnpqrs";
+
+/// S5.8 slice 4: `[readiness]` with `[net.management]` (and an optional `net.listeners.lb_readiness.port`); slice 6:
+/// with its `ingress_group`; slice 7: with `allowed_sources`.
 fn with_readiness(mut v: Value) -> Value {
     v["net"]["management"] = json!({ "interface": "oob_net0", "address": "192.0.2.10" });
-    v["readiness"] = json!({ "pool": "p_5be0c1", "member": "m_a1" });
+    v["readiness"] = json!({
+        "pool": "p_5be0c1",
+        "member": "m_a1",
+        "ingress_group": READINESS_IG,
+        "allowed_sources": ["192.0.2.20", "10.9.0.0/24", "2001:db8:5::/48"],
+    });
     v
 }
 
@@ -2477,6 +2486,7 @@ fn a_production_build_takes_readiness_with_its_management_binding() {
     assert_eq!(r.listener.listener, LB_READINESS);
     assert_eq!(r.listener.port, Some(LB_READINESS_DEFAULT_PORT));
     assert_eq!((r.pool.as_str(), r.member.as_str()), ("p_5be0c1", "m_a1"));
+    assert_eq!(r.ingress_group.to_text(), READINESS_IG);
     let mut v = with_readiness(values("rdy-port"));
     v["net"]["listeners"]["lb_readiness"] = json!({ "port": 17444 });
     let c = parse_mapped(&file(v, ROLE)).expect("valid");
@@ -2519,6 +2529,202 @@ fn a_production_build_takes_readiness_with_its_management_binding() {
         LbConfigError::Field { key, .. } => assert_eq!(key, "net.listeners.lb_readiness.port"),
         other => panic!("{other:?}"),
     }
+}
+
+/// S5.8 slice 6, DENY (SEAM-13 INV-ID-48, nv-stx7's ruling (a)): `[readiness]` without `ingress_group` refuses the
+/// start (exit 78): the probe verifier is never built unbound. PRESERVE: the same values with it load.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_without_an_ingress_group_refuses_the_start() {
+    let mut v = with_readiness(values("rdy-ig-missing"));
+    v["readiness"]
+        .as_object_mut()
+        .expect("readiness")
+        .remove("ingress_group");
+    let e = refused(v);
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    match e {
+        LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.ingress_group"),
+        other => panic!("{other:?}"),
+    }
+    assert!(parse_mapped(&file(with_readiness(values("rdy-ig-ok")), ROLE)).is_ok());
+}
+
+/// S5.8 slice 6, DENY (nv-stx7's ruling (a), (b)): an `ingress_group` that is not a canonical `IngressGroupId` refuses
+/// the start (exit 78): uppercase (no case folding), another kind's prefix, free text, a wrong length, the all-zero
+/// ID, an empty string and a non-string.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_with_a_malformed_ingress_group_refuses_the_start() {
+    for bad in [
+        json!("IG_0123456789ABCDEFGHJKMNPQRS"),
+        json!("ig_0123456789ABCDEFGHJKMNPQRS"),
+        json!("fr_0123456789abcdefghjkmnpqrs"),
+        json!("ig_test"),
+        json!("ig_0123456789abcdefghjkmnpqrs0"),
+        json!("ig_00000000000000000000000000"),
+        json!(""),
+    ] {
+        let mut v = with_readiness(values("rdy-ig-bad"));
+        v["readiness"]["ingress_group"] = bad.clone();
+        match refused(v) {
+            LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.ingress_group", "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    // a non-string is refused by the parser (exit 78 as well)
+    let mut v = with_readiness(values("rdy-ig-int"));
+    v["readiness"]["ingress_group"] = json!(7);
+    assert!(matches!(refused(v), LbConfigError::Effective(_)));
+}
+
+/// S5.8 slice 7, PRESERVE: a valid `allowed_sources` list loads as typed networks, a host as its /32 or /128.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_takes_a_valid_allowed_sources_list() {
+    use nv_stx_net::egress::IpNet;
+    let mut v = with_readiness(values("rdy-src-ok"));
+    v["readiness"]["allowed_sources"] = json!([
+        "192.0.2.20",
+        "10.9.0.0/24",
+        "2001:db8::7",
+        "2001:db8:5::/48"
+    ]);
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    let net = |a: &str, prefix| IpNet {
+        addr: a.parse().unwrap(),
+        prefix,
+    };
+    assert_eq!(
+        c.readiness.expect("readiness").allowed_sources,
+        vec![
+            net("192.0.2.20", 32),
+            net("10.9.0.0", 24),
+            net("2001:db8::7", 128),
+            net("2001:db8:5::", 48),
+        ]
+    );
+}
+
+/// S5.8 slice 7, DENY (fail closed): `allowed_sources` missing, empty, malformed or any-source refuses the start (exit
+/// 78, `DEP_CONFIG_INVALID`, key `readiness.allowed_sources`): `0.0.0.0/0` and `::/0` are not an allowlist, and
+/// neither is a DNS name, a bad prefix, host bits below the prefix, the unspecified address or an IPv4-mapped entry.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_without_a_valid_allowed_sources_list_refuses_the_start() {
+    let key_of = |v: Value| {
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+        match e {
+            LbConfigError::Field { key, .. } => key,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut v = with_readiness(values("rdy-src-missing"));
+    v["readiness"]
+        .as_object_mut()
+        .expect("readiness")
+        .remove("allowed_sources");
+    assert_eq!(key_of(v), "readiness.allowed_sources");
+    for bad in [
+        json!([]),
+        json!(["0.0.0.0/0"]),
+        json!(["::/0"]),
+        json!(["192.0.2.20", "0.0.0.0/0"]),
+        json!(["10.0.0.0/0"]),
+        json!(["haproxy-1.example"]),
+        json!(["192.0.2.20/33"]),
+        json!(["2001:db8::/129"]),
+        json!(["10.9.0.0/"]),
+        json!(["10.9.0.0/024"]),
+        json!(["10.9.0.0/+24"]),
+        json!(["10.9.0.0/24/8"]),
+        json!(["10.9.0.1/24"]),
+        json!(["0.0.0.0"]),
+        json!(["::"]),
+        json!(["::ffff:192.0.2.20"]),
+        json!([" 192.0.2.20"]),
+        json!(["[::1]"]),
+        json!([""]),
+    ] {
+        let mut v = with_readiness(values("rdy-src-bad"));
+        v["readiness"]["allowed_sources"] = bad.clone();
+        assert_eq!(key_of(v), "readiness.allowed_sources", "{bad}");
+    }
+    // a non-list is refused by the parser (exit 78 as well)
+    let mut v = with_readiness(values("rdy-src-str"));
+    v["readiness"]["allowed_sources"] = json!("192.0.2.20");
+    assert!(matches!(refused(v), LbConfigError::Effective(_)));
+}
+
+/// S5.8 slice 8: `[readiness] drain_s` defaults to 10 s and takes 1 and `DRAIN_S_MAX`; 0, past the ceiling or a
+/// value that is not a non-negative integer refuses the start (exit 78; `readiness.drain_s` for a range refusal).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_drain_s_defaults_to_10_and_is_bounded() {
+    use std::time::Duration;
+    let max = crate::config::DRAIN_S_MAX;
+    let c = parse_mapped(&file(with_readiness(values("rdy-drain-def")), ROLE)).expect("valid");
+    assert_eq!(
+        c.readiness.expect("readiness").drain,
+        Duration::from_secs(10)
+    );
+    for ok in [1, 10, max] {
+        let mut v = with_readiness(values("rdy-drain-ok"));
+        v["readiness"]["drain_s"] = json!(ok);
+        let c = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            c.readiness.expect("readiness").drain,
+            Duration::from_secs(u64::from(ok))
+        );
+    }
+    for bad in [0, max + 1, nv_stx_net::ingress::MAX_DRAIN_BOUND_S, u32::MAX] {
+        let mut v = with_readiness(values("rdy-drain-bad"));
+        v["readiness"]["drain_s"] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        match e {
+            LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.drain_s", "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    // (a fraction never reaches the parser: the canonical effective config refuses non-integer numbers)
+    for bad in [json!(-1), json!("10")] {
+        let mut v = with_readiness(values("rdy-drain-type"));
+        v["readiness"]["drain_s"] = bad.clone();
+        assert!(matches!(refused(v), LbConfigError::Effective(_)), "{bad}");
+    }
+}
+
+/// S5.8 slice 8 (XO MAJOR, 19 Nov): the shipped lb unit's `TimeoutStopSec=` leaves room for the largest drain window
+/// plus the stop budget after it, so systemd never SIGKILLs a configured drain. Read from the unit file itself: a unit
+/// change that breaks the bound turns this red.
+#[test]
+fn the_lb_units_stop_timeout_covers_the_largest_drain_window() {
+    // the stop budget kept after the window: the final flush and the shutdown
+    const STOP_BUDGET_AFTER_DRAIN_S: u32 = 15;
+    let unit = format!(
+        "{}/../../packaging/lb/systemd/nv-stx-lb.service",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&unit).expect("the lb unit file");
+    let values: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("TimeoutStopSec="))
+        .collect();
+    assert_eq!(values.len(), 1, "one TimeoutStopSec= line: {values:?}");
+    let v = values[0].trim();
+    let secs: u32 = v
+        .strip_suffix('s')
+        .unwrap_or(v)
+        .parse()
+        .unwrap_or_else(|e| panic!("TimeoutStopSec={v} is not whole seconds: {e}"));
+    assert!(
+        crate::config::DRAIN_S_MAX + STOP_BUDGET_AFTER_DRAIN_S <= secs,
+        "DRAIN_S_MAX {} + stop budget {} > TimeoutStopSec {secs}",
+        crate::config::DRAIN_S_MAX,
+        STOP_BUDGET_AFTER_DRAIN_S
+    );
 }
 
 /// S5.8 slice 4: a bed build refuses `[readiness]` (no frontend plane to verify a probe under).

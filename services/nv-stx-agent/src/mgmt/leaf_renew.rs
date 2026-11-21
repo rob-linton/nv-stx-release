@@ -33,6 +33,7 @@ use nv_stx_net::tls::NodeCertSource;
 use nv_stx_types::id::NodeId;
 use rustls::sign::CertifiedKey;
 
+use super::clock_watch::ClockWatch;
 use super::console_channel::scheduled_renewal_s;
 use super::identity::{self, IdentityError, NodeIdentity};
 use super::listener::HANDSHAKE_TIMEOUT;
@@ -117,16 +118,19 @@ pub(crate) struct StepDetector {
 }
 
 impl StepDetector {
-    /// Records `(wall_ms, mono)` and says whether the wall clock stepped since the previous observation.
-    pub(crate) fn observe(&mut self, wall_ms: u64, mono: Instant) -> bool {
-        let stepped = self.last.is_some_and(|(w, m)| {
+    /// Records `(wall_ms, mono)` and returns the step since the previous observation, if the wall clock stepped: how
+    /// far it moved beyond the monotonic clock, in ms (negative backward).
+    pub(crate) fn observe(&mut self, wall_ms: u64, mono: Instant) -> Option<i64> {
+        let step = self.last.and_then(|(w, m)| {
             let wall = i128::from(wall_ms) - i128::from(w);
             let mono =
                 i128::try_from(mono.saturating_duration_since(m).as_millis()).unwrap_or(i128::MAX);
-            (wall - mono).unsigned_abs() > u128::from(STEP_TOLERANCE_MS)
+            let d = wall.saturating_sub(mono);
+            (d.unsigned_abs() > u128::from(STEP_TOLERANCE_MS))
+                .then(|| i64::try_from(d).unwrap_or(if d < 0 { i64::MIN } else { i64::MAX }))
         });
         self.last = Some((wall_ms, mono));
-        stepped
+        step
     }
 }
 
@@ -144,6 +148,8 @@ pub(crate) struct Renewer {
     steps: StepDetector,
     /// Whether the last attempt failed (its `warn` is not repeated every tick).
     failing: bool,
+    /// Fed every tick for readiness `management.clock` (R40); `None` in tests that do not need it.
+    clock: Option<Arc<ClockWatch>>,
 }
 
 impl std::fmt::Debug for Renewer {
@@ -171,7 +177,19 @@ impl Renewer {
             retired: Vec::new(),
             steps: StepDetector::default(),
             failing: false,
+            clock: None,
         }
+    }
+
+    /// This renewer, also feeding `clock` every tick.
+    pub(crate) fn with_clock(mut self, clock: Arc<ClockWatch>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// When the served leaf expires (Unix s).
+    pub(crate) fn not_after_s(&self) -> u64 {
+        window(self.issued_at_s).1
     }
 
     /// When the served leaf was issued (Unix s).
@@ -184,9 +202,18 @@ impl Renewer {
     /// [`RETIRE_GRACE`] ago, then re-mints if [`why_renew`] says so. Returns the reason of a re-mint that succeeded.
     pub(crate) fn tick(&mut self, wall_ms: u64, mono: Instant) -> Option<Why> {
         self.destroy_retired(mono);
-        let stepped = self.steps.observe(wall_ms, mono);
+        let step = self.steps.observe(wall_ms, mono);
         let now_s = wall_ms / 1_000;
-        let why = why_renew(now_s, self.issued_at_s, stepped)?;
+        let renewed = why_renew(now_s, self.issued_at_s, step.is_some())
+            .and_then(|why| self.renew(why, now_s, mono));
+        if let Some(clock) = &self.clock {
+            clock.observe(wall_ms, step, self.not_after_s());
+        }
+        renewed
+    }
+
+    /// Re-mints for `why` at `now_s`; the reason when it succeeded.
+    fn renew(&mut self, why: Why, now_s: u64, mono: Instant) -> Option<Why> {
         match self.remint(now_s) {
             Ok(name) => {
                 let old = std::mem::replace(&mut self.mtk_name, name);

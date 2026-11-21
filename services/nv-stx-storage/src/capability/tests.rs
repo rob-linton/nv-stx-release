@@ -21,11 +21,15 @@ use nv_stx_cp_015_nvidia_transport::discovery::{DEFAULT_DEVICES, NodeMode, Signa
 use nv_stx_net::proc_ids::{ProcIdsError, ProcessIds};
 use nv_stx_types::ArtifactDigest;
 
-use super::{Held, agent_account_uid, at_activation, document_trusted, source};
+use super::{DocOwner, Held, agent_account_uid, at_activation, document_trusted, source};
 
 const SHIM: &[u8] = b"shim bytes (a test payload, never loaded)\n";
 const SELECTED: ArtifactDigest = ArtifactDigest([0x5e; 32]);
 const GENERATION: u64 = 4;
+
+fn node() -> nv_stx_types::id::NodeId {
+    nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap()
+}
 
 fn sha(b: &[u8]) -> [u8; 32] {
     digest(&SHA256, b).as_ref().try_into().unwrap()
@@ -109,13 +113,20 @@ impl Bed {
         std::fs::metadata(self.doc_path()).ok().map(|m| m.uid())
     }
 
+    fn owner(&self) -> DocOwner {
+        DocOwner {
+            ids: self.ids(),
+            agent_uid: self.agent(),
+        }
+    }
+
     fn source(&self, mode: NodeMode) -> Result<SignatureState, &'static str> {
         source(
+            node(),
             SELECTED,
             GENERATION,
-            Some(&self.doc_path()),
-            self.ids(),
-            self.agent(),
+            Some(self.doc_path().as_path()),
+            self.owner(),
             mode,
             &self.root(),
         )
@@ -134,11 +145,11 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     assert_eq!(b.source(NodeMode::Production), Ok(SignatureState::Signed));
     let src = source(
+        node(),
         SELECTED,
         GENERATION,
-        Some(&b.doc_path()),
-        b.ids(),
-        b.agent(),
+        Some(b.doc_path().as_path()),
+        b.owner(),
         NodeMode::Production,
         &b.root(),
     )
@@ -146,6 +157,48 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
     assert_eq!(src.artifact.path, b.so());
     assert_eq!(src.artifact.sha256, sha(SHIM));
     assert_eq!(src.artifact.vendor_pins_digest, [0x77; 32]);
+}
+
+/// S4.13 task 5: the document's RDMA claims become the source's SEAM-26 claims on this node (none without the
+/// member); a malformed claim admits nothing.
+#[test]
+fn s413_the_documents_rdma_claims_are_the_sources_claims() {
+    use nv_stx_types::platform::{
+        DelegationId, OwnerId, PlatformResourceKind, ResourceId, ResourceOwnerRef, Selector,
+    };
+    let b = Bed::new("claims");
+    let claim = ResourceOwnerRef {
+        kind: PlatformResourceKind::NetworkFunction,
+        resource: ResourceId {
+            node: node(),
+            selector: Selector::parse("fn/0000:03:00.0").unwrap(),
+        },
+        owner: OwnerId::PLATFORM_OS,
+        generation: 1,
+        delegation: Some((DelegationId(2), 1)),
+    };
+    let run = |b: &Bed| {
+        source(
+            node(),
+            SELECTED,
+            GENERATION,
+            Some(b.doc_path().as_path()),
+            b.owner(),
+            NodeMode::Production,
+            &b.root(),
+        )
+        .map(|s| s.claims)
+    };
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    assert_eq!(run(&b), Ok(Vec::new()));
+    let doc = b.doc(Signature::Signed).with_rdma_claims([&claim]);
+    b.write(&doc.encode().unwrap(), 0o440);
+    assert_eq!(run(&b), Ok(vec![claim]));
+    let text = String::from_utf8(doc.encode().unwrap())
+        .unwrap()
+        .replace("fn/0000:03:00.0", "fn/mlx5_0");
+    b.write(text.as_bytes(), 0o440);
+    assert_eq!(run(&b), Err("document_malformed"));
 }
 
 /// ALLOW and DENY (R-S413-2b conditions 2, 7): an unsigned development shim only in development mode.
@@ -208,11 +261,14 @@ fn s413_an_untrusted_document_admits_nothing() {
     let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
     assert_eq!(
         source(
+            node(),
             SELECTED,
             GENERATION,
-            Some(&b.doc_path()),
-            Ok(ids(owner, owner.wrapping_add(1))),
-            Some(owner),
+            Some(b.doc_path().as_path()),
+            DocOwner {
+                ids: Ok(ids(owner, owner.wrapping_add(1))),
+                agent_uid: Some(owner),
+            },
             NodeMode::Production,
             &b.root(),
         )
@@ -221,11 +277,14 @@ fn s413_an_untrusted_document_admits_nothing() {
     );
     assert_eq!(
         source(
+            node(),
             SELECTED,
             GENERATION,
-            Some(&b.doc_path()),
-            Err(ProcIdsError::StatusUnreadable),
-            Some(owner),
+            Some(b.doc_path().as_path()),
+            DocOwner {
+                ids: Err(ProcIdsError::StatusUnreadable),
+                agent_uid: Some(owner),
+            },
             NodeMode::Production,
             &b.root(),
         )
@@ -241,11 +300,11 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
     let b = Bed::new("mismatch");
     let at = |doc: Option<&Path>, selected, generation| {
         source(
+            node(),
             selected,
             generation,
             doc,
-            b.ids(),
-            b.agent(),
+            b.owner(),
             NodeMode::Production,
             &b.root(),
         )
@@ -256,24 +315,28 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
         Some("document_path_unknown")
     );
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION),
         Some("document_missing")
     );
     b.write(b"{\"schema\":", 0o440);
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION),
         Some("document_malformed")
     );
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     assert_eq!(
-        at(Some(&b.doc_path()), ArtifactDigest([0x5f; 32]), GENERATION),
+        at(
+            Some(b.doc_path().as_path()),
+            ArtifactDigest([0x5f; 32]),
+            GENERATION
+        ),
         Some("document_selects_another_release")
     );
     assert_eq!(
-        at(Some(&b.doc_path()), SELECTED, GENERATION + 1),
+        at(Some(b.doc_path().as_path()), SELECTED, GENERATION + 1),
         Some("document_for_another_config_generation")
     );
-    assert_eq!(at(Some(&b.doc_path()), SELECTED, GENERATION), None);
+    assert_eq!(at(Some(b.doc_path().as_path()), SELECTED, GENERATION), None);
     // a symlink in place of the document is never followed
     let link = b.dir.join("role").join("link.json");
     std::os::unix::fs::symlink(b.doc_path(), &link).unwrap();
@@ -348,11 +411,14 @@ fn s413_only_the_agent_or_root_may_own_the_document() {
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
     let third = source(
+        node(),
         SELECTED,
         GENERATION,
-        Some(&b.doc_path()),
-        b.ids(),
-        Some(owner.wrapping_add(3)),
+        Some(b.doc_path().as_path()),
+        DocOwner {
+            ids: b.ids(),
+            agent_uid: Some(owner.wrapping_add(3)),
+        },
         NodeMode::Production,
         &b.root(),
     );
@@ -384,4 +450,86 @@ fn s413_the_agent_uid_is_the_nvstx_agent_account_or_none() {
     );
     assert_eq!(agent_account_uid("nvstx-agent:x:0:0::/:/x\n", 992), None);
     assert_eq!(agent_account_uid("not a passwd line\n", 992), None);
+}
+
+/// S0.9 task 5 (CT-FFI-10; SEAM-19 §3.5): storage creates CP-015's context with the exit policy, and its exit status is
+/// one the shipped unit restarts. Oracle: the unit text, a source independent of the constant. DENY: the status is
+/// none of the runtime's statuses and not in `RestartPreventExitStatus=`; ALLOW: `Restart=on-failure` restarts it, the
+/// unit carries the status's own comment, and `[Unit]` caps a restart storm (`StartLimitIntervalSec`/`StartLimitBurst`).
+#[test]
+fn ct_ffi_10_storage_exits_on_fail_stop_with_a_status_its_unit_restarts() {
+    use nv_stx_cp_015_nvidia_transport::discovery::{FAIL_STOP_EXIT_STATUS, FailStopPolicy};
+    use nv_stx_runtime::exit;
+    assert_eq!(
+        super::ON_FAIL_STOP,
+        FailStopPolicy::ExitProcess(FAIL_STOP_EXIT_STATUS)
+    );
+    let status = FAIL_STOP_EXIT_STATUS;
+    assert!(
+        ![
+            exit::OK,
+            exit::USAGE,
+            exit::UNAVAILABLE,
+            exit::INTERNAL,
+            exit::TEMPORARY,
+            exit::CONFIG
+        ]
+        .contains(&status)
+    );
+    assert!(!exit::NEVER_RESTARTED.contains(&status));
+
+    let unit = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/storage/systemd/nv-stx-storage.service"),
+    )
+    .expect("harness: the storage unit is not readable (NO DATA)");
+    let mut section = "";
+    let mut kv: Vec<(&str, &str, &str)> = Vec::new();
+    for l in unit.lines().map(str::trim) {
+        if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = s;
+        } else if let Some((k, v)) = l.split_once('=').filter(|_| !l.starts_with('#')) {
+            kv.push((section, k, v));
+        }
+    }
+    let get = |s: &str, k: &str| -> Vec<&str> {
+        kv.iter()
+            .filter(|(ss, kk, _)| *ss == s && *kk == k)
+            .map(|(_, _, v)| *v)
+            .collect()
+    };
+    assert_eq!(get("Service", "Restart"), ["on-failure"]);
+    let prevented: Vec<u8> = get("Service", "RestartPreventExitStatus")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(
+        !prevented.is_empty(),
+        "harness: no RestartPreventExitStatus="
+    );
+    assert!(!prevented.contains(&status), "{prevented:?}");
+    assert!(get("Service", "SuccessExitStatus").is_empty());
+    assert!(
+        unit.lines()
+            .filter(|l| l.trim_start().starts_with('#'))
+            .any(|l| l.contains(&status.to_string()) && l.contains("fail-stop")),
+        "the unit's one-line comment on the fail-stop status"
+    );
+    let interval: u32 = get("Unit", "StartLimitIntervalSec")
+        .first()
+        .expect("StartLimitIntervalSec")
+        .parse()
+        .unwrap();
+    let burst: u32 = get("Unit", "StartLimitBurst")
+        .first()
+        .expect("StartLimitBurst")
+        .parse()
+        .unwrap();
+    // a storm of restarts RestartSec=5s apart reaches the burst inside the interval, so the unit is left failed
+    assert_eq!(get("Service", "RestartSec"), ["5s"]);
+    assert!(
+        burst >= 2 && u64::from(burst) * 5 < u64::from(interval),
+        "{burst} in {interval}s"
+    );
 }

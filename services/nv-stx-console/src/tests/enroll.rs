@@ -84,6 +84,12 @@ impl Card {
             .display()
     }
 
+    /// The SHA-256 of the card's request nonce, lowercase hex: the approve's `expected_request_nonce_sha256`, as the
+    /// card's register answer shows it.
+    pub(super) fn nonce_sha256(&self) -> String {
+        hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.nonce).as_ref())
+    }
+
     /// A create with this card's CSR, or `csr` in its place.
     fn create(&self, console_identity: &str, csr: Option<String>) -> serde_json::Value {
         self.create_at(console_identity, csr, 0)
@@ -348,7 +354,7 @@ fn deny_is_a_console_session_route_and_a_denied_authorization_never_redeems() {
         // approval nor a second deny moves it; nothing is registered
         let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 2))).await.unwrap();
         assert_eq!((st, code(&body).as_str()), (403, "CON_AUTHORIZATION_DENIED"), "{body}");
-        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
         let (_, body) = ask(post(&format!("{auths}/{dz}/approve"), Some(&admin), &approval)).await.unwrap();
         assert_eq!(code(&body), "CON_AUTHORIZATION_DENIED", "{body}");
         let (_, body) = ask(post(&deny, Some(&admin), &reason)).await.unwrap();
@@ -363,7 +369,7 @@ fn deny_is_a_console_session_route_and_a_denied_authorization_never_redeems() {
         let created = val(&body);
         let dz2 = created["device_authorization_id"].as_str().unwrap().to_owned();
         let code2 = created["device_code"].as_str().unwrap().to_owned();
-        let approval = serde_json::json!({"expected_fingerprint": second.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let approval = serde_json::json!({"expected_fingerprint": second.fingerprint(), "expected_request_nonce_sha256": second.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
         let (st, body) = ask(post(&format!("{auths}/{dz2}/approve"), Some(&admin), &approval)).await.unwrap();
         assert_eq!(st, 200, "{body}");
         let (st, body) = ask(post(&format!("{auths}/{dz2}/redeem"), None, &second.redeem(&dz2, &code2, 1)))
@@ -479,7 +485,7 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         assert_eq!(code(&body), "CON_REPLAY_REJECTED", "{body}");
 
         // DENY: approve with a node token or without a credential
-        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
         for a in [Some(node.as_str()), None] {
             let (st, body) = ask(post(&approve, a, &approval)).await.unwrap();
             assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
@@ -550,7 +556,7 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let created = val(&body);
         let dz2 = created["device_authorization_id"].as_str().unwrap().to_owned();
         let code2 = created["device_code"].as_str().unwrap().to_owned();
-        let other = serde_json::json!({"expected_fingerprint": impostor.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let other = serde_json::json!({"expected_fingerprint": impostor.fingerprint(), "expected_request_nonce_sha256": impostor.nonce_sha256(), "delegated_actions": ["dev"], "reason": "lab"});
         let (st, body) = ask(post(&format!("{auths}/{dz2}/approve"), Some(&admin), &other)).await.unwrap();
         assert_eq!((st, code(&body).as_str()), (409, "CON_OWNER_CONFLICT"), "{body}");
         let (_, body) = ask(post(&format!("{auths}/{dz2}/redeem"), None, &impostor.redeem(&dz2, &code2, 1)))

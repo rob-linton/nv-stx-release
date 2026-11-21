@@ -182,29 +182,36 @@ fn t2b_policy_state_keys_follow_the_registry() {
     );
     // Slice 2 of SEAM-21: a bucket's quota reservation (0x60) and its shard (0x61), scope_kind 0x04 Bucket
     let reservation = nv_stx_types::id::ReservationId::from_bytes([0x51; 16]).unwrap();
-    let r = crate::authority::QuotaReservationKey {
-        bucket,
-        reservation,
-    }
-    .encode(&s)
-    .unwrap();
+    let r = crate::authority::QuotaReservationKey::bucket(bucket, reservation)
+        .encode(&s)
+        .unwrap();
     let mut tail = vec![0x04];
     tail.extend_from_slice(&[0x30; 16]);
     tail.extend_from_slice(&[0x51; 16]);
     assert_eq!(r, with(0x60, &tail));
     assert_eq!(validate_key(&r).unwrap().1.name, "QuotaReservation");
-    let sh = crate::authority::UsageCounterShardKey {
-        bucket,
-        dimension: 0x0004,
-        shard: 0,
-    }
-    .encode(&s)
-    .unwrap();
+    let sh = crate::authority::UsageCounterShardKey::bucket(bucket, 0x0004, 0)
+        .encode(&s)
+        .unwrap();
     let mut tail = vec![0x04];
     tail.extend_from_slice(&[0x30; 16]);
     tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
     assert_eq!(sh, with(0x61, &tail));
     assert_eq!(validate_key(&sh).unwrap().1.name, "UsageCounterShard");
+    // (S4.19 T3) a namespace grant's shard keys scope_kind 0x03 and the namespace's own ID; the bucket shard's bytes
+    // above are the pre-change literal, unchanged
+    let ns_shard = crate::authority::UsageCounterShardKey::namespace(
+        nv_stx_types::id::NamespaceId::from_bytes([0x6E; 16]).unwrap(),
+        0x0004,
+        1,
+    )
+    .encode(&s)
+    .unwrap();
+    let mut tail = vec![0x03];
+    tail.extend_from_slice(&[0x6E; 16]);
+    tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x01]);
+    assert_eq!(ns_shard, with(0x61, &tail));
+    assert_eq!(validate_key(&ns_shard).unwrap().1.name, "UsageCounterShard");
     // (S4.19 PR-A) a bucket's shards are one range, `0x04 ‖ bucket_id`, and each key reads back as its tuple
     {
         use crate::records::quota::UsageCounterShard;
@@ -215,22 +222,25 @@ fn t2b_policy_state_keys_follow_the_registry() {
         prefix.extend_from_slice(&[0x30; 16]);
         assert_eq!(range.start, with(0x61, &prefix));
         assert!(range.start <= sh && sh < range.end);
-        let s7 = UsageCounterShardKey {
-            bucket,
-            dimension: 0x0004,
-            shard: 7,
-        };
+        let s7 = UsageCounterShardKey::bucket(bucket, 0x0004, 7);
         let k7 = s7.encode(&s).unwrap();
         assert!(k7 < range.end);
         assert_eq!(UsageCounterShardKey::decode_under(&s, &k7).unwrap(), s7);
-        let other = UsageCounterShardKey {
-            bucket: id::<BucketId>(0x31),
-            dimension: 0x0004,
-            shard: 0,
-        }
-        .encode(&s)
-        .unwrap();
+        let other = UsageCounterShardKey::bucket(id::<BucketId>(0x31), 0x0004, 0)
+            .encode(&s)
+            .unwrap();
         assert!(other >= range.end, "another bucket's shard lies outside");
+        // (merge of S4.19 T3 with PR-A) a namespace grant's shard lies outside every bucket's range and reads back as
+        // its own namespace-scope tuple
+        assert!(ns_shard < range.start || ns_shard >= range.end);
+        assert_eq!(
+            UsageCounterShardKey::decode_under(&s, &ns_shard).unwrap(),
+            crate::authority::UsageCounterShardKey::namespace(
+                nv_stx_types::id::NamespaceId::from_bytes([0x6E; 16]).unwrap(),
+                0x0004,
+                1,
+            )
+        );
     }
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
@@ -2709,6 +2719,7 @@ fn upsert_key_dependency_writes_the_row_and_accepted_coverage_together() {
             ns_id,
             &dk,
             &dep,
+            None,
             seq(accepted),
         ))
         .unwrap();
@@ -3365,6 +3376,46 @@ fn s27_a_tenantless_installation_admin_scope_gets_no_gate() {
         PrincipalId::from_bytes([0x71; 16]).unwrap(),
     );
     assert!(crate::scope_gate::ScopeGate::new(&own).is_ok());
+}
+
+/// S3.6 task 1 (SEAM-03 condition C2), DENY: a tenantless InstallationAdmin scope gets no installation range from the
+/// codec (nor a gate, above), and a scanned key under another tenant's installation header does not parse under the
+/// scope; ALLOW: the scope's own tenant's range and its own installation key.
+#[test]
+fn s36_a_tenantless_installation_admin_scope_has_no_installation_range() {
+    use crate::records::tenant_installation::TenantInstallation;
+    let commit = CommitId::from_bytes([0xC7; 16]).unwrap();
+    let d = Deadline::after(Instant::now(), Duration::from_secs(5));
+    let tenantless = MetadataScope::admin_audit(ScopePurpose::InstallationAdmin, None, commit, d);
+    let e = ScopedRange::<TenantInstallation>::family()
+        .bounds(&tenantless)
+        .unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    let actor = PrincipalId::from_bytes([0x71; 16]).unwrap();
+    let a = MetadataScope::for_test_installation_admin(
+        TenantId::from_bytes([0x61; 16]).unwrap(),
+        commit,
+        d,
+        actor,
+    );
+    let b = MetadataScope::for_test_installation_admin(
+        TenantId::from_bytes([0x62; 16]).unwrap(),
+        commit,
+        d,
+        actor,
+    );
+    let r = ScopedRange::<TenantInstallation>::family()
+        .bounds(&a)
+        .unwrap();
+    let key = TenantInstallationKey {
+        install: nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap(),
+    };
+    let own = key.encode(&a).unwrap();
+    assert!(own.starts_with(&r.start) && own < r.end);
+    assert_eq!(TenantInstallationKey::decode_under(&a, &own).unwrap(), key);
+    let foreign = key.encode(&b).unwrap();
+    assert!(TenantInstallationKey::decode_under(&a, &foreign).is_err());
+    assert!(foreign < r.start || foreign >= r.end);
 }
 
 // ---- S4.3 PR-B: the SupersedingEnvelope `0x26` codec (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b))

@@ -86,8 +86,9 @@ use nv_stx_metadata::records::binding_settings::{
     check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
-    decode_cluster_membership, encode_cluster_membership, released_record,
+    ClusterMembership, MemberState, PendingStep, check_own_change, check_release,
+    cluster_membership_key, decode_cluster_membership, encode_cluster_membership, released_record,
+    with_pending_bucket,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
@@ -1108,6 +1109,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S4.19 T3) an infrastructure value (a BudgetGrant 0x0A row, an infrastructure audit
+        // 0x12/0x13 row) written under a BudgetGrantAdmin scope carries the all-zero owner §3.5 requires of the domain,
+        // although the scope names its tenant (the key does)
+        (DomainClass::Infrastructure, Some(_), None)
+            if R::DOMAIN == DomainClass::Infrastructure
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (S5.8 slice 2) an infrastructure value (the IngressGroup 0x0B the write scope puts) is owned
         // by no tenant: all-zero, as `encode_ingress_group_record` stamps it
         (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
@@ -1118,6 +1129,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
                 && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+        {
+            (*t.as_bytes(), [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (S3.6 slice 2, nv-stx's M1 ruling (ii)) the tenant user create's AdminIdempotency 0x0B,
+        // keyed under its tenant's administrative header, is owned by the tenant with no namespace; every other record
+        // a PrincipalAdmin scope writes (its namespace rows) keeps the scope's (tenant, namespace)
+        (_, Some(t), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && R::FAMILY == nv_stx_metadata::authority::FAMILY_ADMIN_IDEMPOTENCY
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::PrincipalAdmin =>
         {
             (*t.as_bytes(), [0u8; 16])
         }
@@ -2052,10 +2073,13 @@ pub fn release_allowed(
     !windowless_acks && (created_on_empty || lease_row || !window_rows)
 }
 
-/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+/// q162 option A as q163 narrows it (C2 implements B instead of the A default, 20 Nov 2026): whether `victim`'s entry
+/// in `rec` declares windowless acks that no pending bucket list covers (absent entry: no), the `windowless_acks` input
+/// of [`release_allowed`]. A flagged member that lists under a `protocol_floor` of at least 3 is released; its list
+/// keeps its buckets refused ([`ClusterMembership::windowless_unlisted`]). Pre-list clusters keep option A.
 #[must_use]
-pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
-    rec.member(victim).is_some_and(|m| m.windowless_acks)
+pub fn windowless_unlisted(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.windowless_unlisted(victim)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2116,7 +2140,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
-        declares_windowless_acks(&old, victim),
+        windowless_unlisted(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
@@ -2293,6 +2317,99 @@ pub(crate) fn cluster_membership_apply(
     // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
     decode_cluster_membership(key, &v)?;
     Ok((revision, v))
+}
+
+/// q162 C (C1): what [`TikvAuthority::add_pending_bucket`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAddOutcome {
+    /// Committed: the bucket is listed on the writer's own entry, the record at `revision`.
+    Added {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The bucket was already listed (or the entry already has `pending_all`): nothing written.
+    Listed,
+    /// Committed: the list was full, so the entry's `pending_all` is set and its list cleared, the record at
+    /// `revision`.
+    AllPending {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The record is absent or not at the expected revision: nothing written (the caller re-reads).
+    Changed,
+}
+
+/// q162 C (C1, pure; the rule [`TikvAuthority::add_pending_bucket`] runs over the record it read locked, and test
+/// stand-ins run over theirs): `stored` (the record and its revision) with `bucket` added to `writer`'s own pending
+/// list ([`with_pending_bucket`]), only at revision `expected`. Answers the outcome and the record to write at
+/// `expected + 1` (`None`: nothing written).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` when the step is refused (a floor below 3, no own entry, an entry without the windowless flag
+/// or not in an own state, a zero bucket) or the result breaks the own-entry rule; `MD_VALUE_MALFORMED` at revision
+/// overflow. Nothing is written on any of them.
+pub fn pending_bucket_step(
+    stored: Option<(&ClusterMembership, u64)>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<ClusterMembership>), MdError> {
+    let Some((old, rev)) = stored else {
+        return Ok((PendingAddOutcome::Changed, None));
+    };
+    // SEAM-03 INV-MD-16: written only over the revision its writer read
+    if rev != expected {
+        return Ok((PendingAddOutcome::Changed, None));
+    }
+    let revision = rev.checked_add(1).ok_or_else(malformed)?;
+    let (outcome, new) = match with_pending_bucket(old, writer, bucket) {
+        PendingStep::Unchanged => return Ok((PendingAddOutcome::Listed, None)),
+        PendingStep::Refused => {
+            return Err(MdCodecError::ScopeViolation(
+                "a pending bucket added other than to the writer's own windowless entry at floor 3",
+            )
+            .into());
+        }
+        PendingStep::Added(new) => (PendingAddOutcome::Added { revision }, new),
+        PendingStep::Overflow(new) => (PendingAddOutcome::AllPending { revision }, new),
+    };
+    // M8: the add is an own-entry change, never another member's
+    check_own_change(Some(old), &new, writer)?;
+    Ok((outcome, Some(new)))
+}
+
+/// q162 C (C1): the byte half of [`TikvAuthority::add_pending_bucket`] over the `stored` value at `key`
+/// ([`pending_bucket_step`]), the new value encoded and read back through the reader's checks.
+///
+/// # Errors
+/// As [`pending_bucket_step`]; `MD_VALUE_MALFORMED` for a stored record that does not decode (never overwritten).
+pub(crate) fn pending_bucket_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<Vec<u8>>), MdError> {
+    let current = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    let (outcome, new) = pending_bucket_step(
+        current.as_ref().map(|(r, rev)| (r, *rev)),
+        writer,
+        bucket,
+        expected,
+    )?;
+    let (
+        Some(new),
+        PendingAddOutcome::Added { revision } | PendingAddOutcome::AllPending { revision },
+    ) = (new, outcome)
+    else {
+        return Ok((outcome, None));
+    };
+    let v = encode_cluster_membership(key, &new, revision)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_cluster_membership(key, &v)?;
+    Ok((outcome, Some(v)))
 }
 
 /// The infrastructure audit head as a product membership write read it locked ([`product_membership_apply`]).
@@ -3526,6 +3643,69 @@ impl TikvAuthority {
         }
     }
 
+    /// q162 C (C1): adds `bucket` to `writer`'s OWN pending bucket list in the ClusterMembership record, in ONE
+    /// pessimistic transaction that reads the record locked and writes it at the next revision only if it is at
+    /// `expected` ([`pending_bucket_apply`]): insert only, kept sorted, no other entry, no cluster-wide field and no lease
+    /// row touched; past the cap the entry's `pending_all` is set instead. Nothing in production calls it yet (C2: a
+    /// windowless node, before the first one-sync ack in a bucket it does not list).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (no own windowless entry at floor 3, a zero bucket), `MD_VALUE_MALFORMED` (a stored record
+    /// that does not decode, never overwritten), the metadata store's (the outcome may be unknown: an over-listing,
+    /// which is safe). Nothing is written on a refusal or on [`PendingAddOutcome::Changed`].
+    pub async fn add_pending_bucket(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, MdError> {
+        let rkey = cluster_membership_key()?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get_for_update(rkey.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (outcome, value) = match pending_bucket_apply(
+            &rkey,
+            stored.as_deref(),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some(value) = value else {
+            let _ = txn.rollback().await;
+            return Ok(outcome);
+        };
+        if let Err(e) = txn.put(rkey, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        match txn.commit().await {
+            Ok(_) => Ok(outcome),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
     /// (S6.23 M6a, the return of a released node): acquires `node`'s MemberLease row over the fence its release
     /// wrote ([`nv_stx_metadata::records::member_lease::rejoin_step`]: the next generation, unfenced), only while the
     /// node's ClusterMembership entry is Fenced (a release committed; else [`MemberLeaseCas::Fenced`], nothing written).
@@ -4323,7 +4503,24 @@ impl TikvAuthority {
     /// authority not built by [`TikvAuthority::connect`].
     #[must_use]
     pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
-        self.meta_health.clone()
+        let reader = self.meta_health.clone()?;
+        // OQ-D0-17 (B) slice 3, pilot HIGH-2: the roll call's cluster roll lease goes through this authority's own TiKV
+        // client, its transactions in this broker's active set; outside a runtime there is none, and a hold then
+        // fails closed
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => Some(
+                reader.with_lease(std::sync::Arc::new(
+                    crate::meta_roll_lease::TikvRollLease::new(self.client.clone(), rt)
+                        .with_gc(self.gc.clone()),
+                )),
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    "cp019: no runtime to drive the cluster roll lease; every roll hold is refused"
+                );
+                Some(reader)
+            }
+        }
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
@@ -5832,6 +6029,9 @@ impl GuardedTxn for TikvTxn<'_> {
         // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
         // bounds, so a BindingAdmin scope reads only its bucket's rows
         self.gate.scan_range::<R>(&b)?;
+        // SEAM-03 INV-MD-07: (S4.19 T3) the gate checks the built range and the limit against its own pins (a
+        // BudgetGrantAdmin scope's one tenant prefix and its cap); every other purpose passes unchanged
+        self.gate.scan_bounded::<R>(&b, limit)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)
@@ -5861,6 +6061,9 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)?;
         let r = outbox_after_range(&self.scope, partition, after)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) and the range itself, before the store: under the namespace audit sealer's scope
+        // both bounds lie inside one partition under its own header (nv-stx5's condition); every other purpose as before
+        self.gate.scan_range::<OutboxEvent>(&r)?;
         let run = self.outbox_scan(r.start.clone(), r.end, limit).await?;
         // SEAM-03 INV-MD-31: outbox retention (§3.12): a run past `after + 1` with nothing retained at or below `after` is a trimmed
         // prefix (MD_FEED_GAP); with an older event still retained it is a hole, and `check_outbox_run` refuses it
@@ -6006,6 +6209,8 @@ impl GuardedTxn for TikvTxn<'_> {
         self.gate
             .scan(nv_stx_metadata::authority::FAMILY_AUDIT_BATCH)?;
         let r = audit_batch_range(&self.scope, stream_kind, partition)?;
+        // SEAM-03 INV-MD-07: (B5-18 M1) under the namespace audit sealer's scope, one (T1, partition) of its own 0x90 rows
+        self.gate.scan_range::<AuditBatchBody>(&r)?;
         let mut pairs = self
             .txn
             .scan_reverse(r.start..r.end, 1)
@@ -6373,6 +6578,10 @@ pub mod membership_declare;
 // S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
 #[path = "delete_mark_floor.rs"]
 pub mod delete_mark_floor;
+/// q163 = B: the automatic, audited expiry of a Fenced member's pending bucket list, a child module so its pessimistic
+/// transaction runs on this authority's own client.
+#[path = "membership_unblock.rs"]
+pub mod membership_unblock;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

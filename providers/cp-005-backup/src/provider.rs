@@ -12,8 +12,8 @@
 //!   the management session with the local nv-stx-agent, the only peer accepted there ([`ENV_AGENT_UID`]). Its
 //!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]).
 //!
-//! Every `DISPATCH` on `nvpv` is answered [`NO_METHOD_STATUS`]: the checkpoint stream arrives with the kernel's
-//! `RecoveryHost` (S4.18 task 2). On `mgmt` the agent's routed `ProductDispatch(Backup)` rows are served by
+//! On `nvpv` the kernel's `BuildCheckpoint` runs the checkpoint builder ([`crate::builder`], S4.18 T2-1d-2); every
+//! other `DISPATCH` there is answered [`NO_METHOD_STATUS`]. On `mgmt` the agent's routed `ProductDispatch(Backup)` rows are served by
 //! [`crate::route`] (S4.18 B4 step 7); every other method there is [`NO_METHOD_STATUS`] too.
 //!
 //! The two uids must differ, so no one account can hold both sessions; the `mgmt` listener is required, like `nvpv`,
@@ -26,8 +26,13 @@ use std::time::Duration;
 
 use nv_stx_provider_sdk::nvpv::{self, ProviderHello, ServeEnd};
 
-/// The family CP-005 offers its host: `(id, major, minor)` (SEAM-24 §3.6 `nv-stx.recovery.v1`).
-pub const FAMILY: (&str, u32, u32) = ("nv-stx.recovery.v1", 1, 0);
+/// The family CP-005 offers its host: `(id, major, minor)` (SEAM-24 §3.6 `nv-stx.recovery.v1`), from the constants
+/// its host shares ([`nv_stx_backup::recovery_family`]).
+pub const FAMILY: (&str, u32, u32) = (
+    nv_stx_backup::recovery_family::FAMILY_ID,
+    nv_stx_backup::recovery_family::FAMILY_MAJOR,
+    nv_stx_backup::recovery_family::FAMILY_MINOR,
+);
 
 /// The admitted release digest, 64 lowercase hex characters, which the agent writes through the unit. The provider
 /// echoes it in `HELLO` and never computes it itself.
@@ -302,15 +307,22 @@ fn accept_loop(
     sessions
 }
 
-/// Serves one `nvpv/1` session on an accepted `stream`: [`ProviderConfig::hello`], the hosting service's uid, and
-/// [`NO_METHOD_STATUS`] for every `DISPATCH`. The end, or the refusal, is logged.
+/// Serves one `nvpv/1` session on an accepted `stream`: [`ProviderConfig::hello`], the hosting service's uid, and the
+/// checkpoint builder ([`crate::builder`]) for the kernel's `BuildCheckpoint`, whose host methods go back to storage
+/// nested in the open `DISPATCH`; every other method answers [`NO_METHOD_STATUS`]. The end, or the refusal, is logged.
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // SEAM-16 INV-EXT-80: on nvpv only the hosting data service is served; the agent's uid is refused here
+    let requester = nvpv::Requester::new();
+    let mut session = crate::builder::RecoverySession::new(requester.clone(), cfg.release_digest);
     log_end(
         FD_NAME,
-        nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), |_, _, _| {
-            Err(NO_METHOD_STATUS)
-        }),
+        nvpv::serve_session(
+            stream,
+            &cfg.hello(),
+            Some(cfg.host_uid),
+            &mut session,
+            &requester,
+        ),
     );
 }
 

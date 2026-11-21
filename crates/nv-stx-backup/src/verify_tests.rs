@@ -57,11 +57,37 @@ fn header(kind: ObjectKind, flags: u16) -> ContainerHeader {
     }
 }
 
+/// The body of a signed `kind` at the test header: a manifest naming its scope and sequence, a seal's acceptance of
+/// checkpoint 0xC9.., any other kind opaque bytes.
+fn body_of(kind: ObjectKind) -> Vec<u8> {
+    use prost::Message as _;
+    match kind {
+        ObjectKind::Manifest => crate::wire::Manifest {
+            repository: vec![0x33; 16],
+            checkpoint_id: vec![0xC9; 16],
+            seq: 9,
+            kind: 1,
+            tenant: vec![0x11; 16],
+            namespace: vec![0x22; 16],
+            ..crate::wire::Manifest::default()
+        }
+        .encode_to_vec(),
+        ObjectKind::Seal => crate::wire::Acceptance {
+            checkpoint_id: vec![0xC9; 16],
+            seq: 9,
+            manifest_digest: vec![0x4D; 32],
+            ..crate::wire::Acceptance::default()
+        }
+        .encode_to_vec(),
+        _ => b"manifest body".to_vec(),
+    }
+}
+
 /// A container of `kind` signed by `signer`, its trailer naming the SPKI `named`.
 fn signed(kind: ObjectKind, signer: &EcdsaKeyPair, named: &[u8]) -> Container {
     let h = header(kind, FLAG_SIGNED_TRAILER);
-    let body = b"manifest body".to_vec();
-    let input = container::signing_input(&h, &body).unwrap();
+    let body = body_of(kind);
+    let input = container::signing_input(&h, &body, &|b| AwsLc.sha256(b)).unwrap();
     let sig = signer
         .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
         .unwrap();
@@ -89,7 +115,7 @@ fn a_manifest_or_seal_signed_by_the_anchor_verifies() {
         assert_eq!(v.kind, kind);
         assert!(v.signed);
         assert_eq!(v.checkpoint_seq, 9);
-        assert_eq!(v.body_len, 13);
+        assert_eq!(v.body_len, body_of(kind).len());
     }
     let seg = Container {
         header: header(ObjectKind::Segment, 0),
@@ -119,11 +145,21 @@ fn a_bad_signature_wrong_anchor_or_missing_trailer_is_refused() {
         verify_object(&bytes(&forged), &a, &AwsLc),
         Err(Refused::BadSignature)
     );
+    // a body changed after signing (another checkpoint, still canonical and in scope)
     let mut c = signed(ObjectKind::Manifest, &op, &der);
-    c.body[0] ^= 0x01;
+    let mut m = <crate::wire::Manifest as prost::Message>::decode(c.body.as_slice()).unwrap();
+    m.checkpoint_id[0] ^= 0x01;
+    c.body = prost::Message::encode_to_vec(&m);
     assert_eq!(
         verify_object(&bytes(&c), &a, &AwsLc),
         Err(Refused::BadSignature)
+    );
+    // (S4.18 T2-1d-3a) a header relabelled to another namespace, re-sealed: the signed body names the old one
+    let mut c = signed(ObjectKind::Manifest, &op, &der);
+    c.header.namespace = NamespaceId::from_bytes([0x99; 16]).unwrap();
+    assert_eq!(
+        verify_object(&bytes(&c), &a, &AwsLc),
+        Err(Refused::Container(ContainerError::BodyMismatch))
     );
     let theirs = signed(ObjectKind::Manifest, &other, &spki(&other));
     assert_eq!(
@@ -199,7 +235,7 @@ fn repository(op: &EcdsaKeyPair) -> Vec<(String, Vec<u8>)> {
     vec![
         ("repository".into(), unsigned(ObjectKind::Repository, 0)),
         (
-            "ckpt/0000000000000009.mf".into(),
+            "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf".into(),
             bytes(&signed(ObjectKind::Manifest, op, &der)),
         ),
         (
@@ -211,11 +247,11 @@ fn repository(op: &EcdsaKeyPair) -> Vec<(String, Vec<u8>)> {
             unsigned(ObjectKind::Segment, 9),
         ),
         (
-            "snap/0000000000000009/00000000.sp".into(),
+            "snap/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000000.sp".into(),
             unsigned(ObjectKind::SnapshotPart, 9),
         ),
         (
-            "inv/0000000000000009/00000000.iv".into(),
+            "inv/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000000.iv".into(),
             unsigned(ObjectKind::InventoryPart, 9),
         ),
     ]
@@ -278,12 +314,12 @@ fn a_foreign_misplaced_or_corrupted_object_fails_the_repository() {
             ObjectRefused::UnknownKey,
         ),
         (
-            "inv/0000000000000009/00000001.iv",
+            "inv/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000001.iv",
             corrupt,
             ObjectRefused::Object(Refused::Container(ContainerError::ObjectDigest)),
         ),
         (
-            "ckpt/0000000000000009.mf",
+            "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf",
             bytes(&signed(ObjectKind::Manifest, &other, &der)),
             ObjectRefused::Object(Refused::BadSignature),
         ),
@@ -304,18 +340,200 @@ fn a_foreign_misplaced_or_corrupted_object_fails_the_repository() {
 
 #[test]
 fn keys_map_to_their_kinds_and_sequences() {
-    assert_eq!(key_kind("repository"), Some((ObjectKind::Repository, None)));
+    let ck = CheckpointId::from_bytes([0xC9; 16]).unwrap();
+    let hex = "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9";
     assert_eq!(
-        key_kind("ckpt/00000000000000ff.mf"),
-        Some((ObjectKind::Manifest, Some(255)))
+        key_kind("repository"),
+        Some((ObjectKind::Repository, None, None))
     );
-    assert_eq!(key_kind("ckpt/00000000000000FF.mf"), None, "uppercase hex");
-    assert_eq!(key_kind("ckpt/ff.mf"), None, "short sequence");
-    assert_eq!(key_kind("ckpt/00000000000000ff.tmp"), None);
+    // S4.18 T2-1d M1: the attempt's objects carry its CheckpointId; the seal is per accepted sequence
+    let mf = format!("ckpt/00000000000000ff-{hex}.mf");
+    assert_eq!(
+        key_kind(&mf),
+        Some((ObjectKind::Manifest, Some(255), Some(ck)))
+    );
+    assert_eq!(manifest_key(255, &ck), mf);
+    assert_eq!(
+        key_kind("ckpt/00000000000000ff.seal"),
+        Some((ObjectKind::Seal, Some(255), None))
+    );
+    assert_eq!(seal_key(255), "ckpt/00000000000000ff.seal");
+    let sp = format!("snap/00000000000000ff-{hex}/0000000a.sp");
+    assert_eq!(
+        key_kind(&sp),
+        Some((ObjectKind::SnapshotPart, Some(255), Some(ck)))
+    );
+    assert_eq!(snapshot_part_key(255, &ck, 10), sp);
+    let iv = format!("inv/00000000000000ff-{hex}/0000000a.iv");
+    assert_eq!(
+        key_kind(&iv),
+        Some((ObjectKind::InventoryPart, Some(255), Some(ck)))
+    );
+    assert_eq!(inventory_part_key(255, &ck, 10), iv);
+    for bad in [
+        // the per-sequence forms an attempt never writes
+        "ckpt/00000000000000ff.mf",
+        "snap/00000000000000ff/0000000a.sp",
+        "inv/00000000000000ff/0000000a.iv",
+        // a seal never names a checkpoint
+        &format!("ckpt/00000000000000ff-{hex}.seal"),
+        // uppercase, short, zero or misformatted parts
+        "ckpt/00000000000000FF-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf",
+        "ckpt/00000000000000ff-C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9.mf",
+        "ckpt/00000000000000ff-c9c9.mf",
+        "ckpt/00000000000000ff-00000000000000000000000000000000.mf",
+        &format!("snap/00000000000000ff-{hex}/a.sp"),
+        &format!("inv/00000000000000ff-{hex}/0000000A.iv"),
+        "ckpt/ff.seal",
+        "ckpt/00000000000000ff.tmp",
+        "../repository",
+        "",
+    ] {
+        assert_eq!(key_kind(bad), None, "{bad}");
+    }
     assert_eq!(
         key_kind("rec/ab/x.rc"),
-        Some((ObjectKind::DataRecord, None))
+        Some((ObjectKind::DataRecord, None, None))
     );
-    assert_eq!(key_kind("../repository"), None);
-    assert_eq!(key_kind(""), None);
+}
+
+/// The seal the storage kernel stores (S4.18 T2-1d-3a): an `NXBK` kind-8 container at `seq` whose body is the
+/// acceptance of checkpoint `ck`, signed by `signer` over the seal signing input, its trailer naming `named`'s SPKI.
+fn acceptance(seq: u64, ck: [u8; 16], signer: &EcdsaKeyPair, named: &[u8]) -> Vec<u8> {
+    use prost::Message as _;
+    let a = signed_acceptance(seq, ck, signer, named);
+    let mut h = header(ObjectKind::Seal, FLAG_SIGNED_TRAILER);
+    h.checkpoint_seq = seq;
+    bytes(&Container {
+        header: h,
+        body: a.encode_to_vec(),
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(named),
+            signature: a.signature,
+        }),
+    })
+}
+
+/// A kind-8 container at seq 9 naming the anchor `named` whose body is no acceptance (its trailer cannot have been
+/// made over a seal input).
+fn no_acceptance(named: &[u8]) -> Vec<u8> {
+    bytes(&Container {
+        header: header(ObjectKind::Seal, FLAG_SIGNED_TRAILER),
+        body: b"not an acceptance \xff\xff".to_vec(),
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: AwsLc.sha256(named),
+            signature: vec![0x30; 70],
+        }),
+    })
+}
+
+/// The acceptance of checkpoint `ck` at `seq`, its signature by `signer` over the seal signing input.
+fn signed_acceptance(
+    seq: u64,
+    ck: [u8; 16],
+    signer: &EcdsaKeyPair,
+    named: &[u8],
+) -> crate::wire::Acceptance {
+    let mut a = crate::wire::Acceptance {
+        checkpoint_id: ck.to_vec(),
+        seq,
+        barrier_ts: 7,
+        manifest_digest: vec![0x4D; 32],
+        accepted_commit_ts: 9,
+        signer_spki_sha256: AwsLc.sha256(named).to_vec(),
+        ..crate::wire::Acceptance::default()
+    };
+    a.signature = signer
+        .sign(
+            &aws_lc_rs::rand::SystemRandom::new(),
+            &crate::manifest::seal_signing_input(&a),
+        )
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    a
+}
+
+/// S4.18 T2-1d (M1): ALLOW: the stored seal of seq 9 verifies under the anchor and names the checkpoint whose manifest
+/// key the reader derives. DENY: another sequence's key, another key's signature naming the anchor, a seal naming
+/// another signer, a tampered acceptance, a container whose body is no acceptance and the bare acceptance bytes of
+/// before (no container) are each refused by key, and name nothing. (S4.18 T2-1d-3a: the seal decodes as kind 8.)
+#[test]
+fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
+    let op = key();
+    let other = key();
+    let der = spki(&op);
+    let a = anchor(&op);
+    let key9 = seal_key(9);
+    let mut r = RepositoryReport::default();
+    let ck = verify_seal(
+        &mut r,
+        &key9,
+        &acceptance(9, [0xC9; 16], &op, &der),
+        &a,
+        &AwsLc,
+    );
+    assert_eq!(
+        ck.map(|s| s.checkpoint),
+        Some(CheckpointId::from_bytes([0xC9; 16]).unwrap())
+    );
+    assert_eq!((r.objects, r.verified, r.signed), (1, 1, 1));
+    assert!(r.refused.is_empty());
+    assert_eq!(
+        manifest_key(9, &ck.unwrap().checkpoint),
+        "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf"
+    );
+    let mut tampered = acceptance(9, [0xC9; 16], &op, &der);
+    let at = tampered.len() - 80;
+    tampered[at] ^= 0x01;
+    let cases: Vec<(String, Vec<u8>, ObjectRefused)> = vec![
+        (
+            seal_key(10),
+            acceptance(9, [0xC9; 16], &op, &der),
+            ObjectRefused::SeqMismatch,
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0xC9; 16], &other, &der),
+            ObjectRefused::Object(Refused::BadSignature),
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0xC9; 16], &other, &spki(&other)),
+            ObjectRefused::Object(Refused::NotTheAnchor),
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0; 16], &op, &der),
+            ObjectRefused::SealInvalid,
+        ),
+        (
+            key9.clone(),
+            no_acceptance(&der),
+            ObjectRefused::SealInvalid,
+        ),
+        // (S4.18 T2-1d-3a) the bare acceptance protobuf of before is no NXBK container
+        (
+            key9.clone(),
+            prost::Message::encode_to_vec(&signed_acceptance(9, [0xC9; 16], &op, &der)),
+            ObjectRefused::Object(Refused::Container(ContainerError::ObjectDigest)),
+        ),
+        (
+            manifest_key(9, &CheckpointId::from_bytes([0xC9; 16]).unwrap()),
+            acceptance(9, [0xC9; 16], &op, &der),
+            ObjectRefused::KindMismatch,
+        ),
+    ];
+    for (k, b, want) in cases {
+        let mut r = RepositoryReport::default();
+        assert_eq!(verify_seal(&mut r, &k, &b, &a, &AwsLc), None, "{k}");
+        assert_eq!(r.refused, vec![(k.clone(), want)], "{k}");
+        assert_eq!((r.objects, r.verified), (1, 0));
+    }
+    // a flipped byte inside the signed fields: refused (whatever the decode makes of it), never verified
+    let mut r = RepositoryReport::default();
+    assert_eq!(verify_seal(&mut r, &key9, &tampered, &a, &AwsLc), None);
+    assert_eq!(r.verified, 0);
 }

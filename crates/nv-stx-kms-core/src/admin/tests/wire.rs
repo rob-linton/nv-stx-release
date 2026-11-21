@@ -63,6 +63,8 @@ struct Pki {
     root: DevRoot,
     leaf: CertificateDer<'static>,
     key: EcdsaKeyPair,
+    /// The same key's ASN.1 signer: what a `ServiceKeyStore` returns (S4.14's product signer path).
+    der_key: EcdsaKeyPair,
 }
 
 impl Pki {
@@ -93,6 +95,7 @@ impl Pki {
             root,
             leaf,
             key,
+            der_key: pop_key,
         }
     }
 
@@ -1093,5 +1096,119 @@ fn a_register_request_verifies_for_the_registrar_or_a_key_admin_and_is_refused_o
     assert_eq!(
         handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor),
         Ok(AdminOutcome::Registered(Registered::default()))
+    );
+}
+
+/// S4.14: the leaf key behind the `ServiceKeyStore` interface storage's minter signs through (ASN.1 DER signatures).
+struct LeafStore<'a>(&'a EcdsaKeyPair);
+impl nv_stx_identity::keystore::ServiceKeyStore for LeafStore<'_> {
+    fn generate(&self, _: &str) -> Result<Vec<u8>, nv_stx_identity::keystore::KeyStoreError> {
+        Err(nv_stx_identity::keystore::KeyStoreError::Unsupported)
+    }
+    fn public_key_spki(
+        &self,
+        _: &str,
+    ) -> Result<Vec<u8>, nv_stx_identity::keystore::KeyStoreError> {
+        Err(nv_stx_identity::keystore::KeyStoreError::Unsupported)
+    }
+    fn sign(
+        &self,
+        _: &str,
+        msg: &[u8],
+    ) -> Result<Vec<u8>, nv_stx_identity::keystore::KeyStoreError> {
+        Ok(self
+            .0
+            .sign(&SystemRandom::new(), msg)
+            .unwrap()
+            .as_ref()
+            .to_vec())
+    }
+    fn derive_secret(
+        &self,
+        _: &str,
+        _: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, nv_stx_identity::keystore::KeyStoreError> {
+        Err(nv_stx_identity::keystore::KeyStoreError::Unsupported)
+    }
+}
+
+/// S4.14 (R1, R2): an assertion signed by the product signer storage's minter uses
+/// (`nv_stx_identity::signing::sign_authz_assertion`, DER from the key store converted to `r || s`) for the agent's
+/// list body verifies through `verify_admin_request` to `ListKeys`. DENY: the same assertion with another op, another
+/// op body or another namespace is refused.
+#[test]
+fn s414_the_product_signer_assertion_verifies_for_its_op_body_and_namespace_only() {
+    let bed = Bed::new("wire-s414");
+    let pki = Pki::storage("wire-s414-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let list_body = wire::GetKeyBody {
+        key_id: Vec::new(),
+        after_version: 0,
+        sub_op: wire::KEY_QUERY_LIST,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let mut a = assertion(&list_body);
+    a.op = 0x0228;
+    let signed = signing::sign_authz_assertion(
+        &LeafStore(&pki.der_key),
+        "storage-service",
+        &pki.leaf,
+        &pki.root.certificate(),
+        &auz::payload_value(&a).unwrap(),
+    )
+    .unwrap();
+    let send = |op: u32, body: Vec<u8>, scope: NamespaceScope| {
+        let mut m = request_msg(signed.clone(), body, scope);
+        m.op = op;
+        m.encode_body().unwrap().to_vec()
+    };
+    // ALLOW
+    let verified = verify_admin_request(
+        &send(wire::OP_GET_KEY, list_body.clone(), scope_a()),
+        &e,
+        &mut ReplayCache::new(64),
+    )
+    .unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::ListKeys(ListKeysOp { after: None })
+    );
+    // DENY: another op (the assertion binds 0x0228)
+    let destroy = send(wire::OP_KEY_DESTRUCTION, body(1), scope_a());
+    assert!(verify_admin_request(&destroy, &e, &mut ReplayCache::new(64)).is_err());
+    // DENY: another body under the same op
+    let get_body = wire::GetKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        after_version: 0,
+        sub_op: wire::KEY_QUERY_GET,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    refused_as(
+        verify_admin_request(
+            &send(wire::OP_GET_KEY, get_body, scope_a()),
+            &e,
+            &mut ReplayCache::new(64),
+        ),
+        AdminRefusal::Assertion(AssertionRefusal::OpDigestMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+    // DENY: another namespace
+    let other = NamespaceScope {
+        tenant: scope_a().tenant,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(id16(0x5e)).unwrap(),
+    };
+    assert!(
+        verify_admin_request(
+            &send(wire::OP_GET_KEY, list_body, other),
+            &e,
+            &mut ReplayCache::new(64),
+        )
+        .is_err()
     );
 }

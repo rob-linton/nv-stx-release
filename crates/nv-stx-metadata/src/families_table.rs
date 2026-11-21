@@ -106,6 +106,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x1E, "PowerDomain", Plain, false, [("power_domain_id", Id)]),
     f!(Domain::Infrastructure, 0x1F, "Dependency", Plain, false, [("dependency_id", Id)]),
     f!(Domain::Infrastructure, 0x20, "Instance", Plain, false, [("instance_id", Id)]),
+    f!(Domain::Infrastructure, 0x25, "MetaRollLease", Plain, false, []),
     f!(Domain::Administrative, 0x01, "TenantRecord", Plain, false, []),
     f!(Domain::Administrative, 0x02, "TenantNameIndex", Plain, false, [("name", Esc)]),
     f!(Domain::Administrative, 0x03, "ProductRealm", Plain, false, [("realm_id", Id)]),

@@ -33,6 +33,7 @@ pub mod package_core;
 pub mod profile_nvx;
 pub mod provider_nvx;
 pub mod route_registry;
+pub mod runtime_nvx;
 pub mod schemas;
 pub mod seam_freeze;
 pub mod seam_migrate;
@@ -129,6 +130,13 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     refuses a library that is not an AArch64 shared object with the row's
                                     DT_SONAME, a vendor-pins file other than the one compiled into it, or a
                                     dirty-tree build (S4.13 slice 3)
+  package-runtime --nvx --component tikv|pd --arch arm64|amd64 --tarball FILE --out DIR --trust-policy FILE
+       --kernel-min M.N --security-version N --license SPDX
+                                    the unsigned third-party-runtime .nvx of the pinned TiKV or PD v8.5.8 binary
+                                    (entrypoint, its packaging/meta unit, the interim upstream build record for
+                                    OD-DEP-30, SBOM) and its signing-request.json for tools/signing/nvx-sign.py; the
+                                    supplied TiUP tarball (never downloaded) and the binary in it must be the pinned
+                                    ones by sha256, and packaging/meta clean at HEAD (OQ-D0-17 (B) slice 2)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
@@ -452,6 +460,24 @@ pub fn run(args: &[String]) -> Result<bool> {
                     .map_err(|_| anyhow::anyhow!("--security-version {sv:?} is not a u32"))?,
                 license_spdx: need("--license")?,
             })
+        }
+        Some("package-runtime") => {
+            if !has("--nvx") {
+                bail!("package-runtime writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let need = |n: &str| {
+                flag(args, n).ok_or_else(|| anyhow::anyhow!("package-runtime needs {n}\n{USAGE}"))
+            };
+            runtime_nvx::run(
+                &root,
+                &runtime_nvx::Opts {
+                    component: need("--component")?,
+                    arch: need("--arch")?,
+                    tarball: PathBuf::from(need("--tarball")?),
+                    out: PathBuf::from(need("--out")?),
+                    nvx: nvx_flags(args, "package-runtime --nvx", false)?,
+                },
+            )
         }
         Some("verify-nvx") => {
             let need = |n: &str| {

@@ -161,10 +161,7 @@ impl MembershipPort for Store {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
-            nv_stx_cp_019_tikv_metadata::authority::declares_windowless_acks(
-                &old,
-                victim.as_bytes(),
-            ),
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(&old, victim.as_bytes()),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
@@ -196,6 +193,26 @@ impl MembershipPort for Store {
             pending_buckets,
             audit_seq: u64::try_from(audit.len()).unwrap(),
         })
+    }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        let mut rec = self.rec.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        Ok(out)
     }
 }
 
@@ -233,6 +250,8 @@ fn declared(n: [u8; 16]) -> Member {
         protocol: 0,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -244,6 +263,7 @@ fn product_join(store: &Arc<Store>) -> Join {
         empty: true,
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        unblock_after: Duration::from_millis(super::membership::DEFAULT_UNBLOCK_AFTER_MS),
         pending: None,
         windowless: None,
     }

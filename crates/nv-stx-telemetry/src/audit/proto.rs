@@ -564,6 +564,9 @@ pub mod audit_details {
         /// 0x00010007 `auz.principal.created` (SEAM-14; S3.6 slice 2).
         #[prost(message, tag = "65543")]
         AuzPrincipalCreated(super::AuzPrincipalCreated),
+        /// 0x00010008 `auz.s3_credential.created` (SEAM-14; S3.6 slice 3).
+        #[prost(message, tag = "65544")]
+        AuzS3CredentialCreated(super::AuzS3CredentialCreated),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -579,6 +582,9 @@ pub mod audit_details {
         /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
         #[prost(message, tag = "196613")]
         LkWriterLockBroken(super::LkWriterLockBroken),
+        /// 0x00030007 `lk.time_policy.updated` (SEAM-06 §3.15.5).
+        #[prost(message, tag = "196615")]
+        LkTimePolicyUpdated(super::LkTimePolicyUpdated),
         /// 0x00060001 `top.membership.changed` (SEAM-11; S6.23 M6b-1).
         #[prost(message, tag = "393217")]
         TopMembershipChanged(super::TopMembershipChanged),
@@ -684,18 +690,48 @@ pub mod audit_details {
         /// 0x00090002 `bak.destination.granted` (SEAM-24; S4.18 B4).
         #[prost(message, tag = "589826")]
         BakDestinationGranted(super::BakDestinationGranted),
+        /// 0x00090003 `bak.checkpoint.accepted` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589827")]
+        BakCheckpointAccepted(super::BakCheckpointAccepted),
+        /// 0x00090004 `bak.checkpoint.rejected` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589828")]
+        BakCheckpointRejected(super::BakCheckpointRejected),
+        /// 0x00090005 `bak.checkpoint.abandoned` (SEAM-24; S4.18 T2-1b).
+        #[prost(message, tag = "589829")]
+        BakCheckpointAbandoned(super::BakCheckpointAbandoned),
+        /// 0x00090006 `bak.checkpoint.opened` (SEAM-24; S4.18 T2-1d-3b).
+        #[prost(message, tag = "589830")]
+        BakCheckpointOpened(super::BakCheckpointOpened),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x00070017 `mgt.bucket.integrity_updated` (SEAM-17; q143 PR 3).
+        #[prost(message, tag = "458775")]
+        MgtBucketIntegrityUpdated(super::MgtBucketIntegrityUpdated),
         /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
         #[prost(message, tag = "458777")]
         MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
+        /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
+        #[prost(message, tag = "458779")]
+        AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
+        /// 0x00010005 `auz.system_read.allowed` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65541")]
+        AuzSystemReadAllowed(super::AuzSystemReadAllowed),
+        /// 0x00010006 `auz.system_read.denied` (SEAM-14; S4.19 T1 slice 5).
+        #[prost(message, tag = "65542")]
+        AuzSystemReadDenied(super::AuzSystemReadDenied),
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
+        #[prost(message, tag = "458783")]
+        MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
+        /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
+        #[prost(message, tag = "458786")]
+        MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1032,6 +1068,108 @@ pub struct BakDestinationGranted {
     pub policy_id: Vec<u8>,
 }
 
+/// `BakCheckpointAccepted` (SEAM-24 §3.8 A-commit step 1; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint accepted by
+/// CP-019 in the acceptance transaction (T1). Identifiers and numbers only: never a path, name, key or address.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAccepted {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// The SEAM-24 checkpoint kind code: 1 Full, 2 Incremental; 0 invalid.
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    /// The barrier's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub barrier_ts: u64,
+    /// 32 B: the barrier vector digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub vector_digest: Vec<u8>,
+    /// 32 B: the manifest commitment.
+    #[prost(bytes = "vec", tag = "7")]
+    pub manifest_digest: Vec<u8>,
+    /// The repository bytes written.
+    #[prost(uint64, tag = "8")]
+    pub bytes: u64,
+    /// The lag at acceptance, PD TSO physical milliseconds.
+    #[prost(uint64, tag = "9")]
+    pub lag_ms: u64,
+}
+
+/// `BakCheckpointRejected` (SEAM-24 §3.8; S4.18 T2-1b; nv-stx3's R35 ruling): a checkpoint proposal rejected by CP-019 in
+/// the transaction that records `Checkpoint{Rejected, code}` (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointRejected {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
+/// `BakCheckpointAbandoned` (SEAM-24 §3.3; S4.18 T2-1b; nv-stx3's R35 ruling): an open ticket abandoned, in the
+/// transaction that records the old ticket `Abandoned` (T1). The same fields as [`BakCheckpointRejected`].
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointAbandoned {
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+}
+
+/// `BakCheckpointOpened` (SEAM-24 §3.7.2; S4.18 T2-1d-3b): the namespace owner's `POST N/backups` opened a checkpoint
+/// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakCheckpointOpened {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `CheckpointId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub checkpoint_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// The SEAM-24 checkpoint kind code: 1 Full, 2 Incremental.
+    #[prost(uint32, tag = "5")]
+    pub kind: u32,
+    /// The barrier's PD TSO, ≥ 1.
+    #[prost(uint64, tag = "6")]
+    pub barrier_ts: u64,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -1073,6 +1211,28 @@ pub struct MgtNamespaceLimitsUpdated {
     pub key_fingerprint: Vec<u8>,
 }
 
+/// `MgtBucketIntegrityUpdated` (q143 PR 3): a bucket's "requires whole SHA-256" setting was set or cleared, committed by
+/// CP-019 in the write's own transaction (T1). The bucket is the event's target; the key's fingerprint, never the
+/// `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtBucketIntegrityUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The bucket policy generation the write read (>= 1).
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation + 1`, or `from_generation` when the bucket was already in the asked state.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// The asked setting.
+    #[prost(bool, tag = "4")]
+    pub require_whole_sha256: bool,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `AuzPrincipalCreated` (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
 /// its first S3 credential, created by CP-019 in the create's own transaction (T1). The IDs and the access key ID only,
 /// never the secret, its hash or the sealed blob.
@@ -1085,6 +1245,25 @@ pub struct AuzPrincipalCreated {
     #[prost(bytes = "vec", tag = "2")]
     pub principal_id: Vec<u8>,
     /// 16 B: its first credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
+    #[prost(string, tag = "4")]
+    pub access_key_id: String,
+}
+
+/// `AuzS3CredentialCreated` (S3.6 slice 3; the SEAM-14 owner's ruling Q5 of 20 November 2026): one more S3 credential of
+/// an existing tenant user, added by CP-019 in the add's own transaction (T1). The IDs and the access key ID only, never
+/// the secret, its hash or the sealed blob.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzS3CredentialCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the user, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the added credential, never all zero.
     #[prost(bytes = "vec", tag = "3")]
     pub credential_id: Vec<u8>,
     /// `NX` and 18 base32 characters (`A-Z`, `2-7`).
@@ -1159,6 +1338,38 @@ pub struct MgtSystemRoleBindingCreated {
     /// The binding's expiry, Unix ns on trusted time; 0: none.
     #[prost(uint64, tag = "5")]
     pub not_after_ns: u64,
+}
+
+/// `MgtDevmodeTestClockFrontierDiscarded` (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4): a
+/// production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own transaction
+/// (T2). The generation and the node only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevmodeTestClockFrontierDiscarded {
+    /// The discarded frontier's generation, at least 1.
+    #[prost(uint64, tag = "1")]
+    pub generation: u64,
+    /// 16 B: the node whose storage discarded it, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node: Vec<u8>,
+}
+
+/// `MgtDevmodeTestClockScriptSet` (test-clock slice (c); owner ruling "(C)" of 19 November 2026): a development
+/// session's test-clock script, accepted by the card's storage, written by the agent on its J1 node stream after
+/// storage's answer and before the route's. Only what storage confirmed: never the steps themselves.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevmodeTestClockScriptSet {
+    /// 16 B: the node whose storage holds the script, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node: Vec<u8>,
+    /// The development epoch storage holds it for, at least 1.
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    /// The held script's steps, at most 16.
+    #[prost(uint32, tag = "3")]
+    pub step_count: u32,
+    /// The held script's offset from the real clock, ms (0 is a real value).
+    #[prost(int64, tag = "4")]
+    pub offset_ms: i64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
@@ -1239,6 +1450,59 @@ pub struct MgtAccountChanged {
     /// 1-3: bit 0 `node.operator`, bit 1 `node.read-only` (no repeated field, §3.5).
     #[prost(uint32, tag = "3")]
     pub role_set: u32,
+}
+
+/// `AuzSystemReadAllowed` (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 November 2026): a system-role caller's
+/// tenant read, recorded by the agent on its J1 node stream before the 200. The actor is the caller with its session;
+/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`; S4.19 T1 slice 6: 129
+/// `tenants.namespaces.list`, 130 `namespaces.get`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadAllowed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the System-scope RoleBinding that granted the read, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_id: Vec<u8>,
+    /// `tenants.get`, `tenants.namespaces.list` and `namespaces.get`: 16 B, the target tenant, never all zero;
+    /// `tenants.list`: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub tenant_id: Vec<u8>,
+    /// `tenants.list` and `tenants.namespaces.list`: the rows answered (0-256); absent on the gets.
+    #[prost(uint32, optional, tag = "4")]
+    pub returned: Option<u32>,
+    /// (S4.19 T1 slice 6) `namespaces.get`: 16 B, the namespace read, never all zero; empty (absent) on every other
+    /// route, so a tenant read's record is byte-identical to slice 5's.
+    #[prost(bytes = "vec", tag = "5")]
+    pub namespace_id: Vec<u8>,
+}
+
+/// `AuzSystemReadDenial`: why a system caller's read was refused (internal only; the client sees `AUZ_DENIED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuzSystemReadDenial {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Storage's evaluate answered `CONCEALED`: no Active binding grants the read.
+    NoGrant = 1,
+    /// The principal moved again after the session was re-resolved.
+    StaleSession = 2,
+    /// A restricted session never reaches a product row.
+    RestrictedSession = 3,
+    /// A session that is not the cluster's (a node-only caller).
+    OtherAudience = 4,
+}
+
+/// `AuzSystemReadDenied` (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny; the
+/// outcome is denied with the client's code, the reason here internal only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzSystemReadDenied {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// [`AuzSystemReadDenial`], required (never 0).
+    #[prost(enumeration = "AuzSystemReadDenial", tag = "2")]
+    pub reason: i32,
 }
 
 /// `LocalOnlyTransport`.
@@ -1472,6 +1736,25 @@ pub struct LkWriterLockBroken {
     /// At least 1: the counter the break named (the record's before the break).
     #[prost(uint64, tag = "2")]
     pub expected_fencing_counter: u64,
+}
+
+/// `LkTimePolicyUpdated` (SEAM-06 §3.15.5; nv-stx3's ruling of 20 November 2026): a super administrator replaced the
+/// cluster's trusted-time policy, committed by CP-019 in the policy's own compare-and-swap transaction (T2). The actor
+/// is the envelope's; never a source's id, endpoint, trust anchor or operator name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LkTimePolicyUpdated {
+    /// The stored generation before; 0 when no policy was stored.
+    #[prost(uint64, tag = "1")]
+    pub old_generation: u64,
+    /// `old_generation + 1`, at least 1.
+    #[prost(uint64, tag = "2")]
+    pub new_generation: u64,
+    /// 1-16: the stored policy's sources.
+    #[prost(uint32, tag = "3")]
+    pub source_count: u32,
+    /// `2..=source_count`: its distinct operators.
+    #[prost(uint32, tag = "4")]
+    pub operator_count: u32,
 }
 
 /// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
@@ -1915,10 +2198,26 @@ pub enum TopMembershipStatus {
     /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
     /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
     SelfAdded = 7,
+    /// (q163 = B) Written by another member when a Fenced member stayed absent past `membership.unblock_after_ms` and
+    /// its pending bucket list expired (action 111, a system actor): the one record naming every affected bucket
+    /// (`expired_buckets` or `expired_all`) and the key range, the whole bucket.
+    ListExpired = 8,
+}
+
+/// `TopMembershipKeyRange` (q163 = B): the key range a `ListExpired` record's buckets lost; closed and append-only, 0
+/// refused there and required unset in every other status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TopMembershipKeyRange {
+    /// Invalid in a `ListExpired` record; the only value of every other status.
+    Unspecified = 0,
+    /// Every key of each named bucket (q162 C tracks buckets only).
+    WholeBucket = 1,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
-/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a bucket, key or ack.
+/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a key or ack, and never a
+/// bucket outside a `ListExpired` record's `expired_buckets` (q163 = B).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopMembershipChanged {
     /// 16 bytes, the changed member's `NodeId`; required.
@@ -1955,6 +2254,38 @@ pub struct TopMembershipChanged {
     /// exactly once across `late_published`, `superseded`, `dropped` and this.
     #[prost(uint32, tag = "10")]
     pub held_unresolved: u32,
+    /// (q163 = B) `ListExpired` only: the expired list's 16-byte `BucketId`s, concatenated, strictly ascending, at most
+    /// 256; empty with `expired_all`, and in every other status.
+    #[prost(bytes = "vec", tag = "11")]
+    pub expired_buckets: Vec<u8>,
+    /// (q163 = B) `ListExpired` only: the expired list was `pending_all` (every bucket); `false` in every other status.
+    #[prost(bool, tag = "12")]
+    pub expired_all: bool,
+    /// (q163 = B) [`TopMembershipKeyRange`]: `WholeBucket` in a `ListExpired` record, unset in every other.
+    #[prost(enumeration = "TopMembershipKeyRange", tag = "13")]
+    pub key_range: i32,
+}
+
+/// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
+/// BudgetGrant, on the infrastructure T2 stream, committed in the issuing transaction of a namespace limits PUT. Ids
+/// only: never a limit value or an amount.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdmBudgetGrantIssued {
+    /// 16 bytes, the grant's `TenantId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes, the grant's `NamespaceId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes, the `GrantId`; required.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
+    /// The issued grant's generation; at least 1.
+    #[prost(uint64, tag = "4")]
+    pub grant_generation: u64,
+    /// 16 bytes, the PUT's `PrincipalId`; required.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

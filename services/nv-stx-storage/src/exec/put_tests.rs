@@ -2624,6 +2624,7 @@ mod bed_rerun {
                     pre_publish,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
                 },
@@ -2687,6 +2688,7 @@ mod bed_rerun {
                     pre_publish: None,
                     put_inspect: None,
                     part_ready: None,
+                    prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
                 },
@@ -3763,6 +3765,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -4031,6 +4034,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
                     },
@@ -7551,6 +7555,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -8779,6 +8784,7 @@ mod bed_rerun {
                             pre_publish: None,
                             put_inspect: None,
                             part_ready: None,
+                            prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
                         },
@@ -8925,9 +8931,10 @@ mod bed_rerun {
                     .expect("the bed arm asks may_try_one_sync");
                 assert!(
                     arm[gate..].starts_with(
-                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n        )"
+                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any || a.writer.is_some(),\n        )"
                     ),
-                    "the bed arm passes the Complete's pin and its If-None-Match to the gate"
+                    "the bed arm passes the Complete's pin, its If-None-Match and (S5.12 step 2b) the lock holder's \
+                     writer to the gate"
                 );
                 assert!(
                     gate < arm
@@ -14289,6 +14296,8 @@ mod bed_rerun {
                             protocol: 1,
                             fenced_at_generation: 0,
                             windowless_acks: false,
+                            pending_buckets: Vec::new(),
+                            pending_all: false,
                         })
                         .collect(),
                 };
@@ -15896,6 +15905,8 @@ struct PartPub {
     answer: Result<u64, ErrorCode>,
     ambiguous: bool,
     parts: RefCell<Vec<PartSeen>>,
+    /// S5.12 step 2b: each part commit's `staged.writer` (the holding it commits under; `None`: token-less).
+    writers: RefCell<Vec<Option<nv_stx_object_io::pipeline::publication::HeldWriter>>>,
 }
 
 /// One part commit the double saw: upload, part number, commit, generation and ETag.
@@ -15907,6 +15918,7 @@ impl PartPub {
             answer,
             ambiguous: false,
             parts: RefCell::new(Vec::new()),
+            writers: RefCell::new(Vec::new()),
         }
     }
 }
@@ -15931,6 +15943,7 @@ impl Publish for PartPub {
             req.staged.put.generation,
             req.staged.etag.clone(),
         ));
+        self.writers.borrow_mut().push(req.staged.writer);
         if self.ambiguous {
             return Err(ambiguous(req.staged.commit_id));
         }
@@ -16011,6 +16024,56 @@ fn pilot_part_commits_through_commit_part_and_answers_part_staged() {
     assert_eq!(commit.as_bytes().to_vec(), accepted.commit_id);
     assert_eq!(g.as_bytes(), &raw(GEN));
     assert_eq!(*etag, pv("etag-abc"));
+}
+
+/// S5.12 step 2b (SEAM-06 §3.9): the holder's part. ALLOW: a part presenting the holder's token under its io fingerprint
+/// (PartTarget field 8) is admitted with the proof; with the writer the handler opens from it (`open_writer`, set here
+/// as the PUT test sets it: the open is `put_lock::the_opened_token_names_its_fence_and_the_requesting_owner`), the part
+/// is never answered early and commits through `commit_part` with that holding in `staged.writer`, which object-io
+/// admits only under that exact holding. PRESERVE: a token-less part commits with none.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_holders_part_is_never_early_and_commits_under_its_lock() {
+    use nv_stx_object_io::pipeline::publication::HeldWriter;
+    use nv_stx_types::generation::{FencingCounter, NamespaceEpoch, WriterFenceRef};
+    let held = HeldWriter {
+        fence: WriterFenceRef {
+            identity_digest: [0x1D; 32],
+            fencing_counter: FencingCounter::new(4).unwrap(),
+            session: nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap(),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        },
+        owner: nv_stx_types::id::PrincipalId::from_bytes(raw(0x08)).unwrap(),
+    };
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = part_with(A, "token-part-stage-a-io-fp", Some(3), g);
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(px::target_identity::Kind::Part(t)) => t.lock_token = v("put-lock-token"),
+            _ => unreachable!("part_with targets a part"),
+        },
+        _ => unreachable!("part_with builds a Dispatch"),
+    }
+    let mut a = admitted(fx.admit(&env, fx.at(1)));
+    assert!(a.lock.is_some(), "harness: the fingerprints match");
+    a.writer = Some(held);
+    let mut put = accept(&fx, a, &store, Seq(0xC1));
+    send(&fx, &mut put, b"abc");
+    assert!(!put.early_eligible(), "the holder's part is two-sync");
+    let pb = PartPub::new(Ok(2));
+    completed(run_part(&fx, &mut put, &part_permit(2), &pb));
+    assert_eq!(*pb.writers.borrow(), vec![Some(held)]);
+
+    // PRESERVE: the token-less part
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open_part(&mut fx, &store);
+    send(&fx, &mut put, b"abc");
+    let pb = PartPub::new(Ok(2));
+    completed(run_part(&fx, &mut put, &part_permit(2), &pb));
+    assert_eq!(*pb.writers.borrow(), vec![None]);
 }
 
 /// DENY (INV-RPC-06): a part takes only its own Part permit. A Put permit, or a Part permit naming another part
@@ -17908,6 +17971,14 @@ fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
     let mut fx = Fx::std();
     fx.s.set_bindings(None);
     let env = put_env(&mut fx);
+    admitted(fx.admit(&env, fx.at(1)));
+    // S3.3 task 6 (XO MAJOR on #2912 review M1): a pin above the configured generation (the bucket's head row after a
+    // binding disable/enable) admits here; the gate step compares it with the head row
+    // (`s33_a_dev_gate_bucket_after_a_binding_cycle_is_served_at_its_head_generation`)
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(1));
+    let mut env = put_env(&mut fx);
+    dmut(&mut env).pins.as_mut().unwrap().binding = 2;
     admitted(fx.admit(&env, fx.at(1)));
 }
 

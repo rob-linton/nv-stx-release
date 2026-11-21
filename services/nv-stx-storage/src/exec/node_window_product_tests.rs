@@ -170,6 +170,8 @@ fn record(members: Vec<(u8, MemberState)>) -> ClusterMembership {
                 protocol: 1,
                 fenced_at_generation: 0,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
             })
             .collect(),
     }
@@ -346,6 +348,8 @@ fn member(n: u8, state: MemberState) -> Member {
         protocol: super::membership::MEMBERSHIP_PROTOCOL,
         windowless_acks: false,
         fenced_at_generation: 0,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -1006,6 +1010,7 @@ fn p4d_either_refusal_alone_refuses_the_barrier() {
         gate: PeerGate::unread(),
         flaggable: false,
         settled: Arc::new(|| true),
+        list: super::membership::PendingList::default(),
     });
     ack.set_windowless(Arc::clone(&gate));
     assert!(ack.window_kept() && !ack.peers_clear());

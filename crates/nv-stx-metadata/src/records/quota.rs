@@ -41,8 +41,8 @@ pub const COVERAGE_SINCE_CREATE: u32 = 1;
 /// shard `u16::from_be_bytes(commit_id[0..2]) % 8` (SEAM-21 §3.7.2's shard choice), so concurrent PUTs of one bucket
 /// do not meet on one key. A limited bucket keeps `S = 1` (shard 0).
 pub const METERED_SHARDS: u16 = 8;
-/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID.
-pub const SCOPE_KIND_BUCKET: u32 = 0x04;
+/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID (the one code table, [`super::scope_kind`]).
+pub const SCOPE_KIND_BUCKET: u32 = super::scope_kind::SCOPE_KIND_BUCKET as u32;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
 pub const RESERVATION_KIND_PUT_OBJECT: u32 = 1;
 /// SEAM-21 §3.7.3 `state` `Reserved`: committed and released reservations are deleted, so it is the only state.
@@ -165,15 +165,17 @@ pub fn sum_shards<'a>(
 
 /// (S4.19 metering-on follow-up) Sums the shards of one `(scope, dimension)` and `deltas`, the scope's unfolded
 /// UsageDelta `0x64` total read in the same transaction: the scope's usage. One shard, or the shards alone, may be
-/// below zero (a decrement lands on a shard, growth on a delta); the total may not.
+/// below zero (a decrement lands on a shard, growth on a delta); the total may not. (M32, SEAM-21 owner ruling,
+/// nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)) `deltas` is signed: a metered decrement may be a negative row. A
+/// caller that must report a complete total below zero as uncounted (`/usage`) checks the sign before calling.
 ///
 /// # Errors
 /// As [`sum_shards`], for the total.
 pub fn sum_usage<'a>(
     shards: impl IntoIterator<Item = &'a UsageCounterShard>,
-    deltas: u64,
+    deltas: i128,
 ) -> Result<ShardSum, MdCodecError> {
-    let mut committed: i128 = i128::from(deltas);
+    let mut committed: i128 = deltas;
     let mut reserved: u64 = 0;
     for s in shards {
         committed = committed
@@ -406,6 +408,18 @@ mod tests {
         assert!(sum_usage([&s], 39).is_err());
         assert_eq!(sum_usage([&s], 40).unwrap().committed, 0);
         assert_eq!(sum_usage([], 7).unwrap().committed, 7);
+    }
+
+    /// (M32, SEAM-21 owner ruling, nv-stx8, 21 Nov 2026) The deltas sum signed: a negative delta total (metered
+    /// decrements) beside shards that cover it is the usage (ALLOW); a total below zero is still refused here (DENY).
+    #[test]
+    fn negative_deltas_sum_signed_against_the_shards() {
+        let mut s = shard();
+        s.committed = 100;
+        assert_eq!(sum_usage([&s], -60).unwrap().committed, 40);
+        assert_eq!(sum_usage([&s], -100).unwrap().committed, 0);
+        assert!(sum_usage([&s], -101).is_err());
+        assert!(sum_usage([], -1).is_err());
     }
 
     /// (S4.19 PR-A, MED-3) PRESERVE: a body that needs no v2 field is written as v1, and its body bytes are the v1
