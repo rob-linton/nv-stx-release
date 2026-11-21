@@ -290,7 +290,7 @@ pub(super) fn handshake_storage<S: Wire>(
             max_early_windows: 0,
         }),
         cap_key_id: cap_key_id.get(),
-        // SEAM-08 §3.6 rule 14: no permit key on a C4 session
+        // no permit key on a C4 session (SEAM-08 §3.6 rule 14)
         permit_key_ref: Vec::new(),
         permit_key: Vec::new(),
         permit_key_generation: 0,

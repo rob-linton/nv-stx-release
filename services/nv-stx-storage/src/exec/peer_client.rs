@@ -234,7 +234,7 @@ pub(crate) fn stage_once(
     deadline_ms: u64,
 ) -> Result<pp::StageReceipt, StageError> {
     // the coordinator's own oracle: the digest of the bytes it sends, never the record's stated one alone
-    // SEAM-08 §3.3 (S2 M1): a record over the derived inline payload bound needs the windowed path (S2b), not built:
+    // S2 M1 (SEAM-08 §3.3): a record over the derived inline payload bound needs the windowed path (S2b), not built:
     // refused, fail closed, never sent inline
     if s.records
         .iter()
@@ -273,7 +273,7 @@ pub(crate) fn stage_once(
             records: s.records.to_vec(),
         }),
     );
-    // SEAM-08 §3.3: a REQUEST over the 64 KiB bound is refused by the target's machine; never sent
+    // SEAM-08 INV-RPC-28: a REQUEST over the 64 KiB bound is refused by the target's machine; never sent
     if !nv_stx_rpc::exec::body_within_bound(
         nv_stx_rpc::frame::FrameType::Request,
         &prost::Message::encode_to_vec(&env),
