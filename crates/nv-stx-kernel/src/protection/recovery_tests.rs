@@ -201,6 +201,7 @@ fn session(read: Option<&ManifestRead>) -> SessionFacts<'_> {
         tenant: tid(1),
         namespace: tid(2),
         manifest: read,
+        served: None,
         mac: &KeyedMac,
         sha256: &sha,
     }
@@ -296,4 +297,60 @@ fn t21b_deny_a_closed_or_stale_ticket_a_lost_lease_or_a_gap() {
         accept_checkpoint(&p, &other, &md).unwrap_err().check,
         Check::A2
     );
+}
+
+/// S4.18 T2-1e: the session's served set reaches A13. ALLOW: a proposal whose inventory and data are the served set's
+/// (one record served whole in one chunk, its part put). DENY: the same proposal against an empty served set, and the
+/// fixture's proposal (records the kernel never served), each `BAK_PROPOSAL_GAP`.
+#[test]
+fn t21e_the_served_set_is_a13s_inventory_and_data() {
+    use nv_stx_backup::inventory::{
+        Entry, OP_PRESENT, ServedRecord, ServedSet, data_commitment, merkle_root,
+    };
+    let entry = Entry {
+        record_id: [0x22; 16],
+        stored_len: 4_096,
+        sha256: [0x1A; 32],
+        representation: 0x0201,
+        security_domain: [0x5D; 16],
+        op: OP_PRESENT,
+    };
+    let records = [ServedRecord {
+        entry,
+        parts: 1,
+        complete: true,
+    }];
+    let rec = [(
+        nv_stx_backup::verify::data_record_key(&entry.record_id, 0),
+        [0x2B; 32],
+        4_300,
+    )];
+    let set = ServedSet {
+        records: &records,
+        rec: &rec,
+    };
+    let (mut p, mut md, _) = fx(1);
+    p.inventory.merkle_root = merkle_root(&[entry], &sha).unwrap();
+    p.inventory.records = 1;
+    p.data = data_commitment(&rec, &sha).unwrap();
+    md.recount.records = 1;
+    let read = ManifestRead {
+        sha256: p.manifest.sha256,
+        body: manifest::body(md.state.open.as_ref().unwrap(), &p, 1),
+    };
+    let mut s = session(Some(&read));
+    s.served = Some(&set);
+    assert!(accept_checkpoint(&p, &s, &md).is_ok());
+    let empty = ServedSet {
+        records: &[],
+        rec: &[],
+    };
+    s.served = Some(&empty);
+    let gap = accept_checkpoint(&p, &s, &md).unwrap_err();
+    assert_eq!((gap.check, gap.code), (Check::A13, BakCode::ProposalGap));
+    let (p0, md0, read0) = fx(1);
+    let mut s0 = session(Some(&read0));
+    s0.served = Some(&empty);
+    let gap = accept_checkpoint(&p0, &s0, &md0).unwrap_err();
+    assert_eq!((gap.check, gap.code), (Check::A13, BakCode::ProposalGap));
 }
