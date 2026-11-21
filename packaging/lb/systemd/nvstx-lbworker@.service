@@ -17,8 +17,9 @@ Type=exec
 User=%i
 Group=%i
 Slice=nvstx-data-workers-lb.slice
-# the worker's own leaf only (SEAM-16 §12.2)
-Delegate=yes
+# S4.23 task 5 (nv-stx2's SEAM-19 pick 5, 19 November 2026), as storage's template: no Delegate=; nothing in the
+# worker touches cgroupfs, and /sys/fs/cgroup is read-only inside it. The worker stays in its own unit's cgroup.
+ProtectControlGroups=yes
 # the trusted launcher (R-20): its first action checks uid = gid = --slot-uid, else exit 78 (never restarted)
 ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-worker-launch --slot-uid %i
 StandardInput=null
